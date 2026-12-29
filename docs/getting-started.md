@@ -1,17 +1,28 @@
 # Getting Started
 
-This guide covers installing the Blood toolchain, building `bloodglot` from source, inspecting the supported language tiers, and running the CLI for SQL transpilation, legacy ETL and BI expressions, column lineage, AST fingerprinting, and batch streams.
+This guide covers installing `bloodglot`, inspecting the 25 supported SQL and ETL/BI languages, and running the CLI for SQL transpilation, legacy expression translation, table and column lineage, query fingerprinting, and batch streams.
+
+## Install
+
+Download a prebuilt archive (`bloodglot-linux-x86_64.tar.gz`, `bloodglot-linux-arm64.tar.gz`, or `bloodglot-macos-arm64.tar.gz`) from [GitHub Releases](https://github.com/ldacey/bloodglot/releases) and extract `bloodglot` into `~/.local/bin`:
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/ldacey/bloodglot/releases/latest/download/bloodglot-linux-x86_64.tar.gz \
+  | tar -xz -C ~/.local/bin bloodglot
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+To build from source instead, see [Building from Source](#building-from-source) at the end of this guide.
 
 ## Overview
 
-SQL dialects and legacy expression languages differ on integer division, decimal scale, `NULL` propagation, string truncation, rounding tie-breaks, regular expression syntax, and default `NULL` sort order. `bloodglot` handles four tasks in one compiler:
+SQL dialects and legacy ETL/BI expression languages differ on integer division, decimal scale, `NULL` propagation, string truncation, rounding tie-breaks, regular expression syntax, and default `NULL` sort order. `bloodglot` handles four tasks in one tool:
 
-- **Strict cross-dialect translation:** SQL statements and legacy ETL or BI expressions lower into a shared intermediate representation (IR) and run through target-dialect rewrite passes. When a construct cannot be translated with matching target behavior, compilation stops with `"status": "failed_closed"` and a `ReasonCode` instead of emitting approximate SQL.
-- **Physical table extraction:** A bottom-up scope resolver separates physical base tables from CTEs, derived tables, and `FROM` table functions, reporting only base tables read by the query in `physical_tables`.
-- **Column lineage:** Output columns trace back to base table columns across CTEs, joins, subqueries, and set operations. Without table schemas, ambiguous columns and wildcards remain marked as unresolved. With `--schemas`, `bloodglot` disambiguates unqualified columns, expands `SELECT *` in source-dialect order, and flags column names missing from the supplied schemas.
-- **Structural AST fingerprinting:** Normalized ASTs hash with BLAKE3 and SHA-256 independently of whitespace, comments, and dialect-folded identifier casing so equivalent queries produce the same digest.
-
-Core compiler packages (`bloodglot.ir` through `bloodglot.pipeline`) use no host OS capabilities (`caps: []`), allowing `bloodglot.cabi` to compile to both a C11 shared library and a `wasm32-unknown-unknown` WebAssembly module with no host imports. Every traversal runs on an explicit heap worklist and enforces four limits: `1 MiB` (`1,048,576` bytes) input size (`limit_input`), nesting depth `256` (`max_depth`), parser step limit `16 * tokens + 256` (`max_steps`), and rewrite node limit `64 * input_nodes + 1024` (`OutputBudget`).
+- **Cross-dialect translation without silent approximations:** SQL statements and legacy ETL or BI formulas translate into target SQL for Databricks, DuckDB, Spark, and Snowflake. When an operator or vendor function cannot be translated with matching behavior, `bloodglot` stops with `"status": "failed_closed"` and a `reason_code` instead of guessing.
+- **Physical base-table extraction:** Separates real base tables read by a query (`physical_tables`) from CTE names, subquery aliases, write targets, and `FROM` table functions such as `read_parquet`.
+- **Column lineage:** Traces projected output columns back to base-table columns across CTEs, joins, subqueries, and `UNION` branches. Passing `--schemas` disambiguates unqualified columns across joins, expands `SELECT *` in table order, and flags column names missing from the schema.
+- **Query fingerprinting:** Computes a 64-character SHA-256 digest over the normalized query structure so equivalent queries produce the same hash regardless of comments, whitespace, or identifier casing.
 
 ## Languages
 
@@ -37,8 +48,8 @@ The seven Tier 3 expression frontends run in `expr` mode only and cannot be used
 Inspect the catalog and accepted aliases from the CLI:
 
 ```sh
-./build/bloodglot languages
-./build/bloodglot languages --json
+bloodglot languages
+bloodglot languages --json
 ```
 
 ```text
@@ -74,48 +85,6 @@ Tier 3: Source-Only Legacy Expression Frontends (source_only; modes: expr)
   abap  aliases: abap, bw_abap, abap_routine
 ```
 
-## Build
-
-Building `bloodglot` from source requires:
-
-- **[Blood](https://github.com/anomalyco/blood/releases) (`v0.0.26`)**: install with `curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh` (which installs `blood` and its standard library store under `~/.blood/bin/blood`), or download a release archive onto `PATH`.
-- **Clang 16 or newer**: used by Blood for native linking and WebAssembly code generation.
-- **`just`**: runs the build, test, coverage, and benchmark recipes in `justfile`.
-- **`uv`** (optional): provisions an isolated Python environment for `just pytest`, `just pytest-spark`, `just coverage`, and `just bench`.
-
-Run `blood` directly for typechecking, dead-code linting, unit tests, fuzzing, and single-target builds:
-
-| Command | Purpose |
-|---|---|
-| `blood check` | Typechecks and borrow-checks all workspace packages. |
-| `blood lint --dead` | Runs lint and dead-code checks across the workspace. |
-| `blood test` | Runs unit and property tests across workspace packages. |
-| `blood test --fuzz 5s` | Runs 5-second fuzzing across fuzz targets. |
-| `blood build bloodglot.cli.main -o build/bloodglot` | Compiles the CLI binary directly. |
-
-Use `just` for artifact builds into `build/`, external test suites, coverage reports, and benchmarks:
-
-| Command | Artifact or Check | Purpose |
-|---|---|---|
-| `just cli` | `build/bloodglot` | Builds the CLI binary (`bloodglot.cli.main`). |
-| `just cabi` | `build/libbloodglot.so`, `build/bloodglot.h` | Builds the C11 shared library and generates the C header. |
-| `just wasm` | `build/bloodglot.wasm` | Builds `bloodglot.cabi` for `wasm32-unknown-unknown` with no host imports. |
-| `just release` | Release artifacts | Builds optimized (`--release --opt 3 --lto thin`) CLI, C11 shared library and header, and WebAssembly module. |
-| `just check` | Full offline gate | Runs `blood check`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just corpus-verify`, `just coverage-check`, and `just pytest`. |
-| `just pytest` | Differential test suite | Runs pytest suites in `tests/` against DuckDB, `sqlglot[c]`, Polars Arrow IPC, vendor reference evaluators, and recorded Databricks and Snowflake snapshots. |
-| `just pytest-spark` | PySpark 4.3 suite | Runs local PySpark 4.3 execution checks on demand. |
-| `just bench` | Benchmark suite | Builds release artifacts and runs `benchmarks/bench_sqlglot.py`. |
-| `just coverage` | Corpus coverage report | Measures corpus compilation rates and writes `docs/coverage.md`. |
-
-Build the CLI, shared library, and WebAssembly module and run the test gate:
-
-```sh
-just cli
-just cabi
-just wasm
-just check
-```
-
 ## Examples
 
 ### SQL Transpilation
@@ -126,10 +95,10 @@ Consider a T-SQL query that combines `TOP 10`, bracketed identifiers, `ISNULL`, 
 TSQL="SELECT TOP 10 [o].[order_id], ISNULL([o].[discount], 0) AS discount, DATEADD(day, 7, [o].[order_date]) AS due_date, [o].[amount] / [o].[qty] AS unit_price FROM [dbo].[orders] AS [o] WHERE [o].[status] = 'OPEN' ORDER BY [o].[order_id] DESC"
 CT='{"o.order_date":"DATE","o.amount":"INT","o.qty":"INT","o.status":"VARCHAR"}'
 
-./build/bloodglot transpile --from tsql --to databricks --column-types "$CT" "$TSQL"
-./build/bloodglot transpile --from tsql --to duckdb     --column-types "$CT" "$TSQL"
-./build/bloodglot transpile --from tsql --to spark      --column-types "$CT" "$TSQL"
-./build/bloodglot transpile --from tsql --to snowflake  --column-types "$CT" "$TSQL"
+bloodglot transpile --from tsql --to databricks --column-types "$CT" "$TSQL"
+bloodglot transpile --from tsql --to duckdb     --column-types "$CT" "$TSQL"
+bloodglot transpile --from tsql --to spark      --column-types "$CT" "$TSQL"
+bloodglot transpile --from tsql --to snowflake  --column-types "$CT" "$TSQL"
 ```
 
 The four targets emit:
@@ -157,7 +126,7 @@ Key rewrites in the output above:
 Because T-SQL uses case-insensitive default text collation while DuckDB, Databricks, Spark, and Snowflake default to case-sensitive collation, inspecting the same query with `bloodglot lineage` returns `"status": "compiled"` with a `"severity": "warning"` diagnostic on `WHERE [o].[status] = 'OPEN'`:
 
 ```sh
-./build/bloodglot lineage --from tsql --to duckdb --column-types "$CT" "$TSQL"
+bloodglot lineage --from tsql --to duckdb --column-types "$CT" "$TSQL"
 ```
 
 ```json
@@ -182,7 +151,7 @@ Because T-SQL uses case-insensitive default text collation while DuckDB, Databri
 Passing `--strict-collation` turns cross-collation text comparisons into an error (exit code `1`):
 
 ```sh
-./build/bloodglot transpile --from tsql --to duckdb --strict-collation --column-types "$CT" "$TSQL"
+bloodglot transpile --from tsql --to duckdb --strict-collation --column-types "$CT" "$TSQL"
 ```
 
 ```text
@@ -198,8 +167,8 @@ Tier 3 frontends compile scalar expressions and routines in `--expr` mode. When 
 Single-argument DataStage `Trim(x)` strips leading and trailing spaces and tabs and collapses interior runs:
 
 ```sh
-./build/bloodglot transpile --from datastage --to duckdb --expr "Trim(in_link.CustomerName)"
-./build/bloodglot transpile --from datastage --to databricks --expr "Trim(in_link.CustomerName)"
+bloodglot transpile --from datastage --to duckdb --expr "Trim(in_link.CustomerName)"
+bloodglot transpile --from datastage --to databricks --expr "Trim(in_link.CustomerName)"
 ```
 
 ```sql
@@ -215,8 +184,8 @@ REGEXP_REPLACE(TRIM(BOTH ' \t' FROM in_link.CustomerName), '[ \\t]+', ' ')
 Power Query M expands scalar `let` bindings in scope and preserves ties-to-even rounding (`round_even` on DuckDB, `BROUND` on Databricks and Spark):
 
 ```sh
-./build/bloodglot transpile --from m_query --to duckdb --expr "let total = [Price] * [Qty] in Number.Round(total, 2)"
-./build/bloodglot transpile --from m_query --to databricks --expr "let total = [Price] * [Qty] in Number.Round(total, 2)"
+bloodglot transpile --from m_query --to duckdb --expr "let total = [Price] * [Qty] in Number.Round(total, 2)"
+bloodglot transpile --from m_query --to databricks --expr "let total = [Price] * [Qty] in Number.Round(total, 2)"
 ```
 
 ```sql
@@ -232,7 +201,7 @@ BROUND(Price * Qty, 2)
 Informatica `DECODE` matches `NULL` with `NULL`, so it lowers using `IS NOT DISTINCT FROM`. Unconnected `:LKP` calls return `needs_stage` with `lookup_join` stage descriptors and list the normalized lookup table in `physical_tables`:
 
 ```sh
-./build/bloodglot transpile --from informatica --to snowflake --expr "DECODE(STATUS, 'A', 'ACTIVE', 'I', 'INACTIVE', 'OTHER')"
+bloodglot transpile --from informatica --to snowflake --expr "DECODE(STATUS, 'A', 'ACTIVE', 'I', 'INACTIVE', 'OTHER')"
 ```
 
 ```sql
@@ -240,7 +209,7 @@ CASE WHEN STATUS IS NOT DISTINCT FROM 'A' THEN 'ACTIVE' WHEN STATUS IS NOT DISTI
 ```
 
 ```sh
-./build/bloodglot lineage --from informatica --to databricks --expr "IIF(ISNULL(:LKP.LKP_REGION(CUST_ID)), 'UNKNOWN', :LKP.LKP_REGION(CUST_ID))"
+bloodglot lineage --from informatica --to databricks --expr "IIF(ISNULL(:LKP.LKP_REGION(CUST_ID)), 'UNKNOWN', :LKP.LKP_REGION(CUST_ID))"
 ```
 
 ```json
@@ -265,8 +234,8 @@ CASE WHEN STATUS IS NOT DISTINCT FROM 'A' THEN 'ACTIVE' WHEN STATUS IS NOT DISTI
 `CALCULATE` lowers filter predicates under a `filtered_measure` stage, and `RELATED` emits a `lookup_join` stage:
 
 ```sh
-./build/bloodglot lineage --from dax --to duckdb --expr 'CALCULATE([Total Sales], Sales[Region] = "West")'
-./build/bloodglot lineage --from dax --to duckdb --expr 'RELATED(DimCustomer[Segment])'
+bloodglot lineage --from dax --to duckdb --expr 'CALCULATE([Total Sales], Sales[Region] = "West")'
+bloodglot lineage --from dax --to duckdb --expr 'RELATED(DimCustomer[Segment])'
 ```
 
 ```json
@@ -313,7 +282,7 @@ CASE WHEN STATUS IS NOT DISTINCT FROM 'A' THEN 'ACTIVE' WHEN STATUS IS NOT DISTI
 Passing `--column-types` supplies the target `RESULT` character width (`CHAR(10)`) used to pad digit-only strings with leading zeros while leaving non-numeric text unpadded:
 
 ```sh
-./build/bloodglot transpile --from abap --to duckdb --expr \
+bloodglot transpile --from abap --to duckdb --expr \
   --column-types '{"RESULT":"CHAR(10)","SOURCE_FIELDS-MATNR":"CHAR(18)"}' \
   "CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT' EXPORTING INPUT = SOURCE_FIELDS-MATNR IMPORTING OUTPUT = RESULT."
 ```
@@ -329,7 +298,7 @@ Running `bloodglot lineage` without table schemas reports physical tables read, 
 ```sh
 LIN_SQL="CREATE VIEW reporting.order_summary AS SELECT o.order_id, o.amount + o.tax AS gross, region, o.amount + fee AS net_amount, c.* FROM raw.orders AS o JOIN raw.customers AS c ON o.customer_id = c.customer_id WHERE o.status = 'ACTIVE'"
 
-./build/bloodglot lineage --from duckdb --to duckdb "$LIN_SQL"
+bloodglot lineage --from duckdb --to duckdb "$LIN_SQL"
 ```
 
 ```json
@@ -356,7 +325,7 @@ Passing `--schemas` supplies the ordered column lists of `raw.orders` and `raw.c
 ```sh
 SCHEMAS='{"raw.orders":["order_id","customer_id","amount","tax","status"],"raw.customers":["customer_id","customer_name","region"]}'
 
-./build/bloodglot lineage --from duckdb --to duckdb --schemas "$SCHEMAS" "$LIN_SQL"
+bloodglot lineage --from duckdb --to duckdb --schemas "$SCHEMAS" "$LIN_SQL"
 ```
 
 ```json
@@ -379,7 +348,7 @@ With `--schemas` supplied, `region` resolves to `raw.customers.region` (`"kind":
 Table functions in `FROM` (such as DuckDB `read_parquet` or T-SQL `OPENROWSET`) appear under `table_functions` rather than `physical_tables`, and columns sourced from them reference `<id>.<column>`:
 
 ```sh
-./build/bloodglot lineage --from duckdb --to duckdb \
+bloodglot lineage --from duckdb --to duckdb \
   "SELECT f.order_id, f.total FROM read_parquet('s3://bucket/orders.parquet') AS f WHERE f.total > 0"
 ```
 
@@ -409,10 +378,10 @@ Table functions in `FROM` (such as DuckDB `read_parquet` or T-SQL `OPENROWSET`) 
 `bloodglot fingerprint` prints a 64-character SHA-256 hex digest computed over the normalized AST. Comments, line breaks, indentation, and dialect-folded identifier casing do not change the digest:
 
 ```sh
-./build/bloodglot fingerprint --from duckdb \
+bloodglot fingerprint --from duckdb \
   "SELECT o.order_id, SUM(o.amount) AS total FROM dbo.orders AS o GROUP BY o.order_id"
 
-./build/bloodglot fingerprint --from duckdb "/* nightly report */
+bloodglot fingerprint --from duckdb "/* nightly report */
 SELECT
     o.ORDER_ID,
     SUM(o.AMOUNT) AS total -- gross total
@@ -437,7 +406,7 @@ printf '%s\n' \
   '{"id":"q2","mode":"expr","source_lang":"datastage","target_dialect":"snowflake","text":"Trim(in_link.Code) : #API_TOKEN#","secret_params":["API_TOKEN"]}' \
   '{"id":"q3","mode":"expr","source_lang":"informatica","target_dialect":"duckdb","text":":LKP.LKP_TAX(REGION_ID)"}' \
   '{"id":"q4","source_lang":"tsql","target_dialect":"duckdb","text":"SELECT a + b FROM dbo.t"}' \
-  | ./build/bloodglot batch
+  | bloodglot batch
 ```
 
 ```json
@@ -453,9 +422,31 @@ For Arrow IPC workflows, `batch --ipc` reads an Apache Arrow IPC stream from `st
 
 ```sh
 bloodpbi export-catalog --out-dir catalog/ --format ipc model.pbix
-./build/bloodglot batch --ipc --to databricks --table outcomes < catalog/expressions.ipc > outcomes.ipc
+bloodglot batch --ipc --to databricks --table outcomes < catalog/expressions.ipc > outcomes.ipc
 ```
 
-## Reference
+## Building from Source
 
-See [CLI and Language Reference](cli-and-language-reference.md) for all subcommands, flags, JSON fields, `ReasonCode` values, limits, and cross-dialect lowering rules.
+Building `bloodglot` from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.26`), Clang 16 or newer, and `just` (plus optional `uv` to run the external Python test suites, coverage checks, and benchmarks):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+| Command | Artifact or Check | Purpose |
+|---|---|---|
+| `just install` | `~/.local/bin/bloodglot` | Builds release targets and installs `bloodglot` into `$PREFIX/bin` (default `~/.local/bin`). |
+| `just release` | `build/` | Builds optimized CLI, C11 shared library and header, and WebAssembly module. |
+| `just dist` | `build/dist/bloodglot-<target>.tar.gz` | Packages the stripped release CLI, shared library, header, WebAssembly module, `LICENSE`, and `README.md`. |
+| `just cli` / `just cabi` / `just wasm` | `build/` | Builds an individual target during development. |
+| `just check` | Full offline gate | Runs `blood check`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just corpus-verify`, `just coverage-check`, and `just pytest`. |
+| `just coverage` | `docs/coverage.md` | Measures corpus compilation rates and updates `docs/coverage.md`. |
+| `just bench` | `build/bench_sqlglot.json` | Builds release artifacts and benchmarks against `sqlglot` and `sqlglot[c]`. |
+
+## See Also
+
+- [Polars and DuckDB](polars-and-duckdb.md): bulk Arrow IPC query translation, column lineage, lookup-stage joins, and `bloodpbi` pipelines in Python.
+- [CLI and Language Reference](cli-and-language-reference.md): subcommands, flags, JSON fields, `ReasonCode` values, limits, and cross-dialect rules.
+- [Benchmarks vs `sqlglot`](benchmarks.md): speed, memory usage, binary size, and trade-offs compared to `sqlglot` and `sqlglot[c]`.
+- [C, WebAssembly, and Python FFI](cabi-wasm-and-python.md): embedding `libbloodglot` and `bloodglot.wasm`.

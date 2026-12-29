@@ -1,6 +1,8 @@
-# C, WebAssembly, and Python
+# C, WebAssembly, and Python FFI
 
-Bloodglot compiles SQL dialects and legacy expression languages through a capability-free compiler pipeline built with Blood `v0.0.26` (`MIT` licensed). Host applications can call the compiler as a C11 shared library (`build/libbloodglot.so`), a WebAssembly module (`build/bloodglot.wasm`), or a streaming subprocess (`build/bloodglot batch`, alias `batch-eval`). All three surfaces run the same `bloodglot.pipeline` package and return the same JSON and Arrow IPC payloads.
+For standard Python, Polars, and DuckDB batch workflows using `bloodglot batch --ipc` without `ctypes` or pointer management, see [Polars and DuckDB](polars-and-duckdb.md).
+
+Bloodglot compiles SQL dialects and legacy expression languages through a capability-free compiler pipeline built with Blood `v0.0.26` (`MIT` licensed). Host applications can call the compiler as a C11 shared library (`build/libbloodglot.so`), a WebAssembly module (`build/bloodglot.wasm`), or a streaming subprocess (`bloodglot batch`, alias `batch-eval`). All three surfaces run the same `bloodglot.pipeline` package and return the same JSON and Arrow IPC payloads.
 
 ## Architecture
 
@@ -1096,13 +1098,13 @@ expressions_dataframe.write_ipc_stream(
 ipc_payload = input_stream.getvalue()
 
 outcomes_bytes = subprocess.run(
-    ["./build/bloodglot", "batch", "--ipc", "--to", "databricks", "--table", "outcomes"],
+    ["bloodglot", "batch", "--ipc", "--to", "databricks", "--table", "outcomes"],
     input=ipc_payload,
     capture_output=True,
     check=True,
 ).stdout
 stages_bytes = subprocess.run(
-    ["./build/bloodglot", "batch", "--ipc", "--to", "databricks", "--table", "stages"],
+    ["bloodglot", "batch", "--ipc", "--to", "databricks", "--table", "stages"],
     input=ipc_payload,
     capture_output=True,
     check=True,

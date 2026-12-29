@@ -1,6 +1,8 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 blood := `if [ -x "$HOME/.blood/bin/blood" ]; then printf "%s" "$HOME/.blood/bin/blood"; elif [ -x "$HOME/.local/blood/blood" ]; then printf "%s" "$HOME/.local/blood/blood"; else command -v blood; fi`
+prefix := env("PREFIX", env("HOME") + "/.local")
+dylib_ext := if os() == "macos" { "dylib" } else { "so" }
 
 default:
     @just --list
@@ -37,7 +39,7 @@ wasm:
 
 cabi:
     mkdir -p build
-    "{{blood}}" build bloodglot.cabi --emit cdylib --emit-header build/bloodglot.h -o build/libbloodglot.so
+    "{{blood}}" build bloodglot.cabi --emit cdylib --emit-header build/bloodglot.h -o "build/libbloodglot.{{dylib_ext}}"
 
 cli:
     mkdir -p build
@@ -46,8 +48,46 @@ cli:
 release:
     mkdir -p build
     "{{blood}}" build --release --opt 3 --lto thin bloodglot.cli.main -o build/bloodglot
-    "{{blood}}" build --release --opt 3 --lto thin bloodglot.cabi --emit cdylib --emit-header build/bloodglot.h -o build/libbloodglot.so
+    "{{blood}}" build --release --opt 3 --lto thin bloodglot.cabi --emit cdylib --emit-header build/bloodglot.h -o "build/libbloodglot.{{dylib_ext}}"
     "{{blood}}" build --release --opt 3 --lto thin bloodglot.cabi --target wasm32-unknown-unknown --emit cdylib -o build/bloodglot.wasm
+
+install: release
+    mkdir -p "{{prefix}}/bin"
+    install -m 755 build/bloodglot "{{prefix}}/bin/bloodglot"
+
+dist target="": release
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LC_ALL=C COPYFILE_DISABLE=1
+    host_target="{{target}}"
+    if [ -z "$host_target" ]; then
+        case "$(uname -sm)" in
+            "Darwin arm64") host_target="macos-arm64" ;;
+            "Linux x86_64") host_target="linux-x86_64" ;;
+            "Linux aarch64") host_target="linux-arm64" ;;
+            *) echo "error: unsupported host $(uname -sm), pass target=<name>" >&2; exit 1 ;;
+        esac
+    fi
+    stage="build/dist/bloodglot-${host_target}"
+    rm -rf "$stage"
+    mkdir -p "$stage" build/dist
+    install -m 755 build/bloodglot "$stage/bloodglot"
+    cp "build/libbloodglot.{{dylib_ext}}" build/bloodglot.h build/bloodglot.wasm LICENSE README.md "$stage/"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        strip -x "$stage/bloodglot" "$stage/libbloodglot.{{dylib_ext}}"
+        codesign --force --sign - --timestamp=none "$stage/bloodglot" "$stage/libbloodglot.{{dylib_ext}}"
+        codesign --verify --verbose=2 "$stage/bloodglot" "$stage/libbloodglot.{{dylib_ext}}"
+        "$stage/bloodglot" --version >/dev/null
+        tar --uid 0 --gid 0 --no-xattrs -C "$stage" -czf "build/dist/bloodglot-${host_target}.tar.gz" \
+            bloodglot "libbloodglot.{{dylib_ext}}" bloodglot.h bloodglot.wasm LICENSE README.md
+    else
+        strip "$stage/bloodglot" "$stage/libbloodglot.{{dylib_ext}}"
+        "$stage/bloodglot" --version >/dev/null
+        tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "build/dist/bloodglot-${host_target}.tar.gz" \
+            bloodglot "libbloodglot.{{dylib_ext}}" bloodglot.h bloodglot.wasm LICENSE README.md
+    fi
+    rm -rf "$stage"
+    printf '%s\n' "build/dist/bloodglot-${host_target}.tar.gz"
 
 bench: release
     #!/usr/bin/env bash
