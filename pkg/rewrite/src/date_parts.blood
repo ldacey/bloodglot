@@ -1,0 +1,129 @@
+/// Cross-dialect EXTRACT and date-part lowering including fractional seconds and weekday numbering.
+namespace bloodglot.rewrite
+
+/// Builds an UnsupportedConstruct diagnostic for non-portable date-part expressions.
+priv fn part_not_portable(span: bloodglot.ir.Span, message: str) -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: message.clone() }
+}
+
+/// Pushes an EXTRACT(part FROM operand) BuiltinCall expression.
+priv fn push_extract(
+    mut store: bloodglot.ir.Store,
+    part: bloodglot.ir.DatePart,
+    operand: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let unit = store.push_expr_budgeted(.DatePartLit { part }, span)?
+    store.push_expr_budgeted(.BuiltinCall { kind: .Extract, distinct: false, args: store.push_expr_list([unit, operand]) }, span)
+}
+
+/// Wraps fractional EXTRACT(SECOND) in CAST(FLOOR(seconds) AS INT32) for whole-second parity.
+priv fn push_whole_second(
+    mut store: bloodglot.ir.Store,
+    seconds: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let floored = store.push_expr_budgeted(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([seconds]) }, span)?
+    store.push_expr_budgeted(.Cast { expr: floored, target_type: store.push_type(.Int32), try_cast: false }, span)
+}
+
+/// Peels a synthetic whole-second CAST(FLOOR(EXTRACT(SECOND ...))) wrapper when already inside FLOOR.
+priv fn peel_whole_second(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bloodglot.ir.ExprId {
+    let .Some(.Cast { expr: floored, .. }) = store.expr_at(id) else { return id }
+    let .Some(.BuiltinCall { kind: .Floor, args, .. }) = store.expr_at(floored) else { return id }
+    let seconds = store.expr_lists[args.start.to_u64()]
+    let .Some(.BuiltinCall { kind: .Extract, args: parts, .. }) = store.expr_at(seconds) else { return id }
+    if store.expr_at(store.expr_lists[parts.start.to_u64()]) is .Some(.DatePartLit { part: .Second }) { seconds } else { id }
+}
+
+/// Lowers EXTRACT(SECOND) reconciling fractional vs whole second behavior across dialects.
+priv fn lower_second(
+    mut store: bloodglot.ir.Store,
+    operand: bloodglot.ir.ExprId,
+    is_date: bool,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let source_keeps = bloodglot.dialect.keeps_second_fraction(opts.source_dialect)
+    let target_keeps = bloodglot.dialect.keeps_second_fraction(opts.target_dialect)
+    if source_keeps && !target_keeps && !is_date {
+        let has_micros = opts.source_dialect == .Postgres || is_spark_family(opts.source_dialect)
+        if !has_micros || opts.target_dialect != .DuckDb {
+            return .Err(part_not_portable(span, "EXTRACT(SECOND) keeps the fraction on the source and drops it on the target"))
+        }
+        let micros = push_extract(mut store, .Microsecond, operand, span)?
+        let scale = store.push_expr_budgeted(.DecimalLit { text: store.interner.intern("1000000.0") }, span)?
+        let quotient = store.push_expr_budgeted(.Binary { op: .Div, left: micros, right: scale }, span)?
+        return store.push_expr_budgeted(.Cast { expr: quotient, target_type: store.push_type(.Decimal { precision: 8, scale: 6 }), try_cast: false }, span)
+    }
+    let seconds = push_extract(mut store, .Second, operand, span)?
+    if source_keeps || !target_keeps || is_date { return .Ok(seconds) }
+    push_whole_second(mut store, seconds, span)
+}
+
+/// Reports whether a DatePart extracts an epoch instant rather than a local-clock component.
+priv fn is_epoch_part(part: bloodglot.ir.DatePart) -> bool {
+    match part {
+        .Epoch | .EpochSecond | .EpochMillisecond | .EpochMicrosecond | .EpochNanosecond => true,
+        _ => false,
+    }
+}
+
+/// Lowers EXTRACT(part FROM operand) across dialect date-part names, second precision, and weekday bases.
+priv fn lower_extract(
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    opts: Options,
+    source_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some(.DatePartLit { part: written }) = store.expr_at(args[0]) else {
+        return .Err(part_not_portable(span, "EXTRACT needs a literal unit"))
+    }
+    let part = if written == .Week && source_spec.week_start_iso_monday { bloodglot.ir.DatePart.WeekIso } else { written }
+    let operand_kind = get_kind(kinds, args[1])
+    let source_keeps_offset = opts.source_dialect == .TSql || opts.source_dialect == .Snowflake
+    let target_keeps_offset = opts.target_dialect == .TSql || opts.target_dialect == .Snowflake
+    if source_keeps_offset && !target_keeps_offset && operand_kind == .TimestampTz && !is_epoch_part(part) {
+        return .Err(part_not_portable(span, "stored per-row timezone offset is lost when extracting local-clock parts on target dialect"))
+    }
+    if !bloodglot.dialect.is_portable_part(part) {
+        return .Err(part_not_portable(span, "${part.as_upper()} depends on the dialect or the session"))
+    }
+
+    let operand = if opts.target_dialect == .DuckDb && operand_kind == .String {
+        cast_timestamp_text(mut store, args[1], opts, span, mut weights)?
+    } else {
+        args[1]
+    }
+    let weight = 8 + get_weight(weights, operand)
+    charge_tree_weight(mut store, weight, span)?
+
+    let counts_week_days = part == .DayOfWeekFromZero || part == .DayOfWeekFromOne
+    let is_native = bloodglot.dialect.extract_part_name(opts.target_dialect, part).is_some()
+    let has_iso_days = bloodglot.dialect.extract_part_name(opts.target_dialect, .DayOfWeekIso).is_some()
+    if !is_native && !(counts_week_days && has_iso_days) {
+        return .Err(part_not_portable(span, "target dialect has no EXTRACT unit for ${part.as_upper()}"))
+    }
+    let result = if part == .Second {
+        lower_second(mut store, operand, operand_kind == .Date, opts, span)?
+    } else if is_native {
+        push_extract(mut store, part, operand, span)?
+    } else {
+        let iso_day = push_extract(mut store, .DayOfWeekIso, operand, span)?
+        let seven = store.push_expr_budgeted(.IntLit { value: 7 }, span)?
+        let from_zero = store.push_expr_budgeted(.Binary { op: .Mod, left: iso_day, right: seven }, span)?
+        if part == .DayOfWeekFromZero {
+            from_zero
+        } else {
+            let one = store.push_expr_budgeted(.IntLit { value: 1 }, span)?
+            store.push_expr_budgeted(.Binary { op: .Add, left: from_zero, right: one }, span)?
+        }
+    }
+    let keeps_fraction = part == .Second && bloodglot.dialect.keeps_second_fraction(opts.source_dialect)
+    set_weight(mut weights, result, weight)
+    set_kind(mut kinds, result, if keeps_fraction { .Decimal } else { .Int })
+    .Ok(result)
+}

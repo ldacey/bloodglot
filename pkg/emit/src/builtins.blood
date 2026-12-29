@@ -1,0 +1,605 @@
+/// Builtin function SQL names, operator precedence, and dialect-specific call emitters.
+namespace bloodglot.emit
+
+/// Returns the binding precedence for a binary SQL operator.
+priv fn op_prec(op: bloodglot.ir.BinaryOp) -> u8 {
+    match op {
+        .Or => 10,
+        .And => 20,
+        .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .Like | .ILike | .NotLike | .NotILike | .RegexMatch | .NotRegexMatch | .InList => 30,
+        .Concat | .JsonGet | .JsonGetText => 40,
+        .Add | .Sub => 50,
+        .Mul | .Div | .IntDiv | .SafeDiv | .Mod => 60,
+    }
+}
+
+/// Returns the target SQL spelling for a binary operator.
+priv fn op_sql(op: bloodglot.ir.BinaryOp, spec: bloodglot.dialect.Spec) -> str {
+    match op {
+        .Add => " + ",
+        .Sub => " - ",
+        .Mul => " * ",
+        .Div => " / ",
+        .IntDiv => " // ",
+        .SafeDiv => " / ",
+        .Mod => if spec.kind == .Teradata { " MOD " } else { " % " },
+        .Concat => " || ",
+        .InList => " IN ",
+        .JsonGet => " -> ",
+        .JsonGetText => " ->> ",
+        .Eq => " = ",
+        .Neq => " <> ",
+        .Lt => " < ",
+        .Lte => " <= ",
+        .Gt => " > ",
+        .Gte => " >= ",
+        .And => " AND ",
+        .Or => " OR ",
+        .Like => " LIKE ",
+        .ILike => if spec.supports_ilike { " ILIKE " } else { " LIKE " },
+        .NotLike => " NOT LIKE ",
+        .NotILike => if spec.supports_ilike { " NOT ILIKE " } else { " NOT LIKE " },
+        .RegexMatch => if spec.kind == .SQLite { " REGEXP " } else { " RLIKE " },
+        .NotRegexMatch => if spec.kind == .SQLite { " NOT REGEXP " } else { " NOT RLIKE " },
+    }
+}
+
+/// Returns the target SQL function name for a canonical builtin function.
+priv fn builtin_sql_name(kind: bloodglot.ir.BuiltinFunc, spec: bloodglot.dialect.Spec) -> str {
+    match kind {
+        .Upper => "UPPER",
+        .Lower => "LOWER",
+        .Length => match spec.kind {
+            .TSql => "LEN",
+            .MySQL | .ClickHouse => "CHAR_LENGTH",
+            _ => "LENGTH",
+        },
+        .Left => "LEFT",
+        .Right => "RIGHT",
+        .Replace => if spec.kind == .Teradata { "OREPLACE" } else { "REPLACE" },
+        .RegexpReplace => "REGEXP_REPLACE",
+        .Repeat => if spec.kind == .TSql { "REPLICATE" } else { "REPEAT" },
+        .Concat => "CONCAT",
+        .ConcatWs => "CONCAT_WS",
+        .SplitPart => "SPLIT_PART",
+        .StrPosition => match spec.kind {
+            .TSql | .Snowflake => "CHARINDEX",
+            .Db2 => "LOCATE",
+            .Databricks | .Spark | .MySQL | .Hive | .Oracle | .Teradata | .SapOpenSql | .SQLite | .Netezza => "INSTR",
+            .DuckDb | .Postgres | .Trino | .BigQuery | .Redshift => "STRPOS",
+            .ClickHouse => "position",
+        },
+        .Chr => if spec.kind == .TSql || spec.kind == .MySQL || spec.kind == .SQLite || spec.kind == .ClickHouse { "CHAR" } else { "CHR" },
+        .Abs => "ABS",
+        .Ceil => if spec.kind == .TSql { "CEILING" } else { "CEIL" },
+        .Floor => "FLOOR",
+        .Trunc => if spec.kind == .MySQL || spec.kind == .Trino { "TRUNCATE" } else { "TRUNC" },
+        .Round => "ROUND",
+        .RoundEven => if spec.kind == .Databricks || spec.kind == .Spark { "BROUND" } else { "round_even" },
+        .Bround => if spec.kind == .DuckDb { "round_even" } else { "BROUND" },
+        .CurrentDate => if spec.kind == .TSql { "CAST(GETDATE() AS DATE)" } else { "CURRENT_DATE" },
+        .CurrentTimestamp => if spec.kind == .ClickHouse { "CURRENT_TIMESTAMP()" } else { "CURRENT_TIMESTAMP" },
+        .DateAdd => "DATEADD",
+        .DateAddDays => "DATE_ADD",
+        .DateSubDays => "DATE_SUB",
+        .AddMonths => "ADD_MONTHS",
+        .DateDiff => "DATEDIFF",
+        .DateDiffElapsed => "DATE_SUB",
+        .DateTrunc => if spec.kind == .TSql { "DATETRUNC" } else { "DATE_TRUNC" },
+        .LastDay => match spec.kind {
+            .TSql => "EOMONTH",
+            .Trino => "LAST_DAY_OF_MONTH",
+            _ => "LAST_DAY",
+        },
+        .Extract => "EXTRACT",
+        .Year => "YEAR",
+        .Month => "MONTH",
+        .Day => "DAY",
+        .DayOfWeek => "DAYOFWEEK",
+        .WeekOfYear => "WEEKOFYEAR",
+        .StartsWith => if spec.kind == .Databricks || spec.kind == .Spark || spec.kind == .Snowflake { "STARTSWITH" } else { "STARTS_WITH" },
+        .EndsWith => if spec.kind == .Databricks || spec.kind == .Spark || spec.kind == .Snowflake { "ENDSWITH" } else { "ENDS_WITH" },
+        .Contains => "CONTAINS",
+        .SubstringIndex => "SUBSTRING_INDEX",
+        .GetJsonObject => "GET_JSON_OBJECT",
+        .RegexpExtract => "REGEXP_EXTRACT",
+        .RegexpExtractAll => "REGEXP_EXTRACT_ALL",
+        .ToDate => "TO_DATE",
+        .ToTimestamp => "TO_TIMESTAMP",
+        .DateFormat => "DATE_FORMAT",
+        .ArrayCompact => "ARRAY_COMPACT",
+        .Count => "COUNT",
+        .Sum => "SUM",
+        .Avg => "AVG",
+        .Min => "MIN",
+        .Max => "MAX",
+        .StddevSamp => if spec.kind == .TSql { "STDEV" } else { "STDDEV_SAMP" },
+        .Grouping => "GROUPING",
+        .RowNumber => "ROW_NUMBER",
+        .Rank => "RANK",
+        .DenseRank => "DENSE_RANK",
+        .Greatest => if spec.kind == .SQLite { "MAX" } else { "GREATEST" },
+        .Least => if spec.kind == .SQLite { "MIN" } else { "LEAST" },
+    }
+}
+
+/// Pushes a comma-separated list of expressions onto the LIFO worklist.
+priv fn push_comma_exprs(store: bloodglot.ir.Store, mut work: Vec<Work>, range: bloodglot.ir.ListRange) {
+    let start = range.start.to_u64()
+    let count = range.len.to_u64()
+    loop (rem: u64 = count) {
+        if rem == 0 { break }
+        work.push(.Expr { id: store.expr_lists[start + rem - 1], parent_prec: 0 })
+        if rem > 1 { work.push(.Text { text: ", " }) }
+        continue(rem - 1)
+    }
+}
+
+/// Reads the DatePart literal stored in an expression node, defaulting to Day.
+priv fn date_part_at(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bloodglot.ir.DatePart {
+    match store.expr_at(id) {
+        .Some(.DatePartLit { part }) => part,
+        _ => .Day,
+    }
+}
+
+/// Extracts the inner expression of a plain `CAST(x AS DATE)` when present.
+priv fn date_cast_input(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<bloodglot.ir.ExprId> {
+    let .Some(.Cast { expr, target_type, try_cast: false }) = store.expr_at(id) else { return .None }
+    if store.type_at(target_type) == .Some(.Date) { .Some(expr) } else { .None }
+}
+
+/// Reports whether a date part is finer than one day.
+priv fn is_subday_part(part: bloodglot.ir.DatePart) -> bool {
+    part == .Hour || part == .Minute || part == .Second || part == .Millisecond || part == .Microsecond
+}
+
+/// Pushes a dialect-specific DATEADD call or interval addition expression.
+priv fn push_date_add(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    args: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) {
+    let start = args.start.to_u64()
+    let part = date_part_at(store, store.expr_lists[start])
+    let amount = store.expr_lists[start + 1]
+    let base = store.expr_lists[start + 2]
+    match spec.kind {
+        .DuckDb => {
+            work.push(.Text { text: ")" })
+            work.push(.Text { text: part.as_upper() })
+            work.push(.Text { text: " AS BIGINT) * INTERVAL 1 " })
+            work.push(.Expr { id: amount, parent_prec: 0 })
+            work.push(.Text { text: " + CAST(" })
+            work.push(.Expr { id: base, parent_prec: 50 })
+            work.push(.Text { text: "(" })
+        },
+        .Postgres => {
+            work.push(.Text { text: "')" })
+            work.push(.Text { text: part.as_upper() })
+            work.push(.Text { text: " * INTERVAL '1 " })
+            work.push(.Expr { id: amount, parent_prec: 60 })
+            work.push(.Text { text: " + " })
+            work.push(.Expr { id: base, parent_prec: 50 })
+            work.push(.Text { text: "(" })
+        },
+        .Db2 => {
+            work.push(.Text { text: "S)" })
+            work.push(.Text { text: part.as_upper() })
+            work.push(.Text { text: ") " })
+            work.push(.Expr { id: amount, parent_prec: 0 })
+            work.push(.Text { text: " + (" })
+            work.push(.Expr { id: base, parent_prec: 50 })
+            work.push(.Text { text: "(" })
+        },
+        .Trino => {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: base, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: amount, parent_prec: 0 })
+            work.push(.Text { text: "', " })
+            work.push(.Text { text: part.as_lower() })
+            work.push(.Text { text: "DATE_ADD('" })
+        },
+        .MySQL | .BigQuery => {
+            work.push(.Text { text: ")" })
+            work.push(.Text { text: part.as_upper() })
+            work.push(.Text { text: " " })
+            work.push(.Expr { id: amount, parent_prec: 0 })
+            work.push(.Text { text: ", INTERVAL " })
+            work.push(.Expr { id: base, parent_prec: 0 })
+            work.push(.Text { text: if spec.kind == .BigQuery && is_subday_part(part) { "DATETIME_ADD(" } else { "DATE_ADD(" } })
+        },
+        .Hive => {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: amount, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: base, parent_prec: 0 })
+            work.push(.Text { text: if part == .Month { "ADD_MONTHS(" } else { "DATE_ADD(" } })
+        },
+        _ => {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: base, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: amount, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Text { text: part.as_upper() })
+            work.push(.Text { text: "DATEADD(" })
+        },
+    }
+}
+
+/// Pushes an INTERVAL literal expression onto the worklist.
+priv fn push_interval(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    amount: bloodglot.ir.ExprId,
+    unit: bloodglot.ir.DatePart,
+    unit_in_text: bool,
+) {
+    if unit_in_text {
+        if store.expr_at(amount) is .Some(.StringLit { text, .. }) {
+            work.push(.Text { text: "'" })
+            work.push(.Text { text: unit.as_upper() })
+            work.push(.Text { text: " " })
+            work.push(.RawIdent { symbol: text })
+            work.push(.Text { text: "INTERVAL '" })
+            return
+        }
+    }
+    work.push(.Text { text: unit.as_upper() })
+    work.push(.Text { text: " " })
+    work.push(.Expr { id: amount, parent_prec: 71 })
+    work.push(.Text { text: "INTERVAL " })
+}
+
+/// Pushes a dialect-specific DATEDIFF or elapsed-difference call onto the worklist.
+priv fn push_date_diff(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    args: bloodglot.ir.ListRange,
+    elapsed: bool,
+    spec: bloodglot.dialect.Spec,
+) {
+    let start = args.start.to_u64()
+    let part = date_part_at(store, store.expr_lists[start])
+    let earlier = store.expr_lists[start + 1]
+    let later = store.expr_lists[start + 2]
+    if part == .Day && (spec.kind == .Databricks || spec.kind == .Spark) {
+        if date_cast_input(store, earlier) is .Some(earlier_date) && date_cast_input(store, later) is .Some(later_date) {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: earlier_date, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: later_date, parent_prec: 0 })
+            work.push(.Text { text: "DATEDIFF(" })
+            return
+        }
+    }
+    match spec.kind {
+        .DuckDb | .Trino => {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: later, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: earlier, parent_prec: 0 })
+            work.push(.Text { text: "', " })
+            work.push(.Text { text: part.as_lower() })
+            work.push(.Text { text: if elapsed { "DATE_SUB('" } else { "DATE_DIFF('" } })
+        },
+        .BigQuery => {
+            work.push(.Text { text: ")" })
+            work.push(.Text { text: part.as_upper() })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: earlier, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: later, parent_prec: 0 })
+            work.push(.Text { text: if is_subday_part(part) { "DATETIME_DIFF(" } else { "DATE_DIFF(" } })
+        },
+        .MySQL | .Hive => {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: earlier, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: later, parent_prec: 0 })
+            work.push(.Text { text: "DATEDIFF(" })
+        },
+        .Postgres => {
+            work.push(.Text { text: " AS DATE))" })
+            work.push(.Expr { id: earlier, parent_prec: 0 })
+            work.push(.Text { text: " AS DATE) - CAST(" })
+            work.push(.Expr { id: later, parent_prec: 0 })
+            work.push(.Text { text: "(CAST(" })
+        },
+        .Db2 => {
+            work.push(.Text { text: "))" })
+            work.push(.Expr { id: earlier, parent_prec: 0 })
+            work.push(.Text { text: ") - DAYS(" })
+            work.push(.Expr { id: later, parent_prec: 0 })
+            work.push(.Text { text: "(DAYS(" })
+        },
+        _ => {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: later, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: earlier, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Text { text: part.as_upper() })
+            work.push(.Text { text: "DATEDIFF(" })
+        },
+    }
+}
+
+/// Pushes dialect-specific EXTRACT, YEAR/MONTH/DAY, or DATE_TRUNC syntax when required.
+priv fn push_temporal_builtin(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    kind: bloodglot.ir.BuiltinFunc,
+    args: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) -> bool {
+    let start = args.start.to_u64()
+    let count = args.len.to_u64()
+    if kind == .DateAdd && count == 3 {
+        push_date_add(store, mut work, args, spec)
+        return true
+    }
+    if (kind == .DateDiff || kind == .DateDiffElapsed) && count == 3 {
+        push_date_diff(store, mut work, args, kind == .DateDiffElapsed, spec)
+        return true
+    }
+    if kind == .Extract && count == 2 {
+        let part = date_part_at(store, store.expr_lists[start])
+        let unit = bloodglot.dialect.extract_part_name(spec.kind, part) ?? part.as_upper()
+        let is_tsql = spec.kind == .TSql
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: store.expr_lists[start + 1], parent_prec: 0 })
+        work.push(.Text { text: if is_tsql { ", " } else { " FROM " } })
+        work.push(.Text { text: unit })
+        work.push(.Text { text: if is_tsql { "DATEPART(" } else { "EXTRACT(" } })
+        return true
+    }
+    if (kind == .Year || kind == .Month || kind == .Day) && count == 1 {
+        let lacks_part_functions = match spec.kind {
+            .Postgres | .Redshift | .Oracle | .Teradata | .BigQuery | .Netezza => true,
+            _ => false,
+        }
+        if !lacks_part_functions { return false }
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: store.expr_lists[start], parent_prec: 0 })
+        work.push(.Text { text: " FROM " })
+        work.push(.Text { text: builtin_sql_name(kind, spec) })
+        work.push(.Text { text: "EXTRACT(" })
+        return true
+    }
+    if kind == .DateTrunc && (spec.kind == .TSql || spec.kind == .BigQuery) && count == 2 {
+        let .Some(.StringLit { text, .. }) = store.expr_at(store.expr_lists[start]) else { return false }
+        let .Some(raw_unit) = store.interner.resolve(text) else { return false }
+        let unit = uppercase_ascii(raw_unit)
+        let subject = store.expr_lists[start + 1]
+        work.push(.Text { text: ")" })
+        if spec.kind == .TSql {
+            work.push(.Expr { id: subject, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Text { text: unit })
+        } else {
+            work.push(.Text { text: unit })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: subject, parent_prec: 0 })
+        }
+        work.push(.Text { text: "(" })
+        work.push(.Text { text: builtin_sql_name(kind, spec) })
+        return true
+    }
+    false
+}
+
+/// Pushes dialect-specific string or numeric builtin call rewrites when required.
+priv fn push_string_or_math_builtin(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    kind: bloodglot.ir.BuiltinFunc,
+    args: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) -> bool {
+    let start = args.start.to_u64()
+    let count = args.len.to_u64()
+    if kind == .StrPosition && count == 2 {
+        let haystack = store.expr_lists[start]
+        let needle = store.expr_lists[start + 1]
+        let needle_first = spec.kind == .TSql || spec.kind == .Snowflake || spec.kind == .Db2
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: if needle_first { haystack } else { needle }, parent_prec: 0 })
+        work.push(.Text { text: ", " })
+        work.push(.Expr { id: if needle_first { needle } else { haystack }, parent_prec: 0 })
+        work.push(.Text { text: "(" })
+        work.push(.Text { text: builtin_sql_name(kind, spec) })
+        return true
+    }
+    if (kind == .Left || kind == .Right) && count == 2 && (spec.kind == .Oracle || spec.kind == .Trino || spec.kind == .Hive || spec.kind == .SQLite) {
+        let subject = store.expr_lists[start]
+        let size = store.expr_lists[start + 1]
+        work.push(.Text { text: ")" })
+        if kind == .Left {
+            work.push(.Expr { id: size, parent_prec: 0 })
+            work.push(.Text { text: ", 1, " })
+        } else {
+            work.push(.Text { text: " + 1, 1)" })
+            work.push(.Expr { id: size, parent_prec: 51 })
+            work.push(.Text { text: ") - " })
+            work.push(.Expr { id: subject, parent_prec: 0 })
+            work.push(.Text { text: if spec.kind == .SQLite { ", MAX(LENGTH(" } else { ", GREATEST(LENGTH(" } })
+        }
+        work.push(.Expr { id: subject, parent_prec: 0 })
+        work.push(.Text { text: "SUBSTR(" })
+        return true
+    }
+    if kind == .Length && spec.kind == .TSql && count == 1 {
+        let subject = store.expr_lists[start]
+        if store.expr_at(subject) is .Some(.Trim { chars, mode, .. }) {
+            if chars.is_none() && mode != .Leading { return false }
+        }
+        work.push(.Text { text: " AS NVARCHAR(MAX)) + '.') - 1)" })
+        work.push(.Expr { id: subject, parent_prec: 0 })
+        work.push(.Text { text: "(LEN(CAST(" })
+        return true
+    }
+    if kind == .Trunc && (spec.kind == .TSql || spec.kind == .MySQL) && (count == 1 || count == 2) {
+        work.push(.Text { text: if spec.kind == .TSql { ", 1)" } else { ")" } })
+        if count == 2 {
+            work.push(.Expr { id: store.expr_lists[start + 1], parent_prec: 0 })
+        } else {
+            work.push(.Text { text: "0" })
+        }
+        work.push(.Text { text: ", " })
+        work.push(.Expr { id: store.expr_lists[start], parent_prec: 0 })
+        work.push(.Text { text: if spec.kind == .TSql { "ROUND(" } else { "TRUNCATE(" } })
+        return true
+    }
+    false
+}
+
+/// Pushes a builtin call that uses non-standard syntax in the target dialect.
+priv fn push_native_builtin(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    kind: bloodglot.ir.BuiltinFunc,
+    args: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) -> bool {
+    if push_temporal_builtin(store, mut work, kind, args, spec) { return true }
+    push_string_or_math_builtin(store, mut work, kind, args, spec)
+}
+
+/// Pushes a STRING_AGG or LISTAGG call onto the worklist.
+priv fn push_string_agg(store: bloodglot.ir.Store, mut work: Vec<Work>, agg: bloodglot.ir.StringAggSpec) {
+    let fname = if agg.is_listagg { "LISTAGG" } else { "STRING_AGG" }
+    if agg.within_group {
+        if agg.order_by.len > 0 {
+            work.push(.Text { text: ")" })
+            push_sort_keys(store, mut work, agg.order_by)
+            work.push(.Text { text: " WITHIN GROUP (ORDER BY " })
+        }
+        work.push(.Text { text: ")" })
+        if !agg.separator.is_none() {
+            work.push(.Expr { id: agg.separator, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+        }
+        work.push(.Expr { id: agg.expr, parent_prec: 0 })
+        if agg.distinct { work.push(.Text { text: "DISTINCT " }) }
+        work.push(.Text { text: "(" })
+        work.push(.Text { text: fname })
+        return
+    }
+    work.push(.Text { text: ")" })
+    if agg.order_by.len > 0 {
+        push_sort_keys(store, mut work, agg.order_by)
+        work.push(.Text { text: " ORDER BY " })
+    }
+    if !agg.separator.is_none() {
+        work.push(.Expr { id: agg.separator, parent_prec: 0 })
+        work.push(.Text { text: ", " })
+    }
+    work.push(.Expr { id: agg.expr, parent_prec: 0 })
+    if agg.distinct { work.push(.Text { text: "DISTINCT " }) }
+    work.push(.Text { text: "(" })
+    work.push(.Text { text: fname })
+}
+
+/// Pushes an ARRAY_AGG or COLLECT_LIST call onto the worklist.
+priv fn push_array_agg(store: bloodglot.ir.Store, mut work: Vec<Work>, agg: bloodglot.ir.ArrayAggSpec) {
+    let fname = if agg.is_collect_list { "COLLECT_LIST" } else { "ARRAY_AGG" }
+    if agg.within_group {
+        if agg.order_by.len > 0 {
+            work.push(.Text { text: ")" })
+            push_sort_keys(store, mut work, agg.order_by)
+            work.push(.Text { text: " WITHIN GROUP (ORDER BY " })
+        }
+        work.push(.Text { text: ")" })
+        match agg.null_treatment {
+            .Ignore => { work.push(.Text { text: " IGNORE NULLS" }) },
+            .Respect => { work.push(.Text { text: " RESPECT NULLS" }) },
+            .Default => {},
+        }
+        work.push(.Expr { id: agg.expr, parent_prec: 0 })
+        if agg.distinct { work.push(.Text { text: "DISTINCT " }) }
+        work.push(.Text { text: "(" })
+        work.push(.Text { text: fname })
+        return
+    }
+    work.push(.Text { text: ")" })
+    if agg.order_by.len > 0 {
+        push_sort_keys(store, mut work, agg.order_by)
+        work.push(.Text { text: " ORDER BY " })
+    }
+    match agg.null_treatment {
+        .Ignore => { work.push(.Text { text: " IGNORE NULLS" }) },
+        .Respect => { work.push(.Text { text: " RESPECT NULLS" }) },
+        .Default => {},
+    }
+    work.push(.Expr { id: agg.expr, parent_prec: 0 })
+    if agg.distinct { work.push(.Text { text: "DISTINCT " }) }
+    work.push(.Text { text: "(" })
+    work.push(.Text { text: fname })
+}
+
+/// Pushes a function-call form of TRIM, LTRIM, or RTRIM onto the worklist.
+priv fn push_trim_call(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    expr: bloodglot.ir.ExprId,
+    chars: bloodglot.ir.ExprId,
+    function_open: str,
+) {
+    work.push(.Text { text: ")" })
+    if !chars.is_none() {
+        work.push(.Expr { id: chars, parent_prec: 0 })
+        work.push(.Text { text: ", " })
+    }
+    push_from_clause_operand(store, mut work, expr)
+    work.push(.Text { text: function_open.clone() })
+}
+
+/// Pushes a TRIM expression using the target dialect's syntax and multi-char rules.
+priv fn push_trim(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    expr: bloodglot.ir.ExprId,
+    chars: bloodglot.ir.ExprId,
+    mode: bloodglot.ir.TrimMode,
+    spec: bloodglot.dialect.Spec,
+) {
+    let needs_set_functions = spec.kind == .Oracle || spec.kind == .Teradata
+    if !chars.is_none() && mode == .Both && needs_set_functions && !is_single_char_literal(store, chars) {
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: chars, parent_prec: 0 })
+        work.push(.Text { text: ", " })
+        push_trim_call(store, mut work, expr, chars, "LTRIM(")
+        work.push(.Text { text: "RTRIM(" })
+        return
+    }
+    let uses_call_form = chars.is_none()
+        || spec.kind == .Snowflake
+        || spec.kind == .DuckDb
+        || spec.kind == .BigQuery
+        || spec.kind == .SQLite
+        || (spec.kind == .Trino && mode == .Both)
+        || (needs_set_functions && mode != .Both)
+    if uses_call_form {
+        let function_open = match mode {
+            .Both => "TRIM(",
+            .Leading => "LTRIM(",
+            .Trailing => "RTRIM(",
+        }
+        push_trim_call(store, mut work, expr, chars, function_open)
+        return
+    }
+    let keyword = match mode {
+        .Both => "TRIM(BOTH ",
+        .Leading => "TRIM(LEADING ",
+        .Trailing => "TRIM(TRAILING ",
+    }
+    work.push(.Text { text: ")" })
+    push_from_clause_operand(store, mut work, expr)
+    work.push(.Text { text: " FROM " })
+    push_from_clause_operand(store, mut work, chars)
+    work.push(.Text { text: keyword })
+}

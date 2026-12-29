@@ -1,0 +1,162 @@
+/// Built-in Power Query M standard library function lowering.
+namespace bloodglot.frontend.m_query
+
+/// Verifies exact argument count and records an ArityInvalid diagnostic on mismatch.
+priv fn require_arity(
+    mut parser: Parser,
+    args_len: u64,
+    expected: u64,
+    span: bloodglot.ir.Span,
+    name: view str,
+) -> bool {
+    if args_len != expected {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, span, "invalid argument count for M function $name"))
+        return false
+    }
+    true
+}
+
+/// Lowers `Number.Round` with optional digit count and explicit `RoundingMode`.
+priv fn lower_number_round(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() == 1 {
+        let zero = store.push_expr(.IntLit { value: 0 }, call_span)
+        let range = store.push_expr_list([args[0], zero])
+        return .Some(store.push_vendor(.MRoundEven, range, call_span))
+    }
+    if args.len() == 2 {
+        let range = store.push_expr_list(args)
+        return .Some(store.push_vendor(.MRoundEven, range, call_span))
+    }
+    if args.len() == 3 {
+        let mode_name = match store.expr_at(args[2]) {
+            .Some(.Ident { name, .. }) => if store.interner.resolve(name) is .Some(v) { v.to_owned() } else { "" },
+            _ => "",
+        }
+        let pair = store.push_expr_list([args[0], args[1]])
+        if mode_name == "RoundingMode.AwayFromZero" {
+            return .Some(store.push_expr(.BuiltinCall { kind: .Round, distinct: false, args: pair }, call_span))
+        }
+        if mode_name == "RoundingMode.ToEven" {
+            return .Some(store.push_vendor(.MRoundEven, pair, call_span))
+        }
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "unsupported M RoundingMode"))
+        return .None
+    }
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "invalid Number.Round arity"))
+    .None
+}
+
+/// Lowers `Text.Trim`, `Text.TrimStart`, and `Text.TrimEnd`.
+priv fn lower_text_trim(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    full_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let mode: bloodglot.ir.TrimMode = match full_name {
+        "Text.TrimStart" => .Leading,
+        "Text.TrimEnd" => .Trailing,
+        _ => .Both,
+    }
+    if args.len() == 1 {
+        let range = store.push_expr_list(args)
+        return .Some(store.push_vendor(.MTrim { mode }, range, call_span))
+    }
+    if args.len() == 2 {
+        return .Some(store.push_expr(.Trim { expr: args[0], chars: args[1], mode }, call_span))
+    }
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "$full_name requires 1 or 2 arguments"))
+    .None
+}
+
+/// Lowers `Logical.From`, `Int64.From`, `Number.From`, `Decimal.From`, and `Text.From`.
+priv fn lower_from_cast(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    full_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 1, call_span, full_name) { return .None }
+    let dt: bloodglot.ir.DataType = match full_name {
+        "Logical.From" => .Bool,
+        "Int64.From" => .Int64,
+        "Number.From" => .Float64,
+        "Decimal.From" => .Decimal { precision: 18, scale: 4 },
+        _ => .Varchar { max_len: 0 },
+    }
+    let tid = store.push_type(dt)
+    let operand = if dt == .Int64 {
+        let zero = store.push_expr(.IntLit { value: 0 }, call_span)
+        let range = store.push_expr_list([args[0], zero])
+        store.push_vendor(.MRoundEven, range, call_span)
+    } else {
+        args[0]
+    }
+    .Some(store.push_expr(.Cast { expr: operand, target_type: tid, try_cast: false }, call_span))
+}
+
+/// Lowers a direct builtin M function with exact arity validation.
+priv fn lower_simple_builtin(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    expected: u64,
+    name: view str,
+    kind: bloodglot.ir.BuiltinFunc,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), expected, call_span, name) { return .None }
+    let range = store.push_expr_list(args)
+    .Some(store.push_expr(.BuiltinCall { kind, distinct: false, args: range }, call_span))
+}
+
+/// Dispatches a parsed Power Query M function call to canonical IR or vendor operators.
+priv fn lower_m_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    full_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match full_name {
+        "Number.Round" => lower_number_round(mut parser, mut store, args, call_span),
+        "Number.Abs" => lower_simple_builtin(mut parser, mut store, args, 1, "Number.Abs", .Abs, call_span),
+        "Number.RoundUp" => lower_simple_builtin(mut parser, mut store, args, 1, "Number.RoundUp", .Ceil, call_span),
+        "Number.RoundDown" => lower_simple_builtin(mut parser, mut store, args, 1, "Number.RoundDown", .Floor, call_span),
+        "Text.Upper" => lower_simple_builtin(mut parser, mut store, args, 1, "Text.Upper", .Upper, call_span),
+        "Text.Lower" => lower_simple_builtin(mut parser, mut store, args, 1, "Text.Lower", .Lower, call_span),
+        "Text.Trim" | "Text.TrimStart" | "Text.TrimEnd" => lower_text_trim(mut parser, mut store, full_name, args, call_span),
+        "Text.Start" => lower_simple_builtin(mut parser, mut store, args, 2, "Text.Start", .Left, call_span),
+        "Text.End" => lower_simple_builtin(mut parser, mut store, args, 2, "Text.End", .Right, call_span),
+        "Text.Length" => lower_simple_builtin(mut parser, mut store, args, 1, "Text.Length", .Length, call_span),
+        "Text.Replace" => lower_simple_builtin(mut parser, mut store, args, 3, "Text.Replace", .Replace, call_span),
+        "Logical.From" | "Int64.From" | "Number.From" | "Decimal.From" | "Text.From" => {
+            lower_from_cast(mut parser, mut store, full_name, args, call_span)
+        },
+        _ => {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "unsupported Power Query M function: $full_name"))
+            let callee = store.interner.intern(full_name)
+            let range = store.push_expr_list(args)
+            .Some(store.push_dynamic_call(
+                bloodglot.ir.DynamicCallSpec {
+                    catalog: bloodglot.ir.SYM_NONE
+                    catalog_quoted: false
+                    schema: bloodglot.ir.SYM_NONE
+                    schema_quoted: false
+                    callee
+                    callee_quoted: false
+                    distinct: false
+                    args: range
+                },
+                call_span
+            ))
+        },
+    }
+}

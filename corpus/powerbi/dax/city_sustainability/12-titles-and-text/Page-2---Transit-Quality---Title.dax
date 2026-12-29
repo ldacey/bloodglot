@@ -1,0 +1,17 @@
+-- Measure: Page 2 - Transit Quality - Title
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR TrendValue = [Analysis - Trend Direction (Transit)]
+VAR TrendEmoji = 
+    SWITCH(
+        TrendValue,
+        "improving", "↗",
+        "declining", "↘",
+        "stable", "→",
+        ""
+    )
+
+RETURN
+"Transit Quality is " & TrendValue & " " & TrendEmoji

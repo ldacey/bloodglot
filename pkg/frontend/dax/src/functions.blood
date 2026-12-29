@@ -1,0 +1,474 @@
+/// Built-in Power BI DAX function lowering for logical, text, math, temporal, aggregate, and staged calls.
+namespace bloodglot.frontend.dax
+
+/// Parses a DAX `DATEDIFF` interval keyword into a canonical DatePart.
+priv fn parse_dax_datediff_unit(upper_unit: view str) -> Option<bloodglot.ir.DatePart> {
+    match upper_unit {
+        "YEAR" => .Some(.Year),
+        "MONTH" => .Some(.Month),
+        "DAY" => .Some(.Day),
+        "HOUR" => .Some(.Hour),
+        "MINUTE" => .Some(.Minute),
+        "SECOND" => .Some(.Second),
+        _ => .None,
+    }
+}
+
+/// Reports whether a DAX function name is supported by the scalar/staged frontend.
+priv fn is_supported_dax_function(upper: view str) -> bool {
+    match upper {
+        "TRUE" | "FALSE" | "BLANK" | "TODAY" | "NOW" |
+        "IF" | "SWITCH" | "COALESCE" | "ISBLANK" | "AND" | "OR" | "NOT" | "DIVIDE" |
+        "TRIM" | "LEN" | "UPPER" | "LOWER" | "LEFT" | "RIGHT" | "MID" |
+        "SUBSTITUTE" | "FIND" | "REPT" | "CONCATENATE" |
+        "ABS" | "ROUND" | "TRUNC" | "ROUNDDOWN" | "INT" | "CEILING" | "FLOOR" | "MOD" |
+        "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "EOMONTH" | "DATEDIFF" |
+        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "DISTINCTCOUNT" |
+        "RELATED" | "CALCULATE" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an uppercase word is a reserved DAX keyword.
+priv fn is_dax_reserved_keyword(upper: view str) -> bool {
+    match upper {
+        "NOT" | "AND" | "OR" | "IN" | "RETURN" | "VAR" | "TRUE" | "FALSE" => true,
+        _ => false,
+    }
+}
+
+/// Produces a stable summary name for the base expression inside `CALCULATE(...)`.
+priv fn describe_calculate_base(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> str {
+    let prefixes: Vec<str> = []
+    let curr = id
+    let leaf = "calculate_expr"
+
+    for _ in 0..256 {
+        let raw = bloodglot.ir.unwrap_group_expr(store, curr)
+        match store.expr_at(raw) {
+            .Some(.Ident { name, .. }) => {
+                leaf = if store.interner.resolve(name) is .Some(text) { text.to_owned() } else { "calculate_expr" }
+                break
+            },
+            .Some(.ColumnRef { ref_idx }) => {
+                if store.col_ref_at(ref_idx) is .Some(cr) {
+                    let col = if store.interner.resolve(cr.column) is .Some(c) { c.to_owned() } else { "" }
+                    leaf = if store.interner.resolve(cr.qualifier) is .Some(q) { "$q.$col" } else { col }
+                }
+                break
+            },
+            .Some(.BuiltinCall { kind, distinct, args }) => {
+                let fname = match kind {
+                    .Sum => "SUM",
+                    .Avg => "AVG",
+                    .Min => "MIN",
+                    .Max => "MAX",
+                    .Count => if distinct { "COUNT_DISTINCT" } else { "COUNT" },
+                    _ => "",
+                }
+                if !fname.is_empty() && args.len == 1 {
+                    prefixes.push(fname)
+                    curr = store.expr_lists[args.start.to_u64()]
+                } else {
+                    break
+                }
+            },
+            _ => { break },
+        }
+    }
+
+    if prefixes.is_empty() { return leaf }
+    let out = std.bytes.Bytes.with_capacity(32)
+    for prefix in prefixes { out.push_str(prefix); out.push_byte('(') }
+    out.push_str(leaf)
+    for _ in 0..prefixes.len() { out.push_byte(')') }
+    out.to_str() ?? "calculate_expr"
+}
+
+/// Verifies exact argument count and records an ArityInvalid diagnostic on mismatch.
+priv fn require_arity(mut parser: Parser, args_len: u64, expected: u64, span: bloodglot.ir.Span, name: view str) -> bool {
+    if args_len != expected {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, span, "invalid argument count for DAX function $name"))
+        return false
+    }
+    true
+}
+
+/// Lowers DAX `IF(cond, then_e[, else_e])` and `SWITCH(target, v1, r1, ..., [else])`.
+priv fn lower_if_or_switch(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if upper_name == "IF" {
+        if args.len() < 2 || args.len() > 3 { return fail_at(mut parser, .ArityInvalid, call_span, "DAX IF requires 2 or 3 arguments") }
+        let .Some(cond) = coerce_dax_condition(mut parser, mut store, args[0], call_span) else { return .None }
+        let else_expr = if args.len() == 3 {
+            args[2]
+        } else {
+            let .Some(n) = push_node(mut parser, mut store, .NullLit, call_span, 1, .Null, false) else { return .None }
+            n
+        }
+        let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond, then_expr: args[1] }])
+        let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr }, call_span)
+        let w = add_weight(add_weight(add_weight(2, weight_of(parser, cond)), weight_of(parser, args[1])), weight_of(parser, else_expr))
+        return record_meta(mut parser, id, call_span, w, merge_kinds([kind_of(parser, args[1]), kind_of(parser, else_expr)]), is_non_null(parser, args[1]) && is_non_null(parser, else_expr))
+    }
+
+    if args.len() < 3 { return fail_at(mut parser, .ArityInvalid, call_span, "DAX SWITCH requires at least 3 arguments") }
+    let target = args[0]
+    let rem = args.len() - 1
+    let has_else = rem % 2 == 1
+    let pair_count = rem / 2
+    if pair_count == 0 { return fail_at(mut parser, .ArityInvalid, call_span, "DAX SWITCH requires at least one value/result pair") }
+
+    let target_bool = bool_literal_value(store, target)
+    let branches: Vec<bloodglot.ir.CaseBranch> = []
+    let res_kinds: Vec<ExprKind> = []
+    let total_w: u64 = 2
+    let all_nn = true
+    for idx in 0..pair_count {
+        let val_expr = args[1 + idx * 2]
+        let res_expr = args[2 + idx * 2]
+        let when_opt = match target_bool {
+            .Some(true) => coerce_dax_condition(mut parser, mut store, val_expr, call_span),
+            .Some(false) => build_dax_not(mut parser, mut store, val_expr, call_span),
+            .None => build_dax_eq(mut parser, mut store, target, val_expr, false, call_span),
+        }
+        let .Some(when_expr) = when_opt else { return .None }
+        total_w = add_weight(total_w, add_weight(weight_of(parser, when_expr), weight_of(parser, res_expr)))
+        if total_w > parser.max_output_nodes {
+            return fail_at(mut parser, .LimitOutputNodes, call_span, "DAX SWITCH expansion exceeded output node budget")
+        }
+        branches.push(bloodglot.ir.CaseBranch { when_expr, then_expr: res_expr })
+        res_kinds.push(kind_of(parser, res_expr))
+        if !is_non_null(parser, res_expr) { all_nn = false }
+    }
+
+    let else_expr = if has_else {
+        let e = args[args.len() - 1]
+        res_kinds.push(kind_of(parser, e))
+        total_w = add_weight(total_w, weight_of(parser, e))
+        if !is_non_null(parser, e) { all_nn = false }
+        e
+    } else {
+        all_nn = false
+        let .Some(n) = push_node(mut parser, mut store, .NullLit, call_span, 1, .Null, false) else { return .None }
+        n
+    }
+    let br_range = store.push_case_branches(branches)
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: br_range, else_expr }, call_span)
+    record_meta(mut parser, id, call_span, total_w, merge_kinds(res_kinds), all_nn)
+}
+
+/// Lowers DAX `DIVIDE(numer, denom[, alt])`.
+priv fn lower_divide(mut parser: Parser, mut store: bloodglot.ir.Store, args: Vec<bloodglot.ir.ExprId>, call_span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if args.len() < 2 || args.len() > 3 { return fail_at(mut parser, .ArityInvalid, call_span, "DAX DIVIDE requires 2 or 3 arguments") }
+    let numer = args[0]
+    let denom = args[1]
+    let alt = if args.len() == 3 {
+        args[2]
+    } else {
+        let .Some(n) = push_node(mut parser, mut store, .NullLit, call_span, 1, .Null, false) else { return .None }
+        n
+    }
+    let total_w = add_weight(add_weight(add_weight(6, weight_of(parser, numer)), mul_weight(weight_of(parser, denom), 3)), weight_of(parser, alt))
+    if total_w > parser.max_output_nodes {
+        return fail_at(mut parser, .LimitOutputNodes, call_span, "DAX DIVIDE expansion exceeded output node budget")
+    }
+    let denom_is_null = store.push_expr(.IsNull { expr: denom, negated: false }, call_span)
+    let zero_lit = store.push_expr(.IntLit { value: 0 }, call_span)
+    let denom_is_zero = store.push_expr(.Binary { op: .Eq, left: denom, right: zero_lit }, call_span)
+    let bad_denom = store.push_expr(.Binary { op: .Or, left: denom_is_null, right: denom_is_zero }, call_span)
+    let div_expr = store.push_expr(.Binary { op: .Div, left: numer, right: denom }, call_span)
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: bad_denom, then_expr: alt }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: div_expr }, call_span)
+    record_meta(mut parser, id, call_span, total_w, .Numeric, false)
+}
+
+/// Lowers DAX text functions (`TRIM`, `LEN`, `UPPER`, `LOWER`, `LEFT`, `RIGHT`, `MID`, `SUBSTITUTE`, `FIND`, `REPT`, `CONCATENATE`).
+priv fn lower_text_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match upper_name {
+        "TRIM" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "TRIM") { return .None }
+            let range = store.push_expr_list(args)
+            let id = store.push_vendor(.DsTrim { collapse_tabs: false }, range, call_span)
+            record_meta(mut parser, id, call_span, add_weight(3, args_weight), .String, is_non_null(parser, args[0]))
+        },
+        "LEN" | "UPPER" | "LOWER" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, upper_name) { return .None }
+            let kind: bloodglot.ir.BuiltinFunc = match upper_name { "LEN" => .Length, "UPPER" => .Upper, _ => .Lower }
+            let out_k: ExprKind = if upper_name == "LEN" { .Numeric } else { .String }
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .BuiltinCall { kind, distinct: false, args: range }, call_span, add_weight(1, args_weight), out_k, is_non_null(parser, args[0]))
+        },
+        "LEFT" | "RIGHT" => {
+            if args.len() < 1 || args.len() > 2 { return fail_at(mut parser, .ArityInvalid, call_span, "DAX $upper_name requires 1 or 2 arguments") }
+            let count_expr = if args.len() == 2 {
+                args[1]
+            } else {
+                let .Some(one) = push_node(mut parser, mut store, .IntLit { value: 1 }, call_span, 1, .Numeric, true) else { return .None }
+                one
+            }
+            let kind: bloodglot.ir.BuiltinFunc = if upper_name == "LEFT" { .Left } else { .Right }
+            let range = store.push_expr_list([args[0], count_expr])
+            let w = add_weight(1, add_weight(weight_of(parser, args[0]), weight_of(parser, count_expr)))
+            push_node(mut parser, mut store, .BuiltinCall { kind, distinct: false, args: range }, call_span, w, .String, is_non_null(parser, args[0]) && is_non_null(parser, count_expr))
+        },
+        "MID" => {
+            if !require_arity(mut parser, args.len(), 3, call_span, "MID") { return .None }
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .Substring { args: range }, call_span, add_weight(1, args_weight), .String, false)
+        },
+        "SUBSTITUTE" => {
+            if args.len() == 4 { return fail_at(mut parser, .FunctionUnsupported, call_span, "4-argument DAX SUBSTITUTE with instance_num is not supported") }
+            if !require_arity(mut parser, args.len(), 3, call_span, "SUBSTITUTE") { return .None }
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .BuiltinCall { kind: .Replace, distinct: false, args: range }, call_span, add_weight(1, args_weight), .String, false)
+        },
+        "FIND" => {
+            if args.len() == 3 || args.len() == 4 {
+                return fail_at(mut parser, .FunctionUnsupported, call_span, "DAX FIND with start_pos or not_found_value is not supported")
+            }
+            if !require_arity(mut parser, args.len(), 2, call_span, "FIND") { return .None }
+            let range = store.push_expr_list([args[1], args[0]])
+            push_node(mut parser, mut store, .BuiltinCall { kind: .StrPosition, distinct: false, args: range }, call_span, add_weight(1, args_weight), .Numeric, false)
+        },
+        "REPT" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "REPT") { return .None }
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .BuiltinCall { kind: .Repeat, distinct: false, args: range }, call_span, add_weight(1, args_weight), .String, false)
+        },
+        _ => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "CONCATENATE") { return .None }
+            build_dax_concat(mut parser, mut store, args[0], args[1], call_span)
+        },
+    }
+}
+
+/// Lowers DAX math functions (`ABS`, `ROUND`, `TRUNC`, `ROUNDDOWN`, `INT`, `CEILING`, `FLOOR`, `MOD`).
+priv fn lower_math_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match upper_name {
+        "ABS" | "INT" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, upper_name) { return .None }
+            let kind: bloodglot.ir.BuiltinFunc = if upper_name == "ABS" { .Abs } else { .Floor }
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .BuiltinCall { kind, distinct: false, args: range }, call_span, add_weight(1, args_weight), .Numeric, is_non_null(parser, args[0]))
+        },
+        "ROUND" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "ROUND") { return .None }
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .BuiltinCall { kind: .Round, distinct: false, args: range }, call_span, add_weight(1, args_weight), .Numeric, false)
+        },
+        "TRUNC" => {
+            if args.len() < 1 || args.len() > 2 { return fail_at(mut parser, .ArityInvalid, call_span, "DAX TRUNC requires 1 or 2 arguments") }
+            let digits: i64 = if args.len() == 2 {
+                let .Some(d) = bloodglot.ir.signed_int_literal(store, args[1]) else {
+                    return fail_at(mut parser, .FunctionUnsupported, call_span, "DAX TRUNC requires a constant integer digits argument")
+                }
+                d
+            } else {
+                0
+            }
+            build_numeric_trunc(mut parser, mut store, args[0], digits, call_span)
+        },
+        "ROUNDDOWN" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "ROUNDDOWN") { return .None }
+            let .Some(digits) = bloodglot.ir.signed_int_literal(store, args[1]) else {
+                return fail_at(mut parser, .FunctionUnsupported, call_span, "DAX ROUNDDOWN requires a constant integer digits argument")
+            }
+            build_numeric_trunc(mut parser, mut store, args[0], digits, call_span)
+        },
+        "CEILING" | "FLOOR" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, upper_name) { return .None }
+            if !is_one_literal(store, args[1]) {
+                return fail_at(mut parser, .FunctionUnsupported, call_span, "DAX $upper_name only supports significance 1")
+            }
+            let kind: bloodglot.ir.BuiltinFunc = if upper_name == "CEILING" { .Ceil } else { .Floor }
+            let range = store.push_expr_list([args[0]])
+            push_node(mut parser, mut store, .BuiltinCall { kind, distinct: false, args: range }, call_span, add_weight(1, weight_of(parser, args[0])), .Numeric, is_non_null(parser, args[0]))
+        },
+        _ => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "MOD") { return .None }
+            let a = args[0]
+            let b = args[1]
+            let total_w = add_weight(add_weight(5, weight_of(parser, a)), mul_weight(weight_of(parser, b), 3))
+            if total_w > parser.max_output_nodes {
+                return fail_at(mut parser, .LimitOutputNodes, call_span, "DAX MOD expansion exceeded output node budget")
+            }
+            let rem = store.push_expr(.Binary { op: .Mod, left: a, right: b }, call_span)
+            let shifted = store.push_expr(.Binary { op: .Add, left: rem, right: b }, call_span)
+            let grouped = store.push_expr(.Group { inner: shifted }, call_span)
+            push_node(mut parser, mut store, .Binary { op: .Mod, left: grouped, right: b }, call_span, total_w, .Numeric, false)
+        },
+    }
+}
+
+/// Lowers DAX temporal and aggregation functions (`YEAR`..`EOMONTH`, `SUM`..`DISTINCTCOUNT`).
+priv fn lower_date_or_agg_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match upper_name {
+        "YEAR" | "MONTH" | "DAY" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, upper_name) { return .None }
+            let kind: bloodglot.ir.BuiltinFunc = match upper_name { "YEAR" => .Year, "MONTH" => .Month, _ => .Day }
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .BuiltinCall { kind, distinct: false, args: range }, call_span, add_weight(1, args_weight), .Numeric, false)
+        },
+        "HOUR" | "MINUTE" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, upper_name) { return .None }
+            let part: bloodglot.ir.DatePart = if upper_name == "HOUR" { .Hour } else { .Minute }
+            let part_lit = store.push_expr(.DatePartLit { part }, call_span)
+            let range = store.push_expr_list([part_lit, args[0]])
+            push_node(mut parser, mut store, .BuiltinCall { kind: .Extract, distinct: false, args: range }, call_span, add_weight(2, args_weight), .Numeric, false)
+        },
+        "SECOND" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "SECOND") { return .None }
+            let part_lit = store.push_expr(.DatePartLit { part: .Second }, call_span)
+            let extracted = store.push_expr(.BuiltinCall { kind: .Extract, distinct: false, args: store.push_expr_list([part_lit, args[0]]) }, call_span)
+            let floored = store.push_expr(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([extracted]) }, call_span)
+            let int_tid = store.push_type(.Int32)
+            push_node(mut parser, mut store, .Cast { expr: floored, target_type: int_tid, try_cast: false }, call_span, add_weight(4, args_weight), .Numeric, false)
+        },
+        "EOMONTH" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "EOMONTH") { return .None }
+            let target_date = if is_zero_literal(store, args[1]) {
+                args[0]
+            } else {
+                let part_lit = store.push_expr(.DatePartLit { part: .Month }, call_span)
+                store.push_expr(.BuiltinCall { kind: .DateAdd, distinct: false, args: store.push_expr_list([part_lit, args[1], args[0]]) }, call_span)
+            }
+            let range = store.push_expr_list([target_date])
+            push_node(mut parser, mut store, .BuiltinCall { kind: .LastDay, distinct: false, args: range }, call_span, add_weight(3, args_weight), .Temporal, false)
+        },
+        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "DISTINCTCOUNT" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, upper_name) { return .None }
+            let kind: bloodglot.ir.BuiltinFunc = match upper_name {
+                "SUM" => .Sum,
+                "AVERAGE" => .Avg,
+                "MIN" => .Min,
+                "MAX" => .Max,
+                _ => .Count,
+            }
+            let distinct = upper_name == "DISTINCTCOUNT"
+            let out_k: ExprKind = if upper_name == "MIN" || upper_name == "MAX" { kind_of(parser, args[0]) } else { .Numeric }
+            let nn = upper_name == "COUNT" || upper_name == "DISTINCTCOUNT"
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .BuiltinCall { kind, distinct, args: range }, call_span, add_weight(1, args_weight), out_k, nn)
+        },
+        _ => fail_at(mut parser, .FunctionUnsupported, call_span, "unsupported DAX function: $upper_name"),
+    }
+}
+
+/// Lowers DAX `RELATED` and `CALCULATE` into relational stage requirements and StageHoles.
+priv fn lower_related_or_calculate(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if upper_name == "RELATED" {
+        if !require_arity(mut parser, args.len(), 1, call_span, "RELATED") { return .None }
+        let target_arg = bloodglot.ir.unwrap_group_expr(store, args[0])
+        let .Some(.ColumnRef { ref_idx }) = store.expr_at(target_arg) else {
+            return fail_at(mut parser, .UnsupportedConstruct, call_span, "DAX RELATED requires a table-qualified column reference")
+        }
+        let .Some(cr) = store.col_ref_at(ref_idx) else {
+            return fail_at(mut parser, .UnsupportedConstruct, call_span, "DAX RELATED requires a table-qualified column reference")
+        }
+        if cr.qualifier.is_none() {
+            return fail_at(mut parser, .UnsupportedConstruct, call_span, "DAX RELATED requires a table-qualified column reference")
+        }
+        let stage_id = parser.next_stage_id
+        parser.next_stage_id += 1
+        parser.stages.push(.LookupJoin { stage_id, relation: cr.qualifier, key_expr: target_arg, default_expr: bloodglot.ir.EXPR_NONE, return_expr: target_arg, span: call_span })
+        let hole_id = store.push_vendor(.StageHole { stage_id }, bloodglot.ir.LIST_EMPTY, call_span)
+        return record_meta(mut parser, hole_id, call_span, 1, kind_of(parser, target_arg), false)
+    }
+
+    if args.is_empty() { return fail_at(mut parser, .ArityInvalid, call_span, "DAX CALCULATE requires at least 1 argument") }
+    let base_expr = args[0]
+    let predicate = bloodglot.ir.EXPR_NONE
+    for idx in 1..args.len() {
+        let .Some(f_cond) = coerce_dax_condition(mut parser, mut store, args[idx], call_span) else { return .None }
+        predicate = if predicate.is_none() {
+            f_cond
+        } else {
+            let pw = add_weight(add_weight(1, weight_of(parser, predicate)), weight_of(parser, f_cond))
+            let .Some(combined) = push_node(mut parser, mut store, .Binary { op: .And, left: predicate, right: f_cond }, call_span, pw, .Bool, true) else { return .None }
+            combined
+        }
+    }
+    let stage_id = parser.next_stage_id
+    parser.next_stage_id += 1
+    let base_sym = store.interner.intern(describe_calculate_base(store, base_expr))
+    parser.stages.push(.FilteredMeasure { stage_id, base: base_sym, predicate, span: call_span })
+    let hole_args = store.push_expr_list([base_expr])
+    let hole_id = store.push_vendor(.StageHole { stage_id }, hole_args, call_span)
+    record_meta(mut parser, hole_id, call_span, add_weight(1, weight_of(parser, base_expr)), kind_of(parser, base_expr), false)
+}
+
+/// Dispatches a parsed DAX function call to its canonical IR or stage requirement lowering.
+priv fn lower_dax_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let args_weight: u64 = 0
+    for arg in args { args_weight = add_weight(args_weight, weight_of(parser, arg)) }
+
+    match upper_name {
+        "TRUE" => { if !require_arity(mut parser, args.len(), 0, call_span, "TRUE") { return .None }; push_node(mut parser, mut store, .BoolLit { value: true }, call_span, 1, .Bool, true) },
+        "FALSE" => { if !require_arity(mut parser, args.len(), 0, call_span, "FALSE") { return .None }; push_node(mut parser, mut store, .BoolLit { value: false }, call_span, 1, .Bool, true) },
+        "BLANK" => { if !require_arity(mut parser, args.len(), 0, call_span, "BLANK") { return .None }; push_node(mut parser, mut store, .NullLit, call_span, 1, .Null, false) },
+        "TODAY" => { if !require_arity(mut parser, args.len(), 0, call_span, "TODAY") { return .None }; push_node(mut parser, mut store, .BuiltinCall { kind: .CurrentDate, distinct: false, args: bloodglot.ir.LIST_EMPTY }, call_span, 1, .Temporal, true) },
+        "NOW" => { if !require_arity(mut parser, args.len(), 0, call_span, "NOW") { return .None }; push_node(mut parser, mut store, .BuiltinCall { kind: .CurrentTimestamp, distinct: false, args: bloodglot.ir.LIST_EMPTY }, call_span, 1, .Temporal, true) },
+        "ISBLANK" => { if !require_arity(mut parser, args.len(), 1, call_span, "ISBLANK") { return .None }; push_node(mut parser, mut store, .IsNull { expr: args[0], negated: false }, call_span, add_weight(1, weight_of(parser, args[0])), .Bool, true) },
+        "NOT" => { if !require_arity(mut parser, args.len(), 1, call_span, "NOT") { return .None }; build_dax_not(mut parser, mut store, args[0], call_span) },
+        "AND" => { if !require_arity(mut parser, args.len(), 2, call_span, "AND") { return .None }; build_dax_logical(mut parser, mut store, .And, args[0], args[1], call_span) },
+        "OR" => { if !require_arity(mut parser, args.len(), 2, call_span, "OR") { return .None }; build_dax_logical(mut parser, mut store, .Or, args[0], args[1], call_span) },
+        "COALESCE" => {
+            if args.is_empty() { return fail_at(mut parser, .ArityInvalid, call_span, "DAX COALESCE requires at least 1 argument") }
+            if args.len() == 1 { return .Some(args[0]) }
+            let arg_kinds: Vec<ExprKind> = []
+            let any_nn = false
+            for a in args { arg_kinds.push(kind_of(parser, a)); if is_non_null(parser, a) { any_nn = true } }
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .Coalesce { args: range }, call_span, add_weight(1, args_weight), merge_kinds(arg_kinds), any_nn)
+        },
+        "IF" | "SWITCH" => lower_if_or_switch(mut parser, mut store, upper_name, args, call_span),
+        "DIVIDE" => lower_divide(mut parser, mut store, args, call_span),
+        "TRIM" | "LEN" | "UPPER" | "LOWER" | "LEFT" | "RIGHT" | "MID" | "SUBSTITUTE" | "FIND" | "REPT" | "CONCATENATE" => {
+            lower_text_function(mut parser, mut store, upper_name, args, args_weight, call_span)
+        },
+        "ABS" | "ROUND" | "TRUNC" | "ROUNDDOWN" | "INT" | "CEILING" | "FLOOR" | "MOD" => {
+            lower_math_function(mut parser, mut store, upper_name, args, args_weight, call_span)
+        },
+        "RELATED" | "CALCULATE" => lower_related_or_calculate(mut parser, mut store, upper_name, args, call_span),
+        _ => lower_date_or_agg_function(mut parser, mut store, upper_name, args, args_weight, call_span),
+    }
+}

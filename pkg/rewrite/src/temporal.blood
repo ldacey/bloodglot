@@ -1,0 +1,463 @@
+/// Lowering passes for INTERVAL arithmetic, AT TIME ZONE, DATE_ADD/DATE_SUB days, and timezone literals.
+namespace bloodglot.rewrite
+
+/// Unwraps enclosing parenthesized Group nodes from an expression handle.
+priv fn peel_groups(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bloodglot.ir.ExprId {
+    let inner_most = id
+    while store.expr_at(inner_most) is .Some(.Group { inner }) { inner_most = inner }
+    inner_most
+}
+
+/// Reports whether a target dialect supports lowered INTERVAL date/timestamp arithmetic.
+priv fn is_interval_target(kind: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .DuckDb | .Databricks | .Spark | .Snowflake => true,
+        _ => false,
+    }
+}
+
+/// Rejects bare INTERVAL expressions outside date/timestamp addition or subtraction across dialects.
+priv fn reject_loose_intervals(
+    store: bloodglot.ir.Store,
+    parent: bloodglot.ir.ExprId,
+    stack: Vec<WalkVertex>,
+    first_child: u64,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    match store.expr_at(parent) {
+        .Some(.Group { .. }) | .Some(.Binary { op: .Add, .. }) | .Some(.Binary { op: .Sub, .. }) | .Some(.DynamicCall { .. }) => { return .Ok(()) },
+        _ => {},
+    }
+    for index in first_child..stack.len() {
+        let .Expr { id, .. } = stack[index] else { continue }
+        if store.expr_at(peel_groups(store, id)) is .Some(.Interval { .. }) {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span: store.expr_span_at(id) ?? bloodglot.ir.Span.new(0, 0)
+                message: "INTERVAL outside date or timestamp addition cannot be transpiled across dialects"
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Extracts a bounded constant integer amount from an INTERVAL operand literal.
+priv fn constant_interval_amount(store: bloodglot.ir.Store, amount: bloodglot.ir.ExprId) -> Option<i64> {
+    let current = peel_groups(store, amount)
+    let negated = false
+    while store.expr_at(current) is .Some(.Unary { op, operand }) {
+        if op == .Not { return .None }
+        if op == .Neg { negated = !negated }
+        current = peel_groups(store, operand)
+    }
+
+    let value: Option<i64> = match store.expr_at(current) {
+        .Some(.IntLit { value }) => .Some(value),
+        .Some(.StringLit { text, .. }) => {
+            let raw = if store.interner.resolve(text) is .Some(resolved) { resolved.to_owned() } else { "" }
+            let digits_start: u64 = if raw.starts_with("+") { 1 } else { 0 }
+            (try std.num.parse_i64(raw[digits_start..raw.len()])).ok()
+        },
+        _ => .None,
+    }
+    let .Some(amount_value) = value else { return .None }
+    if amount_value > 1_000_000_000_000 || amount_value < -1_000_000_000_000 { return .None }
+    .Some(if negated { 0 - amount_value } else { amount_value })
+}
+
+/// Returns the operand ValueKind for an interval shift, treating DATEADD/DATE_TRUNC outputs conservatively.
+priv fn shifted_operand_kind(store: bloodglot.ir.Store, kinds: Vec<ValueKind>, base: bloodglot.ir.ExprId) -> ValueKind {
+    match store.expr_at(peel_groups(store, base)) {
+        .Some(.BuiltinCall { kind: .DateAdd, .. }) | .Some(.BuiltinCall { kind: .DateTrunc, .. }) => .Unknown,
+        _ => get_kind(kinds, base),
+    }
+}
+
+/// Reports whether an expression is CURRENT_TIMESTAMP shifted by zero or more intervals.
+priv fn is_current_timestamp(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let current = peel_groups(store, id)
+    while store.expr_at(current) is .Some(.Binary { op, left, right }) {
+        let shifts = (op == .Add || op == .Sub) && store.expr_at(right) is .Some(.Interval { .. })
+        if !shifts { return false }
+        current = peel_groups(store, left)
+    }
+    store.expr_at(current) is .Some(.BuiltinCall { kind: .CurrentTimestamp, .. })
+}
+
+/// Reports whether a DatePart represents whole calendar days or coarser units.
+priv fn moves_whole_days(unit: bloodglot.ir.DatePart) -> bool {
+    match unit {
+        .Year | .Quarter | .Month | .Week | .Day => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a constant sub-day interval amount is strictly smaller than one full day.
+priv fn stays_under_one_day(unit: bloodglot.ir.DatePart, constant: Option<i64>) -> bool {
+    let .Some(amount) = constant else { return false }
+    let units_per_day: i64 = match unit {
+        .Hour => 24,
+        .Minute => 1_440,
+        .Second => 86_400,
+        .Millisecond => 86_400_000,
+        .Microsecond => 86_400_000_000,
+        _ => 0,
+    }
+    amount < units_per_day && amount > 0 - units_per_day
+}
+
+/// Reports whether shifting a possibly zoned timestamp by unit/amount preserves timezone semantics.
+priv fn keeps_zoned_shift(
+    base_kind: ValueKind,
+    is_now: bool,
+    opts: Options,
+    unit: bloodglot.ir.DatePart,
+    constant: Option<i64>,
+) -> bool {
+    let source = opts.source_dialect
+    let target = opts.target_dialect
+    let same_split = moves_whole_days(unit) || stays_under_one_day(unit, constant)
+    if is_now { return same_split && source != .Trino && source != .BigQuery }
+
+    let reads_session_zone = source == .DuckDb || source == .Postgres
+    let zoned_matches = reads_session_zone && (target == .DuckDb || (is_spark_family(target) && same_split))
+    match base_kind {
+        .TimestampTz => zoned_matches,
+        .Unknown => zoned_matches || is_spark_family(source),
+        _ => true,
+    }
+}
+
+/// Infers the resulting ValueKind after shifting base_kind by a dialect DateShift rule.
+priv fn shifted_kind(base_kind: ValueKind, shift: bloodglot.dialect.DateShift) -> ValueKind {
+    match base_kind {
+        .Date => match shift {
+            .KeepsDate => .Date,
+            .BecomesTimestamp => .Timestamp,
+            .Unproven => .Unknown,
+        },
+        .Timestamp | .LegacyTimestamp | .TimestampTz | .Interval => base_kind,
+        _ => .Unknown,
+    }
+}
+
+/// Pushes a budgeted `base (+/-) INTERVAL amount unit` expression.
+priv fn push_shift(
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    base: bloodglot.ir.ExprId,
+    amount: bloodglot.ir.ExprId,
+    unit: bloodglot.ir.DatePart,
+    unit_in_text: bool,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 2 + get_weight(weights, base) + get_weight(weights, amount)
+    charge_tree_weight(mut store, weight, span)?
+    let interval = store.push_expr_budgeted(.Interval { amount, unit, unit_in_text }, span)?
+    let shifted = store.push_expr_budgeted(.Binary { op, left: base, right: interval }, span)?
+    set_weight(mut weights, shifted, weight)
+    .Ok(shifted)
+}
+
+/// Pushes a budgeted `DATEADD(unit, (+/-)amount, base)` call expression.
+priv fn push_date_add(
+    mut store: bloodglot.ir.Store,
+    subtracts: bool,
+    base: bloodglot.ir.ExprId,
+    amount: bloodglot.ir.ExprId,
+    unit: bloodglot.ir.DatePart,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 3 + get_weight(weights, base) + get_weight(weights, amount)
+    charge_tree_weight(mut store, weight, span)?
+    let signed = if subtracts { store.push_expr_budgeted(.Unary { op: .Neg, operand: amount }, span)? } else { amount }
+    let part = store.push_expr_budgeted(.DatePartLit { part: unit }, span)?
+    let shifted = store.push_expr_budgeted(.BuiltinCall { kind: .DateAdd, distinct: false, args: store.push_expr_list([part, signed, base]) }, span)?
+    set_weight(mut weights, shifted, weight)
+    .Ok(shifted)
+}
+
+/// Pushes a constant-amount INTERVAL shift, normalizing negative amounts and Spark quarters.
+priv fn push_constant_shift(
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    base: bloodglot.ir.ExprId,
+    amount: i64,
+    unit: bloodglot.ir.DatePart,
+    target: bloodglot.dialect.Kind,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let has_quarter = !is_spark_family(target)
+    let size = if amount < 0 { 0 - amount } else { amount }
+    let final_size = if unit == .Quarter && !has_quarter { size * 3 } else { size }
+    let final_unit = if unit == .Quarter && !has_quarter { bloodglot.ir.DatePart.Month } else { unit }
+    let final_op = if amount >= 0 { op } else if op == .Add { bloodglot.ir.BinaryOp.Sub } else { bloodglot.ir.BinaryOp.Add }
+    let text = push_text_literal(mut store, "$final_size", span)?
+    push_shift(mut store, final_op, base, text, final_unit, target == .Snowflake, span, mut weights)
+}
+
+/// Validates and lowers cross-dialect date/timestamp +/- INTERVAL expressions.
+priv fn lower_shift(
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    base: bloodglot.ir.ExprId,
+    interval: bloodglot.ir.ExprNode,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let target = opts.target_dialect
+    let .Interval { amount, unit, unit_in_text } = interval else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "interval arithmetic needs one interval literal and one date or timestamp" })
+    }
+    if !bloodglot.dialect.has_proven_interval_math(opts.source_dialect) || !is_interval_target(target) {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "interval arithmetic between these dialects has no proven lowering" })
+    }
+    let base_kind = shifted_operand_kind(store, kinds, base)
+    if !is_temporal_kind(base_kind) && base_kind != .Unknown {
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "interval arithmetic across dialects needs a date or timestamp operand" })
+    }
+    let constant = constant_interval_amount(store, amount)
+    if constant is .None && get_kind(kinds, amount) != .Int {
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "interval amount across dialects must be a proven integer" })
+    }
+    if !keeps_zoned_shift(base_kind, is_current_timestamp(store, base), opts, unit, constant) {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: if base_kind == .Unknown { .OperatorAmbiguous } else { .UnsupportedConstruct }
+            span
+            message: if base_kind == .Unknown {
+                "an untyped operand plus an interval may be a zoned timestamp; pass its type in column_types"
+            } else {
+                "a zoned timestamp plus this interval follows different time zone rules on the target dialect"
+            }
+        })
+    }
+
+    let is_timestamp = is_naive_timestamp(base_kind) || base_kind == .TimestampTz
+    let uses_date_add = constant is .None && target != .DuckDb
+    let source_shift = bloodglot.dialect.date_shift_result(opts.source_dialect, unit, unit_in_text)
+    let target_shift = if uses_date_add { bloodglot.dialect.DateShift.Unproven } else { bloodglot.dialect.date_shift_result(target, unit, target == .Snowflake) }
+    if !is_timestamp && source_shift == .Unproven {
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "source dialect does not document the result type of a date plus this interval" })
+    }
+    let casts_base = !is_timestamp && source_shift == .BecomesTimestamp && target_shift != .BecomesTimestamp
+    let casts_result = !is_timestamp && source_shift == .KeepsDate && target_shift != .KeepsDate
+    if base_kind == .Unknown && casts_result {
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "an untyped operand plus an interval may be a date or a timestamp; pass its type in column_types" })
+    }
+
+    let typed_base = if casts_base { ensure_cast(mut store, base, .Timestamp, span, mut weights)? } else { base }
+    let shifted = if constant is .Some(value) {
+        push_constant_shift(mut store, op, typed_base, value, unit, target, span, mut weights)?
+    } else if uses_date_add {
+        push_date_add(mut store, op == .Sub, typed_base, peel_groups(store, amount), unit, span, mut weights)?
+    } else {
+        let grouped = store.push_expr_budgeted(.Group { inner: peel_groups(store, amount) }, span)?
+        set_weight(mut weights, grouped, 1 + get_weight(weights, amount))
+        push_shift(mut store, op, typed_base, grouped, unit, false, span, mut weights)?
+    }
+    let result = if casts_result { ensure_cast(mut store, shifted, .Date, span, mut weights)? } else { shifted }
+    set_kind(mut kinds, result, shifted_kind(base_kind, source_shift))
+    .Ok(result)
+}
+
+/// Lowers binary arithmetic involving an Interval operand on same-dialect and cross-dialect passes.
+priv fn lower_interval_arithmetic(
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let interval_leads = get_kind(kinds, left) == .Interval
+    let base = if interval_leads { right } else { left }
+    let interval = peel_groups(store, if interval_leads { left } else { right })
+    if opts.source_dialect != opts.target_dialect {
+        let shifts_date = (op == .Add || (op == .Sub && !interval_leads)) && get_kind(kinds, base) != .Interval
+        let node: bloodglot.ir.ExprNode = if shifts_date { store.expr_at(interval) ?? .NullLit } else { .NullLit }
+        return lower_shift(mut store, op, base, node, opts, span, mut weights, mut kinds)
+    }
+
+    let weight = 1 + get_weight(weights, left) + get_weight(weights, right)
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.Binary { op, left, right }, span)?
+    set_weight(mut weights, id, weight)
+    let kind: ValueKind = if op != .Add && op != .Sub {
+        .Interval
+    } else if store.expr_at(interval) is .Some(.Interval { unit, unit_in_text, .. }) {
+        shifted_kind(shifted_operand_kind(store, kinds, base), bloodglot.dialect.date_shift_result(opts.source_dialect, unit, unit_in_text))
+    } else {
+        .Unknown
+    }
+    set_kind(mut kinds, id, kind)
+    .Ok(id)
+}
+
+/// Lowers an Interval literal node and marks its ValueKind as Interval.
+priv fn lower_interval(
+    mut store: bloodglot.ir.Store,
+    amount: bloodglot.ir.ExprId,
+    unit: bloodglot.ir.DatePart,
+    unit_in_text: bool,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 1 + get_weight(weights, amount)
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.Interval { amount, unit, unit_in_text }, span)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, .Interval)
+    .Ok(id)
+}
+
+/// Reports whether a timezone literal is UTC or an IANA Region/City name.
+priv fn is_region_zone_name(text: view str) -> bool {
+    if text == "UTC" { return true }
+    let raw: [u8] = text
+    let has_slash = false
+    for b in raw {
+        let is_letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if b == '/' { has_slash = true } else if !is_letter && b != '_' { return false }
+    }
+    has_slash && raw[0] >= 'A' && raw[0] <= 'Z' && raw[raw.len() - 1] != '/'
+}
+
+/// Lowers AT TIME ZONE expressions across Postgres and DuckDB for typed IANA timezone conversions.
+priv fn lower_at_time_zone(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    zone: bloodglot.ir.ExprId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let is_now = store.expr_at(peel_groups(store, expr)) is .Some(.BuiltinCall { kind: .CurrentTimestamp, .. })
+    let operand_kind = if is_now { ValueKind.TimestampTz } else { shifted_operand_kind(store, kinds, expr) }
+    if opts.source_dialect != opts.target_dialect {
+        let names_region = match store.expr_at(peel_groups(store, zone)) {
+            .Some(.StringLit { text, .. }) => if store.interner.resolve(text) is .Some(name) { is_region_zone_name(name) } else { false },
+            _ => false,
+        }
+        let is_typed = operand_kind == .Timestamp || operand_kind == .TimestampTz
+        if opts.source_dialect != .Postgres || opts.target_dialect != .DuckDb || !names_region || !is_typed {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "AT TIME ZONE with this operand, zone, or dialect pair has no proven lowering" })
+        }
+    }
+
+    let weight = 1 + get_weight(weights, expr) + get_weight(weights, zone)
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.AtTimeZone { expr, zone }, span)?
+    set_weight(mut weights, id, weight)
+    let kind: ValueKind = if !bloodglot.dialect.at_time_zone_swaps_type(opts.source_dialect) {
+        .TimestampTz
+    } else {
+        match operand_kind {
+            .Timestamp => .TimestampTz,
+            .TimestampTz => .Timestamp,
+            _ => .Unknown,
+        }
+    }
+    set_kind(mut kinds, id, kind)
+    .Ok(id)
+}
+
+/// Reports whether a dialect supports 2-argument DATE_ADD(d, days) and DATE_SUB(d, days) natively.
+priv fn is_day_shift_dialect(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .Hive
+}
+
+/// Lowers 2-argument DATE_ADD / DATE_SUB onto 3-argument DATEADD(DAY, ...) across dialects.
+priv fn lower_date_add_sub_days(
+    mut store: bloodglot.ir.Store,
+    kind: bloodglot.ir.BuiltinFunc,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if mapped.len() != 2 {
+        return .Err(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "2-argument DATE_ADD or DATE_SUB requires a date and day count" })
+    }
+    let base = mapped[0]
+    let days = mapped[1]
+    if opts.source_dialect == opts.target_dialect || (is_day_shift_dialect(opts.source_dialect) && is_day_shift_dialect(opts.target_dialect)) {
+        let weight = 1 + get_weight(weights, base) + get_weight(weights, days)
+        charge_tree_weight(mut store, weight, span)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind, distinct: false, args: store.push_expr_list([base, days]) }, span)?
+        set_weight(mut weights, id, weight)
+        set_kind(mut kinds, id, .Date)
+        return .Ok(id)
+    }
+    if !supports_date_arithmetic(opts.target_dialect, .DateAdd, .Day) {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "target dialect has no equivalent for 2-argument DATE_ADD or DATE_SUB" })
+    }
+    let date_base = match get_kind(kinds, base) {
+        .Date => base,
+        .Timestamp => ensure_cast(mut store, base, .Date, span, mut weights)?,
+        _ => { return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "2-argument DATE_ADD or DATE_SUB requires a proven DATE or TIMESTAMP first argument across dialects" }) },
+    }
+    if get_kind(kinds, days) != .Int {
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "2-argument DATE_ADD or DATE_SUB requires a proven integer day offset across dialects" })
+    }
+    let shifted = push_date_add(mut store, kind == .DateSubDays, date_base, days, .Day, span, mut weights)?
+    let returns_timestamp = opts.target_dialect == .DuckDb || opts.target_dialect == .Postgres || opts.target_dialect == .Redshift
+    let result = if returns_timestamp { ensure_cast(mut store, shifted, .Date, span, mut weights)? } else { shifted }
+    set_kind(mut kinds, result, .Date)
+    .Ok(result)
+}
+
+/// Reports whether a byte is an ASCII decimal digit.
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Reports whether a byte slice is a valid numeric timezone offset or Z suffix.
+priv fn is_offset_suffix(tail: [u8]) -> bool {
+    let n = tail.len()
+    if n == 1 { return tail[0] == 'Z' || tail[0] == 'z' }
+    if n < 3 || (tail[0] != '+' && tail[0] != '-') { return false }
+    if n == 3 { return is_ascii_digit(tail[1]) && is_ascii_digit(tail[2]) }
+    if n == 5 { return is_ascii_digit(tail[1]) && is_ascii_digit(tail[2]) && is_ascii_digit(tail[3]) && is_ascii_digit(tail[4]) }
+    if n == 6 { return is_ascii_digit(tail[1]) && is_ascii_digit(tail[2]) && tail[3] == ':' && is_ascii_digit(tail[4]) && is_ascii_digit(tail[5]) }
+    false
+}
+
+/// Removes the space before a trailing numeric timezone offset so DuckDB parses TIMESTAMPTZ literals cleanly.
+priv fn normalize_duckdb_tz_offset_lit(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some(.StringLit { text, national }) = store.expr_at(expr) else { return .Ok(expr) }
+    let .Some(resolved) = store.interner.resolve(text) else { return .Ok(expr) }
+    let raw: [u8] = resolved
+    let len = raw.len()
+    let space_idx: Option<u64> = .None
+    for i in 0..len {
+        if raw[i] == ' ' { space_idx = .Some(i) }
+    }
+    let .Some(idx) = space_idx else { return .Ok(expr) }
+    if idx == 0 || !is_ascii_digit(raw[idx - 1]) { return .Ok(expr) }
+    let tail = raw[(idx + 1)..len]
+    if !is_offset_suffix(tail) { return .Ok(expr) }
+
+    let compact = std.bytes.Bytes.with_capacity(len - 1)
+    compact.push_bytes(raw[0..idx])
+    compact.push_bytes(tail)
+    let sym = store.interner.intern(compact.to_str() ?? "")
+    let lit = store.push_expr_budgeted(.StringLit { text: sym, national }, span)?
+    set_weight(mut weights, lit, 1)
+    set_kind(mut kinds, lit, .String)
+    .Ok(lit)
+}

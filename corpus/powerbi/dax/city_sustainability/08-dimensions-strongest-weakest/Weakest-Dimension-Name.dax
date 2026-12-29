@@ -1,0 +1,36 @@
+-- Measure: Weakest Dimension Name
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR HousingScore = [Avg Housing Affordability]
+VAR TransitScore = [Avg Transit Score]
+VAR GreenScore = [Avg Green Space]
+VAR EmissionsScore = [Avg Emissions]  
+
+VAR HousingAvg = CALCULATE([Avg Housing Affordability], ALL('City Lookup'[City]))
+VAR TransitAvg = CALCULATE([Avg Transit Score], ALL('City Lookup'[City]))
+VAR GreenAvg = CALCULATE([Avg Green Space], ALL('City Lookup'[City]))
+VAR EmissionsAvg = CALCULATE([Avg Emissions], ALL('City Lookup'[City]))  
+
+VAR HousingGapRaw = HousingScore - HousingAvg
+VAR TransitGapRaw = TransitScore - TransitAvg
+VAR GreenGapRaw = GreenScore - GreenAvg
+VAR EmissionsGapRaw = EmissionsScore - EmissionsAvg
+
+VAR HousingGap = HousingGapRaw * -1
+VAR TransitGap = TransitGapRaw
+VAR GreenGap = GreenGapRaw
+VAR EmissionsGap = EmissionsGapRaw * -1
+
+VAR MinGap = MIN(HousingGap, MIN(TransitGap, MIN(GreenGap, EmissionsGap)))
+
+RETURN
+SWITCH(
+    TRUE(),
+    MinGap = HousingGap, "Housing Affordability",
+    MinGap = TransitGap, "Transit Score",
+    MinGap = GreenGap, "Green Space",
+    MinGap = EmissionsGap, "Emissions",
+    BLANK()
+)

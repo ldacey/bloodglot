@@ -1,0 +1,18 @@
+-- Measure: _Norm Transit Score
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+// Normalise Transit Score (higher is better)
+// Range: 43.63 a 89.19
+VAR CurrentValue = AVERAGE('City Metrics'[TransitScore])
+VAR MinValue = 43.63
+VAR MaxValue = 89.19
+
+VAR NormalizedScore = 
+    DIVIDE(
+        CurrentValue - MinValue,
+        MaxValue - MinValue,
+        0
+    ) * 100
+
+RETURN NormalizedScore

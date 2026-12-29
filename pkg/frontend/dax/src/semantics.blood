@@ -1,0 +1,437 @@
+/// DAX BLANK coercion, case-insensitive equality, ordering, arithmetic, IN-list, and TRUNC semantics.
+namespace bloodglot.frontend.dax
+
+/// Coarse expression type tracked during DAX lowering for BLANK coercion and comparison rules.
+@derive(Copy, Eq, Show)
+priv enum ExprKind {
+    Unknown
+    Null
+    Bool
+    Numeric
+    String
+    Temporal
+}
+
+/// Adds two expression weights with saturation at 1e9.
+priv fn add_weight(a: u64, b: u64) -> u64 {
+    if a > 1_000_000_000 || b > 1_000_000_000 { return 1_000_000_000 }
+    a + b
+}
+
+/// Multiplies an expression weight by factor with saturation at 1e9.
+priv fn mul_weight(a: u64, factor: u64) -> u64 {
+    if factor == 0 { return 0 }
+    if a > 1_000_000_000 / factor { return 1_000_000_000 }
+    a * factor
+}
+
+/// Maps a canonical IR DataType to a DAX ExprKind.
+priv fn kind_from_data_type(dtype: bloodglot.ir.DataType) -> ExprKind {
+    match dtype {
+        .Bool => .Bool,
+        .Int8 | .TinyIntUnsigned | .Int16 | .Int32 | .Int64 | .Float32 | .Float64 | .DecimalBare | .Decimal { .. } | .Money | .SmallMoney => .Numeric,
+        .Varchar { .. } | .Char { .. } | .NationalVarchar { .. } | .NationalChar { .. } => .String,
+        .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs => .Temporal,
+        _ => .Unknown,
+    }
+}
+
+/// Strips enclosing `[...]` brackets from a binding name if present.
+priv fn strip_brackets(text: view str) -> str {
+    let raw: [u8] = text
+    if raw.len() >= 2 && raw[0] == '[' && raw[raw.len() - 1] == ']' {
+        return bloodglot.ir.slice_utf8(raw, 1, raw.len() - 1)
+    }
+    text.to_owned()
+}
+
+/// Looks up a DAX binding by uppercase unbracketed name, prioritizing Secret bindings.
+priv fn lookup_binding(store: bloodglot.ir.Store, bindings: [bloodglot.ir.Binding], target_upper: view str) -> Option<bloodglot.ir.Binding> {
+    let found: Option<bloodglot.ir.Binding> = .None
+    for binding in bindings {
+        let .Some(btext) = store.interner.resolve(binding.name) else { continue }
+        if bloodglot.ir.ascii_upper(strip_brackets(btext)) == target_upper {
+            if binding.secrecy == .Secret { return .Some(binding) }
+            if found.is_none() { found = .Some(binding) }
+        }
+    }
+    found
+}
+
+/// Looks up the inferred ExprKind for a table-qualified or bare column binding.
+priv fn lookup_column_kind(store: bloodglot.ir.Store, bindings: [bloodglot.ir.Binding], table_name: view str, col_name: view str) -> ExprKind {
+    let col_upper = bloodglot.ir.ascii_upper(col_name)
+    let full_upper = if table_name.is_empty() { col_upper.clone() } else { bloodglot.ir.ascii_upper("$table_name.$col_name") }
+    let fallback: ExprKind = .Unknown
+    for binding in bindings {
+        if binding.kind != .LinkColumn { continue }
+        let .Some(btext) = store.interner.resolve(binding.name) else { continue }
+        let b_upper = bloodglot.ir.ascii_upper(strip_brackets(btext))
+        if b_upper == full_upper { return kind_from_data_type(binding.data_type) }
+        if b_upper == col_upper { fallback = kind_from_data_type(binding.data_type) }
+    }
+    fallback
+}
+
+/// Reports whether an expression unwraps to a NullLit (DAX BLANK).
+priv fn is_null_lit(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) is .Some(.NullLit)
+}
+
+/// Reports whether an expression is a literal numeric zero.
+priv fn is_zero_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    if bloodglot.ir.signed_int_literal(store, id) is .Some(v) { return v == 0 }
+    let curr = bloodglot.ir.unwrap_group_expr(store, id)
+    let inner = match store.expr_at(curr) {
+        .Some(.Unary { op: .Neg | .Pos, operand }) => bloodglot.ir.unwrap_group_expr(store, operand),
+        _ => curr,
+    }
+    match store.expr_at(inner) {
+        .Some(.DecimalLit { text }) => if store.interner.resolve(text) is .Some(raw) { is_decimal_zero_text(raw) } else { false },
+        _ => false,
+    }
+}
+
+/// Reports whether an expression is a literal numeric one.
+priv fn is_one_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    if bloodglot.ir.signed_int_literal(store, id) is .Some(v) { return v == 1 }
+    match store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) {
+        .Some(.DecimalLit { text }) => if store.interner.resolve(text) is .Some(raw) { is_decimal_one_text(raw) } else { false },
+        _ => false,
+    }
+}
+
+/// Reports whether an expression is any numeric literal constant.
+priv fn is_numeric_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    if bloodglot.ir.signed_int_literal(store, id).is_some() { return true }
+    let curr = bloodglot.ir.unwrap_group_expr(store, id)
+    let inner = match store.expr_at(curr) {
+        .Some(.Unary { op: .Neg | .Pos, operand }) => bloodglot.ir.unwrap_group_expr(store, operand),
+        _ => curr,
+    }
+    store.expr_at(inner) is .Some(.DecimalLit { .. } | .FloatLit { .. })
+}
+
+/// Extracts the string value of a StringLit expression if present.
+priv fn string_literal_value(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<str> {
+    let .Some(.StringLit { text, .. }) = store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) else { return .None }
+    if store.interner.resolve(text) is .Some(raw) { return .Some(raw.to_owned()) }
+    .None
+}
+
+/// Extracts the boolean value of a BoolLit expression if present.
+priv fn bool_literal_value(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<bool> {
+    match store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) {
+        .Some(.BoolLit { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Reports whether a literal is equal to BLANK under DAX loose equality (0, "", FALSE).
+priv fn is_blank_equivalent_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    if is_zero_literal(store, id) { return true }
+    if string_literal_value(store, id) is .Some(s) { return s.is_empty() }
+    if bool_literal_value(store, id) is .Some(b) { return !b }
+    false
+}
+
+/// Reports whether a literal is known not to equal BLANK under DAX loose equality.
+priv fn is_non_blank_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    if is_numeric_literal(store, id) { return !is_zero_literal(store, id) }
+    if string_literal_value(store, id) is .Some(s) { return !s.is_empty() }
+    if bool_literal_value(store, id) is .Some(b) { return b }
+    false
+}
+
+/// Wraps a nullable expression in `COALESCE(expr, fallback)`.
+priv fn coalesce_with(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    fallback: bloodglot.ir.ExprId,
+    kind: ExprKind,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if is_non_null(parser, expr) { return .Some(expr) }
+    let range = store.push_expr_list([expr, fallback])
+    let w = add_weight(add_weight(1, weight_of(parser, expr)), weight_of(parser, fallback))
+    push_node(mut parser, mut store, .Coalesce { args: range }, span, w, kind, true)
+}
+
+/// Coerces BLANK/NULL to 0 for DAX numeric comparisons and arithmetic.
+priv fn coerce_to_zero_if_null(mut parser: Parser, mut store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if is_null_lit(store, expr) { return push_node(mut parser, mut store, .IntLit { value: 0 }, span, 1, .Numeric, true) }
+    if is_non_null(parser, expr) { return .Some(expr) }
+    let .Some(zero) = push_node(mut parser, mut store, .IntLit { value: 0 }, span, 1, .Numeric, true) else { return .None }
+    coalesce_with(mut parser, mut store, expr, zero, .Numeric, span)
+}
+
+/// Coerces BLANK/NULL to `""` for DAX string comparisons and concatenation.
+priv fn coerce_to_empty_str_if_null(mut parser: Parser, mut store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if is_null_lit(store, expr) {
+        let empty_sym = store.interner.intern("")
+        return push_node(mut parser, mut store, .StringLit { text: empty_sym, national: false }, span, 1, .String, true)
+    }
+    if is_non_null(parser, expr) { return .Some(expr) }
+    let empty_sym = store.interner.intern("")
+    let .Some(empty_lit) = push_node(mut parser, mut store, .StringLit { text: empty_sym, national: false }, span, 1, .String, true) else { return .None }
+    coalesce_with(mut parser, mut store, expr, empty_lit, .String, span)
+}
+
+/// Coerces BLANK/NULL to FALSE for DAX boolean contexts.
+priv fn coerce_to_false_if_null(mut parser: Parser, mut store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if is_null_lit(store, expr) { return push_node(mut parser, mut store, .BoolLit { value: false }, span, 1, .Bool, true) }
+    if is_non_null(parser, expr) { return .Some(expr) }
+    let .Some(false_lit) = push_node(mut parser, mut store, .BoolLit { value: false }, span, 1, .Bool, true) else { return .None }
+    coalesce_with(mut parser, mut store, expr, false_lit, .Bool, span)
+}
+
+/// Casts and coalesces an operand to a non-null string for DAX `&` / `CONCATENATE`.
+priv fn coerce_concat_operand(mut parser: Parser, mut store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if is_null_lit(store, expr) {
+        let empty_sym = store.interner.intern("")
+        return push_node(mut parser, mut store, .StringLit { text: empty_sym, national: false }, span, 1, .String, true)
+    }
+    let k = kind_of(parser, expr)
+    let nn = is_non_null(parser, expr)
+    if k == .String && nn { return .Some(expr) }
+    let as_str = if k == .String {
+        expr
+    } else {
+        let varchar_tid = store.push_type(.Varchar { max_len: 0 })
+        let .Some(casted) = push_node(mut parser, mut store, .Cast { expr, target_type: varchar_tid, try_cast: false }, span, add_weight(1, weight_of(parser, expr)), .String, nn) else {
+            return .None
+        }
+        casted
+    }
+    if nn { return .Some(as_str) }
+    coerce_to_empty_str_if_null(mut parser, mut store, as_str, span)
+}
+
+/// Lowers DAX `&` and `CONCATENATE` with automatic string casting and BLANK-to-empty coercion.
+priv fn build_dax_concat(mut parser: Parser, mut store: bloodglot.ir.Store, left: bloodglot.ir.ExprId, right: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let .Some(l_str) = coerce_concat_operand(mut parser, mut store, left, span) else { return .None }
+    let .Some(r_str) = coerce_concat_operand(mut parser, mut store, right, span) else { return .None }
+    push_node(mut parser, mut store, .Binary { op: .Concat, left: l_str, right: r_str }, span, add_weight(add_weight(1, weight_of(parser, l_str)), weight_of(parser, r_str)), .String, true)
+}
+
+/// Folds a text operand to lowercase for case-insensitive DAX string comparisons.
+priv fn fold_text_case(mut parser: Parser, mut store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if store.expr_at(expr) is .Some(.BuiltinCall { kind: .Lower, .. }) { return .Some(expr) }
+    if store.expr_at(expr) is .Some(.StringLit { text, .. }) && store.interner.resolve(text) is .Some(resolved) {
+        let raw: [u8] = resolved
+        let is_ascii = true
+        for b in raw { if b >= 128 { is_ascii = false } }
+        if is_ascii {
+            let symbol = store.interner.intern(bloodglot.ir.ascii_lower(resolved))
+            return push_node(mut parser, mut store, .StringLit { text: symbol, national: false }, span, 1, .String, true)
+        }
+    }
+    let range = store.push_expr_list([expr])
+    push_node(mut parser, mut store, .BuiltinCall { kind: .Lower, distinct: false, args: range }, span, add_weight(1, weight_of(parser, expr)), .String, is_non_null(parser, expr))
+}
+
+/// Lowers DAX strict equality `==` using null-safe `IS NOT DISTINCT FROM`.
+priv fn build_dax_strict_eq(mut parser: Parser, mut store: bloodglot.ir.Store, left: bloodglot.ir.ExprId, right: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let compares_text = kind_of(parser, left) == .String || kind_of(parser, right) == .String
+    let left_side: Option<bloodglot.ir.ExprId> = if compares_text { fold_text_case(mut parser, mut store, left, span) } else { .Some(left) }
+    let right_side: Option<bloodglot.ir.ExprId> = if compares_text { fold_text_case(mut parser, mut store, right, span) } else { .Some(right) }
+    let .Some(l_eff) = left_side else { return .None }
+    let .Some(r_eff) = right_side else { return .None }
+    push_node(mut parser, mut store, .IsDistinctFrom { left: l_eff, right: r_eff, negated: true }, span, add_weight(add_weight(1, weight_of(parser, l_eff)), weight_of(parser, r_eff)), .Bool, true)
+}
+
+/// Lowers DAX loose equality `=` and inequality `<>` with BLANK equivalence and case folding.
+priv fn build_dax_eq(mut parser: Parser, mut store: bloodglot.ir.Store, left: bloodglot.ir.ExprId, right: bloodglot.ir.ExprId, is_neq: bool, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let l_null = is_null_lit(store, left)
+    let r_null = is_null_lit(store, right)
+    if l_null && r_null { return push_node(mut parser, mut store, .BoolLit { value: !is_neq }, span, 1, .Bool, true) }
+    if l_null || r_null {
+        let other = if l_null { right } else { left }
+        if is_blank_equivalent_literal(store, other) { return push_node(mut parser, mut store, .BoolLit { value: !is_neq }, span, 1, .Bool, true) }
+        if is_non_blank_literal(store, other) { return push_node(mut parser, mut store, .BoolLit { value: is_neq }, span, 1, .Bool, true) }
+        return push_node(mut parser, mut store, .IsNull { expr: other, negated: is_neq }, span, add_weight(1, weight_of(parser, other)), .Bool, true)
+    }
+
+    let lk = kind_of(parser, left)
+    let rk = kind_of(parser, right)
+    let op: bloodglot.ir.BinaryOp = if is_neq { .Neq } else { .Eq }
+    if (lk == .Numeric || rk == .Numeric) && (lk == .Numeric || lk == .Unknown) && (rk == .Numeric || rk == .Unknown) {
+        let .Some(l_eff) = coerce_to_zero_if_null(mut parser, mut store, left, span) else { return .None }
+        let .Some(r_eff) = coerce_to_zero_if_null(mut parser, mut store, right, span) else { return .None }
+        return push_node(mut parser, mut store, .Binary { op, left: l_eff, right: r_eff }, span, add_weight(add_weight(1, weight_of(parser, l_eff)), weight_of(parser, r_eff)), .Bool, true)
+    }
+    if (lk == .String || rk == .String) && (lk == .String || lk == .Unknown) && (rk == .String || rk == .Unknown) {
+        let .Some(l_text) = coerce_to_empty_str_if_null(mut parser, mut store, left, span) else { return .None }
+        let .Some(r_text) = coerce_to_empty_str_if_null(mut parser, mut store, right, span) else { return .None }
+        let .Some(l_eff) = fold_text_case(mut parser, mut store, l_text, span) else { return .None }
+        let .Some(r_eff) = fold_text_case(mut parser, mut store, r_text, span) else { return .None }
+        return push_node(mut parser, mut store, .Binary { op, left: l_eff, right: r_eff }, span, add_weight(add_weight(1, weight_of(parser, l_eff)), weight_of(parser, r_eff)), .Bool, true)
+    }
+    if (lk == .Bool || rk == .Bool) && (lk == .Bool || lk == .Unknown) && (rk == .Bool || rk == .Unknown) {
+        let .Some(l_eff) = coerce_to_false_if_null(mut parser, mut store, left, span) else { return .None }
+        let .Some(r_eff) = coerce_to_false_if_null(mut parser, mut store, right, span) else { return .None }
+        return push_node(mut parser, mut store, .Binary { op, left: l_eff, right: r_eff }, span, add_weight(add_weight(1, weight_of(parser, l_eff)), weight_of(parser, r_eff)), .Bool, true)
+    }
+    push_node(mut parser, mut store, .IsDistinctFrom { left, right, negated: !is_neq }, span, add_weight(add_weight(1, weight_of(parser, left)), weight_of(parser, right)), .Bool, true)
+}
+
+/// Lowers DAX ordering comparisons (`<`, `<=`, `>`, `>=`) with BLANK coercion.
+priv fn build_dax_order(mut parser: Parser, mut store: bloodglot.ir.Store, op: bloodglot.ir.BinaryOp, left: bloodglot.ir.ExprId, right: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let lk = kind_of(parser, left)
+    let rk = kind_of(parser, right)
+    if (lk == .Numeric || rk == .Numeric) && (lk == .Numeric || lk == .Unknown || lk == .Null) && (rk == .Numeric || rk == .Unknown || rk == .Null) {
+        let .Some(l_eff) = coerce_to_zero_if_null(mut parser, mut store, left, span) else { return .None }
+        let .Some(r_eff) = coerce_to_zero_if_null(mut parser, mut store, right, span) else { return .None }
+        return push_node(mut parser, mut store, .Binary { op, left: l_eff, right: r_eff }, span, add_weight(add_weight(1, weight_of(parser, l_eff)), weight_of(parser, r_eff)), .Bool, true)
+    }
+    if (lk == .String || rk == .String) && (lk == .String || lk == .Unknown || lk == .Null) && (rk == .String || rk == .Unknown || rk == .Null) {
+        let .Some(l_text) = coerce_to_empty_str_if_null(mut parser, mut store, left, span) else { return .None }
+        let .Some(r_text) = coerce_to_empty_str_if_null(mut parser, mut store, right, span) else { return .None }
+        let .Some(l_eff) = fold_text_case(mut parser, mut store, l_text, span) else { return .None }
+        let .Some(r_eff) = fold_text_case(mut parser, mut store, r_text, span) else { return .None }
+        return push_node(mut parser, mut store, .Binary { op, left: l_eff, right: r_eff }, span, add_weight(add_weight(1, weight_of(parser, l_eff)), weight_of(parser, r_eff)), .Bool, true)
+    }
+    let both_nn = is_non_null(parser, left) && is_non_null(parser, right)
+    let .Some(cmp) = push_node(mut parser, mut store, .Binary { op, left, right }, span, add_weight(add_weight(1, weight_of(parser, left)), weight_of(parser, right)), .Bool, both_nn) else {
+        return .None
+    }
+    if both_nn { return .Some(cmp) }
+    coerce_to_false_if_null(mut parser, mut store, cmp, span)
+}
+
+/// Coerces a DAX condition expression to a non-null SQL boolean.
+priv fn coerce_dax_condition(mut parser: Parser, mut store: bloodglot.ir.Store, cond: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if is_null_lit(store, cond) { return push_node(mut parser, mut store, .BoolLit { value: false }, span, 1, .Bool, true) }
+    if kind_of(parser, cond) == .Numeric {
+        let .Some(c_eff) = coerce_to_zero_if_null(mut parser, mut store, cond, span) else { return .None }
+        let .Some(zero) = push_node(mut parser, mut store, .IntLit { value: 0 }, span, 1, .Numeric, true) else { return .None }
+        return push_node(mut parser, mut store, .Binary { op: .Neq, left: c_eff, right: zero }, span, add_weight(2, weight_of(parser, c_eff)), .Bool, true)
+    }
+    coerce_to_false_if_null(mut parser, mut store, cond, span)
+}
+
+/// Lowers DAX logical `NOT`.
+priv fn build_dax_not(mut parser: Parser, mut store: bloodglot.ir.Store, operand: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let .Some(cond) = coerce_dax_condition(mut parser, mut store, operand, span) else { return .None }
+    push_node(mut parser, mut store, .Unary { op: .Not, operand: cond }, span, add_weight(1, weight_of(parser, cond)), .Bool, true)
+}
+
+/// Lowers DAX logical `&&`, `||`, `AND`, and `OR`.
+priv fn build_dax_logical(mut parser: Parser, mut store: bloodglot.ir.Store, op: bloodglot.ir.BinaryOp, left: bloodglot.ir.ExprId, right: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let .Some(l_cond) = coerce_dax_condition(mut parser, mut store, left, span) else { return .None }
+    let .Some(r_cond) = coerce_dax_condition(mut parser, mut store, right, span) else { return .None }
+    push_node(mut parser, mut store, .Binary { op, left: l_cond, right: r_cond }, span, add_weight(add_weight(1, weight_of(parser, l_cond)), weight_of(parser, r_cond)), .Bool, true)
+}
+
+/// Lowers DAX `+` and `-` returning BLANK only when both operands are BLANK.
+priv fn build_dax_add_sub(mut parser: Parser, mut store: bloodglot.ir.Store, op: bloodglot.ir.BinaryOp, left: bloodglot.ir.ExprId, right: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if kind_of(parser, left) == .Temporal || kind_of(parser, right) == .Temporal {
+        return fail_at(mut parser, .UnsupportedConstruct, span, "temporal addition or subtraction is not supported in DAX lowering")
+    }
+    if is_null_lit(store, left) && is_null_lit(store, right) { return push_node(mut parser, mut store, .NullLit, span, 1, .Null, false) }
+    if is_non_null(parser, left) || is_non_null(parser, right) {
+        let .Some(l_eff) = coerce_to_zero_if_null(mut parser, mut store, left, span) else { return .None }
+        let .Some(r_eff) = coerce_to_zero_if_null(mut parser, mut store, right, span) else { return .None }
+        return push_node(mut parser, mut store, .Binary { op, left: l_eff, right: r_eff }, span, add_weight(add_weight(1, weight_of(parser, l_eff)), weight_of(parser, r_eff)), .Numeric, true)
+    }
+    let total_w = add_weight(9, add_weight(mul_weight(weight_of(parser, left), 2), mul_weight(weight_of(parser, right), 2)))
+    if total_w > parser.max_output_nodes {
+        return fail_at(mut parser, .LimitOutputNodes, span, "DAX additive expression exceeded output node budget")
+    }
+    let l_null = store.push_expr(.IsNull { expr: left, negated: false }, span)
+    let r_null = store.push_expr(.IsNull { expr: right, negated: false }, span)
+    let both_null = store.push_expr(.Binary { op: .And, left: l_null, right: r_null }, span)
+    let null_lit = store.push_expr(.NullLit, span)
+    let .Some(l_eff) = coerce_to_zero_if_null(mut parser, mut store, left, span) else { return .None }
+    let .Some(r_eff) = coerce_to_zero_if_null(mut parser, mut store, right, span) else { return .None }
+    let sum_expr = store.push_expr(.Binary { op, left: l_eff, right: r_eff }, span)
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: both_null, then_expr: null_lit }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: sum_expr }, span)
+    record_meta(mut parser, id, span, total_w, .Numeric, false)
+}
+
+/// Lowers DAX `x IN { v1, v2, ... }` with case folding and BLANK handling.
+priv fn build_dax_in_list(mut parser: Parser, mut store: bloodglot.ir.Store, lhs: bloodglot.ir.ExprId, values: Vec<bloodglot.ir.ExprId>, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if values.is_empty() { return fail_at(mut parser, .ParseUnexpectedToken, span, "DAX IN list requires at least one item") }
+    let has_null = false
+    let non_null_values: Vec<bloodglot.ir.ExprId> = []
+    for item in values {
+        if is_null_lit(store, item) { has_null = true } else { non_null_values.push(item) }
+    }
+    if non_null_values.is_empty() {
+        return push_node(mut parser, mut store, .IsNull { expr: lhs, negated: false }, span, add_weight(1, weight_of(parser, lhs)), .Bool, true)
+    }
+
+    let compares_text = kind_of(parser, lhs) == .String
+    for item in non_null_values { if kind_of(parser, item) == .String { compares_text = true } }
+    let subject = if compares_text {
+        let .Some(folded) = fold_text_case(mut parser, mut store, lhs, span) else { return .None }
+        folded
+    } else {
+        lhs
+    }
+
+    let all_items: Vec<bloodglot.ir.ExprId> = [subject]
+    let total_w = add_weight(1, weight_of(parser, subject))
+    let all_nn = is_non_null(parser, lhs)
+    for raw_item in non_null_values {
+        let item = if compares_text {
+            let .Some(folded) = fold_text_case(mut parser, mut store, raw_item, span) else { return .None }
+            folded
+        } else {
+            raw_item
+        }
+        all_items.push(item)
+        total_w = add_weight(total_w, weight_of(parser, item))
+        if !is_non_null(parser, item) { all_nn = false }
+    }
+    let range = store.push_expr_list(all_items)
+    let .Some(in_node) = push_node(mut parser, mut store, .InList { items: range, negated: false }, span, total_w, .Bool, all_nn) else { return .None }
+    let base_in = if all_nn {
+        in_node
+    } else {
+        let .Some(c) = coerce_to_false_if_null(mut parser, mut store, in_node, span) else { return .None }
+        c
+    }
+    if !has_null { return .Some(base_in) }
+    let .Some(is_n) = push_node(mut parser, mut store, .IsNull { expr: lhs, negated: false }, span, add_weight(1, weight_of(parser, lhs)), .Bool, true) else { return .None }
+    push_node(mut parser, mut store, .Binary { op: .Or, left: is_n, right: base_in }, span, add_weight(add_weight(1, weight_of(parser, is_n)), weight_of(parser, base_in)), .Bool, true)
+}
+
+/// Lowers DAX `TRUNC` and `ROUNDDOWN` toward zero at the given constant digit scale.
+priv fn build_numeric_trunc(mut parser: Parser, mut store: bloodglot.ir.Store, x: bloodglot.ir.ExprId, digits: i64, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if digits < -15 || digits > 15 {
+        return fail_at(mut parser, .FunctionUnsupported, span, "DAX TRUNC/ROUNDDOWN digits must be between -15 and 15")
+    }
+    let total_w = add_weight(12, mul_weight(weight_of(parser, x), 3))
+    if total_w > parser.max_output_nodes {
+        return fail_at(mut parser, .LimitOutputNodes, span, "DAX TRUNC/ROUNDDOWN expansion exceeded output node budget")
+    }
+    let zero_lit = store.push_expr(.IntLit { value: 0 }, span)
+    let ge_zero = store.push_expr(.Binary { op: .Gte, left: x, right: zero_lit }, span)
+
+    if digits == 0 {
+        let fl_expr = store.push_expr(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([x]) }, span)
+        let ce_expr = store.push_expr(.BuiltinCall { kind: .Ceil, distinct: false, args: store.push_expr_list([x]) }, span)
+        let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: ge_zero, then_expr: fl_expr }])
+        let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: ce_expr }, span)
+        return record_meta(mut parser, id, span, total_w, .Numeric, is_non_null(parser, x))
+    }
+
+    let abs_digits = if digits < 0 { (0 - digits).to_u64() } else { digits.to_u64() }
+    let factor_sym = store.interner.intern(bloodglot.ir.decimal_power_of_ten(abs_digits))
+    let f1 = store.push_expr(.DecimalLit { text: factor_sym }, span)
+    let f2 = store.push_expr(.DecimalLit { text: factor_sym }, span)
+    let f3 = store.push_expr(.DecimalLit { text: factor_sym }, span)
+    let inner_op: bloodglot.ir.BinaryOp = if digits > 0 { .Mul } else { .Div }
+    let outer_op: bloodglot.ir.BinaryOp = if digits > 0 { .Div } else { .Mul }
+    let scaled_pos = store.push_expr(.Binary { op: inner_op, left: x, right: f1 }, span)
+    let scaled_neg = store.push_expr(.Binary { op: inner_op, left: x, right: f2 }, span)
+    let fl_expr = store.push_expr(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([scaled_pos]) }, span)
+    let ce_expr = store.push_expr(.BuiltinCall { kind: .Ceil, distinct: false, args: store.push_expr_list([scaled_neg]) }, span)
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: ge_zero, then_expr: fl_expr }])
+    let trunced = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: ce_expr }, span)
+    let id = store.push_expr(.Binary { op: outer_op, left: trunced, right: f3 }, span)
+    record_meta(mut parser, id, span, total_w, .Numeric, is_non_null(parser, x))
+}

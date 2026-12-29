@@ -1,0 +1,58 @@
+namespace bloodglot.pipeline
+
+test "pipeline keeps nested values native on a round trip" {
+    for text in [
+        "SELECT CAST(x AS JSON[]), CAST(x AS VARCHAR[]), CAST(x AS STRUCT(a INT, b MAP(VARCHAR, INT[]))) FROM t",
+        "SELECT x[1], x[1:2], x[:-1], x[:-:2], (s).a, {'a': 1}, MAP {'k': 1}, [1, 2] FROM t",
+        "SELECT a FROM t WHERE (a, b) IN ((1, 2), (3, 4)) AND a // 2 = 1",
+        "SELECT a IN x, NOT a IN x || [2], (a IN x) = TRUE FROM t",
+        "WITH c(a, b) AS (SELECT 1, 2) SELECT w.p FROM (VALUES (1, 'a')) AS w(p, q) CROSS JOIN c",
+    ] { assert sql_text("duckdb", .DuckDb, text) == text }
+    assert sql_text("duckdb", .DuckDb, "SELECT STRUCT_PACK(a := 1), x::INT[], 1_000") == "SELECT {'a': 1}, CAST(x AS INT[]), 1000"
+    assert sql_text("duckdb", .DuckDb, "SELECT CASE WHEN a THEN x END[1] FROM t") == "SELECT (CASE WHEN a THEN x END)[1] FROM t"
+    assert sql_text("databricks", .Databricks, "SELECT CAST(x AS STRUCT<a: INT, b: ARRAY<STRING>>), x[0] FROM t") == "SELECT CAST(x AS STRUCT<a: INT, b: ARRAY<STRING>>), x[0] FROM t"
+}
+
+test "pipeline moves list positions to spark only when they are proven" {
+    assert sql_text("duckdb", .Databricks, "SELECT x[1], x[-1] FROM t") == "SELECT TRY_ELEMENT_AT(x, 1), TRY_ELEMENT_AT(x, -1) FROM t"
+    assert sql_text("duckdb", .Spark, "SELECT [1, 2] AS a") == "SELECT ARRAY(1, 2) AS a"
+    for text in ["SELECT x[0] FROM t", "SELECT x[n] FROM t", "SELECT x[1:2] FROM t", "SELECT UPPER(x)[1] FROM t", "SELECT {'a': 1}", "SELECT a IN x FROM t"] {
+        assert sql_text("duckdb", .Spark, text) == "failed: unsupported_construct"
+    }
+    assert sql_text("duckdb", .Snowflake, "SELECT x[1] FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .DuckDb, "SELECT x[0] FROM t") == "failed: unsupported_construct"
+}
+
+test "pipeline fails closed on list operations and nested types across dialects" {
+    for text in ["SELECT CONCAT([1], [2])", "SELECT CAST([1, 2] AS VARCHAR)", "SELECT ([1]) || [2]", "SELECT a FROM t WHERE x = [1]"] {
+        assert sql_text("duckdb", .Spark, text) == "failed: unsupported_construct"
+    }
+    assert sql_text("duckdb", .Spark, "SELECT [1, 'a']") == "failed: operator_ambiguous"
+    assert sql_text("duckdb", .Databricks, "SELECT CAST(x AS VARCHAR[]) FROM t") == "failed: type_unsupported"
+    assert sql_text("duckdb", .Databricks, "SELECT CAST(x AS JSON) FROM t") == "failed: type_unsupported"
+}
+
+test "pipeline moves integer division only for proven integers" {
+    assert sql_text("duckdb", .Spark, "SELECT 7 // 2") == "SELECT 7 DIV 2"
+    assert sql_text("duckdb", .Spark, "SELECT a // 2 FROM t") == "failed: operator_ambiguous"
+    assert sql_text("duckdb", .Spark, "SELECT 7.5 // 2") == "failed: operator_ambiguous"
+}
+
+test "pipeline moves VALUES and column lists with their names" {
+    let query: str = "SELECT v.days FROM s CROSS JOIN (VALUES (1), (2)) AS v ([days])"
+    assert sql_text("tsql", .TSql, query) == "SELECT v.days FROM s CROSS JOIN (VALUES (1), (2)) AS v([days])"
+    assert sql_text("tsql", .Databricks, query) == "SELECT v.days FROM s CROSS JOIN (VALUES (1), (2)) AS v(`days`)"
+    assert sql_text("tsql", .DuckDb, "WITH c (a, b) AS (SELECT 1, 2) SELECT a FROM c") == "WITH c(a, b) AS (SELECT 1, 2) SELECT a FROM c"
+    assert sql_text("tsql", .DuckDb, "SELECT a FROM (VALUES (1), ('2')) AS v (a)") == "failed: operator_ambiguous"
+    assert sql_text("duckdb", .Spark, "SELECT col0 FROM (VALUES (1))") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Spark, "WITH c(a) AS (SELECT 1, 2) SELECT a FROM c") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .BigQuery, "WITH c(a) AS (SELECT 1) SELECT a FROM c") == "failed: unsupported_construct"
+}
+
+test "lineage follows nested access and column lists" {
+    assert lineage_text("duckdb", "SELECT x[1] AS a, x[n:2] AS b, (s).f AS c, {'q': n} AS d FROM t") == "a=derived t.x; b=derived t.n,t.x; c=derived t.s; d=derived t.n"
+    assert lineage_text("duckdb", "WITH c(p, q) AS (SELECT a, b FROM t) SELECT q, p FROM c") == "q=exact t.b; p=exact t.a"
+    assert lineage_text("duckdb", "SELECT w.p, w.b FROM (SELECT a, b FROM t) AS w(p)") == "p=exact t.a; b=exact t.b"
+    assert lineage_text("duckdb", "WITH RECURSIVE r(n) AS (SELECT a FROM t UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r") == "n=derived t.a"
+    assert lineage_text("tsql", "SELECT t.a, v.d FROM t CROSS JOIN (VALUES (1), (2)) AS v (d)") == "a=exact t.a; d=no_columns"
+}

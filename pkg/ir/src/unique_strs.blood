@@ -1,0 +1,60 @@
+/// Insertion-order-preserving deduplicated string collection backed by SipHash.
+namespace bloodglot.ir
+
+/// Insertion-order-preserving deduplicated string collection backed by a SipHash-keyed map.
+pub struct UniqueStrs {
+    priv seen: std.SecureMap<str, bool>
+    priv items: Vec<str>
+}
+
+/// Creates an empty UniqueStrs collection seeded with a SipHash key.
+pub fn UniqueStrs.with_key(key: std.crypto.SipKey) -> UniqueStrs {
+    UniqueStrs {
+        seen: std.SecureMap.with_key<str, bool>(key)
+        items: []
+    }
+}
+
+/// Inserts a non-empty string if not already present, returning true when added.
+pub fn UniqueStrs.push(mut set: UniqueStrs, value: view str) -> bool {
+    if value.is_empty() || set.seen.contains_str(value) {
+        return false
+    }
+    let owned = value.to_owned()
+    set.seen.insert(owned.clone(), true)
+    set.items.push(move owned)
+    true
+}
+
+/// Inserts every non-empty string from a slice that is not already present.
+pub fn UniqueStrs.extend(mut set: UniqueStrs, values: [str]) {
+    for value in values {
+        let _ = set.push(value)
+    }
+}
+
+/// Clears all stored strings while preserving the SipHash key.
+pub fn UniqueStrs.clear(mut set: UniqueStrs) {
+    set.seen.clear()
+    set.items.clear()
+}
+
+/// Reports whether the collection has no stored strings.
+pub fn UniqueStrs.is_empty(set: UniqueStrs) -> bool {
+    set.items.is_empty()
+}
+
+/// Reports whether the collection contains a string.
+pub fn UniqueStrs.contains(set: UniqueStrs, value: view str) -> bool {
+    set.seen.contains_str(value)
+}
+
+/// Returns a borrowed slice of stored strings in insertion order.
+pub fn UniqueStrs.items_view(set: UniqueStrs) -> [str] {
+    set.items.view_of()
+}
+
+/// Consumes the collection and returns its strings in insertion order.
+pub fn UniqueStrs.into_vec(move set: UniqueStrs) -> Vec<str> {
+    set.items
+}

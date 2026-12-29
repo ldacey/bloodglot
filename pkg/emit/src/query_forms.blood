@@ -1,0 +1,83 @@
+/// Emission helpers for dynamic calls, lambdas, null treatment, and star edits.
+namespace bloodglot.emit
+
+/// Pushes a qualified or unqualified dynamic function call with an optional suffix.
+priv fn push_dynamic_call(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    call: bloodglot.ir.DynamicCallSpec,
+    suffix: str,
+    spec: bloodglot.dialect.Spec,
+) {
+    work.push(.Text { text: "$suffix)" })
+    push_comma_exprs(store, mut work, call.args)
+    if call.distinct { work.push(.Text { text: "DISTINCT " }) }
+    work.push(.Text { text: "(" })
+    let is_exists = !call.callee_quoted && store.interner.resolve(call.callee) is .Some(name) && uppercase_ascii(name) == "EXISTS"
+    if is_exists {
+        work.push(.RawIdent { symbol: call.callee })
+    } else {
+        push_bare_name(store, mut work, call.callee, call.callee_quoted, spec)
+    }
+    if !call.schema.is_none() {
+        work.push(.Text { text: "." })
+        work.push(.Ident { symbol: call.schema, quoted: call.schema_quoted })
+    }
+    if !call.catalog.is_none() {
+        work.push(.Text { text: "." })
+        work.push(.Ident { symbol: call.catalog, quoted: call.catalog_quoted })
+    }
+}
+
+/// Pushes an arrow or LAMBDA-keyword lambda expression onto the worklist.
+priv fn push_lambda(store: bloodglot.ir.Store, mut work: Vec<Work>, items: bloodglot.ir.ListRange, keyword: bool) {
+    let params = bloodglot.ir.ListRange { start: items.start, len: items.len - 1 }
+    let in_parens = !keyword && params.len > 1
+    work.push(.Expr { id: store.expr_lists[items.start.to_u64() + params.len.to_u64()], parent_prec: 0 })
+    work.push(.Text { text: if keyword { " : " } else if in_parens { ") -> " } else { " -> " } })
+    push_comma_exprs(store, mut work, params)
+    if keyword { work.push(.Text { text: "LAMBDA " }) }
+    if in_parens { work.push(.Text { text: "(" }) }
+}
+
+/// Pushes IGNORE NULLS or RESPECT NULLS inside or after a function call.
+priv fn push_null_treatment(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    call: bloodglot.ir.ExprId,
+    treatment: bloodglot.ir.NullTreatment,
+    inside: bool,
+    spec: bloodglot.dialect.Spec,
+) {
+    let clause = if treatment == .Ignore { " IGNORE NULLS" } else { " RESPECT NULLS" }
+    if inside && store.expr_at(call) is .Some(.DynamicCall { spec_idx }) && store.dynamic_call_at(spec_idx) is .Some(called) {
+        push_dynamic_call(store, mut work, called, clause, spec)
+        return
+    }
+    work.push(.Text { text: clause })
+    work.push(.Expr { id: call, parent_prec: 0 })
+}
+
+/// Pushes EXCLUDE/EXCEPT and REPLACE modifiers attached to a star projection.
+priv fn push_star_edits(store: bloodglot.ir.Store, mut work: Vec<Work>, index: u32, spec: bloodglot.dialect.Spec) {
+    let .Some(edits) = store.star_edits.get_cloned(index.to_u64()) else { return }
+    if edits.replaced.len > 0 {
+        work.push(.Text { text: ")" })
+        let start = edits.replaced.start.to_u64()
+        loop (rem: u64 = edits.replaced.len.to_u64()) {
+            if rem == 0 { break }
+            let item = store.project_items[start + rem - 1]
+            work.push(.Ident { symbol: item.alias, quoted: item.quoted })
+            work.push(.Text { text: " AS " })
+            work.push(.Expr { id: item.expr, parent_prec: 0 })
+            if rem > 1 { work.push(.Text { text: ", " }) }
+            continue(rem - 1)
+        }
+        work.push(.Text { text: " REPLACE (" })
+    }
+    if edits.excluded.len > 0 {
+        work.push(.Text { text: ")" })
+        push_comma_exprs(store, mut work, edits.excluded)
+        work.push(.Text { text: " ${bloodglot.dialect.star_exclusion_word(spec.kind)} (" })
+    }
+}

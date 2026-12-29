@@ -1,0 +1,607 @@
+/// Shared lowering context, value kind tracking, and IR construction helpers for rewrite passes.
+namespace bloodglot.rewrite
+
+/// Static type approximation propagated bottom-up through lowered expressions.
+@derive(Copy, Eq)
+priv enum ValueKind {
+    Unknown
+    Null
+    Bool
+    Int
+    Float
+    Decimal
+    Money
+    Numeric
+    String
+    Date
+    Time
+    Timestamp
+    LegacyTimestamp
+    TimestampTz
+    Interval
+}
+
+/// Shared state and precomputed dialect specs threaded through iterative AST lowering.
+priv struct LowerCtx {
+    opts: Options
+    source_spec: bloodglot.dialect.Spec
+    target_spec: bloodglot.dialect.Spec
+    is_duckdb: bool
+    types_temporal_text: bool
+    named_windows: bloodglot.dialect.NamedWindowSupport
+    expr_map: Vec<bloodglot.ir.ExprId>
+    rel_map: Vec<bloodglot.ir.RelId>
+    weights: Vec<u64>
+    kinds: Vec<ValueKind>
+    scales: Vec<Option<DecimalScale>>
+    numeric_ctx: Vec<bool>
+    window_fn: Vec<bool>
+    derived_aliases: Vec<str>
+    ident_from_derived: Vec<bool>
+    derived_col_types: std.SecureMap<str, (ValueKind, Option<DecimalScale>)>
+    rel_outputs: Vec<Vec<ColTypeEntry>>
+    warnings: Vec<bloodglot.ir.Diagnostic>
+    errors: Vec<bloodglot.ir.Diagnostic>
+}
+
+/// Formats a concise identifier or column reference label for diagnostic messages.
+priv fn describe_expr_name(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> str {
+    let cur = bloodglot.ir.unwrap_group_expr(store, id)
+    match store.expr_at(cur) {
+        .Some(.Ident { name, .. }) => if store.interner.resolve(name) is .Some(n) { n.to_owned() } else { "" },
+        .Some(.ColumnRef { ref_idx }) => {
+            let .Some(cr) = store.col_ref_at(ref_idx) else { return "" }
+            let out = ""
+            if store.interner.resolve(cr.schema) is .Some(sc) { out.push(sc); out.push(".") }
+            if store.interner.resolve(cr.qualifier) is .Some(q) { out.push(q); out.push(".") }
+            if store.interner.resolve(cr.column) is .Some(c) { out.push(c) }
+            out
+        },
+        _ => "",
+    }
+}
+
+/// Formats a parenthesized operand label suffix when at least one operand is a named identifier.
+priv fn describe_operand_pair(store: bloodglot.ir.Store, left: bloodglot.ir.ExprId, right: bloodglot.ir.ExprId) -> str {
+    let l = describe_expr_name(store, left)
+    let r = describe_expr_name(store, right)
+    if !l.is_empty() && !r.is_empty() { return " ($l, $r)" }
+    if !l.is_empty() { return " ($l)" }
+    if !r.is_empty() { return " ($r)" }
+    ""
+}
+
+/// Formats the full qualified callee name of a DynamicCallSpec.
+priv fn describe_dynamic_call(store: bloodglot.ir.Store, spec: bloodglot.ir.DynamicCallSpec) -> str {
+    let out = ""
+    if store.interner.resolve(spec.catalog) is .Some(cat) { out.push(cat); out.push(".") }
+    if store.interner.resolve(spec.schema) is .Some(sc) { out.push(sc); out.push(".") }
+    if store.interner.resolve(spec.callee) is .Some(callee) { out.push(callee) }
+    out
+}
+
+/// Reports whether a diagnostic represents a hard safety budget limit.
+priv fn is_budget_error(code: bloodglot.ir.ReasonCode) -> bool {
+    code == .LimitOutputNodes || code == .LimitSteps || code == .LimitDepth || code == .LimitInput
+}
+
+/// Reports whether a ValueKind represents a date or timestamp value.
+priv fn is_temporal_kind(k: ValueKind) -> bool {
+    k == .Date || is_naive_timestamp(k) || k == .TimestampTz
+}
+
+/// Reports whether a ValueKind represents a timezone-naive timestamp.
+priv fn is_naive_timestamp(k: ValueKind) -> bool {
+    k == .Timestamp || k == .LegacyTimestamp
+}
+
+/// Reports whether a ValueKind represents any numeric type.
+priv fn is_numeric_kind(k: ValueKind) -> bool {
+    k == .Int || k == .Float || k == .Decimal || k == .Money || k == .Numeric
+}
+
+/// Maps an IR DataType into its coarse ValueKind classification.
+priv fn kind_from_data_type(dtype: bloodglot.ir.DataType) -> ValueKind {
+    match dtype {
+        .Null => .Null,
+        .Bool => .Bool,
+        .Int8 | .TinyIntUnsigned | .Int16 | .Int32 | .Int64 => .Int,
+        .Float32 | .Float64 => .Float,
+        .DecimalBare | .Decimal { .. } => .Decimal,
+        .Money | .SmallMoney => .Money,
+        .Varchar { .. } | .Char { .. } | .NationalVarchar { .. } | .NationalChar { .. } => .String,
+        .Date => .Date,
+        .Time | .TimeDigits { .. } => .Time,
+        .Timestamp | .TimestampDigits { .. } | .TimestampNs => .Timestamp,
+        .DateTime | .SmallDateTime => .LegacyTimestamp,
+        .TimestampTz | .TimestampTzDigits { .. } => .TimestampTz,
+        _ => .Unknown,
+    }
+}
+
+/// Widens two numeric ValueKinds to their common numeric kind.
+priv fn merge_numeric_kinds(a: ValueKind, b: ValueKind) -> ValueKind {
+    if a == .Float || b == .Float { return .Float }
+    if a == .Decimal || b == .Decimal || a == .Money || b == .Money { return .Decimal }
+    if a == .Int && b == .Int { return .Int }
+    if is_numeric_kind(a) || is_numeric_kind(b) { return .Numeric }
+    .Unknown
+}
+
+/// Merges branch ValueKinds from CASE, COALESCE, or GREATEST/LEAST expressions.
+priv fn merge_branch_kinds(items: [ValueKind]) -> ValueKind {
+    let has_string = false
+    let has_num_or_time = false
+    let all_int = true
+    let any_non_null = false
+    let all_numeric = true
+    let widened_num = ValueKind.Int
+
+    for k in items {
+        if k == .Null { continue }
+        any_non_null = true
+        if k == .String {
+            has_string = true
+            all_int = false
+            all_numeric = false
+        } else if is_numeric_kind(k) {
+            has_num_or_time = true
+            if k != .Int { all_int = false }
+            widened_num = merge_numeric_kinds(widened_num, k)
+        } else if is_temporal_kind(k) {
+            has_num_or_time = true
+            all_int = false
+            all_numeric = false
+        } else {
+            all_int = false
+            all_numeric = false
+        }
+    }
+
+    if !any_non_null { return .Null }
+    if shared_temporal_kind(items) is .Some(shared) { return shared }
+    if has_string && !has_num_or_time { return .String }
+    if all_int { return .Int }
+    if all_numeric { return widened_num }
+    .Unknown
+}
+
+/// Reports whether an IR DataType is an integer type.
+priv fn is_integer_data_type(dtype: bloodglot.ir.DataType) -> bool {
+    match dtype {
+        .Int8 | .TinyIntUnsigned | .Int16 | .Int32 | .Int64 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an expression is a non-null scalar literal.
+priv fn is_non_null_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(id) {
+        .Some(.BoolLit { .. } | .IntLit { .. } | .FloatLit { .. } | .DecimalLit { .. } | .HexLit { .. } | .StringLit { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an expression is statically guaranteed to be non-null.
+priv fn is_never_null(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    if store.expr_at(id) is .Some(.Coalesce { args }) {
+        if args.len == 0 { return false }
+        return is_non_null_literal(store, store.expr_lists[args.start.to_u64() + args.len.to_u64() - 1])
+    }
+    is_non_null_literal(store, id)
+}
+
+/// Resolves a column reference's ValueKind from caller-supplied column_types when not shadowed by a derived scope.
+priv fn lookup_column_kind(
+    store: bloodglot.ir.Store,
+    expr_id: bloodglot.ir.ExprId,
+    node: bloodglot.ir.ExprNode,
+    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
+    derived_aliases: Vec<str>,
+    ident_from_derived: Vec<bool>,
+    spec: bloodglot.dialect.Spec,
+) -> ValueKind {
+    if column_types.is_empty() { return .Unknown }
+    match node {
+        .Ident { name, quoted } => {
+            if ident_from_derived.get_cloned(expr_id.index()) ?? false { return .Unknown }
+            if store.interner.resolve(name) is .Some(n) {
+                let norm = bloodglot.resolve.normalize_ident_for_spec(n, quoted, spec)
+                if column_types.get_cloned_str(norm) is .Some(dt) { return kind_from_data_type(dt) }
+                let lower = bloodglot.resolve.normalize_ident(n, .FoldLower)
+                if column_types.get_cloned_str(lower) is .Some(dt) { return kind_from_data_type(dt) }
+            }
+            .Unknown
+        },
+        .ColumnRef { ref_idx } => {
+            if store.col_ref_at(ref_idx) is .Some(cr) {
+                if store.interner.resolve(cr.column) is .Some(c) {
+                    let col_lower = bloodglot.resolve.normalize_ident(c, .FoldLower)
+                    let qual_is_derived = false
+                    if store.interner.resolve(cr.qualifier) is .Some(q) {
+                        let q_lower = bloodglot.resolve.normalize_ident(q, .FoldLower)
+                        if column_types.get_cloned_str("$q_lower.$col_lower") is .Some(dt) {
+                            return kind_from_data_type(dt)
+                        }
+                        if derived_aliases.contains(q_lower) { qual_is_derived = true }
+                    }
+                    if !qual_is_derived {
+                        if column_types.get_cloned_str(col_lower) is .Some(dt) { return kind_from_data_type(dt) }
+                    }
+                }
+            }
+            .Unknown
+        },
+        _ => .Unknown,
+    }
+}
+
+/// Reports whether a numeric literal string contains an exponent marker.
+priv fn has_exponent(text: view str) -> bool {
+    let raw: [u8] = text
+    for b in raw {
+        if b == 'e' || b == 'E' { return true }
+    }
+    false
+}
+
+/// Infers the initial ValueKind of a leaf expression node before bottom-up lowering.
+priv fn infer_leaf_kind(
+    store: bloodglot.ir.Store,
+    expr_id: bloodglot.ir.ExprId,
+    node: bloodglot.ir.ExprNode,
+    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
+    derived_aliases: Vec<str>,
+    ident_from_derived: Vec<bool>,
+    spec: bloodglot.dialect.Spec,
+) -> ValueKind {
+    match node {
+        .NullLit => .Null,
+        .BoolLit { .. } => .Bool,
+        .IntLit { .. } | .HexLit { .. } => .Int,
+        .FloatLit { .. } => .Float,
+        .DecimalLit { text } => {
+            if store.interner.resolve(text) is .Some(raw) && has_exponent(raw) { .Float } else { .Decimal }
+        },
+        .StringLit { .. } => .String,
+        .Ident { .. } | .ColumnRef { .. } => lookup_column_kind(store, expr_id, node, column_types, derived_aliases, ident_from_derived, spec),
+        _ => .Unknown,
+    }
+}
+
+/// Converts ASCII letters in a string slice to uppercase.
+priv fn ascii_upper_str(text: view str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Reads the inferred ValueKind for an expression id, defaulting to Unknown.
+priv fn get_kind(kinds: Vec<ValueKind>, id: bloodglot.ir.ExprId) -> ValueKind {
+    if id.is_none() { return .Unknown }
+    kinds.get_cloned(id.index()) ?? .Unknown
+}
+
+/// Records the inferred ValueKind for an expression id, growing the table as needed.
+priv fn set_kind(mut kinds: Vec<ValueKind>, id: bloodglot.ir.ExprId, k: ValueKind) {
+    while kinds.len() <= id.index() { kinds.push(.Unknown) }
+    kinds[id.index()] = k
+}
+
+/// Records the expanded AST weight for an expression id, growing the table as needed.
+priv fn set_weight(mut weights: Vec<u64>, id: bloodglot.ir.ExprId, weight: u64) {
+    while weights.len() <= id.index() { weights.push(1) }
+    weights[id.index()] = weight
+}
+
+/// Reads the expanded AST weight for an expression id, defaulting to 1 (or 0 for EXPR_NONE).
+priv fn get_weight(weights: Vec<u64>, id: bloodglot.ir.ExprId) -> u64 {
+    if id.is_none() { return 0 }
+    weights.get_cloned(id.index()) ?? 1
+}
+
+/// Verifies that an expanded tree weight stays within store.budget and charges one step.
+priv fn charge_tree_weight(mut store: bloodglot.ir.Store, weight: u64, span: bloodglot.ir.Span) -> Result<(), bloodglot.ir.Diagnostic> {
+    if weight > store.budget.limit || !store.budget.charge(1) {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .LimitOutputNodes
+            span
+            message: "expanded SQL output node budget exceeded"
+        })
+    }
+    .Ok(())
+}
+
+/// Maps an original expression id to its lowered replacement id.
+priv fn map_expr(expr_map: Vec<bloodglot.ir.ExprId>, id: bloodglot.ir.ExprId) -> bloodglot.ir.ExprId {
+    if id.is_none() { return bloodglot.ir.EXPR_NONE }
+    expr_map.get_cloned(id.index()) ?? id
+}
+
+/// Maps an original relation id to its lowered replacement id.
+priv fn map_rel(rel_map: Vec<bloodglot.ir.RelId>, id: bloodglot.ir.RelId) -> bloodglot.ir.RelId {
+    if id.is_none() { return bloodglot.ir.REL_NONE }
+    rel_map.get_cloned(id.index()) ?? id
+}
+
+/// Interns a string and pushes a budgeted StringLit expression node.
+priv fn push_text_literal(
+    mut store: bloodglot.ir.Store,
+    text: str,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let symbol = store.interner.intern(text)
+    store.push_expr_budgeted(.StringLit { text: symbol, national: false }, span)
+}
+
+/// Reports whether a dialect belongs to the Databricks/Spark SQL family.
+priv fn is_spark_family(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Databricks || kind == .Spark
+}
+
+/// Reports whether an expression is already a CAST to the given DataType.
+priv fn is_cast_to(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId, expected: bloodglot.ir.DataType) -> bool {
+    match store.expr_at(id) {
+        .Some(.Cast { target_type, .. }) => store.type_at(target_type) == .Some(expected),
+        _ => false,
+    }
+}
+
+/// Reports whether an expression is already a string literal or VARCHAR/CHAR cast.
+priv fn is_string_lit_or_varchar(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(id) {
+        .Some(.StringLit { .. }) => true,
+        .Some(.Cast { target_type, .. }) => match store.type_at(target_type) {
+            .Some(.Varchar { .. }) | .Some(.Char { .. }) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Reports whether an expression already trims trailing spaces.
+priv fn is_already_rtrimmed(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let .Some(.Trim { chars, mode, .. }) = store.expr_at(id) else { return false }
+    if mode == .Leading { return false }
+    if chars.is_none() { return true }
+    let .Some(.StringLit { text, .. }) = store.expr_at(chars) else { return false }
+    let .Some(raw) = store.interner.resolve(text) else { return false }
+    raw.contains(" ")
+}
+
+/// Reports whether an expression is a non-string scalar literal.
+priv fn is_non_string_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(id) {
+        .Some(.NullLit) | .Some(.BoolLit { .. }) | .Some(.IntLit { .. }) | .Some(.FloatLit { .. }) | .Some(.DecimalLit { .. }) | .Some(.HexLit { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an expression unwraps through casts and groups to a positive integer literal.
+priv fn is_positive_int_lit(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let curr = id
+    let steps: u64 = 0
+    loop {
+        if curr.is_none() || steps > 256 { return false }
+        steps += 1
+        match store.expr_at(curr) {
+            .Some(.IntLit { value }) => { return value > 0 },
+            .Some(.Cast { expr, .. }) | .Some(.Group { inner: expr }) => { curr = expr },
+            _ => { return false },
+        }
+    }
+}
+
+/// Extracts a signed integer literal value through groups and unary negations.
+priv fn signed_int_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<i64> {
+    let curr = id
+    let negative = false
+    for _ in 0..256 {
+        match store.expr_at(curr) {
+            .Some(.IntLit { value }) => { return .Some(if negative { 0 - value } else { value }) },
+            .Some(.Group { inner }) => { curr = inner },
+            .Some(.Unary { op: .Neg, operand }) => {
+                negative = !negative
+                curr = operand
+            },
+            _ => { return .None },
+        }
+    }
+    .None
+}
+
+/// Wraps an expression with a lower-bound clamp CASE when it is not statically above minimum.
+priv fn clamp_lower_bound(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    minimum: i64,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if signed_int_literal(store, expr) is .Some(value) {
+        if value >= minimum { return .Ok(expr) }
+        return store.push_expr_budgeted(.IntLit { value: minimum }, span)
+    }
+    let weight = 4 + get_weight(weights, expr) * 2
+    charge_tree_weight(mut store, weight, span)?
+    let floor = store.push_expr_budgeted(.IntLit { value: minimum }, span)?
+    let below = store.push_expr_budgeted(.Binary { op: .Lt, left: expr, right: floor }, span)?
+    let branches = store.push_case_branches([
+        bloodglot.ir.CaseBranch { when_expr: below, then_expr: floor }
+    ])
+    let id = store.push_case(
+        bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: expr },
+        span
+    )
+    set_weight(mut weights, id, weight)
+    .Ok(id)
+}
+
+/// Reports whether a dialect enforces strict integer-string parsing for TRY_CAST.
+priv fn is_strict_int_string_dialect(kind: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .Databricks | .Spark | .TSql | .BigQuery | .Postgres | .ClickHouse => true,
+        _ => false,
+    }
+}
+
+/// Wraps an expression in a CAST to dtype unless it already carries that exact cast or string type.
+priv fn ensure_cast(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    dtype: bloodglot.ir.DataType,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if is_cast_to(store, expr, dtype) { return .Ok(expr) }
+    if dtype is .Varchar { max_len: 0 } && is_string_lit_or_varchar(store, expr) { return .Ok(expr) }
+    let tid = store.push_type(dtype)
+    let id = store.push_expr_budgeted(.Cast { expr, target_type: tid, try_cast: false }, span)?
+    let child_w = weights.get_cloned(expr.index()) ?? 1
+    while weights.len() <= id.index() { weights.push(1) }
+    weights[id.index()] = child_w + 1
+    .Ok(id)
+}
+
+/// Wraps an expression in a trailing space TRIM unless it is a non-string literal or already trimmed.
+priv fn ensure_rtrim(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if is_non_string_literal(store, expr) || is_already_rtrimmed(store, expr) { return .Ok(expr) }
+    let id = store.push_expr_budgeted(.Trim { expr, chars: bloodglot.ir.EXPR_NONE, mode: .Trailing }, span)?
+    let child_w = weights.get_cloned(expr.index()) ?? 1
+    while weights.len() <= id.index() { weights.push(1) }
+    weights[id.index()] = child_w + 1
+    .Ok(id)
+}
+
+/// Returns the default NULL ordering for a dialect spec and sort direction.
+priv fn default_null_order_for(spec: bloodglot.dialect.Spec, descending: bool) -> bloodglot.ir.NullOrder {
+    if descending {
+        if spec.nulls_last_in_desc { .NullsLast } else { .NullsFirst }
+    } else {
+        if spec.nulls_low_by_default { .NullsFirst } else { .NullsLast }
+    }
+}
+
+/// Resolves the target NULLS FIRST/LAST ordering between source and target dialect specs.
+priv fn resolve_null_order(
+    null_order: bloodglot.ir.NullOrder,
+    descending: bool,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.NullOrder, bloodglot.ir.Diagnostic> {
+    let source_default = default_null_order_for(source_spec, descending)
+    let target_default = default_null_order_for(target_spec, descending)
+    let effective = if null_order != .Default {
+        null_order
+    } else if source_default == target_default {
+        bloodglot.ir.NullOrder.Default
+    } else {
+        source_default
+    }
+
+    if !target_spec.supports_null_ordering {
+        if effective == .Default || effective == target_default { return .Ok(.Default) }
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span
+            message: "target dialect does not support explicit NULLS FIRST/LAST ordering"
+        })
+    }
+    .Ok(effective)
+}
+
+/// Extracts the aggregate function kind, distinct flag, and arguments from an expression if it is an aggregate call.
+priv fn aggregate_call(store: bloodglot.ir.Store, func: bloodglot.ir.ExprId) -> Option<(bloodglot.ir.BuiltinFunc, bool, bloodglot.ir.ListRange)> {
+    let call = if store.expr_at(func) is .Some(.AggFilter { call: inner, .. }) { inner } else { func }
+    match store.expr_at(call) {
+        .Some(.BuiltinCall { kind, distinct, args }) => if kind.is_aggregate() { .Some((kind, distinct, args)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Reports whether a dialect supports SPLIT_PART.
+priv fn supports_split_part(kind: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .DuckDb | .Databricks | .Spark | .Snowflake | .Postgres | .Redshift | .Trino => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect supports INTERSECT ALL and EXCEPT ALL.
+priv fn supports_intersect_except_all(kind: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .TSql | .Snowflake | .SapOpenSql | .BigQuery | .Redshift | .SQLite => false,
+        _ => true,
+    }
+}
+
+/// Reports whether a relation is an ORDER BY node without LIMIT or OFFSET.
+priv fn is_unlimited_sort(store: bloodglot.ir.Store, id: bloodglot.ir.RelId) -> bool {
+    store.rel_at(id) is .Some(.Sort { limit, offset, .. }) && limit.is_none() && offset.is_none()
+}
+
+/// Reports whether a dialect supports TRY_CAST or an equivalent null-on-error cast.
+priv fn supports_try_cast(kind: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .Postgres | .MySQL | .Hive | .Oracle | .Db2 | .SapOpenSql | .SQLite | .Netezza => false,
+        _ => true,
+    }
+}
+
+/// Reports whether ClickHouse supports OrNull casting for a given DataType.
+priv fn clickhouse_supports_try_cast_type(dtype: bloodglot.ir.DataType) -> bool {
+    match dtype {
+        .Int8 | .TinyIntUnsigned | .Int16 | .Int32 | .Int64 | .Float32 | .Float64 | .Date => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect has a DATE_TRUNC equivalent.
+priv fn supports_date_trunc(kind: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .MySQL | .Hive | .Oracle | .Teradata | .SapOpenSql | .SQLite => false,
+        _ => true,
+    }
+}
+
+/// Reports whether a target dialect supports DATEADD or DATEDIFF for a given unit.
+priv fn supports_date_arithmetic(
+    kind: bloodglot.dialect.Kind,
+    func: bloodglot.ir.BuiltinFunc,
+    part: bloodglot.ir.DatePart,
+) -> bool {
+    match kind {
+        .Oracle | .Teradata | .SapOpenSql | .SQLite | .Netezza => false,
+        .MySQL => func == .DateAdd || part == .Day,
+        .Hive => part == .Day || (func == .DateAdd && part == .Month),
+        .Postgres => (func == .DateAdd && part != .Quarter && part != .DayOfYear) || part == .Day,
+        .Db2 => part == .Day || (func == .DateAdd && part != .Quarter && part != .Week && part != .DayOfYear),
+        _ => true,
+    }
+}
+
+/// Reports whether a dialect's DATEDIFF counts calendar unit boundaries rather than elapsed intervals.
+priv fn counts_unit_boundaries(kind: bloodglot.dialect.Kind) -> bool {
+    kind != .Trino && kind != .Databricks && kind != .Spark
+}
+
+/// Iteratively checks whether an expression subtree contains any Window node.
+priv fn expr_contains_window(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId) -> bool {
+    if root.is_none() { return false }
+    let stack: Vec<bloodglot.ir.ExprId> = [root]
+    while (try stack.pop()).ok() is .Some(curr) {
+        let .Some(node) = store.expr_at(curr) else { continue }
+        if node is .Window { .. } { return true }
+        store.collect_child_exprs(curr, mut stack)
+    }
+    false
+}

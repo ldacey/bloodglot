@@ -1,0 +1,20 @@
+-- Measure: Field Parameter - Description Short
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MetricOrder = SELECTEDVALUE('Parameter'[Parameter Order])
+
+VAR ShortDesc = 
+    SWITCH(
+        MetricOrder,
+        0, "Overall city quality score across multiple dimensions",
+        1, "Housing cost affordability relative to local income",
+        2, "Public transportation accessibility and quality",
+        3, "City area dedicated to parks and green spaces",
+        4, "Air pollution and carbon emissions levels",
+        "Select a metric"
+    )
+
+RETURN
+ShortDesc

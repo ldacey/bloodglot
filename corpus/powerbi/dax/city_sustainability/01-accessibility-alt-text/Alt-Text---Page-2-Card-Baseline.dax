@@ -1,0 +1,50 @@
+-- Measure: Alt Text - Page 2 Card Baseline
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR SelectedYear = SELECTEDVALUE('City Metrics'[Year], 2024)
+
+
+VAR LivabilityScore = [Avg Livability Score]
+VAR HousingScore = [Avg Housing Affordability]
+VAR TransitScore = [Avg Transit Score]
+VAR GreenScore = [Avg Green Space]
+VAR EmissionsScore = [Avg Emissions]
+VAR BaselineScore = (LivabilityScore + HousingScore + TransitScore + GreenScore + EmissionsScore) / 5
+
+
+VAR PrevYear = SelectedYear - 1
+VAR PrevLiv = CALCULATE([Avg Livability Score], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = PrevYear)
+VAR PrevHous = CALCULATE([Avg Housing Affordability], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = PrevYear)
+VAR PrevTrans = CALCULATE([Avg Transit Score], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = PrevYear)
+VAR PrevGreen = CALCULATE([Avg Green Space], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = PrevYear)
+VAR PrevEmis = CALCULATE([Avg Emissions], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = PrevYear)
+VAR PrevBaseline = (PrevLiv + PrevHous + PrevTrans + PrevGreen + PrevEmis) / 5
+
+VAR YoYChange = BaselineScore - PrevBaseline
+VAR YoYDirection = IF(YoYChange >= 0, "increased", "decreased")
+
+
+VAR Baseline2015 = 
+    VAR Liv2015 = CALCULATE([Avg Livability Score], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = 2015)
+    VAR Hous2015 = CALCULATE([Avg Housing Affordability], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = 2015)
+    VAR Trans2015 = CALCULATE([Avg Transit Score], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = 2015)
+    VAR Green2015 = CALCULATE([Avg Green Space], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = 2015)
+    VAR Emis2015 = CALCULATE([Avg Emissions], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = 2015)
+    RETURN (Liv2015 + Hous2015 + Trans2015 + Green2015 + Emis2015) / 5
+
+VAR TenYearChange = BaselineScore - Baseline2015
+VAR TenYearDirection = IF(TenYearChange >= 0, "improvement", "decline")
+
+VAR AltText = 
+    "Card showing Overall Baseline for " & CurrentCity & " in " & SelectedYear & ". " &
+    "Current baseline score is " & FORMAT(BaselineScore, "0.0") & ", representing the average across five urban dimensions. " &
+    "Year-over-year change is " & FORMAT(ABS(YoYChange), "0.0") & " points (" & YoYDirection & " from " & FORMAT(PrevBaseline, "0.0") & " in " & PrevYear & "). " &
+    "Over the 10-year period from 2015 to 2024, the baseline has " & YoYDirection & " by " & FORMAT(ABS(TenYearChange), "0.0") & " points from " & FORMAT(Baseline2015, "0.0") & ". " &
+    "The card includes a sparkline showing the historical trend from 2015 to 2024. " &
+    "A star icon represents overall urban performance."
+
+RETURN
+AltText

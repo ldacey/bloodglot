@@ -1,0 +1,15 @@
+.blood/store*
+.blood/pkgs/
+build/
+dist/
+*.wasm
+*.so
+*.dylib
+*.dll
+/bloodglot
+/bloodglot.h
+.cache/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+spark-warehouse/

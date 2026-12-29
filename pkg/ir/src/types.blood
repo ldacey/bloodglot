@@ -1,0 +1,75 @@
+/// Canonical SQL and legacy expression data types.
+namespace bloodglot.ir
+
+/// Canonical SQL and legacy expression data type representation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DataType {
+    Unknown
+    Null
+    Bool
+    Int8
+    TinyIntUnsigned
+    Int16
+    Int32
+    Int64
+    Float32
+    Float64
+    DecimalBare
+    Decimal { precision: u8, scale: u8 }
+    Money
+    SmallMoney
+    Varchar { max_len: u32 }
+    Char { len: u32 }
+    NationalVarchar { max_len: u32 }
+    NationalChar { len: u32 }
+    Varbinary { max_len: u32 }
+    Date
+    Time
+    TimeDigits { digits: u8 }
+    Timestamp
+    TimestampDigits { digits: u8 }
+    TimestampTz
+    TimestampTzDigits { digits: u8 }
+    TimestampNs
+    DateTime
+    SmallDateTime
+    Uuid
+    Native { name: SymId }
+    List { element: TypeId }
+    FixedList { element: TypeId, size: u32 }
+    Map { key: TypeId, value: TypeId }
+    Struct { fields: ListRange }
+}
+
+/// Reports whether a data type holds handles that only its own store can resolve.
+pub fn DataType.needs_store(dtype: DataType) -> bool {
+    match dtype {
+        .Native { .. } | .List { .. } | .FixedList { .. } | .Map { .. } | .Struct { .. } => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a data type represents a character string.
+pub fn DataType.is_string(dtype: DataType) -> bool {
+    match dtype {
+        .Varchar { .. } | .Char { .. } | .NationalVarchar { .. } | .NationalChar { .. } => true,
+        _ => false,
+    }
+}
+
+/// Returns the plain character type of a national character type and leaves other types unchanged.
+pub fn DataType.to_plain_character(dtype: DataType) -> DataType {
+    match dtype {
+        .NationalVarchar { max_len } => .Varchar { max_len },
+        .NationalChar { len } => .Char { len },
+        _ => dtype,
+    }
+}
+
+/// Reports whether a data type represents an integer width.
+pub fn DataType.is_integer(dtype: DataType) -> bool {
+    match dtype {
+        .Int8 | .TinyIntUnsigned | .Int16 | .Int32 | .Int64 => true,
+        _ => false,
+    }
+}

@@ -1,0 +1,98 @@
+/// Emission helpers for table-valued functions, named arguments, and declared schemas.
+namespace bloodglot.emit
+
+/// Appends one positional or named argument of a table-valued function.
+priv fn append_argument(store: bloodglot.ir.Store, mut call: Vec<Work>, arg: bloodglot.ir.TableArg) {
+    let separator = match arg.style {
+        .Positional | .Word => "",
+        .Keyword => " ",
+        .Equals => " = ",
+        .Assign => " := ",
+        .Arrow => " => ",
+    }
+    if arg.style != .Positional {
+        call.push(.RawIdent { symbol: arg.name })
+        call.push(.Text { text: separator })
+    }
+    let is_list = arg.values.len > 1
+    if is_list { call.push(.Text { text: "(" }) }
+    let start = arg.values.start.to_u64()
+    for offset in 0..arg.values.len.to_u64() {
+        if offset > 0 { call.push(.Text { text: ", " }) }
+        call.push(.Expr { id: store.expr_lists[start + offset], parent_prec: 0 })
+    }
+    if is_list { call.push(.Text { text: ")" }) }
+}
+
+/// Appends a T-SQL WITH (...) declared output schema after a table function.
+priv fn append_declared_columns(store: bloodglot.ir.Store, mut call: Vec<Work>, declared: bloodglot.ir.ListRange) {
+    call.push(.Text { text: " WITH (" })
+    let start = declared.start.to_u64()
+    for offset in 0..declared.len.to_u64() {
+        let column = store.declared_columns[start + offset]
+        if offset > 0 { call.push(.Text { text: ", " }) }
+        call.push(.Ident { symbol: column.name, quoted: column.quoted })
+        call.push(.Text { text: " " })
+        call.push(.RawIdent { symbol: column.type_text })
+        if !column.collation.is_none() {
+            call.push(.Text { text: " COLLATE " })
+            call.push(.RawIdent { symbol: column.collation })
+        }
+        if !column.source.is_none() {
+            call.push(.Text { text: " " })
+            call.push(.Expr { id: column.source, parent_prec: 0 })
+        }
+    }
+    call.push(.Text { text: ")" })
+}
+
+/// Pushes a table-valued function call with aliases and ordinality/offset clauses.
+priv fn push_table_function(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    called: bloodglot.ir.TableFunctionSpec,
+    spec: bloodglot.dialect.Spec,
+) {
+    let call: Vec<Work> = []
+    if called.lateral { call.push(.Text { text: "LATERAL " }) }
+    if called.wrapped { call.push(.Text { text: "TABLE(" }) }
+    let name: Vec<Work> = []
+    if !push_quoted_path(mut name, called.function, spec) {
+        push_qualified_name(mut name, called.function)
+    }
+    append_in_order(mut call, mut name)
+
+    call.push(.Text { text: "(" })
+    let start = called.args.start.to_u64()
+    for offset in 0..called.args.len.to_u64() {
+        if offset > 0 { call.push(.Text { text: ", " }) }
+        append_argument(store, mut call, store.table_args[start + offset])
+    }
+    call.push(.Text { text: if called.wrapped { "))" } else { ")" } })
+
+    if called.numbering == .Ordinality { call.push(.Text { text: " WITH ORDINALITY" }) }
+    if called.declared.len > 0 { append_declared_columns(store, mut call, called.declared) }
+    let has_alias = !called.function.alias.is_none()
+    if has_alias {
+        call.push(.Text { text: " AS " })
+        call.push(.Ident { symbol: called.function.alias, quoted: called.function.alias_quoted })
+    }
+    if called.column_aliases.len > 0 {
+        if !has_alias { call.push(.Text { text: " AS" }) }
+        call.push(.Text { text: if has_alias { "(" } else { " (" } })
+        let alias_start = called.column_aliases.start.to_u64()
+        for offset in 0..called.column_aliases.len.to_u64() {
+            if offset > 0 { call.push(.Text { text: ", " }) }
+            call.push(.Expr { id: store.expr_lists[alias_start + offset], parent_prec: 0 })
+        }
+        call.push(.Text { text: ")" })
+    }
+    if called.numbering == .Offset {
+        call.push(.Text { text: " WITH OFFSET" })
+        if !called.offset_name.is_none() {
+            call.push(.Text { text: " AS " })
+            call.push(.Ident { symbol: called.offset_name, quoted: called.offset_quoted })
+        }
+    }
+    append_in_order(mut work, mut call)
+}

@@ -1,0 +1,394 @@
+/// Sort key lists, named WINDOW clauses, window frames, and aggregate FILTER parsing.
+namespace bloodglot.syntax
+
+/// Parses a comma-separated list of ORDER BY sort keys with direction and NULLS ordering.
+priv fn parse_sort_key_list(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<Vec<bloodglot.ir.SortKey>> {
+    let keys: Vec<bloodglot.ir.SortKey> = []
+    loop {
+        let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        let descending = false
+        let null_order: bloodglot.ir.NullOrder = .Default
+        if token_is_keyword(source, peek(state, tokens), "DESC") {
+            state.cursor += 1
+            descending = true
+        } else if token_is_keyword(source, peek(state, tokens), "ASC") {
+            state.cursor += 1
+        }
+        if token_is_keyword(source, peek(state, tokens), "NULLS") {
+            state.cursor += 1
+            let next_tok = peek(state, tokens)
+            if token_is_keyword(source, next_tok, "FIRST") {
+                state.cursor += 1
+                null_order = .NullsFirst
+            } else if token_is_keyword(source, next_tok, "LAST") {
+                state.cursor += 1
+                null_order = .NullsLast
+            } else {
+                state.diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .ParseUnexpectedToken
+                    span: bloodglot.ir.Span.new(next_tok.start, next_tok.start + next_tok.len)
+                    message: "expected FIRST or LAST after NULLS"
+                })
+                return .None
+            }
+        }
+        keys.push(bloodglot.ir.SortKey { expr, descending, null_order })
+        if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+    }
+    .Some(keys)
+}
+
+/// Returns the dialect-folded lookup key for a named window identifier.
+priv fn window_name_key(
+    store: bloodglot.ir.Store,
+    name: bloodglot.ir.SymId,
+    quoted: bool,
+    spec: bloodglot.dialect.Spec,
+) -> str {
+    let .Some(text) = store.interner.resolve(name) else { return "" }
+    if quoted && spec.quoted_ident_case_sensitive { return text.to_owned() }
+    let folds_up = spec.ident_folding == .FoldUpper
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if folds_up && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else if !folds_up && b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Reports whether `OVER (w)` without extra clauses copies a named window's frame.
+priv fn copies_named_frame(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .BigQuery || kind == .Databricks || kind == .Spark
+}
+
+/// Finds a window definition by dialect-folded name while charging lookup steps.
+priv fn find_window_def(
+    mut state: State,
+    store: bloodglot.ir.Store,
+    tokens: Token.SoA,
+    defs: Vec<bloodglot.ir.WindowDef>,
+    name: bloodglot.ir.SymId,
+    quoted: bool,
+) -> Option<bloodglot.ir.WindowDef> {
+    state.steps += defs.len()
+    if !charge_step(mut state, tokens) { return .None }
+    let wanted = window_name_key(store, name, quoted, state.spec)
+    for def in defs {
+        if window_name_key(store, def.name, def.quoted, state.spec) == wanted { return .Some(def) }
+    }
+    .None
+}
+
+/// Resolves a named or extended window spec against its base definition.
+priv fn inherit_window(
+    mut state: State,
+    store: bloodglot.ir.Store,
+    tokens: Token.SoA,
+    defs: Vec<bloodglot.ir.WindowDef>,
+    own: bloodglot.ir.WindowSpec,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.WindowSpec> {
+    if own.base == .Inline { return .Some(own) }
+    let .Some(def) = find_window_def(mut state, store, tokens, defs, own.base_name, own.base_quoted) else {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .NameUnresolved, span, message: "window name is not defined in this SELECT" })
+        return .None
+    }
+    state.steps += state.window_costs.lookup(def.spec_idx) ?? 0
+    if !charge_step(mut state, tokens) { return .None }
+
+    let base = store.window_specs[def.spec_idx.to_u64()]
+    let merged = own
+    merged.base_name = def.name
+    merged.base_quoted = def.quoted
+    if own.base == .Named {
+        merged.partition_by = base.partition_by
+        merged.order_by = base.order_by
+        merged.frame = base.frame
+        return .Some(merged)
+    }
+
+    if base.frame.unit != .Default {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "a named window that has a frame clause cannot be extended" })
+        return .None
+    }
+    if (own.own_order && base.order_by.len > 0) || (own.own_partition && base.partition_by.len > 0) {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "a window cannot replace a clause of its named window" })
+        return .None
+    }
+    if !own.own_partition { merged.partition_by = base.partition_by }
+    if !own.own_order { merged.order_by = base.order_by }
+    .Some(merged)
+}
+
+/// Resolves deferred named-window references recorded since first_use.
+priv fn resolve_window_uses(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    tokens: Token.SoA,
+    defs: Vec<bloodglot.ir.WindowDef>,
+    first_use: u64,
+    sorts_output: bool,
+) -> bool {
+    while state.window_uses.len() > first_use {
+        let .Some(window_use) = (try state.window_uses.pop()).ok() else { return true }
+        let own = store.window_specs[window_use.spec_idx.to_u64()]
+        let .Some(merged) = inherit_window(mut state, store, tokens, defs, own, window_use.span) else { return false }
+        merged.sorts_output = sorts_output
+        store.window_specs[window_use.spec_idx.to_u64()] = merged
+    }
+    true
+}
+
+/// Returns the WINDOW definitions visible to an ORDER BY attached to rel.
+priv fn visible_windows(store: bloodglot.ir.Store, rel: bloodglot.ir.RelId) -> Vec<bloodglot.ir.WindowDef> {
+    let current = rel
+    if store.rel_at(current) is .Some(.Sort { input, .. }) { current = input }
+    if store.rel_at(current) is .Some(.Qualify { input, .. }) { current = input }
+    if store.rel_at(current) is .Some(.Project { input, .. }) { current = input }
+    let defs: Vec<bloodglot.ir.WindowDef> = []
+    if store.rel_at(current) is .Some(.Windows { defs: range, .. }) {
+        let start = range.start.to_u64()
+        for offset in 0..range.len.to_u64() { defs.push(store.window_defs[start + offset]) }
+    }
+    defs
+}
+
+/// Parses an optional `WINDOW name AS (...), ...` clause in a SELECT.
+priv fn parse_window_clause(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<Vec<bloodglot.ir.WindowDef>> {
+    let defs: Vec<bloodglot.ir.WindowDef> = []
+    if !token_is_keyword(source, peek(state, tokens), "WINDOW") { return .Some(defs) }
+    loop {
+        state.cursor += 1
+        let steps_before = state.steps
+        let .Some((name, quoted, span)) = parse_ident_sym(mut state, mut store, source, tokens, false) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected window name in WINDOW clause")
+            return .None
+        }
+        if !token_is_keyword(source, peek(state, tokens), "AS") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected AS after window name")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(own) = parse_window_spec(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        if find_window_def(mut state, store, tokens, defs, name, quoted) is .Some(_) {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "window name is defined twice" })
+            return .None
+        }
+        let .Some(merged) = inherit_window(mut state, store, tokens, defs, own, span) else { return .None }
+        let spec_idx = store.push_window_spec(merged)
+        state.window_costs.insert(spec_idx, state.steps - steps_before)
+        defs.push(bloodglot.ir.WindowDef { name, quoted, spec_idx })
+        if peek(state, tokens).kind != .Comma { return .Some(defs) }
+    }
+}
+
+/// Parses one window frame bound (`CURRENT ROW`, `UNBOUNDED PRECEDING`, `n FOLLOWING`, etc.).
+priv fn parse_frame_bound(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<(bloodglot.ir.FrameBound, bloodglot.ir.ExprId)> {
+    if token_is_keyword(source, peek(state, tokens), "CURRENT") && token_is_keyword(source, peek_offset(state, tokens, 1), "ROW") {
+        state.cursor += 2
+        return .Some((.CurrentRow, bloodglot.ir.EXPR_NONE))
+    }
+    let unbounded = token_is_keyword(source, peek(state, tokens), "UNBOUNDED")
+    let offset = bloodglot.ir.EXPR_NONE
+    if unbounded {
+        state.cursor += 1
+    } else {
+        let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        offset = expr
+    }
+    if token_is_keyword(source, peek(state, tokens), "PRECEDING") {
+        state.cursor += 1
+        return .Some((if unbounded { .UnboundedPreceding } else { .Preceding }, offset))
+    }
+    if token_is_keyword(source, peek(state, tokens), "FOLLOWING") {
+        state.cursor += 1
+        return .Some((if unbounded { .UnboundedFollowing } else { .Following }, offset))
+    }
+    fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected PRECEDING or FOLLOWING in window frame")
+    .None
+}
+
+/// Parses an optional `ROWS|RANGE|GROUPS [BETWEEN] ...` window frame specification.
+priv fn parse_window_frame(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.WindowFrame> {
+    let frame = bloodglot.ir.WindowFrame.unwritten()
+    let unit_tok = peek(state, tokens)
+    if token_is_keyword(source, unit_tok, "ROWS") {
+        frame.unit = .Rows
+    } else if token_is_keyword(source, unit_tok, "RANGE") {
+        frame.unit = .Range
+    } else if token_is_keyword(source, unit_tok, "GROUPS") {
+        frame.unit = .Groups
+    } else {
+        return .Some(frame)
+    }
+    state.cursor += 1
+
+    if token_is_keyword(source, peek(state, tokens), "BETWEEN") {
+        state.cursor += 1
+        frame.between = true
+    }
+    let .Some((start, start_offset)) = parse_frame_bound(mut state, mut store, source, tokens, depth) else { return .None }
+    frame.start = start
+    frame.start_offset = start_offset
+    if frame.between {
+        if !token_is_keyword(source, peek(state, tokens), "AND") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected AND in window frame")
+            return .None
+        }
+        state.cursor += 1
+        let .Some((end, end_offset)) = parse_frame_bound(mut state, mut store, source, tokens, depth) else { return .None }
+        frame.end = end
+        frame.end_offset = end_offset
+    }
+
+    if frame.start > frame.end || frame.start == .UnboundedFollowing || frame.end == .UnboundedPreceding {
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span: bloodglot.ir.Span.new(unit_tok.start, peek(state, tokens).start)
+            message: "window frame starts after it ends"
+        })
+        return .None
+    }
+    if token_is_keyword(source, peek(state, tokens), "EXCLUDE") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "window frame EXCLUDE is not yet modeled")
+        return .None
+    }
+    .Some(frame)
+}
+
+/// Parses an aggregate `FILTER (WHERE predicate)` postfix clause.
+priv fn parse_aggregate_filter(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    call: bloodglot.ir.ExprId,
+    start: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let is_aggregate = match store.expr_at(call) {
+        .Some(.BuiltinCall { kind, .. }) => kind.is_aggregate(),
+        .Some(.StringAgg { .. }) | .Some(.ArrayAgg { .. }) | .Some(.DynamicCall { .. }) | .Some(.NullTreatment { .. }) => true,
+        _ => false,
+    }
+    if !is_aggregate {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "FILTER requires an aggregate function")
+        return .None
+    }
+    state.cursor += 2
+    if token_is_keyword(source, peek(state, tokens), "WHERE") {
+        state.cursor += 1
+    } else if state.spec.kind != .DuckDb {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected WHERE in aggregate FILTER clause")
+        return .None
+    }
+    let .Some(predicate) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing aggregate FILTER clause")
+        return .None
+    }
+    state.cursor += 1
+    .Some(store.push_expr(.AggFilter { call, predicate }, bloodglot.ir.Span.new(start, close.start + close.len)))
+}
+
+/// Parses a named or parenthesized window specification after `OVER` or `WINDOW w AS`.
+priv fn parse_window_spec(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.WindowSpec> {
+    if !check_depth(mut state, tokens, depth) { return .None }
+    let result = bloodglot.ir.WindowSpec.inline(bloodglot.ir.LIST_EMPTY, bloodglot.ir.LIST_EMPTY, bloodglot.ir.WindowFrame.unwritten())
+    if peek(state, tokens).kind != .LParen {
+        let .Some((name, quoted, _)) = parse_ident_sym(mut state, mut store, source, tokens, false) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected window name or '('")
+            return .None
+        }
+        result.base = .Named
+        result.base_name = name
+        result.base_quoted = quoted
+        return .Some(result)
+    }
+    state.cursor += 1
+    if parse_ident_sym(mut state, mut store, source, tokens, false) is .Some((name, quoted, _)) {
+        result.base = .Extended
+        result.base_name = name
+        result.base_quoted = quoted
+    }
+
+    let part_items: Vec<bloodglot.ir.ExprId> = []
+    if token_is_keyword(source, peek(state, tokens), "PARTITION") {
+        state.cursor += 1
+        if !token_is_keyword(source, peek(state, tokens), "BY") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected BY after PARTITION")
+            return .None
+        }
+        state.cursor += 1
+        loop {
+            let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            part_items.push(expr)
+            if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+        }
+    }
+
+    let order_items: Vec<bloodglot.ir.SortKey> = []
+    if token_is_keyword(source, peek(state, tokens), "ORDER") {
+        state.cursor += 1
+        if !token_is_keyword(source, peek(state, tokens), "BY") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected BY after ORDER")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(parsed_keys) = parse_sort_key_list(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        for k in parsed_keys { order_items.push(k) }
+    }
+
+    let .Some(frame) = parse_window_frame(mut state, mut store, source, tokens, depth) else { return .None }
+    if peek(state, tokens).kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing OVER clause")
+        return .None
+    }
+    state.cursor += 1
+
+    result.partition_by = store.push_expr_list(part_items)
+    result.order_by = store.push_sort_keys(order_items)
+    result.frame = frame
+    result.own_partition = !part_items.is_empty()
+    result.own_order = !order_items.is_empty()
+    let only_names_base = result.base == .Extended && !result.own_partition && !result.own_order && frame.unit == .Default
+    if only_names_base && copies_named_frame(state.spec.kind) { result.base = .Named }
+    .Some(result)
+}

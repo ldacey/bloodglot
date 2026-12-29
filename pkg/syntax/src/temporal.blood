@@ -1,0 +1,193 @@
+/// INTERVAL literal and AT TIME ZONE operator parsing helpers.
+namespace bloodglot.syntax
+
+/// Counts consecutive ASCII digits starting at start.
+priv fn count_digits(raw: [u8], start: u64) -> u64 {
+    let end = start
+    while end < raw.len() && raw[end] >= '0' && raw[end] <= '9' { end += 1 }
+    end - start
+}
+
+/// Splits an interval string literal into its numeric amount and uppercase unit word.
+priv fn split_interval_text(text: view str) -> Option<(str, str)> {
+    let raw: [u8] = text
+    let has_sign = raw.len() > 0 && (raw[0] == '-' || raw[0] == '+')
+    let end: u64 = if has_sign { 1 } else { 0 }
+    let whole_digits = count_digits(raw, end)
+    if whole_digits == 0 { return .None }
+    end += whole_digits
+    if end < raw.len() && raw[end] == '.' {
+        let fraction_digits = count_digits(raw, end + 1)
+        if fraction_digits == 0 { return .None }
+        end += 1 + fraction_digits
+    }
+
+    let unit_start = end
+    while unit_start < raw.len() && raw[unit_start] == ' ' { unit_start += 1 }
+    let unit = std.bytes.Bytes.with_capacity(12)
+    for b in raw[unit_start..raw.len()] {
+        if b >= 'a' && b <= 'z' {
+            unit.push_byte(b - 32)
+        } else if b >= 'A' && b <= 'Z' {
+            unit.push_byte(b)
+        } else {
+            return .None
+        }
+    }
+    .Some((std.text.from_utf8_slice(raw[0..end]) ?? "", unit.to_str() ?? ""))
+}
+
+/// Resolves an interval unit keyword at cursor + offset when present.
+priv fn interval_unit_at(state: State, source: [u8], tokens: Token.SoA, offset: u64) -> Option<bloodglot.ir.DatePart> {
+    let tok = peek_offset(state, tokens, offset)
+    if tok.kind != .Ident { return .None }
+    bloodglot.dialect.resolve_interval_keyword(state.spec.kind, token_upper(source, tok))
+}
+
+/// Reports whether a token can serve as a bare INTERVAL amount literal.
+priv fn is_interval_literal_token(kind: TokenKind) -> bool {
+    kind == .String || kind == .Int || kind == .Number
+}
+
+/// Parses an interval string literal whose unit is embedded inside the string text.
+priv fn read_interval_text(
+    state: State,
+    source: [u8],
+    tokens: Token.SoA,
+    syntax: bloodglot.dialect.IntervalSyntax,
+) -> Option<(str, bloodglot.ir.DatePart)> {
+    let decoded = decode_string_literal(source, peek(state, tokens), state.spec)
+    let .Some((number, unit_name)) = split_interval_text(decoded) else { return .None }
+    if !unit_name.is_empty() {
+        if !syntax.unit_in_text { return .None }
+        let .Some(unit) = bloodglot.dialect.resolve_interval_text_unit(state.spec.kind, unit_name) else { return .None }
+        return .Some((number, unit))
+    }
+
+    let after = peek_offset(state, tokens, 1)
+    let names_other_unit = after.kind == .Ident
+        && bloodglot.dialect.resolve_interval_keyword(.DuckDb, token_upper(source, after)) is .Some(_)
+    if !syntax.text_defaults_to_seconds || names_other_unit { return .None }
+    .Some((number, .Second))
+}
+
+/// Reports whether the tokens after INTERVAL match the dialect's accepted amount grammar.
+priv fn accepts_interval_amount(
+    state: State,
+    source: [u8],
+    tokens: Token.SoA,
+    syntax: bloodglot.dialect.IntervalSyntax,
+) -> bool {
+    let first = peek(state, tokens)
+    let signed = first.kind == .Minus || first.kind == .Plus
+    if signed && syntax.leading_sign {
+        let value = peek_offset(state, tokens, 1)
+        let fits = value.kind == .String || (syntax.amount != .Text && is_interval_literal_token(value.kind))
+        return fits && interval_unit_at(state, source, tokens, 2) is .Some(_)
+    }
+
+    let is_literal = is_interval_literal_token(first.kind) && interval_unit_at(state, source, tokens, 1) is .Some(_)
+    match syntax.amount {
+        .Expression => true,
+        .Parenthesized => is_literal || first.kind == .LParen,
+        .Number => is_literal,
+        .Text => is_literal && first.kind == .String,
+        .Unsupported => false,
+    }
+}
+
+/// Verifies that a string-typed INTERVAL amount contains only a plain number.
+priv fn has_numeric_interval_text(store: bloodglot.ir.Store, amount: bloodglot.ir.ExprId) -> bool {
+    let literal = match store.expr_at(amount) {
+        .Some(.Unary { operand, .. }) => operand,
+        _ => amount,
+    }
+    let .Some(.StringLit { text, .. }) = store.expr_at(literal) else { return true }
+    let .Some(raw) = store.interner.resolve(text) else { return false }
+    split_interval_text(raw) is .Some((_, unit_name)) && unit_name.is_empty()
+}
+
+/// Parses an INTERVAL expression according to the source dialect's interval syntax.
+priv fn parse_interval(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let start_tok = peek(state, tokens)
+    let syntax = bloodglot.dialect.interval_syntax(state.spec.kind)
+    if syntax.amount == .Unsupported {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect has no INTERVAL expression")
+        return .None
+    }
+    state.cursor += 1
+
+    let first = peek(state, tokens)
+    if first.kind == .String && interval_unit_at(state, source, tokens, 1) is .None {
+        if read_interval_text(state, source, tokens, syntax) is .Some((number, unit)) {
+            state.cursor += 1
+            let symbol = store.interner.intern(number)
+            let span = bloodglot.ir.Span.new(first.start, first.start + first.len)
+            let amount = store.push_expr(.StringLit { text: symbol, national: false }, span)
+            return .Some(store.push_expr(
+                .Interval { amount, unit, unit_in_text: true },
+                bloodglot.ir.Span.new(start_tok.start, span.end)
+            ))
+        }
+    }
+    if !accepts_interval_amount(state, source, tokens, syntax) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "INTERVAL needs one numeric amount and one supported unit")
+        return .None
+    }
+
+    let parsed = if syntax.amount == .Expression {
+        parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1)
+    } else {
+        parse_prefix(mut state, mut store, source, tokens, depth + 1)
+    }
+    let .Some(amount) = parsed else { return .None }
+    let .Some(unit) = interval_unit_at(state, source, tokens, 0) else {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "expected a supported INTERVAL unit")
+        return .None
+    }
+    if !has_numeric_interval_text(store, amount) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "INTERVAL text before a unit must be one number")
+        return .None
+    }
+    let unit_tok = peek(state, tokens)
+    state.cursor += 1
+
+    let next = peek(state, tokens)
+    if token_is_keyword(source, next, "TO") || is_interval_literal_token(next.kind) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "INTERVAL with several units is not yet modeled")
+        return .None
+    }
+    .Some(store.push_expr(
+        .Interval { amount, unit, unit_in_text: false },
+        bloodglot.ir.Span.new(start_tok.start, unit_tok.start + unit_tok.len)
+    ))
+}
+
+/// Reports whether the cursor starts an `AT TIME ZONE` infix operator.
+priv fn is_at_time_zone(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    token_is_keyword(source, peek(state, tokens), "AT")
+        && bloodglot.dialect.has_at_time_zone(state.spec.kind)
+        && token_is_keyword(source, peek_offset(state, tokens, 1), "TIME")
+        && token_is_keyword(source, peek_offset(state, tokens, 2), "ZONE")
+}
+
+/// Reports whether `INTERVAL` at the cursor is used as a bare column identifier.
+priv fn is_interval_name(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    if !bloodglot.dialect.accepts_keyword_name(state.spec.kind, "INTERVAL", .Column) { return false }
+    let next = peek_offset(state, tokens, 1)
+    match next.kind {
+        .Eof | .Semicolon | .Comma | .RParen | .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .PipePipe | .Star | .Slash | .Percent => true,
+        .Ident => match token_upper(source, next) {
+            "ASC" | "DESC" | "NULLS" => true,
+            "CASE" | "INTERVAL" | "NULL" | "NOT" | "EXISTS" => false,
+            word => is_reserved_keyword(word),
+        },
+        _ => false,
+    }
+}

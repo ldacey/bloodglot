@@ -1,0 +1,47 @@
+/// Dialect regular expression engine metadata and search function names.
+namespace bloodglot.dialect
+
+/// Regular expression engine whose documentation defines the patterns of a dialect.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RegexEngine {
+    Unproven
+    Java
+    Re2
+    Snowflake
+    Postgres
+    Joni
+    Posix
+}
+
+/// Reports whether an engine documents escapes for metacharacters only.
+pub fn RegexEngine.is_strict(engine: RegexEngine) -> bool {
+    engine == .Snowflake || engine == .Posix
+}
+
+/// Reports whether an engine documents that letter ranges may follow the collation.
+pub fn RegexEngine.sorts_ranges(engine: RegexEngine) -> bool {
+    engine == .Postgres || engine == .Posix
+}
+
+/// Returns the regular expression engine of a dialect.
+pub fn regex_engine(kind: Kind) -> RegexEngine {
+    match kind {
+        .Databricks | .Spark | .Hive => .Java,
+        .DuckDb | .BigQuery => .Re2,
+        .Snowflake => .Snowflake,
+        .Postgres => .Postgres,
+        .Trino => .Joni,
+        .Oracle | .Redshift => .Posix,
+        _ => .Unproven,
+    }
+}
+
+/// Returns the function that searches a text for a pattern and returns a boolean.
+pub fn regex_search_function(kind: Kind) -> Option<str> {
+    match kind {
+        .DuckDb => .Some("REGEXP_MATCHES"),
+        .BigQuery => .Some("REGEXP_CONTAINS"),
+        .Trino => .Some("REGEXP_LIKE"),
+        _ => .None,
+    }
+}

@@ -1,0 +1,211 @@
+/// ABAP SELECT SINGLE lookup statement parsing and LookupJoin stage lowering.
+namespace bloodglot.frontend.abap
+
+/// Table qualifier, name, and alias for an ABAP SELECT SINGLE lookup.
+@derive(Copy, Eq, Show)
+priv struct LookupSource {
+    pub qualifier: bloodglot.ir.SymId
+    pub qualifier_quoted: bool
+    pub table: bloodglot.ir.SymId
+    pub alias: bloodglot.ir.SymId
+}
+
+/// Handles ABAP parse lookup column.
+priv fn parse_lookup_column(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: LookupSource,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let first = expect(mut parser, .Ident, "expected a database column in ABAP SELECT SINGLE")?
+    let column = first
+    if accept(mut parser, .Tilde) {
+        if first.text != source.table && first.text != source.alias {
+            fail fault(.NameUnresolved, span_of(first), "ABAP column selector does not name the SELECT SINGLE table")
+        }
+        column = expect(mut parser, .Ident, "expected a column name after '~'")?
+    }
+    let next = peek(parser).kind
+    if next == .LParen || next == .TightParen || next == .Dash || next == .Offset {
+        fail fault(.UnsupportedConstruct, span_since(parser, first), "only plain database columns are supported in ABAP SELECT SINGLE")
+    }
+    let (name, quoted) = identifier_symbol(mut store, column)
+    let span = span_since(parser, first)
+    let id = store.push_col_ref(
+        bloodglot.ir.ColumnRefSpec {
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            qualifier: source.qualifier
+            qualifier_quoted: source.qualifier_quoted
+            column: name
+            column_quoted: quoted
+        },
+        span
+    )
+    record(mut parser, id, plain_facts(1, .Unknown), span)?
+}
+
+/// Handles ABAP parse lookup operand.
+priv fn parse_lookup_operand(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let value = parse_value(mut parser, mut store, depth + 1)?
+    if facts_of(parser, value).kind == .Null {
+        return add_text(mut parser, mut store, "", store.expr_span_at(value) ?? span_of(peek(parser)))?
+    }
+    value
+}
+
+/// Handles ABAP parse lookup predicate.
+priv fn parse_lookup_predicate(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: LookupSource,
+    depth: u32,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if accept(mut parser, .LParen) || accept(mut parser, .TightParen) {
+        let inner = parse_lookup_condition(mut parser, mut store, source, 0, depth + 1)?
+        let _ = expect(mut parser, .RParen, "expected ')' in ABAP WHERE condition")?
+        return inner
+    }
+    let column = parse_lookup_column(mut parser, mut store, source)?
+    let tok = peek(parser)
+    let .Some((_, infix)) = infix_of(store, tok) else {
+        fail unexpected(parser, "expected a comparison in ABAP WHERE condition")
+    }
+    advance(mut parser)
+    match infix {
+        .Compare { op } => {
+            let value = parse_lookup_operand(mut parser, mut store, depth)?
+            add_binary(mut parser, mut store, op, column, value, .Bool, span_between(store, column, value))?
+        },
+        .Between => {
+            let low = parse_lookup_operand(mut parser, mut store, depth)?
+            expect_word(mut parser, store, "and")?
+            let high = parse_lookup_operand(mut parser, mut store, depth)?
+            let facts = plain_facts(2 + facts_of(parser, low).weight + facts_of(parser, high).weight, .Bool)
+            let items = store.push_expr_list([column, low, high])
+            add_node(mut parser, mut store, .Between { items, negated: false }, facts, span_between(store, column, high))?
+        },
+        .Is => parse_initial_predicate(mut parser, mut store, column)?,
+        _ => { fail fault(.UnsupportedConstruct, span_of(tok), "unsupported operator in ABAP WHERE condition") },
+    }
+}
+
+/// Handles ABAP parse lookup condition.
+priv fn parse_lookup_condition(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: LookupSource,
+    min_power: u8,
+    depth: u32,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    charge_steps(mut parser, 1)?
+    check_depth(parser, depth)?
+    let first = peek(parser)
+    let acc = if accept_word(mut parser, store, "not") {
+        let negated = parse_lookup_condition(mut parser, mut store, source, 25, depth + 1)?
+        let facts = facts_of(parser, negated)
+        facts.weight += 1
+        add_node(mut parser, mut store, .Unary { op: .Not, operand: negated }, facts, span_since(parser, first))?
+    } else {
+        parse_lookup_predicate(mut parser, mut store, source, depth)?
+    }
+
+    loop {
+        charge_steps(mut parser, 1)?
+        let .Some((power, infix)) = infix_of(store, peek(parser)) else { break }
+        if power < min_power || (infix != .And && infix != .Or) { break }
+        advance(mut parser)
+        let right = parse_lookup_condition(mut parser, mut store, source, power + 1, depth + 1)?
+        acc = add_logical(mut parser, mut store, if infix == .And { .And } else { .Or }, acc, right, span_between(store, acc, right))?
+    }
+    acc
+}
+
+/// Handles ABAP parse select single.
+priv fn parse_select_single(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) fails { bloodglot.ir.Diagnostic } {
+    let first = peek(parser)
+    advance(mut parser)
+    if !accept_word(mut parser, store, "single") {
+        fail fault(.UnsupportedConstruct, span_of(first), "only SELECT SINGLE is supported in ABAP routines")
+    }
+    let column_token = parser.cursor
+    let has_leading_column = !at_word(parser, store, "from")
+    if has_leading_column {
+        while peek(parser).kind == .Ident && !at_word(parser, store, "from") && !at_word(parser, store, "into") {
+            advance(mut parser)
+            if accept(mut parser, .Tilde) { advance(mut parser) }
+        }
+        let is_single = parser.cursor == column_token + 1 || (parser.cursor == column_token + 3 && parser.tokens[column_token + 1].kind == .Tilde)
+        if !is_single || (!at_word(parser, store, "from") && !at_word(parser, store, "into")) {
+            fail fault(.UnsupportedConstruct, span_since(parser, first), "ABAP SELECT SINGLE must read exactly one plain column")
+        }
+    }
+
+    let source = LookupSource {
+        qualifier: bloodglot.ir.SYM_NONE
+        qualifier_quoted: false
+        table: bloodglot.ir.SYM_NONE
+        alias: bloodglot.ir.SYM_NONE
+    }
+    let relation = bloodglot.ir.SYM_NONE
+    let result = bloodglot.ir.EXPR_NONE
+    let key = bloodglot.ir.EXPR_NONE
+    let target: Option<u64> = .None
+    while peek(parser).kind != .Period {
+        let clause = peek(parser)
+        advance(mut parser)
+        match word_of(store, clause) {
+            "from" if relation.is_none() => {
+                let table = expect(mut parser, .Ident, "expected a table name in ABAP SELECT SINGLE")?
+                let (qualifier, qualifier_quoted) = identifier_symbol(mut store, table)
+                relation = if qualifier_quoted { qualifier } else { table.raw }
+                source.qualifier = qualifier
+                source.qualifier_quoted = qualifier_quoted
+                source.table = table.text
+                if accept_word(mut parser, store, "as") {
+                    source.alias = expect(mut parser, .Ident, "expected a table alias after AS")?.text
+                }
+            },
+            "fields" if !has_leading_column && result.is_none() && !relation.is_none() => {
+                result = parse_lookup_column(mut parser, mut store, source)?
+            },
+            "into" if target is .None => {
+                if at_word(parser, store, "table") || at_word(parser, store, "corresponding") || peek(parser).kind == .LParen {
+                    fail fault(.UnsupportedConstruct, span_of(peek(parser)), "ABAP SELECT SINGLE must write into one scalar variable")
+                }
+                target = .Some(parse_target(mut parser, mut store)?)
+            },
+            "where" if key.is_none() && !relation.is_none() => {
+                key = parse_lookup_condition(mut parser, mut store, source, 0, depth + 1)?
+            },
+            "bypassing" => { expect_word(mut parser, store, "buffer")? },
+            _ => {
+                fail fault(.UnsupportedConstruct, span_of(clause), "unsupported ABAP SELECT SINGLE clause")
+            },
+        }
+    }
+
+    if has_leading_column && !relation.is_none() {
+        let resume = parser.cursor
+        parser.cursor = column_token
+        result = parse_lookup_column(mut parser, mut store, source)?
+        parser.cursor = resume
+    }
+    let span = span_since(parser, first)
+    let .Some(idx) = target else {
+        fail fault(.UnsupportedConstruct, span, "ABAP SELECT SINGLE requires an INTO target")
+    }
+    if result.is_none() || key.is_none() {
+        fail fault(.UnsupportedConstruct, span, "ABAP SELECT SINGLE requires one column, one table, and a WHERE condition")
+    }
+
+    let default_expr = parser.variables[idx].value
+    parser.stage_weight += facts_of(parser, key).weight + facts_of(parser, default_expr).weight
+    check_weight(parser, parser.stage_weight, span)?
+    let stage_id = parser.stages.len().to_u32()
+    parser.stages.push(.LookupJoin { stage_id, relation, key_expr: key, default_expr, return_expr: result, span })
+    let args = store.push_expr_list([result])
+    let hole = store.push_vendor(.StageHole { stage_id }, args, span)
+    let found = record(mut parser, hole, plain_facts(2, .Unknown), span)?
+    assign_variable(mut parser, mut store, idx, found, span)?
+}
+

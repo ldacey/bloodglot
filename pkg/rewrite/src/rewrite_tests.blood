@@ -1,0 +1,149 @@
+namespace bloodglot.rewrite
+
+test "rewrite lowers money, dstrim, meq, mroundeven, and duckdb casts idempotently" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let money_tid: bloodglot.ir.TypeId = store.push_type(.Money)
+    let col_sym: bloodglot.ir.SymId = store.interner.intern("x")
+    let col: bloodglot.ir.ExprId = store.push_expr(.Ident { name: col_sym, quoted: false }, bloodglot.ir.Span.new(0, 1))
+    let cast_money: bloodglot.ir.ExprId = store.push_expr(.Cast { expr: col, target_type: money_tid, try_cast: false }, bloodglot.ir.Span.new(0, 10))
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: cast_money }, bloodglot.ir.Span.new(0, 10))
+
+    let opts: Options = Options.for_target(.TSql, .DuckDb)
+    let .Ok(first) = rewrite_stmt(mut store, stmt, opts) else { assert false }
+    assert bloodglot.ir.verify_ir(store).is_ok()
+    let fp1: str = bloodglot.ir.fingerprint_stmt_sha256(store, first, .FoldLower)
+
+    let .Ok(second) = rewrite_stmt(mut store, first, opts) else { assert false }
+    assert bloodglot.ir.verify_ir(store).is_ok()
+    let fp2: str = bloodglot.ir.fingerprint_stmt_sha256(store, second, .FoldLower)
+    assert fp1 == fp2
+}
+
+test "rewrite fails closed with limit_output_nodes on 20-deep nested dynamic Left" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let x_sym: bloodglot.ir.SymId = store.interner.intern("x")
+    let n_sym: bloodglot.ir.SymId = store.interner.intern("n")
+    let curr: bloodglot.ir.ExprId = store.push_expr(.Ident { name: x_sym, quoted: false }, bloodglot.ir.Span.new(0, 1))
+    let n_expr: bloodglot.ir.ExprId = store.push_expr(.Ident { name: n_sym, quoted: false }, bloodglot.ir.Span.new(2, 3))
+
+    for _ in 0..20 {
+        let args: bloodglot.ir.ListRange = store.push_expr_list([curr, n_expr])
+        curr = store.push_expr(.BuiltinCall { kind: .Left, distinct: false, args }, bloodglot.ir.Span.new(0, 10))
+    }
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: curr }, bloodglot.ir.Span.new(0, 10))
+
+    let res: Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> = rewrite_stmt(mut store, stmt, Options.for_target(.Databricks, .DuckDb))
+    assert res is .Err(diag) && diag.code == .LimitOutputNodes
+}
+
+test "rewrite lowers qualify to subquery filter when target lacks qualify support" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let tbl: bloodglot.ir.SymId = store.interner.intern("t")
+    let rn: bloodglot.ir.SymId = store.interner.intern("rn")
+    let scan: bloodglot.ir.RelId = store.push_table_scan(
+        bloodglot.ir.TableScanSpec {
+            catalog: bloodglot.ir.SYM_NONE
+            catalog_quoted: false
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            table: tbl
+            table_quoted: false
+            alias: bloodglot.ir.SYM_NONE
+            alias_quoted: false
+        },
+        bloodglot.ir.Span.new(0, 1)
+    )
+    let rn_expr: bloodglot.ir.ExprId = store.push_expr(.Ident { name: rn, quoted: false }, bloodglot.ir.Span.new(0, 2))
+    let items: bloodglot.ir.ListRange = store.push_project_items([bloodglot.ir.ProjectItem { expr: rn_expr, alias: bloodglot.ir.SYM_NONE, quoted: false }])
+    let proj: bloodglot.ir.RelId = store.push_rel(.Project { input: scan, items, distinct: false }, bloodglot.ir.Span.new(0, 10))
+    let one: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 1 }, bloodglot.ir.Span.new(0, 1))
+    let pred: bloodglot.ir.ExprId = store.push_expr(.Binary { op: .Eq, left: rn_expr, right: one }, bloodglot.ir.Span.new(0, 5))
+    let qual: bloodglot.ir.RelId = store.push_rel(.Qualify { input: proj, predicate: pred }, bloodglot.ir.Span.new(0, 20))
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: qual }, bloodglot.ir.Span.new(0, 20))
+
+    let .Ok(out_stmt) = rewrite_stmt(mut store, stmt, Options.for_target(.Snowflake, .Spark)) else { assert false }
+    assert bloodglot.ir.verify_ir(store).is_ok()
+    let .Some(.Query { rel }) = store.stmt_at(out_stmt) else { assert false }
+    assert store.rel_at(rel) is .Some(.Filter { .. })
+}
+
+test "rewrite fails closed on sqlite zero-index substr and bare numeric cross-dialect" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 10)
+    let text_sym: bloodglot.ir.SymId = store.interner.intern("abc")
+    let text_lit: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: text_sym, national: false }, span)
+    let zero_lit: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 0 }, span)
+    let two_lit: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 2 }, span)
+    let args: bloodglot.ir.ListRange = store.push_expr_list([text_lit, zero_lit, two_lit])
+    let sub: bloodglot.ir.ExprId = store.push_expr(.Substring { args }, span)
+    let sub_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: sub }, span)
+
+    let sub_res: Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> = rewrite_stmt(mut store, sub_stmt, Options.for_target(.SQLite, .DuckDb))
+    assert sub_res is .Err(diag) && diag.code == .UnsupportedConstruct
+
+    let same_res: Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> = rewrite_stmt(mut store, sub_stmt, Options.for_target(.SQLite, .SQLite))
+    assert same_res.is_ok()
+
+    let bare_tid: bloodglot.ir.TypeId = store.push_type(.DecimalBare)
+    let bare_stmt: bloodglot.ir.StmtId = store.push_stmt(.TypeFragment { dtype: bare_tid }, span)
+    let bare_res: Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> = rewrite_stmt(mut store, bare_stmt, Options.for_target(.SQLite, .DuckDb))
+    assert bare_res is .Err(diag) && diag.code == .TypeUnsupported
+
+    let ch_sub_res: Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> = rewrite_stmt(mut store, sub_stmt, Options.for_target(.ClickHouse, .DuckDb))
+    assert ch_sub_res is .Err(diag) && diag.code == .UnsupportedConstruct
+}
+
+test "rewrite fails closed when the target cannot keep duplicates in intersect or except" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let one: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 1 }, span)
+    let items: bloodglot.ir.ListRange = store.push_project_items([bloodglot.ir.ProjectItem { expr: one, alias: bloodglot.ir.SYM_NONE, quoted: false }])
+    let empty: bloodglot.ir.RelId = store.push_rel(.EmptyScan, span)
+    let arm: bloodglot.ir.RelId = store.push_rel(.Project { input: empty, items, distinct: false }, span)
+    let except_all: bloodglot.ir.RelId = store.push_rel(.SetOp { op: .Except, left: arm, right: arm, all: true }, span)
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: except_all }, span)
+
+    let snowflake_res: Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> = rewrite_stmt(mut store, stmt, Options.for_target(.ClickHouse, .Snowflake))
+    assert snowflake_res is .Err(diag) && diag.code == .UnsupportedConstruct
+
+    let duckdb_res: Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> = rewrite_stmt(mut store, stmt, Options.for_target(.ClickHouse, .DuckDb))
+    assert duckdb_res.is_ok()
+}
+
+test "rewrite fails closed on a sorted set operand without a limit for tsql" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let one: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 1 }, span)
+    let items: bloodglot.ir.ListRange = store.push_project_items([bloodglot.ir.ProjectItem { expr: one, alias: bloodglot.ir.SYM_NONE, quoted: false }])
+    let empty: bloodglot.ir.RelId = store.push_rel(.EmptyScan, span)
+    let arm: bloodglot.ir.RelId = store.push_rel(.Project { input: empty, items, distinct: false }, span)
+    let keys: bloodglot.ir.ListRange = store.push_sort_keys([bloodglot.ir.SortKey { expr: one, descending: false, null_order: .NullsFirst }])
+
+    for limit in [bloodglot.ir.EXPR_NONE, one] {
+        let sorted: bloodglot.ir.RelId = store.push_rel(.Sort { input: arm, keys, limit, offset: bloodglot.ir.EXPR_NONE }, span)
+        let whole: bloodglot.ir.RelId = store.push_rel(.SetOp { op: .Union, left: arm, right: sorted, all: true }, span)
+        let stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: whole }, span)
+        let result: Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> = rewrite_stmt(mut store, stmt, Options.for_target(.ClickHouse, .TSql))
+        assert result.is_ok() != limit.is_none()
+    }
+}
+
+test "rewrite lowers aggregate filters to case arguments only when the target needs it" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let value: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("v"), quoted: false }, span)
+    let flag: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("p"), quoted: false }, span)
+    let args: bloodglot.ir.ListRange = store.push_expr_list([value])
+    let call: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Sum, distinct: true, args }, span)
+    let filtered: bloodglot.ir.ExprId = store.push_expr(.AggFilter { call, predicate: flag }, span)
+
+    let native: Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> = rewrite_expr(mut store, filtered, Options.for_target(.DuckDb, .Postgres))
+    let .Ok(native_id) = native else { assert false }
+    assert store.expr_at(native_id) is .Some(.AggFilter { .. })
+
+    let lowered: Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> = rewrite_expr(mut store, filtered, Options.for_target(.DuckDb, .Snowflake))
+    let .Ok(lowered_id) = lowered else { assert false }
+    let .Some(.BuiltinCall { kind, distinct, args: case_args }) = store.expr_at(lowered_id) else { assert false }
+    assert kind == .Sum && distinct && case_args.len == 1
+    assert store.expr_at(store.expr_lists[case_args.start.to_u64()]) is .Some(.Case { .. })
+}

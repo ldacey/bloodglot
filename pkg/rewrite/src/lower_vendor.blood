@@ -1,0 +1,259 @@
+/// Lowering passes for legacy ETL and vendor expression operators (DataStage, Power Query M, T-SQL, ATL).
+namespace bloodglot.rewrite
+
+/// Lowers a vendor trim operation to a SQL TRIM node with optional DuckDB VARCHAR coercion.
+priv fn lower_vendor_trim(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    subject: bloodglot.ir.ExprId,
+    char_set: str,
+    mode: bloodglot.ir.TrimMode,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let target = if ctx.is_duckdb {
+        ensure_cast(mut store, subject, .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    } else {
+        subject
+    }
+    let chars = if char_set == " " && mode != .Both {
+        bloodglot.ir.EXPR_NONE
+    } else {
+        push_text_literal(mut store, char_set, span)?
+    }
+    let weight = 2 + get_weight(ctx.weights, target)
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.Trim { expr: target, chars, mode }, span)?
+    set_weight(mut ctx.weights, id, weight)
+    set_kind(mut ctx.kinds, id, .String)
+    .Ok(id)
+}
+
+/// Collapses runs of matching characters using REGEXP_REPLACE with target global flags.
+priv fn collapse_runs(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    subject: bloodglot.ir.ExprId,
+    pattern: str,
+    replacement: str,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let args: Vec<bloodglot.ir.ExprId> = [
+        subject,
+        push_text_literal(mut store, pattern, span)?,
+        push_text_literal(mut store, replacement, span)?,
+    ]
+    if ctx.opts.target_dialect == .DuckDb || ctx.opts.target_dialect == .Postgres {
+        args.push(push_text_literal(mut store, "g", span)?)
+    }
+    let weight = args.len() + get_weight(ctx.weights, subject)
+    charge_tree_weight(mut store, weight, span)?
+    let range = store.push_expr_list(args)
+    let id = store.push_expr_budgeted(.BuiltinCall { kind: .RegexpReplace, distinct: false, args: range }, span)?
+    set_weight(mut ctx.weights, id, weight)
+    set_kind(mut ctx.kinds, id, .String)
+    .Ok(id)
+}
+
+/// Escapes a literal string into a regex matching one or more occurrences of it.
+priv fn regex_literal_run(text: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    let raw: [u8] = text
+    for b in raw {
+        match b {
+            '\t' => { out.push_str("\\t") },
+            '\n' => { out.push_str("\\n") },
+            '\r' => { out.push_str("\\r") },
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
+                out.push_byte('\\')
+                out.push_byte(b)
+            },
+            _ => { out.push_byte(b) },
+        }
+    }
+    out.push_byte('+')
+    out.to_str() ?? ""
+}
+
+/// Escapes a single literal replacement character for the target regex engine.
+priv fn regex_literal_replacement(text: view str, spec: bloodglot.dialect.Spec) -> str {
+    if text == "\\" { return "\\\\" }
+    if text == "$" && spec.regexp_dollar_backrefs { return "\\$" }
+    text.to_owned()
+}
+
+/// Lowers DataStage Substring and Field operators with clamped 1-based bounds.
+priv fn lower_ds_slice_op(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    is_field: bool,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    orig_id: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if mapped.len() != 3 { return .Ok(orig_id) }
+    let parts: Vec<bloodglot.ir.ExprId> = if is_field {
+        let occurrence = clamp_lower_bound(mut store, mapped[2], 1, span, mut ctx.weights)?
+        if ctx.is_duckdb {
+            [
+                ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?,
+                ensure_cast(mut store, mapped[1], .Varchar { max_len: 0 }, span, mut ctx.weights)?,
+                ensure_cast(mut store, occurrence, .Int64, span, mut ctx.weights)?,
+            ]
+        } else {
+            [mapped[0], mapped[1], occurrence]
+        }
+    } else {
+        let start_raw = clamp_lower_bound(mut store, mapped[1], 1, span, mut ctx.weights)?
+        let length_raw = clamp_lower_bound(mut store, mapped[2], 0, span, mut ctx.weights)?
+        if ctx.is_duckdb {
+            [
+                ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?,
+                ensure_cast(mut store, start_raw, .Int64, span, mut ctx.weights)?,
+                ensure_cast(mut store, length_raw, .Int64, span, mut ctx.weights)?,
+            ]
+        } else {
+            [mapped[0], start_raw, length_raw]
+        }
+    }
+    let w: u64 = 1
+    for part in parts { w += get_weight(ctx.weights, part) }
+    charge_tree_weight(mut store, w, span)?
+    let range = store.push_expr_list(parts)
+    let id = if is_field {
+        store.push_expr_budgeted(.BuiltinCall { kind: .SplitPart, distinct: false, args: range }, span)?
+    } else {
+        store.push_expr_budgeted(.Substring { args: range }, span)?
+    }
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .String)
+    .Ok(id)
+}
+
+/// Lowers T-SQL LEN() by trimming trailing spaces before LENGTH on non-T-SQL targets.
+priv fn lower_tsql_len(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    orig_id: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if mapped.is_empty() { return .Ok(orig_id) }
+    if ctx.opts.target_dialect == .TSql {
+        let w = 1 + get_weight(ctx.weights, mapped[0])
+        charge_tree_weight(mut store, w, span)?
+        let len_range = store.push_expr_list(mapped)
+        let len_id = store.push_vendor(.TSqlLen, len_range, span)
+        set_weight(mut ctx.weights, len_id, w)
+        set_kind(mut ctx.kinds, len_id, .Int)
+        return .Ok(len_id)
+    }
+    let target_e = if ctx.is_duckdb {
+        ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    } else {
+        mapped[0]
+    }
+    let rtrimmed = store.push_expr_budgeted(.Trim { expr: target_e, chars: bloodglot.ir.EXPR_NONE, mode: .Trailing }, span)?
+    let range = store.push_expr_list([rtrimmed])
+    let w = 2 + get_weight(ctx.weights, target_e)
+    charge_tree_weight(mut store, w, span)?
+    let id = store.push_expr_budgeted(.BuiltinCall { kind: .Length, distinct: false, args: range }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Int)
+    .Ok(id)
+}
+
+/// Lowers Power Query M ties-to-even rounding to RoundEven or BROUND.
+priv fn lower_m_round_even(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mut mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if mapped.len() == 2 && get_kind(ctx.kinds, mapped[0]) == .Int && signed_int_literal(store, mapped[1]) == .Some(0) {
+        return .Ok(mapped[0])
+    }
+    if get_kind(ctx.kinds, mapped[0]) == .String {
+        mapped[0] = ensure_cast(mut store, mapped[0], .Decimal { precision: 38, scale: 10 }, span, mut ctx.weights)?
+    }
+    if !supports_round_even(ctx.opts.target_dialect) {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .FunctionUnsupported
+            span
+            message: "ties-to-even rounding has no native BROUND/round_even function on target dialect"
+        })
+    }
+    let target_fn = if ctx.is_duckdb { bloodglot.ir.BuiltinFunc.RoundEven } else { bloodglot.ir.BuiltinFunc.Bround }
+    let w: u64 = 1
+    for item in mapped { w += get_weight(ctx.weights, item) }
+    charge_tree_weight(mut store, w, span)?
+    let range = store.push_expr_list(mapped)
+    let id = store.push_expr_budgeted(.BuiltinCall { kind: target_fn, distinct: false, args: range }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Numeric)
+    .Ok(id)
+}
+
+/// Lowers any VendorCall IR expression into target SQL expressions or fails closed.
+priv fn lower_vendor_call(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    orig_id: bloodglot.ir.ExprId,
+    op_idx: u32,
+    args: bloodglot.ir.ListRange,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some(vop) = store.vendor_op_at(op_idx) else { return .Ok(orig_id) }
+    let mapped = map_list(store, ctx.expr_map, args)
+
+    match vop {
+        .DsTrim { collapse_tabs } => {
+            if mapped.is_empty() { return .Ok(orig_id) }
+            let char_set = if collapse_tabs { " \t" } else { " " }
+            let pattern = if collapse_tabs { "[ \\t]+" } else { " +" }
+            let trimmed = lower_vendor_trim(mut store, mut ctx, mapped[0], char_set, .Both, span)?
+            collapse_runs(mut store, mut ctx, trimmed, pattern, " ", span)
+        },
+        .DsTrimB { trim_tabs } => {
+            if mapped.is_empty() { return .Ok(orig_id) }
+            lower_vendor_trim(mut store, mut ctx, mapped[0], if trim_tabs { " \t" } else { " " }, .Trailing, span)
+        },
+        .DsTrimF { trim_tabs } => {
+            if mapped.is_empty() { return .Ok(orig_id) }
+            lower_vendor_trim(mut store, mut ctx, mapped[0], if trim_tabs { " \t" } else { " " }, .Leading, span)
+        },
+        .DsTrimChar { trim_char } => {
+            if mapped.is_empty() { return .Ok(orig_id) }
+            let char_text = if store.interner.resolve(trim_char) is .Some(t) { t.to_owned() } else { "" }
+            let trimmed = lower_vendor_trim(mut store, mut ctx, mapped[0], char_text, .Both, span)?
+            let replacement = regex_literal_replacement(char_text, ctx.target_spec)
+            collapse_runs(mut store, mut ctx, trimmed, regex_literal_run(char_text), replacement, span)
+        },
+        .DsSubstring => lower_ds_slice_op(mut store, mut ctx, false, mapped, orig_id, span),
+        .DsField => lower_ds_slice_op(mut store, mut ctx, true, mapped, orig_id, span),
+        .TSqlLen => lower_tsql_len(mut store, mut ctx, mapped, orig_id, span),
+        .MTrim { mode } => {
+            if mapped.is_empty() { return .Ok(orig_id) }
+            lower_vendor_trim(mut store, mut ctx, mapped[0], " \t\n\r", mode, span)
+        },
+        .MEq | .MNeq => {
+            if mapped.len() != 2 { return .Ok(orig_id) }
+            let w = 1 + get_weight(ctx.weights, mapped[0]) + get_weight(ctx.weights, mapped[1])
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.IsDistinctFrom { left: mapped[0], right: mapped[1], negated: vop == .MEq }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, .Bool)
+            .Ok(id)
+        },
+        .MRoundEven => lower_m_round_even(mut store, mut ctx, mut mapped, span),
+        .ConversionExit { .. } => .Err(bloodglot.ir.Diagnostic {
+            code: .ConversionExitUnsupported
+            span
+            message: "conversion exit cannot be lowered without domain reference table"
+        }),
+        .StageHole { .. } => .Ok(orig_id),
+        .AtlNormalizeDate => {
+            if mapped.is_empty() { return .Ok(orig_id) }
+            lower_atl_normalize_date(mut store, mapped[0], ctx.target_spec, span, mut ctx.weights, mut ctx.kinds)
+        },
+    }
+}

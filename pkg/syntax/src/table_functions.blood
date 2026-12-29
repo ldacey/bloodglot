@@ -1,0 +1,456 @@
+/// Parsing helpers for table-valued functions, named arguments, and declared schemas.
+namespace bloodglot.syntax
+
+/// Reports whether tokens begin a LATERAL, TABLE(...), or RANGE(...) table function.
+priv fn is_table_function_start(source: [u8], tok: Token, next: Token) -> bool {
+    if token_is_keyword(source, tok, "LATERAL") { return next.kind != .LParen }
+    (token_is_keyword(source, tok, "TABLE") || token_is_keyword(source, tok, "RANGE")) && next.kind == .LParen
+}
+
+/// Parses the qualified name of a table function, allowing DuckDB RANGE.
+priv fn parse_function_path(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.TableScanSpec> {
+    let tok = peek(state, tokens)
+    if !token_is_keyword(source, tok, "RANGE") { return parse_target_name(mut state, mut store, source, tokens) }
+    state.cursor += 1
+    .Some(bloodglot.ir.TableScanSpec {
+        catalog: bloodglot.ir.SYM_NONE
+        catalog_quoted: false
+        schema: bloodglot.ir.SYM_NONE
+        schema_quoted: false
+        table: store.interner.intern(token_text(source, tok))
+        table_quoted: false
+        alias: bloodglot.ir.SYM_NONE
+        alias_quoted: false
+    })
+}
+
+/// Reports whether a symbol is a T-SQL OPENROWSET metadata method (`filepath`/`filename`).
+priv fn is_rowset_metadata_call(store: bloodglot.ir.Store, name: bloodglot.ir.SymId, kind: bloodglot.dialect.Kind) -> bool {
+    if kind != .TSql { return false }
+    let upper = if store.interner.resolve(name) is .Some(text) { ascii_upper(text) } else { "" }
+    upper == "FILEPATH" || upper == "FILENAME"
+}
+
+/// Returns the uppercased table name when a path is unqualified and unquoted.
+priv fn unqualified_upper(store: bloodglot.ir.Store, path: bloodglot.ir.TableScanSpec) -> str {
+    if !path.schema.is_none() || path.table_quoted { return "" }
+    if store.interner.resolve(path.table) is .Some(name) { ascii_upper(name) } else { "" }
+}
+
+/// Returns an ASCII-uppercased copy of a string slice.
+priv fn ascii_upper(text: view str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses a single string literal token as an expression inside a table function.
+priv fn parse_text_literal(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ExprId> {
+    let tok = peek(state, tokens)
+    if tok.kind != .String && tok.kind != .NationalString {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "expected string literal in table function")
+        return .None
+    }
+    state.cursor += 1
+    let text = store.interner.intern(decode_string_literal(source, tok, state.spec))
+    let span = bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+    .Some(store.push_expr(.StringLit { text, national: tok.kind == .NationalString }, span))
+}
+
+/// Parses a single path or parenthesized list of paths after T-SQL `BULK`.
+priv fn parse_bulk_paths(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<Vec<bloodglot.ir.ExprId>> {
+    if peek(state, tokens).kind != .LParen {
+        let .Some(path) = parse_text_literal(mut state, mut store, source, tokens) else { return .None }
+        return .Some([path])
+    }
+    state.cursor += 1
+    let paths: Vec<bloodglot.ir.ExprId> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some(path) = parse_text_literal(mut state, mut store, source, tokens) else { return .None }
+        paths.push(path)
+        let sep = peek(state, tokens)
+        if sep.kind != .Comma && sep.kind != .RParen {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ',' or ')' in BULK path list")
+            return .None
+        }
+        state.cursor += 1
+        if sep.kind == .RParen { return .Some(paths) }
+    }
+}
+
+/// Classifies the argument syntax style (`=>`, `:=`, `=`, keyword, bare word, or positional).
+priv fn argument_style(state: State, source: [u8], tokens: Token.SoA, is_rowset: bool) -> bloodglot.ir.ArgStyle {
+    let tok = peek(state, tokens)
+    if tok.kind != .Ident { return .Positional }
+    if is_rowset && token_is_keyword(source, tok, "BULK") { return .Keyword }
+
+    let second = peek_offset(state, tokens, 1)
+    let takes_words = is_rowset || state.spec.kind == .ClickHouse
+    if takes_words && (second.kind == .Comma || second.kind == .RParen) { return .Word }
+    if second.kind == .ColonEq { return .Assign }
+    if second.kind != .Eq { return .Positional }
+    let third = peek_offset(state, tokens, 2)
+    if third.kind == .Gt && third.start == second.start + second.len { return .Arrow }
+    if bloodglot.dialect.names_arguments_with_equals(state.spec.kind) { .Equals } else { .Positional }
+}
+
+/// Reports whether an expression is a string, integer, or boolean literal.
+priv fn is_plain_literal(store: bloodglot.ir.Store, value: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(value) {
+        .Some(.StringLit { .. }) | .Some(.IntLit { .. }) | .Some(.BoolLit { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Parses one positional or named argument of a table-valued function.
+priv fn parse_table_argument(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    is_rowset: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.TableArg> {
+    let style = argument_style(state, source, tokens, is_rowset)
+    let name = bloodglot.ir.SYM_NONE
+    if style != .Positional {
+        name = store.interner.intern(token_text(source, peek(state, tokens)))
+        state.cursor += match style {
+            .Word | .Keyword => 1,
+            .Arrow => 3,
+            _ => 2,
+        }
+    }
+    if style == .Word { return .Some(bloodglot.ir.TableArg { style, name, values: bloodglot.ir.LIST_EMPTY }) }
+    if style == .Keyword {
+        let .Some(paths) = parse_bulk_paths(mut state, mut store, source, tokens) else { return .None }
+        return .Some(bloodglot.ir.TableArg { style, name, values: store.push_expr_list(paths) })
+    }
+
+    let value_tok = peek(state, tokens)
+    let is_hint = state.spec.kind == .TSql && value_tok.kind == .Ident && bloodglot.dialect.is_table_hint(token_upper(source, value_tok))
+    if is_hint {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "T-SQL table hint is not yet modeled")
+        return .None
+    }
+    let .Some(value) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    if state.spec.kind == .ClickHouse && store.expr_at(value) is .Some(.ColumnRef { .. }) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "table name as a table function argument is not yet modeled")
+        return .None
+    }
+    if is_rowset && (style != .Equals || !is_plain_literal(store, value)) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "OPENROWSET is only modeled with BULK and literal options")
+        return .None
+    }
+    .Some(bloodglot.ir.TableArg { style, name, values: store.push_expr_list([value]) })
+}
+
+/// Parses the parenthesized argument list of a table-valued function.
+priv fn parse_table_arguments(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    is_rowset: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ListRange> {
+    state.cursor += 1
+    let args: Vec<bloodglot.ir.TableArg> = []
+    if peek(state, tokens).kind == .RParen && !is_rowset {
+        state.cursor += 1
+        return .Some(bloodglot.ir.LIST_EMPTY)
+    }
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some(arg) = parse_table_argument(mut state, mut store, source, tokens, is_rowset, depth) else { return .None }
+        if is_rowset && args.is_empty() != (arg.style == .Keyword) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "OPENROWSET needs one BULK argument in the first position")
+            return .None
+        }
+        args.push(arg)
+        let sep = peek(state, tokens)
+        if sep.kind != .Comma && sep.kind != .RParen {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "table function argument form is not yet modeled")
+            return .None
+        }
+        state.cursor += 1
+        if sep.kind == .RParen { return .Some(store.push_table_args(args)) }
+    }
+}
+
+/// Parses a raw SQL data type spelling inside a T-SQL WITH (...) column schema.
+priv fn parse_declared_type(
+    mut state: State,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<str> {
+    let name_tok = peek(state, tokens)
+    if name_tok.kind != .Ident && name_tok.kind != .QuotedIdent {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected data type of declared column")
+        return .None
+    }
+    let type_text = if name_tok.kind == .Ident { token_upper(source, name_tok) } else { ascii_upper(decode_quoted_ident(source, name_tok)) }
+    state.cursor += 1
+    if peek(state, tokens).kind != .LParen { return .Some(type_text) }
+
+    type_text.push("(")
+    state.cursor += 1
+    loop {
+        let size_tok = peek(state, tokens)
+        if size_tok.kind != .Int && !token_is_keyword(source, size_tok, "MAX") {
+            fail_at_cursor(mut state, tokens, .TypeUnsupported, "expected size of declared column type")
+            return .None
+        }
+        type_text.push(token_upper(source, size_tok))
+        let sep = peek_offset(state, tokens, 1)
+        if sep.kind != .Comma && sep.kind != .RParen {
+            fail_at_cursor(mut state, tokens, .TypeUnsupported, "expected ',' or ')' in declared column type")
+            return .None
+        }
+        state.cursor += 2
+        if sep.kind == .RParen { break }
+        type_text.push(", ")
+    }
+    type_text.push(")")
+    .Some(type_text)
+}
+
+/// Parses one column declaration inside a T-SQL table-function WITH (...) clause.
+priv fn parse_declared_column(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.DeclaredColumn> {
+    let .Some((name, quoted, _)) = parse_ident_sym(mut state, mut store, source, tokens, false) else {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected name of declared column")
+        return .None
+    }
+    let .Some(type_text) = parse_declared_type(mut state, source, tokens) else { return .None }
+    let collation = bloodglot.ir.SYM_NONE
+    if token_is_keyword(source, peek(state, tokens), "COLLATE") {
+        state.cursor += 1
+        let collation_tok = peek(state, tokens)
+        if collation_tok.kind != .Ident {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected collation name after COLLATE")
+            return .None
+        }
+        collation = store.interner.intern(token_text(source, collation_tok))
+        state.cursor += 1
+    }
+
+    let source_tok = peek(state, tokens)
+    let origin = bloodglot.ir.EXPR_NONE
+    if source_tok.kind == .String || source_tok.kind == .NationalString {
+        let .Some(path) = parse_text_literal(mut state, mut store, source, tokens) else { return .None }
+        origin = path
+    } else if source_tok.kind == .Int {
+        let start = source_tok.start.to_u64()
+        let .Some(value) = parse_int_bytes(source[start..start + source_tok.len.to_u64()]) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "column ordinal overflows a 64-bit integer")
+            return .None
+        }
+        origin = store.push_expr(.IntLit { value }, bloodglot.ir.Span.new(source_tok.start, source_tok.start + source_tok.len))
+        state.cursor += 1
+    }
+    .Some(bloodglot.ir.DeclaredColumn { name, quoted, type_text: store.interner.intern(type_text), collation, source: origin })
+}
+
+/// Parses a T-SQL `WITH (col type, ...)` declared output column list.
+priv fn parse_declared_columns(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ListRange> {
+    state.cursor += 2
+    let columns: Vec<bloodglot.ir.DeclaredColumn> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some(column) = parse_declared_column(mut state, mut store, source, tokens) else { return .None }
+        columns.push(column)
+        let sep = peek(state, tokens)
+        if sep.kind != .Comma && sep.kind != .RParen {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "option of a declared column is not yet modeled")
+            return .None
+        }
+        state.cursor += 1
+        if sep.kind == .RParen { return .Some(store.push_declared_columns(columns)) }
+    }
+}
+
+/// Reports whether the cursor starts an unsupported ClickHouse or join relation modifier.
+priv fn starts_relation_modifier(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    let tok = peek(state, tokens)
+    if tok.kind != .Ident { return false }
+    let upper = token_upper(source, tok)
+    if is_unsupported_join_modifier(upper) && is_join_start_keyword(token_upper(source, peek_offset(state, tokens, 1))) { return true }
+    if state.spec.kind != .ClickHouse { return false }
+    match upper {
+        "FINAL" | "PREWHERE" | "SETTINGS" | "FORMAT" => true,
+        _ => false,
+    }
+}
+
+/// Parses an optional table alias and column alias list after a table function.
+priv fn parse_function_alias(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    mut spec: bloodglot.ir.TableFunctionSpec,
+) -> bool {
+    let is_explicit = token_is_keyword(source, peek(state, tokens), "AS")
+    if is_explicit { state.cursor += 1 }
+    if !is_explicit && !can_be_implicit_alias(source, peek(state, tokens), state.spec) { return true }
+    if !is_explicit && starts_relation_modifier(state, source, tokens) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "modifier after a table function is not yet modeled")
+        return false
+    }
+
+    let names_columns_only = is_explicit
+        && peek(state, tokens).kind == .LParen
+        && (state.spec.kind == .Databricks || state.spec.kind == .Spark)
+    if !names_columns_only {
+        let .Some((alias, quoted, _)) = parse_name(mut state, mut store, source, tokens, .Relation) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected alias of table function")
+            return false
+        }
+        spec.function.alias = alias
+        spec.function.alias_quoted = quoted
+    }
+    if peek(state, tokens).kind != .LParen { return true }
+    let .Some((columns, _)) = parse_target_columns(mut state, mut store, source, tokens, false) else { return false }
+    spec.column_aliases = columns
+    true
+}
+
+/// Parses BigQuery's `WITH OFFSET [AS alias]` modifier after UNNEST.
+priv fn parse_offset_column(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    mut spec: bloodglot.ir.TableFunctionSpec,
+) -> bool {
+    state.cursor += 2
+    spec.numbering = .Offset
+    let is_explicit = token_is_keyword(source, peek(state, tokens), "AS")
+    if is_explicit { state.cursor += 1 }
+    if !is_explicit && !can_be_implicit_alias(source, peek(state, tokens), state.spec) { return true }
+    let .Some((name, quoted, _)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected name of offset column")
+        return false
+    }
+    spec.offset_name = name
+    spec.offset_quoted = quoted
+    true
+}
+
+/// Parses a table-valued function call and its trailing ordinality, schema, and aliases.
+priv fn parse_table_function(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    path: bloodglot.ir.TableScanSpec,
+    lateral: bool,
+    wrapped: bool,
+    start: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    if !check_depth(mut state, tokens, depth) { return .None }
+    let upper_name = unqualified_upper(store, path)
+    if upper_name == "IDENTIFIER" {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "IDENTIFIER clause as a table name is not modeled")
+        return .None
+    }
+    let is_rowset = state.spec.kind == .TSql && upper_name == "OPENROWSET"
+    let .Some(args) = parse_table_arguments(mut state, mut store, source, tokens, is_rowset, depth) else { return .None }
+    if wrapped {
+        if peek(state, tokens).kind != .RParen {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing TABLE")
+            return .None
+        }
+        state.cursor += 1
+    }
+
+    let spec = bloodglot.ir.TableFunctionSpec {
+        function: path
+        args
+        wrapped
+        lateral
+        numbering: .None
+        offset_name: bloodglot.ir.SYM_NONE
+        offset_quoted: false
+        declared: bloodglot.ir.LIST_EMPTY
+        column_aliases: bloodglot.ir.LIST_EMPTY
+    }
+    let has_with = token_is_keyword(source, peek(state, tokens), "WITH")
+    if has_with && token_is_keyword(source, peek_offset(state, tokens, 1), "ORDINALITY") && bloodglot.dialect.supports_ordinality(state.spec.kind) {
+        state.cursor += 2
+        spec.numbering = .Ordinality
+    }
+    if has_with && peek_offset(state, tokens, 1).kind == .LParen && bloodglot.dialect.declares_columns(state.spec.kind, upper_name) {
+        let .Some(declared) = parse_declared_columns(mut state, mut store, source, tokens) else { return .None }
+        spec.declared = declared
+    }
+    if !parse_function_alias(mut state, mut store, source, tokens, mut spec) { return .None }
+    let has_offset = state.spec.kind == .BigQuery
+        && token_is_keyword(source, peek(state, tokens), "WITH")
+        && token_is_keyword(source, peek_offset(state, tokens, 1), "OFFSET")
+    if has_offset && !parse_offset_column(mut state, mut store, source, tokens, mut spec) { return .None }
+    .Some(store.push_table_function(spec, bloodglot.ir.Span.new(start, peek(state, tokens).start)))
+}
+
+/// Parses a `LATERAL` or `TABLE(...)` prefixed table-valued function in FROM.
+priv fn parse_prefixed_table_function(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    let start = peek(state, tokens).start
+    let lateral = token_is_keyword(source, peek(state, tokens), "LATERAL")
+    if lateral {
+        if !bloodglot.dialect.supports_lateral_function(state.spec.kind) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect has no LATERAL table function")
+            return .None
+        }
+        state.cursor += 1
+    }
+    let wrapped = token_is_keyword(source, peek(state, tokens), "TABLE") && peek_offset(state, tokens, 1).kind == .LParen
+    if wrapped {
+        if !bloodglot.dialect.supports_table_wrapper(state.spec.kind) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect has no TABLE( ) around a function")
+            return .None
+        }
+        state.cursor += 2
+    }
+    let .Some(path) = parse_function_path(mut state, mut store, source, tokens) else { return .None }
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "expected table function call")
+        return .None
+    }
+    parse_table_function(mut state, mut store, source, tokens, path, lateral, wrapped, start, depth)
+}

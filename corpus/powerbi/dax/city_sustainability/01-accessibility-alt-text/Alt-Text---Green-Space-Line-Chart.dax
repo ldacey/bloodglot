@@ -1,0 +1,21 @@
+-- Measure: Alt Text - Green Space Line Chart
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR CityName = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR TrendValue = [Analysis - Trend Direction (Green Space)]
+VAR PctChange = [Analysis - Period Change % (Green Space)]
+VAR CurrentValue = CALCULATE([Avg Green Space], 'City Metrics'[Year] = 2024)
+VAR PeakYear = [Analysis - Peak Year (Green Space)]
+VAR LowestYear = [Analysis - Lowest Year (Green Space)]
+VAR BenchmarkValue = [Page 2 - Avg Global Green Space (All Cities)]
+
+VAR AltText = 
+    "Line chart showing Green Space trends for " & CityName & " from 2015 to 2024. " &
+    "The trend is " & TrendValue & " with " & FORMAT(ABS(PctChange), "0.0%") & " change over the period. " &
+    "Current 2024 value is " & FORMAT(CurrentValue, "0.0") & ". " &
+    "Peak year: " & PeakYear & ", Lowest year: " & LowestYear & ". " &
+    "Horizontal benchmark line shows all cities average at " & FORMAT(BenchmarkValue, "0.0") & "."
+
+RETURN
+AltText

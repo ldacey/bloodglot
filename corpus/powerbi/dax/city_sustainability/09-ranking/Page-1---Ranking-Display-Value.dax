@@ -1,0 +1,10 @@
+-- Measure: Page 1 - Ranking Display Value
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentYear = MAX('City Metrics'[Year])
+VAR Valuee = CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear)
+
+RETURN 
+Valuee

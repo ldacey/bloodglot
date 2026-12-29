@@ -1,0 +1,70 @@
+namespace bloodglot.rewrite
+
+priv fn grouped_query(mut store: bloodglot.ir.Store, outputs: Vec<bloodglot.ir.ExprId>) -> bloodglot.ir.StmtId {
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    for expr in outputs { items.push(bloodglot.ir.ProjectItem { expr, alias: bloodglot.ir.SYM_NONE, quoted: false }) }
+    let input: bloodglot.ir.RelId = store.push_rel(.EmptyScan, span)
+    let grouped: bloodglot.ir.RelId = store.push_rel(.Aggregate { input, group_by: bloodglot.ir.LIST_EMPTY, having: bloodglot.ir.EXPR_NONE, by_all: true }, span)
+    let projected: bloodglot.ir.RelId = store.push_rel(.Project { input: grouped, items: store.push_project_items(items), distinct: false }, span)
+    store.push_stmt(.Query { rel: projected }, span)
+}
+
+test "rewrite keeps GROUP BY ALL only when each output is a key or an aggregate" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let key: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("a"), quoted: false }, span)
+    let one: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 1 }, span)
+    let total: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Count, distinct: false, args: store.push_expr_list([key]) }, span)
+    let mixed: bloodglot.ir.ExprId = store.push_expr(.Binary { op: .Add, left: total, right: key }, span)
+    let cases: Vec<(Vec<bloodglot.ir.ExprId>, bloodglot.dialect.Kind, bool)> = [
+        ([key, total], .DuckDb, true),
+        ([key, one], .DuckDb, true),
+        ([total], .DuckDb, true),
+        ([total], .BigQuery, false),
+        ([one, total], .DuckDb, false),
+        ([key, mixed], .DuckDb, false),
+        ([key, mixed], .Spark, true),
+        ([key, total], .TSql, false),
+    ]
+    for (outputs, target, is_kept) in cases {
+        let stmt: bloodglot.ir.StmtId = grouped_query(mut store, outputs)
+        assert rewrite_stmt(mut store, stmt, Options.for_target(.Databricks, target)).is_ok() == is_kept
+    }
+}
+
+test "rewrite enforces dialect support for grouping sets and unbounded char casts" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let a: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("a"), quoted: false }, span)
+    let rollup: bloodglot.ir.ExprId = store.push_expr(.GroupingSet { kind: .Rollup, items: store.push_expr_list([a]) }, span)
+    let input: bloodglot.ir.RelId = store.push_rel(.EmptyScan, span)
+    let grouped: bloodglot.ir.RelId = store.push_rel(.Aggregate { input, group_by: store.push_expr_list([rollup]), having: bloodglot.ir.EXPR_NONE, by_all: false }, span)
+    let proj: bloodglot.ir.RelId = store.push_rel(.Project { input: grouped, items: store.push_project_items([bloodglot.ir.ProjectItem { expr: a, alias: bloodglot.ir.SYM_NONE, quoted: false }]), distinct: false }, span)
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: proj }, span)
+
+    assert rewrite_stmt(mut store, stmt, Options.for_target(.DuckDb, .Databricks)).is_ok()
+    assert rewrite_stmt(mut store, stmt, Options.for_target(.DuckDb, .Spark)).is_ok()
+    assert rewrite_stmt(mut store, stmt, Options.for_target(.DuckDb, .Snowflake)).is_ok()
+    assert rewrite_stmt(mut store, stmt, Options.for_target(.DuckDb, .SQLite)) is .Err(diag) && diag.code == .UnsupportedConstruct
+    assert rewrite_stmt(mut store, stmt, Options.for_target(.DuckDb, .SapOpenSql)) is .Err(diag) && diag.code == .UnsupportedConstruct
+
+    let text_sym: bloodglot.ir.SymId = store.interner.intern("abcdef")
+    let lit: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: text_sym, national: false }, span)
+    let nv_type: bloodglot.ir.TypeId = store.push_type(.NationalVarchar { max_len: 3 })
+    let nc_type: bloodglot.ir.TypeId = store.push_type(.NationalChar { len: 4 })
+    let nv_cast: bloodglot.ir.ExprId = store.push_expr(.Cast { expr: lit, target_type: nv_type, try_cast: false }, span)
+    let nc_cast: bloodglot.ir.ExprId = store.push_expr(.Cast { expr: lit, target_type: nc_type, try_cast: false }, span)
+    let .Ok(rewritten_nv) = rewrite_expr(mut store, nv_cast, Options.for_target(.DuckDb, .Databricks)) else { assert false }
+    let .Ok(rewritten_nc) = rewrite_expr(mut store, nc_cast, Options.for_target(.DuckDb, .Spark)) else { assert false }
+    let .Ok(rewritten_dbx) = rewrite_expr(mut store, nv_cast, Options.for_target(.Databricks, .DuckDb)) else { assert false }
+    let .Ok(rewritten_tsql) = rewrite_expr(mut store, nv_cast, Options.for_target(.Databricks, .TSql)) else { assert false }
+    let .Some(.Cast { target_type: nv_tid, .. }) = store.expr_at(rewritten_nv) else { assert false }
+    let .Some(.Cast { target_type: nc_tid, .. }) = store.expr_at(rewritten_nc) else { assert false }
+    let .Some(.Cast { target_type: dbx_tid, .. }) = store.expr_at(rewritten_dbx) else { assert false }
+    let .Some(.Cast { target_type: tsql_tid, .. }) = store.expr_at(rewritten_tsql) else { assert false }
+    assert store.type_at(nv_tid) == .Some(.Varchar { max_len: 0 })
+    assert store.type_at(nc_tid) == .Some(.Varchar { max_len: 0 })
+    assert store.type_at(dbx_tid) == .Some(.Varchar { max_len: 0 })
+    assert store.type_at(tsql_tid) == .Some(.NationalVarchar { max_len: 0 })
+}

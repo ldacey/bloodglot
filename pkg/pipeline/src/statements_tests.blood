@@ -1,0 +1,88 @@
+namespace bloodglot.pipeline
+
+priv fn sql_outcome(source: str, target: bloodglot.dialect.Kind, text: str) -> Outcome {
+    let req: Request = Request.sql(source, target, text)
+    req.allow_unverified_target = true
+    compile(req)
+}
+
+test "pipeline keeps databricks create options and reports the write target" {
+    let view_sql: str = "CREATE OR REPLACE VIEW Main.Sales.V (a COMMENT 'it\\'s', b) COMMENT 'top' TBLPROPERTIES ('k' = 'v', 'n' = 1) AS SELECT x, y FROM src.t"
+    let view_out: Outcome = sql_outcome("databricks", .Databricks, view_sql)
+    assert view_out.status == .Compiled && view_out.sql == view_sql
+    assert view_out.statements.len() == 1 && view_out.statements[0].kind == "create_view" && view_out.statements[0].target == "main.sales.v"
+    assert view_out.physical_tables == ["src.t"]
+    assert view_out.outputs[0].name == "a" && view_out.outputs[0].inputs == ["src.t.x"]
+
+    let table_out: Outcome = sql_outcome("databricks", .Databricks, "create or replace table s.t cluster by day comment 'c' as select day from src.u")
+    assert table_out.sql == "CREATE OR REPLACE TABLE s.t CLUSTER BY (day) COMMENT 'c' AS SELECT day FROM src.u"
+    assert table_out.statements.len() == 1 && table_out.statements[0].kind == "create_table" && table_out.statements[0].target == "s.t"
+    assert table_out.physical_tables == ["src.u"]
+}
+
+test "pipeline lowers write statements to each target spelling" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str, str)> = [
+        ("databricks", .Snowflake, "CREATE VIEW v (a COMMENT 'x') COMMENT 'y' AS SELECT b FROM t", "CREATE VIEW v (a COMMENT 'x') COMMENT = 'y' AS SELECT b FROM t"),
+        ("databricks", .Trino, "CREATE OR REPLACE VIEW v COMMENT 'y' AS SELECT b FROM t", "CREATE OR REPLACE VIEW v COMMENT 'y' AS SELECT b FROM t"),
+        ("databricks", .Spark, "CREATE TABLE t PARTITIONED BY (a) AS SELECT a FROM u", "CREATE TABLE t USING DELTA PARTITIONED BY (a) AS SELECT a FROM u"),
+        ("databricks", .Spark, "CREATE TABLE t USING parquet AS SELECT a FROM u", "CREATE TABLE t USING parquet AS SELECT a FROM u"),
+        ("databricks", .DuckDb, "CREATE TABLE IF NOT EXISTS t AS SELECT a FROM u", "CREATE TABLE IF NOT EXISTS t AS SELECT a FROM u"),
+        ("bigquery", .BigQuery, "CREATE TABLE d.t AS SELECT a FROM u EXCEPT DISTINCT SELECT a FROM w", "CREATE TABLE d.t AS SELECT a FROM u EXCEPT DISTINCT SELECT a FROM w"),
+        ("tsql", .Teradata, "CREATE OR ALTER VIEW v AS SELECT a FROM u", "REPLACE VIEW v AS SELECT a FROM u"),
+        ("bigquery", .DuckDb, "CREATE VIEW `d.v` AS SELECT a FROM u", "CREATE VIEW d.v AS SELECT a FROM u"),
+        ("databricks", .TSql, "INSERT INTO t WITH c AS (SELECT a FROM u) SELECT a FROM c", "WITH c AS (SELECT a FROM u) INSERT INTO t SELECT a FROM c"),
+        ("databricks", .TSql, "INSERT INTO s.c WITH c AS (SELECT a FROM u) SELECT a FROM c", "WITH c AS (SELECT a FROM u) INSERT INTO s.c SELECT a FROM c"),
+        ("tsql", .Databricks, "WITH c AS (SELECT a FROM u) INSERT INTO t (a) SELECT a FROM c", "INSERT INTO t (a) WITH c AS (SELECT a FROM u) SELECT a FROM c"),
+        ("databricks", .Spark, "INSERT OVERWRITE t SELECT a FROM u", "INSERT OVERWRITE TABLE t SELECT a FROM u"),
+        ("databricks", .Snowflake, "INSERT OVERWRITE TABLE t SELECT 1 AS a, 'x' AS b", "INSERT OVERWRITE INTO t SELECT 1 AS a, 'x' AS b"),
+        ("tsql", .TSql, "WITH c AS (SELECT a FROM u) INSERT INTO t (a) SELECT a FROM c", "WITH c AS (SELECT a FROM u) INSERT INTO t (a) SELECT a FROM c"),
+    ]
+    for (source, target, text, expected) in cases {
+        let out: Outcome = sql_outcome(source, target, text)
+        assert out.status == .Compiled && out.sql == expected
+    }
+}
+
+test "pipeline fails closed on options without a target equivalent" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str)> = [
+        ("databricks", .DuckDb, "CREATE VIEW v COMMENT 'y' AS SELECT b FROM t"),
+        ("databricks", .Trino, "CREATE VIEW v (a COMMENT 'x') AS SELECT b FROM t"),
+        ("databricks", .Snowflake, "CREATE VIEW v TBLPROPERTIES ('k' = 'v') AS SELECT b FROM t"),
+        ("databricks", .Snowflake, "CREATE TABLE t CLUSTER BY (b) AS SELECT b FROM u"),
+        ("databricks", .Spark, "CREATE TABLE t CLUSTER BY AUTO AS SELECT b FROM u"),
+        ("databricks", .DuckDb, "CREATE TABLE t USING delta AS SELECT b FROM u"),
+        ("databricks", .TSql, "CREATE TABLE t AS SELECT b FROM u"),
+        ("databricks", .Postgres, "CREATE OR REPLACE TABLE t AS SELECT b FROM u"),
+        ("databricks", .TSql, "CREATE VIEW IF NOT EXISTS v AS SELECT b FROM u"),
+        ("databricks", .SQLite, "CREATE OR REPLACE VIEW v AS SELECT b FROM u"),
+        ("tsql", .Databricks, "CREATE VIEW v WITH SCHEMABINDING AS SELECT b FROM s.u"),
+        ("tsql", .Databricks, "INSERT INTO #t SELECT b FROM u"),
+        ("databricks", .DuckDb, "INSERT OVERWRITE t SELECT 1 AS a"),
+        ("databricks", .Hive, "INSERT OVERWRITE t SELECT 1 AS a"),
+    ]
+    for (source, target, text) in cases {
+        let out: Outcome = sql_outcome(source, target, text)
+        assert out.status == .FailedClosed && out.reason_code == .UnsupportedConstruct && out.sql.is_empty() && out.statements.len() == 1 && out.statements[0].status == "failed_closed"
+    }
+    assert sql_outcome("databricks", .TSql, "INSERT INTO c WITH c AS (SELECT a FROM u) SELECT a FROM c").reason_code == .NameAmbiguous
+}
+
+test "pipeline rejects inserts whose stored fractions round differently" {
+    let untyped: str = "INSERT INTO t SELECT a FROM u"
+    assert sql_outcome("databricks", .DuckDb, untyped).reason_code == .OperatorAmbiguous
+    assert sql_outcome("databricks", .DuckDb, "INSERT INTO t SELECT * FROM u").reason_code == .OperatorAmbiguous
+    assert sql_outcome("databricks", .DuckDb, "INSERT INTO t SELECT 1 AS a UNION ALL SELECT 2.5 AS a").reason_code == .OperatorAmbiguous
+    assert sql_outcome("tsql", .Databricks, untyped).status == .Compiled
+
+    let typed: Request = Request.sql("databricks", .DuckDb, untyped)
+    typed.column_types = [ColumnType { name: "a", type_sql: "BIGINT" }]
+    assert compile(typed).sql == untyped
+    typed.column_types = [ColumnType { name: "a", type_sql: "DECIMAL(9, 2)" }]
+    assert compile(typed).reason_code == .OperatorAmbiguous
+}
+
+test "json response lists each statement kind and target" {
+    let response: str = eval_json_request("{\"id\":\"1\",\"source_lang\":\"tsql\",\"target_dialect\":\"tsql\",\"allow_unverified_target\":true,\"text\":\"CREATE VIEW dbo.V AS SELECT a FROM u\\nGO\\nSELECT a FROM u\"}")
+    assert response.contains("\"kind\":\"create_view\",\"target\":\"dbo.v\",\"status\":\"compiled\"")
+    assert response.contains("\"kind\":\"query\",\"target\":\"\",\"status\":\"compiled\"")
+}

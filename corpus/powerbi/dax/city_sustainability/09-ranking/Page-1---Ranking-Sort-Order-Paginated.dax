@@ -1,0 +1,27 @@
+-- Measure: Page 1 - Ranking Sort Order Paginated
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentYear = MAX('City Metrics'[Year])
+VAR SelectedPage = SELECTEDVALUE('Page Parameter'[Page], 1)
+
+VAR RankValue = RANKX(
+    ALL('City Lookup'[City]),
+    CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear),
+    ,
+    DESC,
+    DENSE
+)
+
+
+VAR MinRank = (SelectedPage - 1) * 5 + 1
+VAR MaxRank = SelectedPage * 5
+
+
+RETURN
+IF(
+    RankValue >= MinRank && RankValue <= MaxRank,
+    RankValue,
+    BLANK()
+)

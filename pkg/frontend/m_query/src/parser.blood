@@ -1,0 +1,508 @@
+/// Pratt expression parser and lexical let-binding evaluator for Power Query M.
+namespace bloodglot.frontend.m_query
+
+/// Single lazy/inlined binding entry inside an M `let ... in` block.
+@derive(Copy)
+priv struct LetSlot {
+    pub name: bloodglot.ir.SymId
+    pub state: u8
+    pub value: bloodglot.ir.ExprId
+    pub weight: u64
+    pub start_cursor: u64
+    pub end_cursor: u64
+    pub scope: u64
+    pub in_each: bool
+}
+
+/// Lexical scope frame linking an M `let` block to its enclosing scope.
+@derive(Copy)
+priv struct LetScope {
+    pub parent: u64
+    pub first_slot: u64
+    pub slot_count: u64
+}
+
+/// Mutable parser state tracking cursor, budgets, let-scopes, and diagnostics.
+priv struct Parser {
+    pub cursor: u64
+    pub steps: u64
+    pub max_steps: u64
+    pub max_depth: u32
+    pub in_each: bool
+    pub let_slots: Vec<LetSlot>
+    pub let_scopes: Vec<LetScope>
+    pub current_scope: u64
+    pub expansion: bloodglot.ir.OutputBudget
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+}
+
+/// Peeks at the current token without advancing the cursor.
+priv fn peek(parser: Parser, tokens: Vec<Tok>) -> Tok {
+    tokens.get_cloned(parser.cursor) ?? Tok { kind: .Eof, start: 0, len: 0 }
+}
+
+/// Looks up a symbol across active enclosing `let` scopes from innermost to outermost.
+priv fn find_let_slot(parser: Parser, sym: bloodglot.ir.SymId) -> Option<u64> {
+    loop (scope_id: u64 = parser.current_scope) {
+        if scope_id == 0 { break .None }
+        let scope = parser.let_scopes[scope_id - 1]
+        for slot_idx in scope.first_slot..(scope.first_slot + scope.slot_count) {
+            if parser.let_slots[slot_idx].name == sym { return .Some(slot_idx) }
+        }
+        continue(scope.parent)
+    }
+}
+
+/// Evaluates a `let` binding slot once with cycle detection and output-budget tracking.
+priv fn resolve_let_slot(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    slot_idx: u64,
+    reference: bloodglot.ir.Span,
+    depth: u32,
+) -> bool {
+    let slot = parser.let_slots[slot_idx]
+    if slot.state == 2 { return true }
+    if slot.state == 1 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.DependencyCycle, reference, "cyclic dependency detected in M let binding"))
+        return false
+    }
+
+    let saved_cursor = parser.cursor
+    let saved_scope = parser.current_scope
+    let saved_each = parser.in_each
+    let saved_expansion = parser.expansion
+    parser.let_slots[slot_idx].state = 1
+    parser.cursor = slot.start_cursor
+    parser.current_scope = slot.scope
+    parser.in_each = slot.in_each
+    parser.expansion = bloodglot.ir.OutputBudget.for_input(tokens.len())
+
+    let value = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1)
+    let value_end = parser.cursor
+    let weight = parser.expansion.allocated
+    parser.cursor = saved_cursor
+    parser.current_scope = saved_scope
+    parser.in_each = saved_each
+    parser.expansion = saved_expansion
+
+    let .Some(value_expr) = value else { return false }
+    if value_end != slot.end_cursor {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseIncomplete, reference, "unexpected trailing tokens inside M let binding"))
+        return false
+    }
+    parser.let_slots[slot_idx].value = value_expr
+    parser.let_slots[slot_idx].weight = weight
+    parser.let_slots[slot_idx].state = 2
+    true
+}
+
+/// Charges let-expansion output nodes against the parser budget.
+priv fn charge_expansion(mut parser: Parser, weight: u64, span: bloodglot.ir.Span) -> bool {
+    if parser.expansion.charge(weight) { return true }
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, span, "expanded M let bindings exceed the output node budget"))
+    false
+}
+
+/// Scans forward to the comma or `in` delimiter ending a `let` binding expression.
+priv fn scan_let_value_end(source: [u8], tokens: Vec<Tok>, start_cursor: u64) -> u64 {
+    let total = tokens.len()
+    loop (cursor: u64 = start_cursor, paren_depth: u32 = 0, let_depth: u32 = 0) {
+        if cursor >= total { break cursor }
+        let tok = tokens[cursor]
+        if tok.kind == .Eof { break cursor }
+        if tok.kind == .LParen { continue(cursor + 1, paren_depth + 1, let_depth) }
+        if tok.kind == .RParen {
+            if paren_depth == 0 { break cursor }
+            continue(cursor + 1, paren_depth - 1, let_depth)
+        }
+        if tok.kind == .Comma && paren_depth == 0 && let_depth == 0 { break cursor }
+        if tok.kind == .Ident {
+            let word = tok_text(source, tok)
+            if word == "let" { continue(cursor + 1, paren_depth, let_depth + 1) }
+            if word == "in" {
+                if let_depth > 0 { continue(cursor + 1, paren_depth, let_depth - 1) }
+                if paren_depth == 0 { break cursor }
+            }
+        }
+        continue(cursor + 1, paren_depth, let_depth)
+    }
+}
+
+/// Parses a `let name = expr, ... in body` block and resolves its bindings.
+priv fn parse_let_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.cursor += 1
+    let outer_scope = parser.current_scope
+    let first_slot = parser.let_slots.len()
+    let scope_id = parser.let_scopes.len() + 1
+    let frame_syms: Vec<bloodglot.ir.SymId> = []
+    loop {
+        let b_tok = peek(parser, tokens)
+        if b_tok.kind != .Ident && b_tok.kind != .QuotedIdent {
+            let err_span = bloodglot.ir.Span.new(b_tok.start, b_tok.start + b_tok.len)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "expected binding name in M let expression"))
+            return .None
+        }
+        let b_sym = store.interner.intern(ident_text(source, b_tok))
+        if frame_syms.contains(b_sym) {
+            let err_span = bloodglot.ir.Span.new(b_tok.start, b_tok.start + b_tok.len)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, err_span, "duplicate binding name in M let expression"))
+            return .None
+        }
+        frame_syms.push(b_sym)
+        parser.cursor += 1
+        if peek(parser, tokens).kind != .Eq {
+            let eq_tok = peek(parser, tokens)
+            let err_span = bloodglot.ir.Span.new(eq_tok.start, eq_tok.start + eq_tok.len)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "expected '=' in M let binding"))
+            return .None
+        }
+        parser.cursor += 1
+        let val_start = parser.cursor
+        let val_end = scan_let_value_end(source, tokens, val_start)
+        if val_end <= val_start {
+            let err_tok = peek(parser, tokens)
+            let err_span = bloodglot.ir.Span.new(err_tok.start, err_tok.start + err_tok.len)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "empty binding expression in M let"))
+            return .None
+        }
+        parser.let_slots.push(LetSlot {
+            name: b_sym
+            state: 0
+            value: bloodglot.ir.EXPR_NONE
+            weight: 0
+            start_cursor: val_start
+            end_cursor: val_end
+            scope: scope_id
+            in_each: parser.in_each
+        })
+        parser.cursor = val_end
+        if peek(parser, tokens).kind == .Comma { parser.cursor += 1 } else { break }
+    }
+    let in_tok = peek(parser, tokens)
+    if in_tok.kind != .Ident || tok_text(source, in_tok) != "in" {
+        let err_span = bloodglot.ir.Span.new(in_tok.start, in_tok.start + in_tok.len)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "expected 'in' closing M let bindings"))
+        return .None
+    }
+    parser.cursor += 1
+    let slot_count = parser.let_slots.len() - first_slot
+    parser.let_scopes.push(LetScope { parent: outer_scope, first_slot, slot_count })
+    parser.current_scope = scope_id
+    for slot_idx in first_slot..(first_slot + slot_count) {
+        if !resolve_let_slot(mut parser, mut store, source, tokens, slot_idx, span, depth) { return .None }
+    }
+    let body_opt = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1)
+    parser.current_scope = outer_scope
+    body_opt
+}
+
+/// Parses an `if cond then then_e else else_e` Power Query M conditional expression.
+priv fn parse_if_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.cursor += 1
+    let .Some(cond) = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1) else { return .None }
+    let then_tok = peek(parser, tokens)
+    if then_tok.kind != .Ident || tok_text(source, then_tok) != "then" {
+        let err_span = bloodglot.ir.Span.new(then_tok.start, then_tok.start + then_tok.len)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "expected 'then' in M if expression"))
+        return .None
+    }
+    parser.cursor += 1
+    let .Some(then_e) = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1) else { return .None }
+    let else_tok = peek(parser, tokens)
+    if else_tok.kind != .Ident || tok_text(source, else_tok) != "else" {
+        let err_span = bloodglot.ir.Span.new(else_tok.start, else_tok.start + else_tok.len)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "expected 'else' in M if expression"))
+        return .None
+    }
+    parser.cursor += 1
+    let .Some(else_e) = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1) else { return .None }
+    let end_span = store.expr_span_at(else_e) ?? span
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond, then_expr: then_e }])
+    .Some(store.push_case(
+        bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: else_e },
+        bloodglot.ir.Span.new(span.start, end_span.end)
+    ))
+}
+
+/// Parses a keyword, field access, function call, or identifier reference starting at tok.
+priv fn parse_ident_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    tok: Tok,
+    span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let text = ident_text(source, tok)
+    let keyword = if tok.kind == .Ident { text.clone() } else { "" }
+    if keyword == "null" { parser.cursor += 1; return .Some(store.push_expr(.NullLit, span)) }
+    if keyword == "true" { parser.cursor += 1; return .Some(store.push_expr(.BoolLit { value: true }, span)) }
+    if keyword == "false" { parser.cursor += 1; return .Some(store.push_expr(.BoolLit { value: false }, span)) }
+    if keyword == "each" {
+        parser.cursor += 1
+        let saved_each = parser.in_each
+        parser.in_each = true
+        let body_opt = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1)
+        parser.in_each = saved_each
+        return body_opt
+    }
+    if keyword == "not" {
+        parser.cursor += 1
+        let .Some(op) = parse_expr(mut parser, mut store, source, tokens, 70, depth + 1) else { return .None }
+        let op_span = store.expr_span_at(op) ?? span
+        return .Some(store.push_expr(.Unary { op: .Not, operand: op }, bloodglot.ir.Span.new(span.start, op_span.end)))
+    }
+    if keyword == "let" { return parse_let_expr(mut parser, mut store, source, tokens, span, depth) }
+    if keyword == "if" { return parse_if_expr(mut parser, mut store, source, tokens, span, depth) }
+
+    parser.cursor += 1
+    if peek(parser, tokens).kind == .FieldBracket {
+        return parse_record_field(mut parser, mut store, source, tokens, tok, text, keyword)
+    }
+
+    let full_name = text.clone()
+    let end_pos = tok.start + tok.len
+    while tok.kind == .Ident && peek(parser, tokens).kind == .Dot {
+        parser.cursor += 1
+        let part_tok = peek(parser, tokens)
+        if part_tok.kind != .Ident { break }
+        parser.cursor += 1
+        full_name.push(".")
+        full_name.push(tok_text(source, part_tok))
+        end_pos = part_tok.start + part_tok.len
+    }
+
+    if peek(parser, tokens).kind == .LParen {
+        return parse_call_expr(mut parser, mut store, source, tokens, tok, full_name, depth)
+    }
+    let sym = store.interner.intern(full_name)
+    if find_let_slot(parser, sym) is .Some(slot_idx) {
+        let reference = bloodglot.ir.Span.new(tok.start, end_pos)
+        if !resolve_let_slot(mut parser, mut store, source, tokens, slot_idx, reference, depth) { return .None }
+        let slot = parser.let_slots[slot_idx]
+        if !charge_expansion(mut parser, slot.weight, reference) { return .None }
+        return .Some(slot.value)
+    }
+    .Some(store.push_expr(.Ident { name: sym, quoted: !bloodglot.ir.is_simple_sql_ident(full_name) }, bloodglot.ir.Span.new(tok.start, end_pos)))
+}
+
+/// Parses a `record[field]` or `_[field]` field bracket access.
+priv fn parse_record_field(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    tok: Tok,
+    text: view str,
+    keyword: view str,
+) -> Option<bloodglot.ir.ExprId> {
+    let field_tok = peek(parser, tokens)
+    parser.cursor += 1
+    let field_name = decode_bracket_field(source, field_tok)
+    let col_sym = store.interner.intern(field_name)
+    let col_quoted = !bloodglot.ir.is_simple_sql_ident(field_name)
+    let full_span = bloodglot.ir.Span.new(tok.start, field_tok.start + field_tok.len)
+    if keyword == "_" && parser.in_each {
+        return .Some(store.push_expr(.Ident { name: col_sym, quoted: col_quoted }, full_span))
+    }
+    let rec_sym = store.interner.intern(text)
+    if find_let_slot(parser, rec_sym) is .Some(_) {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, full_span, "record field indexing on let-bound expression is not supported"))
+        return .None
+    }
+    .Some(store.push_col_ref(
+        bloodglot.ir.ColumnRefSpec {
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            qualifier: rec_sym
+            qualifier_quoted: !bloodglot.ir.is_simple_sql_ident(text)
+            column: col_sym
+            column_quoted: col_quoted
+        },
+        full_span
+    ))
+}
+
+/// Parses the parenthesized argument list of a Power Query M function call.
+priv fn parse_call_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    tok: Tok,
+    full_name: view str,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.cursor += 1
+    let args: Vec<bloodglot.ir.ExprId> = []
+    if peek(parser, tokens).kind != .RParen {
+        loop {
+            let .Some(arg) = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1) else { return .None }
+            args.push(arg)
+            if peek(parser, tokens).kind == .Comma { parser.cursor += 1 } else { break }
+        }
+    }
+    let close = peek(parser, tokens)
+    if close.kind != .RParen {
+        let err_span = bloodglot.ir.Span.new(close.start, close.start + close.len)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "expected ')' closing M function call"))
+        return .None
+    }
+    parser.cursor += 1
+    let call_span = bloodglot.ir.Span.new(tok.start, close.start + close.len)
+    lower_m_function(mut parser, mut store, full_name, args, call_span)
+}
+
+/// Parses a primary or prefix Power Query M expression.
+priv fn parse_primary(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let tok = peek(parser, tokens)
+    let span = bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+    if !charge_expansion(mut parser, 1, span) { return .None }
+
+    match tok.kind {
+        .Int => {
+            parser.cursor += 1
+            if parse_i64(source, tok) is .Some(val) {
+                .Some(store.push_expr(.IntLit { value: val }, span))
+            } else {
+                let sym = store.interner.intern(tok_text(source, tok))
+                .Some(store.push_expr(.DecimalLit { text: sym }, span))
+            }
+        },
+        .Number => {
+            parser.cursor += 1
+            let sym = store.interner.intern(tok_text(source, tok))
+            .Some(store.push_expr(.DecimalLit { text: sym }, span))
+        },
+        .String => {
+            parser.cursor += 1
+            let sym = store.interner.intern(decode_m_string(source, tok))
+            .Some(store.push_expr(.StringLit { text: sym, national: false }, span))
+        },
+        .FieldBracket => {
+            parser.cursor += 1
+            let field_name = decode_bracket_field(source, tok)
+            let sym = store.interner.intern(field_name)
+            .Some(store.push_expr(.Ident { name: sym, quoted: !bloodglot.ir.is_simple_sql_ident(field_name) }, span))
+        },
+        .Minus | .Plus => {
+            let op: bloodglot.ir.UnaryOp = if tok.kind == .Minus { .Neg } else { .Pos }
+            parser.cursor += 1
+            let .Some(operand) = parse_expr(mut parser, mut store, source, tokens, 70, depth + 1) else { return .None }
+            let op_span = store.expr_span_at(operand) ?? span
+            .Some(store.push_expr(.Unary { op, operand }, bloodglot.ir.Span.new(span.start, op_span.end)))
+        },
+        .LParen => {
+            parser.cursor += 1
+            let .Some(inner) = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1) else { return .None }
+            let close = peek(parser, tokens)
+            if close.kind != .RParen {
+                let err_span = bloodglot.ir.Span.new(close.start, close.start + close.len)
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "expected ')' in M expression"))
+                return .None
+            }
+            parser.cursor += 1
+            .Some(store.push_expr(.Group { inner }, bloodglot.ir.Span.new(tok.start, close.start + close.len)))
+        },
+        .Ident | .QuotedIdent => parse_ident_expr(mut parser, mut store, source, tokens, tok, span, depth),
+        _ => {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, span, "unexpected token in M expression"))
+            .None
+        },
+    }
+}
+
+/// Returns the Pratt binding powers and operator for a Power Query M infix token.
+priv fn infix_binding(source: [u8], look: Tok) -> Option<(u8, u8, bloodglot.ir.BinaryOp)> {
+    match look.kind {
+        .Amp => .Some((40, 41, .Concat)),
+        .Plus => .Some((50, 51, .Add)),
+        .Minus => .Some((50, 51, .Sub)),
+        .Star => .Some((60, 61, .Mul)),
+        .Slash => .Some((60, 61, .Div)),
+        .Lt => .Some((30, 31, .Lt)),
+        .Lte => .Some((30, 31, .Lte)),
+        .Gt => .Some((30, 31, .Gt)),
+        .Gte => .Some((30, 31, .Gte)),
+        .Ident => match tok_text(source, look) {
+            "or" => .Some((10, 11, .Or)),
+            "and" => .Some((20, 21, .And)),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Parses a Power Query M expression at or above min_bp using Pratt precedence climbing.
+priv fn parse_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    min_bp: u8,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.steps += 1
+    if parser.steps > parser.max_steps {
+        let tok = peek(parser, tokens)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitSteps, bloodglot.ir.Span.new(tok.start, tok.start + tok.len), "M parser step budget exceeded"))
+        return .None
+    }
+    if depth > parser.max_depth {
+        let tok = peek(parser, tokens)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitDepth, bloodglot.ir.Span.new(tok.start, tok.start + tok.len), "M nesting depth limit exceeded"))
+        return .None
+    }
+
+    let .Some(lhs) = parse_primary(mut parser, mut store, source, tokens, depth) else { return .None }
+
+    loop (acc: bloodglot.ir.ExprId = lhs) {
+        parser.steps += 1
+        if parser.steps > parser.max_steps {
+            let err_tok = peek(parser, tokens)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitSteps, bloodglot.ir.Span.new(err_tok.start, err_tok.start + err_tok.len), "M parser step budget exceeded"))
+            break .None
+        }
+        let look = peek(parser, tokens)
+        if (look.kind == .Eq || look.kind == .Neq) && 30 >= min_bp {
+            parser.cursor += 1
+            let .Some(rhs) = parse_expr(mut parser, mut store, source, tokens, 31, depth + 1) else { break .None }
+            let ls = store.expr_span_at(acc) ?? bloodglot.ir.Span.new(0, 0)
+            let rs = store.expr_span_at(rhs) ?? ls
+            let range = store.push_expr_list([acc, rhs])
+            let vop: bloodglot.ir.VendorOp = if look.kind == .Eq { .MEq } else { .MNeq }
+            continue(store.push_vendor(vop, range, bloodglot.ir.Span.new(ls.start, rs.end)))
+        }
+        let .Some((lbp, rbp, op)) = infix_binding(source, look) else { break .Some(acc) }
+        if lbp < min_bp { break .Some(acc) }
+        parser.cursor += 1
+        let .Some(rhs) = parse_expr(mut parser, mut store, source, tokens, rbp, depth + 1) else { break .None }
+        let ls = store.expr_span_at(acc) ?? bloodglot.ir.Span.new(0, 0)
+        let rs = store.expr_span_at(rhs) ?? ls
+        continue(store.push_expr(.Binary { op, left: acc, right: rhs }, bloodglot.ir.Span.new(ls.start, rs.end)))
+    }
+}

@@ -1,0 +1,391 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<DSExport>
+   <Header CharacterSet="CP1252" ExportingTool="IBM InfoSphere DataStage Export" ToolVersion="8" ServerName="CLEANROOM" ToolInstanceID="CLEANROOM" MDISVersion="1.0" Date="2024-01-01" Time="00.00.00" ServerVersion="11.7"/>
+   <Job Identifier="ParallelOrderTransform" DateModified="2024-01-01" TimeModified="00.00.00">
+      <Record Identifier="ROOT" Type="JobDefn" Readonly="0">
+         <Property Name="Name">ParallelOrderTransform</Property>
+         <Property Name="Description">Clean-room parallel job with stage variables, constraints and two lookups</Property>
+         <Property Name="JobType">3</Property>
+         <Property Name="Container">V0</Property>
+         <Collection Name="Parameters" Type="Parameters">
+            <SubRecord>
+               <Property Name="Name">pRunId</Property>
+               <Property Name="Prompt">Run identifier</Property>
+               <Property Name="HelpTxt">Batch run identifier</Property>
+               <Property Name="ParamType">0</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">pRegion</Property>
+               <Property Name="Prompt">Region filter</Property>
+               <Property Name="HelpTxt">Region code kept by the current-order link</Property>
+               <Property Name="ParamType">0</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">DB_USER</Property>
+               <Property Name="Prompt">Database user</Property>
+               <Property Name="HelpTxt">Warehouse login</Property>
+               <Property Name="ParamType">0</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">DB_PASS</Property>
+               <Property Name="Prompt">Database password</Property>
+               <Property Name="HelpTxt">Encrypted warehouse password</Property>
+               <Property Name="ParamType">1</Property>
+            </SubRecord>
+         </Collection>
+      </Record>
+      <Record Identifier="V0S1" Type="CustomStage" Readonly="0">
+         <Property Name="Name">lkpReference</Property>
+         <Property Name="StageType">PxLookup</Property>
+         <Property Name="InputPins">V0S1P1|V0S1P2|V0S1P3</Property>
+         <Property Name="OutputPins">V0S1P4</Property>
+      </Record>
+      <Record Identifier="V0S1P4" Type="CustomOutput" Readonly="0">
+         <Property Name="Name">lnkEnriched</Property>
+         <Property Name="Partner">V0S2|V0S2P1</Property>
+         <Collection Name="Columns" Type="OutputColumn">
+            <SubRecord>
+               <Property Name="Name">ORDER_ID</Property>
+               <Property Name="SqlType">4</Property>
+               <Property Name="Precision">10</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">lnkOrders.ORDER_ID</Property>
+               <Property Name="ParsedDerivation">lnkOrders.ORDER_ID</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">PLANT_NAME</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">40</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">lkpPlant.PLANT_NAME</Property>
+               <Property Name="ParsedDerivation">lkpPlant.PLANT_NAME</Property>
+            </SubRecord>
+         </Collection>
+      </Record>
+      <Record Identifier="V0S2" Type="CustomStage" Readonly="0">
+         <Property Name="Name">xfmOrders</Property>
+         <Property Name="StageType">CTransformerStage</Property>
+         <Property Name="InputPins">V0S2P1</Property>
+         <Property Name="OutputPins">V0S2P2|V0S2P3</Property>
+         <Collection Name="StageVars" Type="StageVar">
+            <SubRecord>
+               <Property Name="Name">svMaterial</Property>
+               <Property Name="Expression">Trim(lnkEnriched.MATERIAL_CODE, "0", "L")</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">50</Property>
+               <Property Name="ParsedExpression">Trim(lnkEnriched.MATERIAL_CODE, "0", "L")</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">svQuantity</Property>
+               <Property Name="Expression">NullToZero(lnkEnriched.ORDER_QTY)</Property>
+               <Property Name="SqlType">4</Property>
+               <Property Name="Precision">10</Property>
+               <Property Name="ParsedExpression">NullToZero(lnkEnriched.ORDER_QTY)</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">svOrderYear</Property>
+               <Property Name="Expression">lnkEnriched.ORDER_DATE[1,4]</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">4</Property>
+               <Property Name="ParsedExpression">lnkEnriched.ORDER_DATE[1,4]</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">svHasPlant</Property>
+               <Property Name="Expression">If IsNotNull(lkpPlant.PLANT_NAME) And Len(Trim(lkpPlant.PLANT_NAME)) &gt; 0 Then 1 Else 0</Property>
+               <Property Name="SqlType">4</Property>
+               <Property Name="Precision">1</Property>
+               <Property Name="ParsedExpression">If IsNotNull(lkpPlant.PLANT_NAME) And Len(Trim(lkpPlant.PLANT_NAME)) &gt; 0 Then 1 Else 0</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">svStatus</Property>
+               <Property Name="Expression" PreFormatted="1">If lnkEnriched.STATUS_CODE = "C" Then "CLOSED"
+Else If lnkEnriched.STATUS_CODE = "O" Then "OPEN"
+Else "UNKNOWN"</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">50</Property>
+               <Property Name="ParsedExpression" PreFormatted="1">If lnkEnriched.STATUS_CODE = "C" Then "CLOSED"
+Else If lnkEnriched.STATUS_CODE = "O" Then "OPEN"
+Else "UNKNOWN"</Property>
+            </SubRecord>
+         </Collection>
+      </Record>
+      <Record Identifier="V0S2P1" Type="CustomInput" Readonly="0">
+         <Property Name="Name">lnkEnriched</Property>
+         <Property Name="Partner">V0S1|V0S1P4</Property>
+         <Collection Name="Columns" Type="InputColumn">
+            <SubRecord>
+               <Property Name="Name">ORDER_ID</Property>
+               <Property Name="SqlType">4</Property>
+               <Property Name="Precision">10</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">MATERIAL_CODE</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">18</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">ORDER_QTY</Property>
+               <Property Name="SqlType">4</Property>
+               <Property Name="Precision">10</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">ORDER_DATE</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">10</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">STATUS_CODE</Property>
+               <Property Name="SqlType">1</Property>
+               <Property Name="Precision">1</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+            </SubRecord>
+         </Collection>
+      </Record>
+      <Record Identifier="V0S2P2" Type="CustomOutput" Readonly="0">
+         <Property Name="Name">lnkCurrentOrders</Property>
+         <Property Name="Partner">V0S3|V0S3P1</Property>
+         <Property Name="Constraint">svQuantity &gt; 0 And lnkEnriched.REGION_CODE = #pRegion#</Property>
+         <Property Name="Reject">0</Property>
+         <Collection Name="Columns" Type="OutputColumn">
+            <SubRecord>
+               <Property Name="Name">ORDER_KEY</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">30</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">#pRunId# : "-" : lnkEnriched.ORDER_ID</Property>
+               <Property Name="ParsedDerivation">#pRunId# : "-" : lnkEnriched.ORDER_ID</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">MATERIAL_CODE</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">18</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">svMaterial</Property>
+               <Property Name="ParsedDerivation">svMaterial</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">ORDER_YEAR</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">4</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">svOrderYear</Property>
+               <Property Name="ParsedDerivation">svOrderYear</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">STATUS_NAME</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">10</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">svStatus</Property>
+               <Property Name="ParsedDerivation">svStatus</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">ORDER_QTY</Property>
+               <Property Name="SqlType">4</Property>
+               <Property Name="Precision">10</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">svQuantity</Property>
+               <Property Name="ParsedDerivation">svQuantity</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">NET_AMOUNT</Property>
+               <Property Name="SqlType">3</Property>
+               <Property Name="Precision">15</Property>
+               <Property Name="Scale">2</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">svQuantity * NullToZero(lnkEnriched.UNIT_PRICE)</Property>
+               <Property Name="ParsedDerivation">svQuantity * NullToZero(lnkEnriched.UNIT_PRICE)</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">PLANT_LABEL</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">80</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">NullToEmpty(lkpPlant.PLANT_NAME) : " / " : NullToEmpty(lkpMaterial.MATERIAL_NAME)</Property>
+               <Property Name="ParsedDerivation">NullToEmpty(lkpPlant.PLANT_NAME) : " / " : NullToEmpty(lkpMaterial.MATERIAL_NAME)</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">CUSTOMER_GROUP</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">20</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">Field(lnkEnriched.CUSTOMER_PATH, "/", 2)</Property>
+               <Property Name="ParsedDerivation">Field(lnkEnriched.CUSTOMER_PATH, "/", 2)</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">COMMENT_TEXT</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">200</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">Trim(lnkEnriched.COMMENT_TEXT)</Property>
+               <Property Name="ParsedDerivation">Trim(lnkEnriched.COMMENT_TEXT)</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">IS_CHANGED</Property>
+               <Property Name="SqlType">4</Property>
+               <Property Name="Precision">1</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">If lnkEnriched.STATUS_CODE # lnkEnriched.PRIOR_STATUS_CODE Then 1 Else 0</Property>
+               <Property Name="ParsedDerivation">If lnkEnriched.STATUS_CODE # lnkEnriched.PRIOR_STATUS_CODE Then 1 Else 0</Property>
+            </SubRecord>
+         </Collection>
+      </Record>
+      <Record Identifier="V0S2P3" Type="CustomOutput" Readonly="0">
+         <Property Name="Name">lnkRejects</Property>
+         <Property Name="Partner">V0S4|V0S4P1</Property>
+         <Property Name="Constraint">svQuantity &lt;= 0 Or IsNull(lnkEnriched.ORDER_ID)</Property>
+         <Property Name="Reject">0</Property>
+         <Collection Name="Columns" Type="OutputColumn">
+            <SubRecord>
+               <Property Name="Name">ORDER_ID</Property>
+               <Property Name="SqlType">4</Property>
+               <Property Name="Precision">10</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">lnkEnriched.ORDER_ID</Property>
+               <Property Name="ParsedDerivation">lnkEnriched.ORDER_ID</Property>
+               <Property Name="SourceColumn">lnkEnriched.ORDER_ID</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">REJECT_REASON</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">60</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation" PreFormatted="1">If IsNull(lnkEnriched.ORDER_ID)
+Then "missing order"
+Else "quantity " : svQuantity</Property>
+               <Property Name="ParsedDerivation" PreFormatted="1">If IsNull(lnkEnriched.ORDER_ID)
+Then "missing order"
+Else "quantity " : svQuantity</Property>
+            </SubRecord>
+         </Collection>
+      </Record>
+   </Job>
+   <Job Identifier="ParallelMaterialTransform" DateModified="2024-01-01" TimeModified="00.00.00">
+      <Record Identifier="ROOT" Type="JobDefn" Readonly="0">
+         <Property Name="Name">ParallelMaterialTransform</Property>
+         <Property Name="Description">Clean-room job that uses the native transformer record types</Property>
+         <Property Name="JobType">3</Property>
+         <Property Name="Container">V0</Property>
+         <Collection Name="Parameters" Type="Parameters">
+            <SubRecord>
+               <Property Name="Name">pDefaultUnit</Property>
+               <Property Name="Prompt">Default unit</Property>
+               <Property Name="HelpTxt">Unit used when the source has none</Property>
+               <Property Name="ParamType">0</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">DB_PASS</Property>
+               <Property Name="Prompt">Database password</Property>
+               <Property Name="HelpTxt">Encrypted warehouse password</Property>
+               <Property Name="ParamType">1</Property>
+            </SubRecord>
+         </Collection>
+      </Record>
+      <Record Identifier="V0S1" Type="TransformerStage" Readonly="0">
+         <Property Name="Name">xfmMaterial</Property>
+         <Property Name="StageType">CTransformerStage</Property>
+         <Property Name="InputPins">V0S1P1</Property>
+         <Property Name="OutputPins">V0S1P2</Property>
+         <Collection Name="StageVars" Type="StageVar">
+            <SubRecord>
+               <Property Name="Name">svCode</Property>
+               <Property Name="Expression">UpCase(Trim(lnkMaterial.MATERIAL_CODE))</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">50</Property>
+               <Property Name="ParsedExpression">UpCase(Trim(lnkMaterial.MATERIAL_CODE))</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">svPaddedCode</Property>
+               <Property Name="Expression">Right(Str("0", 18) : svCode, 18)</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">50</Property>
+               <Property Name="ParsedExpression">Right(Str("0", 18) : svCode, 18)</Property>
+            </SubRecord>
+         </Collection>
+      </Record>
+      <Record Identifier="V0S1P2" Type="TrxOutput" Readonly="0">
+         <Property Name="Name">lnkMaterialOut</Property>
+         <Property Name="Partner">V0S2|V0S2P1</Property>
+         <Property Name="Constraint">Len(svCode) &gt; 0</Property>
+         <Property Name="Reject">0</Property>
+         <Collection Name="Columns" Type="OutputColumn">
+            <SubRecord>
+               <Property Name="Name">MATERIAL_CODE</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">18</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">svPaddedCode</Property>
+               <Property Name="ParsedDerivation">svPaddedCode</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">MATERIAL_CLASS</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">4</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">lnkMaterial.MATERIAL_CODE[3,4]</Property>
+               <Property Name="ParsedDerivation">lnkMaterial.MATERIAL_CODE[3,4]</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">BASE_UNIT</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">3</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">NullToValue(lnkMaterial.BASE_UNIT, #pDefaultUnit#)</Property>
+               <Property Name="ParsedDerivation">NullToValue(lnkMaterial.BASE_UNIT, #pDefaultUnit#)</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">DESCRIPTION</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">80</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">Ereplace(TrimB(lnkMaterial.DESCRIPTION), Char(9), " ")</Property>
+               <Property Name="ParsedDerivation">Ereplace(TrimB(lnkMaterial.DESCRIPTION), Char(9), " ")</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">CONNECTION_TOKEN</Property>
+               <Property Name="SqlType">12</Property>
+               <Property Name="Precision">80</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">#DB_PASS#</Property>
+               <Property Name="ParsedDerivation">#DB_PASS#</Property>
+            </SubRecord>
+            <SubRecord>
+               <Property Name="Name">IS_BLANK</Property>
+               <Property Name="SqlType">4</Property>
+               <Property Name="Precision">1</Property>
+               <Property Name="Scale">0</Property>
+               <Property Name="Nullable">1</Property>
+               <Property Name="Derivation">If IsNull(EmptyToNull(lnkMaterial.DESCRIPTION)) Then 1 Else 0</Property>
+               <Property Name="ParsedDerivation">If IsNull(EmptyToNull(lnkMaterial.DESCRIPTION)) Then 1 Else 0</Property>
+            </SubRecord>
+         </Collection>
+      </Record>
+   </Job>
+</DSExport>

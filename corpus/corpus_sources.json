@@ -1,0 +1,706 @@
+{
+  "schema_version": 1,
+  "allowed_spdx_licenses": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "CC0-1.0",
+    "Unlicense"
+  ],
+  "sources": [
+    {
+      "id": "sqlfluff",
+      "repo": "sqlfluff/sqlfluff",
+      "url": "https://github.com/sqlfluff/sqlfluff",
+      "default_branch": "main",
+      "commit_sha": "999d11129bedd32fb8ddd519915098203abf1005",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE.md",
+      "copyright_holder": "SQLFluff Contributors",
+      "domain": "sql",
+      "formats": [
+        "tsql",
+        "databricks",
+        "sparksql",
+        "duckdb",
+        "snowflake",
+        "oracle",
+        "teradata",
+        "postgres",
+        "trino",
+        "ansi",
+        "bigquery",
+        "redshift",
+        "db2",
+        "mysql",
+        "hive",
+        "clickhouse",
+        "sqlite"
+      ],
+      "sparse_paths": [
+        "LICENSE.md",
+        "test/fixtures/dialects/tsql",
+        "test/fixtures/dialects/databricks",
+        "test/fixtures/dialects/sparksql",
+        "test/fixtures/dialects/snowflake",
+        "test/fixtures/dialects/oracle",
+        "test/fixtures/dialects/teradata",
+        "test/fixtures/dialects/duckdb",
+        "test/fixtures/dialects/postgres",
+        "test/fixtures/dialects/trino",
+        "test/fixtures/dialects/ansi",
+        "test/fixtures/dialects/bigquery",
+        "test/fixtures/dialects/redshift",
+        "test/fixtures/dialects/db2",
+        "test/fixtures/dialects/mysql",
+        "test/fixtures/dialects/hive",
+        "test/fixtures/dialects/clickhouse",
+        "test/fixtures/dialects/sqlite"
+      ],
+      "strategy": "sqlfluff_dialects",
+      "dialects": [
+        "tsql",
+        "databricks",
+        "sparksql",
+        "duckdb",
+        "snowflake",
+        "oracle",
+        "teradata",
+        "postgres",
+        "trino",
+        "ansi",
+        "bigquery",
+        "redshift",
+        "db2",
+        "mysql",
+        "hive",
+        "clickhouse",
+        "sqlite"
+      ]
+    },
+    {
+      "id": "sqlglot",
+      "repo": "tobymao/sqlglot",
+      "url": "https://github.com/tobymao/sqlglot",
+      "default_branch": "main",
+      "commit_sha": "d6aef3ee92b5dd4faf7e6f68ab02812c483a284b",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Toby Mao",
+      "domain": "sql",
+      "formats": [
+        "sql_identity",
+        "sql_transpile_pairs",
+        "sql_optimizer_fixtures"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "tests/fixtures",
+        "tests/dialects"
+      ],
+      "strategy": "sqlglot_pairs_and_fixtures",
+      "dialect_test_files": [
+        "test_tsql.py",
+        "test_databricks.py",
+        "test_spark.py",
+        "test_duckdb.py",
+        "test_snowflake.py",
+        "test_oracle.py",
+        "test_teradata.py",
+        "test_postgres.py",
+        "test_trino.py",
+        "test_fabric.py",
+        "test_bigquery.py",
+        "test_redshift.py",
+        "test_mysql.py",
+        "test_hive.py",
+        "test_clickhouse.py",
+        "test_sqlite.py",
+        "test_presto.py",
+        "test_athena.py",
+        "test_dax.py",
+        "test_tableau.py"
+      ]
+    },
+    {
+      "id": "datafusion_sqlparser",
+      "repo": "apache/datafusion-sqlparser-rs",
+      "url": "https://github.com/apache/datafusion-sqlparser-rs",
+      "default_branch": "main",
+      "commit_sha": "0238f5fe6215e80e00afca51994b565d2d805f0c",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE.TXT",
+      "copyright_holder": "Apache Software Foundation",
+      "domain": "sql",
+      "formats": [
+        "sql_multi_dialect"
+      ],
+      "sparse_paths": [
+        "LICENSE.TXT",
+        "fuzz/fuzz_seeds"
+      ],
+      "strategy": "files_and_directories",
+      "format_tag": "sql_multi_dialect",
+      "directories": [
+        {
+          "src_dir": "fuzz/fuzz_seeds",
+          "dst_dir": "sql/datafusion_sqlparser",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ibm_datastage_api",
+      "repo": "reijnnn/IBM-DataStage-API",
+      "url": "https://github.com/reijnnn/IBM-DataStage-API",
+      "default_branch": "master",
+      "commit_sha": "9a6f928fe3815dde0ed94f67600087a35268206f",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "reijnnn",
+      "domain": "etl",
+      "formats": [
+        "datastage_dsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "Examples/ds"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "Examples/ds/tst_api_job.dsx",
+          "dst": "etl/datastage_dsx/reijnnn_tst_api_job.dsx"
+        }
+      ]
+    },
+    {
+      "id": "dsxutl",
+      "repo": "jdelvign/dsxutl",
+      "url": "https://github.com/jdelvign/dsxutl",
+      "default_branch": "master",
+      "commit_sha": "b9fc3ee7e673038c3c83a1e70fca7e1e622aa988",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "jdelvign",
+      "domain": "etl",
+      "formats": [
+        "datastage_dsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "test"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "test/routines.dsx",
+          "dst": "etl/datastage_dsx/dsxutl_routines.dsx"
+        },
+        {
+          "src": "test/test.dsx",
+          "dst": "etl/datastage_dsx/dsxutl_test.dsx"
+        }
+      ]
+    },
+    {
+      "id": "mishin_presentation",
+      "repo": "mishin/presentation",
+      "url": "https://github.com/mishin/presentation",
+      "default_branch": "master",
+      "commit_sha": "3942f1e04dfad017c398a190d2ad7af664019275",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "Nikolay Mishin",
+      "domain": "etl",
+      "formats": [
+        "datastage_dsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "regex_recursion/short_example.dsx"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "regex_recursion/short_example.dsx",
+          "dst": "etl/datastage_dsx/mishin_short_example.dsx"
+        }
+      ]
+    },
+    {
+      "id": "infa_xml_analyzer",
+      "repo": "Kuber-2000/infa-xml-analyzer",
+      "url": "https://github.com/Kuber-2000/infa-xml-analyzer",
+      "default_branch": "main",
+      "commit_sha": "db7a756261516f89bb267dc48db3f042e585f7b5",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Kuber-2000",
+      "domain": "etl",
+      "formats": [
+        "informatica_xml"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "examples"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "examples/sample_export.xml",
+          "dst": "etl/informatica_xml/infa_analyzer_sample_export.xml"
+        },
+        {
+          "src": "examples/malformed.xml",
+          "dst": "etl/informatica_xml/infa_analyzer_malformed.xml"
+        }
+      ]
+    },
+    {
+      "id": "a11_capstone_infa",
+      "repo": "Virajit-Dutt/A11-Capstone",
+      "url": "https://github.com/Virajit-Dutt/A11-Capstone",
+      "default_branch": "main",
+      "commit_sha": "48e2203c488637a950e4064b9f75e22870182f59",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Virajit-Dutt",
+      "domain": "etl",
+      "formats": [
+        "informatica_xml",
+        "tsql"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "XML Files",
+        "SQL Scripts"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "XML Files",
+          "dst_dir": "etl/informatica_xml/a11_capstone",
+          "extensions": [
+            ".xml"
+          ]
+        },
+        {
+          "src_dir": "SQL Scripts",
+          "dst_dir": "sql/informatica_companion",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pydtsx_parser",
+      "repo": "lamiskin/pydtsx-parser",
+      "url": "https://github.com/lamiskin/pydtsx-parser",
+      "default_branch": "main",
+      "commit_sha": "9800cedea2bd1271cabfd858f22a0cd4deee4641",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Lachlan Miskin",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "tests/fixtures/real_world"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "tests/fixtures/real_world",
+          "dst_dir": "etl/ssis_dtsx",
+          "extensions": [
+            ".dtsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "abap_cheat_sheets",
+      "repo": "SAP-samples/abap-cheat-sheets",
+      "url": "https://github.com/SAP-samples/abap-cheat-sheets",
+      "default_branch": "main",
+      "commit_sha": "b788ac7aba759c262465b6d41ada4cf3c1e8994d",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "SAP SE",
+      "domain": "abap",
+      "formats": [
+        "abap",
+        "abap_opensql",
+        "abap_amdp"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "src"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "src",
+          "dst_dir": "abap/sap_cheat_sheets",
+          "extensions": [
+            ".abap"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "open_abap_core",
+      "repo": "open-abap/open-abap-core",
+      "url": "https://github.com/open-abap/open-abap-core",
+      "default_branch": "main",
+      "commit_sha": "84cd297ed4403619e848e9b2552beed47215ae72",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "open-abap Contributors",
+      "domain": "abap",
+      "formats": [
+        "abap",
+        "abap_conversion_exit"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "src"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "src",
+          "dst_dir": "abap/open_abap_core",
+          "extensions": [
+            ".abap"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "abaplint",
+      "repo": "abaplint/abaplint",
+      "url": "https://github.com/abaplint/abaplint",
+      "default_branch": "main",
+      "commit_sha": "945de9ed0f0ffdf07cd893a7e138e0122808d597",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Lars Hvam",
+      "domain": "abap",
+      "formats": [
+        "abap"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "packages/morph"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "packages/morph",
+          "dst_dir": "abap/abaplint",
+          "extensions": [
+            ".abap"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "abapgit",
+      "repo": "abapGit/abapGit",
+      "url": "https://github.com/abapGit/abapGit",
+      "default_branch": "main",
+      "commit_sha": "cefa35efedb5c65596ae5a472dc0fa0bbd7a8862",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "abapGit Contributors",
+      "domain": "abap",
+      "formats": [
+        "abap"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "src"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "src",
+          "dst_dir": "abap/abapgit",
+          "extensions": [
+            ".abap"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "powerquery_parser",
+      "repo": "microsoft/powerquery-parser",
+      "url": "https://github.com/microsoft/powerquery-parser",
+      "default_branch": "master",
+      "commit_sha": "84eb5f6f9f8f656dca69e687f514d7a2f86b5ef5",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Microsoft Corporation",
+      "domain": "powerbi",
+      "formats": [
+        "power_query_m"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "src/test/resources"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "src/test/resources",
+          "dst_dir": "powerbi/powerquery_m/parser",
+          "extensions": [
+            ".pq"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dataconnectors",
+      "repo": "microsoft/DataConnectors",
+      "url": "https://github.com/microsoft/DataConnectors",
+      "default_branch": "master",
+      "commit_sha": "c7b9d81d0d1a62b5f5486f63087c8587e2ca0160",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Microsoft Corporation",
+      "domain": "powerbi",
+      "formats": [
+        "power_query_m"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "samples",
+        "testframework"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "samples",
+          "dst_dir": "powerbi/powerquery_m/connectors_samples",
+          "extensions": [
+            ".pq"
+          ]
+        },
+        {
+          "src_dir": "testframework",
+          "dst_dir": "powerbi/powerquery_m/connectors_testframework",
+          "extensions": [
+            ".pq"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "fabric_samples",
+      "repo": "microsoft/fabric-samples",
+      "url": "https://github.com/microsoft/fabric-samples",
+      "default_branch": "main",
+      "commit_sha": "0fa6e469fb2192a1d5b78e641efccc2070361a7c",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Microsoft Corporation",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "power_query_m",
+        "tsql",
+        "postgres"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "docs-samples/data-science/enrich-powerbi-report-with-machine-learning/Bank Customer Churn Analysis",
+        "community-samples/Metadata-driven Ingestion Framework/PostgreSQL to Fabric Lakehouse"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "docs-samples/data-science/enrich-powerbi-report-with-machine-learning/Bank Customer Churn Analysis/Bank Customer Churn Analysis/Bank Customer Churn Analysis.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/fabric_churn/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "docs-samples/data-science/enrich-powerbi-report-with-machine-learning/Bank Customer Churn Analysis/Bank Customer Churn Analysis/New users ingestion.Dataflow",
+          "dst_dir": "powerbi/powerquery_m/fabric_dataflow",
+          "extensions": [
+            ".pq"
+          ]
+        },
+        {
+          "src_dir": "community-samples/Metadata-driven Ingestion Framework/PostgreSQL to Fabric Lakehouse",
+          "dst_dir": "sql/fabric_samples",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pbi_log_analytics",
+      "repo": "microsoft/PowerBI-LogAnalytics-Template-Reports",
+      "url": "https://github.com/microsoft/PowerBI-LogAnalytics-Template-Reports",
+      "default_branch": "main",
+      "commit_sha": "787064bfc54f26c0af32e7f16b8de504effb8228",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Microsoft Corporation",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "dax"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "FabricASEngineAnalytics/src/SemanticModel/definition",
+        "PBIASEngine/src/SemanticModel/definition"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "FabricASEngineAnalytics/src/SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/microsoft_fabric_as_analytics/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "PBIASEngine/src/SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/microsoft_pbi_as_engine/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pbip_documenter",
+      "repo": "JonathanJihwanKim/pbip-documenter",
+      "url": "https://github.com/JonathanJihwanKim/pbip-documenter",
+      "default_branch": "main",
+      "commit_sha": "0a3e57a255f2de2480d4a56bec290bd87ce14b0e",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Jihwan Kim",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "dax",
+        "rls"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "samples/SampleProject.SemanticModel/definition"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "samples/SampleProject.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/sample_star_schema/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "city_sustainability",
+      "repo": "gusbavia/city-sustainability-scorecard",
+      "url": "https://github.com/gusbavia/city-sustainability-scorecard",
+      "default_branch": "main",
+      "commit_sha": "87020be37c73b8b5e34c91407919987e55e75780",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Gus Bavia",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "dax"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "src/Model",
+        "dax"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "src/Model",
+          "dst_dir": "powerbi/tmdl/city_sustainability/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "dax",
+          "dst_dir": "powerbi/dax/city_sustainability",
+          "extensions": [
+            ".dax"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "analysis_services",
+      "repo": "microsoft/Analysis-Services",
+      "url": "https://github.com/microsoft/Analysis-Services",
+      "default_branch": "master",
+      "commit_sha": "d3ccb5032c9029b097276b88412f7b61df6e73b8",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Microsoft Corporation",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "dax",
+        "rls",
+        "tmsl_bim",
+        "tsql"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "pbidevmode/fabricps-pbip/SamplePBIP/Sales.SemanticModel/definition",
+        "AsPartitionProcessing/AsPartitionProcessing.ConfigurationLogging",
+        "AsPartitionProcessing/AsPartitionProcessing.AdventureWorks/Model.bim"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "AsPartitionProcessing/AsPartitionProcessing.AdventureWorks/Model.bim",
+          "dst": "powerbi/tmsl_bim/adventureworks_model.bim"
+        }
+      ],
+      "directories": [
+        {
+          "src_dir": "pbidevmode/fabricps-pbip/SamplePBIP/Sales.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/analysis_services_sales/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "AsPartitionProcessing/AsPartitionProcessing.ConfigurationLogging",
+          "dst_dir": "sql/analysis_services_tsql",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    }
+  ]
+}

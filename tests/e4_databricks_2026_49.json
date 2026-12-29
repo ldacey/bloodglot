@@ -1,0 +1,7392 @@
+{
+ "engine": {
+  "explain_control_error": {
+   "error_class": "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+   "message": "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column, variable, or function parameter with name `missing` cannot be resolved. Did you mean one of the following? [`a`]. SQLSTATE: 42703; line 1 pos 53;",
+   "sqlstate": "42703"
+  },
+  "recorded_on": "2026-12-29",
+  "sample_tpc_schemas": [
+   "tpcds_sf1",
+   "tpcds_sf1000",
+   "tpch",
+   "tpch_sf1",
+   "tpch_sf10",
+   "tpch_sf100",
+   "tpch_sf1000"
+  ],
+  "session_time_zone": "Etc/UTC",
+  "statement_count": 36,
+  "version": {
+   "dbr_version": null,
+   "dbsql_version": "2026.49",
+   "r_build_hash": "4a42cbbf34e87208fc1c2f64f27ef633356644cb",
+   "u_build_hash": "3d82198a87835df1527df68326c1c6f785d60675"
+  }
+ },
+ "extracted_plans": {
+  "abap": {
+   "compiled": 11,
+   "errors": {},
+   "unique": [
+    "abap_160920bdd36c99c3",
+    "abap_45005e335e4fb080",
+    "abap_5b46ddab1b108439",
+    "abap_8cf6a7297b14f073",
+    "abap_95b71a6f1f90dcfd",
+    "abap_a167be69c2c890d7",
+    "abap_a7119956b83fe3d9",
+    "abap_c51ed84d9f5c07de",
+    "abap_c678d1cf8194295f",
+    "abap_e37017e22ef7eb61"
+   ]
+  },
+  "atl": {
+   "compiled": 22,
+   "errors": {},
+   "unique": [
+    "atl_005268c4d16805cc",
+    "atl_11f31423f6bab42e",
+    "atl_1e77e461f687e82c",
+    "atl_25777095f36bbff9",
+    "atl_29aaea6f74d16b62",
+    "atl_338fc305b01f9a6f",
+    "atl_385b5783fa8ccf64",
+    "atl_63feee84263ad204",
+    "atl_668dc8d927b22f8e",
+    "atl_6e692e08fb49a15a",
+    "atl_991fdb7e5a4dad77",
+    "atl_9e7d3b23c69c9858",
+    "atl_ad1e832c09dc4c48",
+    "atl_bbe77100160fbd3c",
+    "atl_c08e451e7a2f5890",
+    "atl_c4520feb5d13e7f0",
+    "atl_c940e59627379fa8",
+    "atl_d0138762373c2dc8",
+    "atl_d5c449f18420a59c",
+    "atl_e0e0e6cc93693d90",
+    "atl_e6192ffba538d07e",
+    "atl_eaab01256326df08"
+   ]
+  },
+  "datastage": {
+   "compiled": 153,
+   "errors": {},
+   "unique": [
+    "datastage_00e76762a68f7aba",
+    "datastage_02626fd5993ef079",
+    "datastage_039a9d4404d67200",
+    "datastage_05edaf60a671fe91",
+    "datastage_0d0be82cd19b557d",
+    "datastage_102e33bdd0a66b71",
+    "datastage_11175317faf7fa6d",
+    "datastage_11934013f3863cfa",
+    "datastage_11ae95ad63b0f253",
+    "datastage_12ba8c9e42057808",
+    "datastage_12e5e760cb6bb3d8",
+    "datastage_18c0496423d76608",
+    "datastage_19f1bee5ffa64f00",
+    "datastage_1bd9c7deb156b4c3",
+    "datastage_1c247751216e740a",
+    "datastage_1c8aead233ff7735",
+    "datastage_229b0e614acfe8e7",
+    "datastage_23e466c0bae1288b",
+    "datastage_25dc137875f345b2",
+    "datastage_29153666d0bde5ca",
+    "datastage_2976c176329b55a9",
+    "datastage_2af6b35a08085edc",
+    "datastage_2b2188dd1a666d99",
+    "datastage_2ca55e22c34334fa",
+    "datastage_2d081d92e158f1dd",
+    "datastage_32d6604c5a89ce98",
+    "datastage_32f6318921e3bf83",
+    "datastage_38504b4390bf5905",
+    "datastage_38d261be05288912",
+    "datastage_3b5a88a639b485da",
+    "datastage_3c4b246841aa4653",
+    "datastage_459de504b477ffb4",
+    "datastage_48f025ebfc1c455e",
+    "datastage_4905b1e5733dc22a",
+    "datastage_49161df74cbd1775",
+    "datastage_4c0a97d9bebb60e6",
+    "datastage_50145578d8e3b394",
+    "datastage_533767fe925082b8",
+    "datastage_550c2eb701d2c6c6",
+    "datastage_569e9c12fac25fd5",
+    "datastage_5763eae1e1cb9fbc",
+    "datastage_588d331ec77b53b4",
+    "datastage_59846b9edbb5d3ad",
+    "datastage_5b94458fd7ed4bde",
+    "datastage_5b9fe880b7f67826",
+    "datastage_5f7730f03730d6a0",
+    "datastage_609d67fe5a7b5ede",
+    "datastage_616a32e8da7a2bc0",
+    "datastage_6652f285aabae171",
+    "datastage_6671ca5cedea7c9e",
+    "datastage_6765e3139a968cb8",
+    "datastage_6a15eb9863c39cbb",
+    "datastage_6ac57e5429d6238b",
+    "datastage_6e1538f5c74de873",
+    "datastage_6f2c5723467b31a4",
+    "datastage_6f49cdbd80e1b95d",
+    "datastage_71c5e3b20c739aa4",
+    "datastage_7302789a16fbd329",
+    "datastage_7a30b6cc455880ac",
+    "datastage_7a5ae2ef2bd3cbf9",
+    "datastage_7b8404fcbde572df",
+    "datastage_7c013dd776437e5f",
+    "datastage_7e25905a067fccda",
+    "datastage_7e51c18608b08ada",
+    "datastage_7f01025717304ce3",
+    "datastage_809ab3138421e2db",
+    "datastage_8110c75f2d2ca79c",
+    "datastage_819813062c7f34e4",
+    "datastage_843a8d132ed756a8",
+    "datastage_847114eda8a24440",
+    "datastage_85a94ab3a291be2a",
+    "datastage_8893c3258c82adc6",
+    "datastage_907b9ffec698efcc",
+    "datastage_938570add00492c8",
+    "datastage_95c01308cce1d5e1",
+    "datastage_98e7eba1ac85c6f8",
+    "datastage_9a7622b24ae73586",
+    "datastage_9ba3164b8a1b38ca",
+    "datastage_9dc76456d3877277",
+    "datastage_a0144539f5dc4eb9",
+    "datastage_a48203fb3c291efc",
+    "datastage_a6d1eadcd4bc3dcd",
+    "datastage_aa4bb5db529e7208",
+    "datastage_aec5631d5ce99c85",
+    "datastage_b5370cdd6c1ce0de",
+    "datastage_b756bfcb36058ecb",
+    "datastage_bcd06e87a58cdf09",
+    "datastage_bee94c3e7bffc0ab",
+    "datastage_bf253f0a7d7211fe",
+    "datastage_c1bd41bd25eef9f8",
+    "datastage_c7cdf950115679d1",
+    "datastage_c7d0202ccdc9a1ef",
+    "datastage_c96ef4c62b9814b8",
+    "datastage_c9cbc2c452718681",
+    "datastage_ca016dcba41e97c1",
+    "datastage_ca3a6cf46d9a973c",
+    "datastage_ce4b561d0f95fe21",
+    "datastage_d5d799858dfde5ba",
+    "datastage_d808a255952bda9f",
+    "datastage_d87c133f3c071df9",
+    "datastage_dbb6f3028407abd7",
+    "datastage_dc6b27befcc121ad",
+    "datastage_dee3827f50b07b1f",
+    "datastage_df28c314f355d7dd",
+    "datastage_df89e1d4ae650d2e",
+    "datastage_e112c9579564a9fc",
+    "datastage_e26ff4545daf592a",
+    "datastage_e316bc815b5799c6",
+    "datastage_e46fff6f566a786f",
+    "datastage_e4aecb86d615d037",
+    "datastage_e60069b19974caa8",
+    "datastage_e608698f4c74cc35",
+    "datastage_e63a8badea37480c",
+    "datastage_ec445052947d3f6e",
+    "datastage_ec4fa09fa1e38069",
+    "datastage_f09d04f9d351e7f8",
+    "datastage_f0beca581c5ab305",
+    "datastage_f19f3608134dd8a6",
+    "datastage_f1f7e62ce69d3550",
+    "datastage_fa299a6ea36bdada",
+    "datastage_faef0f6af3d0392c",
+    "datastage_fbb0110f6ea8f501",
+    "datastage_fe44ffff68ede26b",
+    "datastage_fe984974fab89725",
+    "datastage_ff07ebf38c8069f3"
+   ]
+  },
+  "dax": {
+   "compiled": 239,
+   "errors": {},
+   "unique": [
+    "dax_01ea9a6c18a1b168",
+    "dax_04c28480b7995bb7",
+    "dax_05a348b40017dd5b",
+    "dax_06184c5bc7c8cfab",
+    "dax_0701a6cfe7219921",
+    "dax_077e8c0842b742e2",
+    "dax_07deea9c475d01c9",
+    "dax_0c0631e2a58010e0",
+    "dax_0ca61b816f8cab23",
+    "dax_0f87d45d78f53cb8",
+    "dax_10250543e83fe50b",
+    "dax_10480d74553e19df",
+    "dax_10b9beced5bd7cfd",
+    "dax_13e026393764ee0f",
+    "dax_14bb902d6ffcf124",
+    "dax_1542d5c75776014f",
+    "dax_15ae76fd0f1ad199",
+    "dax_15feec6e598b3260",
+    "dax_1629c477d7186cb8",
+    "dax_16e34d5c6da8f7fa",
+    "dax_1731104112ac915a",
+    "dax_177a0fe5960526e3",
+    "dax_1953bb0a75e5f288",
+    "dax_1a7a9b2e3b4f3226",
+    "dax_1abf5a5ae1157450",
+    "dax_1d62499dc5303848",
+    "dax_1ed7eb124c80e593",
+    "dax_1f14cee22718a195",
+    "dax_23c67556ca7f68ed",
+    "dax_247df8931f88042d",
+    "dax_26203df39b7515fa",
+    "dax_2620d2c0ca4fd19d",
+    "dax_2679edec70124ce3",
+    "dax_27c041e7818212f6",
+    "dax_27d43f1bb4405e3a",
+    "dax_2958e9e51176eb66",
+    "dax_2a9ffe741cc3d34d",
+    "dax_2afa271d9497e263",
+    "dax_308c990467103cc9",
+    "dax_30c8e10b648f5850",
+    "dax_30cc8f436c722274",
+    "dax_30d56917a6c56598",
+    "dax_319c56d1a205b160",
+    "dax_31ec0401a68662b0",
+    "dax_33a2078c618e3ae2",
+    "dax_33b514dfd2c9a288",
+    "dax_34178878dd98bac0",
+    "dax_3500f468584805af",
+    "dax_3505a069ae5f9134",
+    "dax_378f568eac432d0a",
+    "dax_3b2c4d9f909dba47",
+    "dax_3baee6937e6b23e8",
+    "dax_3e800f177a773638",
+    "dax_406d43985b636328",
+    "dax_42f4bc99283dd7aa",
+    "dax_44c49fa035e80873",
+    "dax_46fd071bcca0bde5",
+    "dax_474e3b34af9291c9",
+    "dax_48f18656d293ceb7",
+    "dax_491600904ee459b5",
+    "dax_4947490fdb03369d",
+    "dax_4d43b29ebe7e6e63",
+    "dax_4e2bfe8018553b1b",
+    "dax_4f947df5bb902551",
+    "dax_4fad8c2862064c21",
+    "dax_4fcd38dcfc10a6bf",
+    "dax_506d662f6946296c",
+    "dax_51320abebe06377f",
+    "dax_519baa1b9423697b",
+    "dax_51d548510a34228a",
+    "dax_51db5b991fb985dd",
+    "dax_52326788a5da14fd",
+    "dax_5288f144d1e32e5b",
+    "dax_54ff25df0167a7fc",
+    "dax_55107449782a614c",
+    "dax_55546201a88a7534",
+    "dax_56bcb4320110cc9e",
+    "dax_5825287a89694236",
+    "dax_582dfd1f46ce3f07",
+    "dax_585becc00acbbc31",
+    "dax_58808596f1e15e4e",
+    "dax_5a41d475337e7f8a",
+    "dax_5a5cdd48869c99c4",
+    "dax_5d1dd049621cc3ee",
+    "dax_5f113c01f4bb8b5e",
+    "dax_5f52f48c48f09483",
+    "dax_6388b79ba4ef753d",
+    "dax_64341e41cc706619",
+    "dax_65f17ce3ff1709a0",
+    "dax_674e8fc07234eba8",
+    "dax_67d1584db7103105",
+    "dax_6aae11dad57fa1b7",
+    "dax_6b3934222d8be093",
+    "dax_70baadebc9d91591",
+    "dax_713e959c13efcc02",
+    "dax_7154afda96272385",
+    "dax_724fd6c147173e66",
+    "dax_7268d17e7fdf8665",
+    "dax_7275ee06f44a67ad",
+    "dax_735f5402ae516bd3",
+    "dax_748331cee2170bc0",
+    "dax_74860cee9fd20b94",
+    "dax_76510533d4f034ac",
+    "dax_773beb645de4e2ff",
+    "dax_7a07a17b0da6d12b",
+    "dax_7a580473a1f08315",
+    "dax_7ae5f19f1716d0d4",
+    "dax_7ca036921f2c02b5",
+    "dax_7d087e4a95dc4d75",
+    "dax_7fe45b31a19eafd3",
+    "dax_816c1eaf31e46e0b",
+    "dax_81949c581cd7adb9",
+    "dax_81b1f4c3c64523e7",
+    "dax_834dbf3c1088e8ce",
+    "dax_8512857f5435dc69",
+    "dax_87b8ed08b1139249",
+    "dax_889825dbff178de7",
+    "dax_895c1dfb0ff47cf1",
+    "dax_8aa5a7f23ab8d885",
+    "dax_8af886fa35eb5b69",
+    "dax_8b5baef48ddf448e",
+    "dax_8bb4f1175b3cb895",
+    "dax_8e462b279be7ded4",
+    "dax_8e506f8678d54875",
+    "dax_8fbe87fdc49f67cd",
+    "dax_91b0b6b0c4690dc0",
+    "dax_93e45aa617ac2c2e",
+    "dax_9712e5c8e226e1e9",
+    "dax_97728e0e90d5b3d0",
+    "dax_977cd0c4f64863e2",
+    "dax_97af68250f8dd259",
+    "dax_995e703c3788aaf7",
+    "dax_9ce5e7313dcfc154",
+    "dax_9d35b79df1e3cd05",
+    "dax_9e329f90644f6078",
+    "dax_9e656f9a4714f0a0",
+    "dax_a3ee2742da85da94",
+    "dax_a41b95c94e613305",
+    "dax_a43c81ebd8f078bc",
+    "dax_a55fce2e548fda97",
+    "dax_a5c10392e96dd3dd",
+    "dax_a6d64e2a08fde13f",
+    "dax_a79528ef6111ef81",
+    "dax_a8e5c1a2b054bc52",
+    "dax_a93e771aa12cf82e",
+    "dax_ab0ca0a1e5418672",
+    "dax_ab5c4d47fdca6e74",
+    "dax_acc567c54ec0e3df",
+    "dax_afa8b3b75a066f91",
+    "dax_afd0350604c167d4",
+    "dax_b0a0cbccaabc9cd3",
+    "dax_b4759aa53fcfa025",
+    "dax_b4a4a4cda8b7b7d2",
+    "dax_b509cb55f52c1e5d",
+    "dax_b60ed639f4141d25",
+    "dax_bcf75fc9faff493d",
+    "dax_bd876f0eab937cdd",
+    "dax_bdc02384299290ea",
+    "dax_be9668d058161caa",
+    "dax_beca9cfa56f760c4",
+    "dax_c13169e5e35454e9",
+    "dax_c2697358b54ea32c",
+    "dax_c33444a06df2f6d9",
+    "dax_c4c303eeb45a73ef",
+    "dax_c4e91e74ec083eee",
+    "dax_c57fe6b7c47d0ec8",
+    "dax_c5f84333994edf85",
+    "dax_c86548d8fc4d329c",
+    "dax_ca06f144dd4810a3",
+    "dax_ca613e53d680086a",
+    "dax_ccb0a133ed8e94d6",
+    "dax_cf807c214642bc49",
+    "dax_d059e7d3589d05b9",
+    "dax_d096b2ba6183dfc8",
+    "dax_d0cbc3d475ef5976",
+    "dax_d16a0fd98e3f3020",
+    "dax_d223297f911e385b",
+    "dax_d313c57cd452707e",
+    "dax_d39acee3a9808fa5",
+    "dax_d3f9fed2d4ab924e",
+    "dax_d6012e7707fb1ecd",
+    "dax_d83d8f221a79abe0",
+    "dax_daf6a53918a72952",
+    "dax_dec2b9a0e6bff175",
+    "dax_e47e2951a90e71b9",
+    "dax_e4fa94482a33ded1",
+    "dax_e74f976b27d5c51d",
+    "dax_ea43a125980bfeb9",
+    "dax_ed7454f2c230424e",
+    "dax_ee6d84ea8e752ac4",
+    "dax_f125d2de2f8e550f",
+    "dax_f131368a64f38012",
+    "dax_f4015183e298cb97",
+    "dax_f51b0f569b868879",
+    "dax_f711cb5b64e24e99",
+    "dax_f7d3e78f5b1eeb40",
+    "dax_f88401b0878f7107",
+    "dax_f887348fd0bd37e7",
+    "dax_f8d6939e460ccb66",
+    "dax_f9ce71ae49d4d046",
+    "dax_fb04dfc09cd8c4c6",
+    "dax_fb329000228cc5a2",
+    "dax_fc5df9b69dd7aac5"
+   ]
+  },
+  "informatica": {
+   "compiled": 546,
+   "errors": {},
+   "unique": [
+    "informatica_0445e78b1a3e2da2",
+    "informatica_07b64c60b719d9b6",
+    "informatica_0b3f656be7cc40f7",
+    "informatica_0b61074da384d09b",
+    "informatica_11e37611577e7f7d",
+    "informatica_17f49f5dc4a16e0b",
+    "informatica_25c1b3eeedfac1aa",
+    "informatica_25ed6533b12506c7",
+    "informatica_2b46b65ebfdebef9",
+    "informatica_2d133517a9ade697",
+    "informatica_318be5d7c3895b9e",
+    "informatica_324dfb085eef0c2a",
+    "informatica_33fb3f9d5c9632f1",
+    "informatica_37c524e1fb44473d",
+    "informatica_3b52ebc682d3b173",
+    "informatica_3c0ae5ffc99c8e07",
+    "informatica_3d818a84e72acbb7",
+    "informatica_3ded9bc04f4f0228",
+    "informatica_3f99290f59e48ab6",
+    "informatica_41aa32f353444d59",
+    "informatica_41f1acae40c74bb9",
+    "informatica_4427cf79b4e793a8",
+    "informatica_44d37b61a38cdd6c",
+    "informatica_47549c9bc81d1f35",
+    "informatica_4926f712133ad30c",
+    "informatica_4e1a1758da35fa51",
+    "informatica_55cc6296bafacdaf",
+    "informatica_5ac16545557fc263",
+    "informatica_621f46cccdf90d96",
+    "informatica_668ec561d4225675",
+    "informatica_704d19ccb4b28fca",
+    "informatica_71cabfc45923ec70",
+    "informatica_7243727b4aa9a0f3",
+    "informatica_739cf60359931b8c",
+    "informatica_75bfaad50ea6922b",
+    "informatica_845bf4f2eda03492",
+    "informatica_84a78175ed808b63",
+    "informatica_8514052f3423f270",
+    "informatica_89c25dddf58052be",
+    "informatica_8a182ad8ca72f549",
+    "informatica_904fcac7c913a1de",
+    "informatica_91052d9e1d1056b0",
+    "informatica_940dba58d1bf1403",
+    "informatica_968a062d487e4d3f",
+    "informatica_98665654a4cc385f",
+    "informatica_9a3d39760b58774e",
+    "informatica_9de6c38cb13b2e1c",
+    "informatica_9f48189f88bc15b0",
+    "informatica_9ff7b5b715046bae",
+    "informatica_a16605f240234748",
+    "informatica_a7163f8fafb0b863",
+    "informatica_a778d6cebb84ab08",
+    "informatica_a9c5f70959191634",
+    "informatica_af512d1baa697141",
+    "informatica_b080d4be3dcbe8f1",
+    "informatica_b2922b72eea885bb",
+    "informatica_b3939ac0188c5630",
+    "informatica_b628a9c3f3d73771",
+    "informatica_bec4b641cc437ebc",
+    "informatica_bf921d8b58953869",
+    "informatica_c2601e18d9b6b55d",
+    "informatica_c9258f82b6973b26",
+    "informatica_c9d0c1f82027248b",
+    "informatica_cecf84afc4c914ce",
+    "informatica_cfadc5c9c81f4451",
+    "informatica_d3a008ef1335692d",
+    "informatica_d3ffd1d2be11f771",
+    "informatica_d6d41c8772ac36c2",
+    "informatica_dd200f3ab113b795",
+    "informatica_de671bc22b24f72f",
+    "informatica_df35951615e22404",
+    "informatica_df54330333efa144",
+    "informatica_e2cddcabc1c92583",
+    "informatica_e318bd15f70661e5",
+    "informatica_e597027439fa5865",
+    "informatica_e69165c6a0fc2f7a",
+    "informatica_e95d36ee62cef49d",
+    "informatica_ea531d1ad61a7d85",
+    "informatica_ec32f9dba217c4d2",
+    "informatica_ede605fc4a32f231",
+    "informatica_f2208f0437b16c24",
+    "informatica_f24a89bfc70752f2",
+    "informatica_f37a2e282e280462",
+    "informatica_f3a1ffe8ca5f42cb",
+    "informatica_f52bfd4aac5e8f8e",
+    "informatica_f6e765966aa01f6d",
+    "informatica_f7d29ca4f9412ce7",
+    "informatica_fc875ce485001bbd",
+    "informatica_ff64afe009fbf351"
+   ]
+  },
+  "sapopensql": {
+   "compiled": 162,
+   "errors": {},
+   "unique": [
+    "sapopensql_04e9d1bd9306a632",
+    "sapopensql_06d9440d76d7239c",
+    "sapopensql_0bf3153f29a22d7a",
+    "sapopensql_114252f6aac9c990",
+    "sapopensql_11e469ce074fac81",
+    "sapopensql_130cb8598b632ef6",
+    "sapopensql_14431ff04cbe763c",
+    "sapopensql_14938bee2eab78e2",
+    "sapopensql_171916fd575c2fcc",
+    "sapopensql_181de3ae884f8400",
+    "sapopensql_18cdfb4a6f523206",
+    "sapopensql_1b5bbf117170bcad",
+    "sapopensql_1b7d75c732b15ae0",
+    "sapopensql_1ffda7d87a9ab8b1",
+    "sapopensql_2431ca47b38637c8",
+    "sapopensql_24f9829f4539d784",
+    "sapopensql_259edc9e634dc013",
+    "sapopensql_2675534976f03b49",
+    "sapopensql_285c74c1073065d4",
+    "sapopensql_29d1de8512fc5cb1",
+    "sapopensql_2a8ca4433d43ac24",
+    "sapopensql_2b0b85beacfc41dd",
+    "sapopensql_2c31852ea4721dce",
+    "sapopensql_2cece55f88c8cfa2",
+    "sapopensql_2d1a4d315797cf49",
+    "sapopensql_2e2d5008b3b364fb",
+    "sapopensql_3016f445f1b163d9",
+    "sapopensql_30d992488de6b4f4",
+    "sapopensql_3451870399959012",
+    "sapopensql_37b619e8d52e6765",
+    "sapopensql_3a4d2c861c0c9fb3",
+    "sapopensql_3ccb006815988a33",
+    "sapopensql_3dcd74f84720e44e",
+    "sapopensql_3ed4ac4476134769",
+    "sapopensql_43c2f469f5805884",
+    "sapopensql_43d535f8c40d957c",
+    "sapopensql_4538255f723c6686",
+    "sapopensql_454fc6572236ea91",
+    "sapopensql_46476a419581d7ce",
+    "sapopensql_480edb99b15e1281",
+    "sapopensql_4c2daa8b1dcc042e",
+    "sapopensql_4c807e75d5789e74",
+    "sapopensql_4cbc10e39ff36bd4",
+    "sapopensql_4dda715feb874494",
+    "sapopensql_508c54fa8c856396",
+    "sapopensql_54e33919460baaff",
+    "sapopensql_579a97f7dc7b3a7b",
+    "sapopensql_5a611b203253585b",
+    "sapopensql_5baffcc82f3fa73f",
+    "sapopensql_5beb074079e0c561",
+    "sapopensql_5c111cf6507e2eb4",
+    "sapopensql_5d1b33db0d4c7b32",
+    "sapopensql_5f3a523e7cf39b8f",
+    "sapopensql_62093bcb6f1d5e58",
+    "sapopensql_63e16eba70520376",
+    "sapopensql_64db371fcbb87605",
+    "sapopensql_65687af67301639b",
+    "sapopensql_66f90fcf513967b3",
+    "sapopensql_691527e46b938a2b",
+    "sapopensql_6a07f8dfcb822ecd",
+    "sapopensql_6de30f4d5a3e7b9f",
+    "sapopensql_6e94e0937bfef3f3",
+    "sapopensql_6eb6628f7bccb040",
+    "sapopensql_6eca8a67e5f15f40",
+    "sapopensql_729462979111240f",
+    "sapopensql_733df04d626596a4",
+    "sapopensql_78bae41b0c9a274a",
+    "sapopensql_796819a2ff966683",
+    "sapopensql_7c30f2c9ecdafd27",
+    "sapopensql_7d140e599f56445a",
+    "sapopensql_7ede9bbad2380485",
+    "sapopensql_813ea0a5c5c9c92c",
+    "sapopensql_8788ca29c0fb3097",
+    "sapopensql_88211d684b293738",
+    "sapopensql_89bec84135787159",
+    "sapopensql_8a2671545db73814",
+    "sapopensql_8a477590a348dccd",
+    "sapopensql_8c2e752411937f2f",
+    "sapopensql_8dfdf6ce6a91f945",
+    "sapopensql_8e95acb3ff7514e6",
+    "sapopensql_8fa83375094b8d7a",
+    "sapopensql_900532e1158c8499",
+    "sapopensql_915f0b50b12e1f0b",
+    "sapopensql_92826d35e8d24b6d",
+    "sapopensql_95dee9ce49fd3a9c",
+    "sapopensql_970be990970ba2c5",
+    "sapopensql_9758f0f346a04636",
+    "sapopensql_9a07ae640e9269a5",
+    "sapopensql_9dcf2c92087761f8",
+    "sapopensql_a001a271afd12ab8",
+    "sapopensql_a0bab4632adb78a9",
+    "sapopensql_a17295914f6ec5c4",
+    "sapopensql_a39ad7b5268178ee",
+    "sapopensql_a86fb798150b79ba",
+    "sapopensql_a960aed14fb792ae",
+    "sapopensql_aa97e84e6077ac31",
+    "sapopensql_ac2a099c622b5cdb",
+    "sapopensql_ad9d04c4f0026c76",
+    "sapopensql_aec2e6212153b103",
+    "sapopensql_af4d05de9206d3ca",
+    "sapopensql_b022362badb9aa24",
+    "sapopensql_b1edaff7ad26f2c4",
+    "sapopensql_b3aab78ea4648463",
+    "sapopensql_b4262559bf2a9206",
+    "sapopensql_b563dc088b8b5489",
+    "sapopensql_b6cebde510ebfaf7",
+    "sapopensql_b8b57d1320da84d6",
+    "sapopensql_bb9f23324f0736c8",
+    "sapopensql_bbce9808bc7f5863",
+    "sapopensql_bd6dd75a553c7808",
+    "sapopensql_bedada50a9d48839",
+    "sapopensql_befde466449b2a6b",
+    "sapopensql_bff7119e95eb8d5c",
+    "sapopensql_c127f7b9065b59f8",
+    "sapopensql_c3c4422ffc1d0451",
+    "sapopensql_c4d2038327394e5d",
+    "sapopensql_c7a43bf2b862a150",
+    "sapopensql_c7d4a86737dba728",
+    "sapopensql_c9e3c80ffa0cfd63",
+    "sapopensql_d97229e36d5c0d37",
+    "sapopensql_d9d8d3635046a9e5",
+    "sapopensql_dbc6c5f3ef51e2e1",
+    "sapopensql_e1beb6235c25678a",
+    "sapopensql_e23d69408f695e62",
+    "sapopensql_e459d03d5849f18c",
+    "sapopensql_e5992df07c410bbf",
+    "sapopensql_e93330e30f0dff19",
+    "sapopensql_ea07a8e009f6c0f6",
+    "sapopensql_ef8193f8df507445",
+    "sapopensql_f19aa109dd40c732",
+    "sapopensql_f447d2ae7900d03b",
+    "sapopensql_f84f5869067d5fbb",
+    "sapopensql_fe24fff307f6a6ca",
+    "sapopensql_ff6e3af4bd22aa85",
+    "sapopensql_ffb538f1a7cde85c"
+   ]
+  },
+  "ssis": {
+   "compiled": 5,
+   "errors": {},
+   "unique": [
+    "ssis_069052159e6ef480",
+    "ssis_34d9b9cf8f200996",
+    "ssis_48cfe80bfa4c6aa0",
+    "ssis_822537a7237ab2dc",
+    "ssis_c07a6f20e113e9f7"
+   ]
+  }
+ },
+ "query_probes": {
+  "array_agg_nulls": {
+   "column_types": [
+    "array<string>"
+   ],
+   "rows": [
+    [
+     [
+      "b",
+      "a"
+     ]
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, 'b' AS v UNION ALL SELECT 2, CAST(NULL AS STRING) UNION ALL SELECT 3, 'a') SELECT ARRAY_AGG(v) AS xs FROM t"
+  },
+  "average_of_decimals": {
+   "column_types": [
+    "decimal(14,6)"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "1.333333"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT CAST(1 AS DECIMAL(10, 2)) AS v UNION ALL SELECT CAST(1 AS DECIMAL(10, 2)) UNION ALL SELECT CAST(2 AS DECIMAL(10, 2))) SELECT AVG(v) AS m FROM t"
+  },
+  "average_of_integers": {
+   "column_types": [
+    "double"
+   ],
+   "rows": [
+    [
+     1.3333333333333333
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS v UNION ALL SELECT 1 UNION ALL SELECT 2) SELECT AVG(v) AS m FROM t"
+  },
+  "collect_list_nulls": {
+   "column_types": [
+    "array<string>"
+   ],
+   "rows": [
+    [
+     [
+      "b",
+      "a"
+     ]
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, 'b' AS v UNION ALL SELECT 2, CAST(NULL AS STRING) UNION ALL SELECT 3, 'a') SELECT COLLECT_LIST(v) AS xs FROM t"
+  },
+  "cube": {
+   "column_types": [
+    "string",
+    "string",
+    "tinyint",
+    "tinyint",
+    "bigint"
+   ],
+   "rows": [
+    [
+     null,
+     "x",
+     0,
+     0,
+     1
+    ],
+    [
+     null,
+     null,
+     1,
+     1,
+     3
+    ],
+    [
+     null,
+     null,
+     0,
+     1,
+     1
+    ],
+    [
+     null,
+     "x",
+     1,
+     0,
+     2
+    ],
+    [
+     "p",
+     null,
+     0,
+     1,
+     2
+    ],
+    [
+     "p",
+     "x",
+     0,
+     0,
+     1
+    ],
+    [
+     null,
+     "y",
+     1,
+     0,
+     1
+    ],
+    [
+     "p",
+     "y",
+     0,
+     0,
+     1
+    ]
+   ],
+   "sql": "WITH t AS (SELECT CAST(NULL AS STRING) AS a, 'x' AS b UNION ALL SELECT 'p', 'x' UNION ALL SELECT 'p', 'y') SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, COUNT(*) AS n FROM t GROUP BY CUBE(a, b)"
+  },
+  "grouping_sets": {
+   "column_types": [
+    "string",
+    "string",
+    "tinyint",
+    "tinyint",
+    "bigint"
+   ],
+   "rows": [
+    [
+     null,
+     null,
+     1,
+     1,
+     3
+    ],
+    [
+     null,
+     null,
+     0,
+     1,
+     1
+    ],
+    [
+     null,
+     "x",
+     1,
+     0,
+     2
+    ],
+    [
+     "p",
+     null,
+     0,
+     1,
+     2
+    ],
+    [
+     null,
+     "y",
+     1,
+     0,
+     1
+    ]
+   ],
+   "sql": "WITH t AS (SELECT CAST(NULL AS STRING) AS a, 'x' AS b UNION ALL SELECT 'p', 'x' UNION ALL SELECT 'p', 'y') SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, COUNT(*) AS n FROM t GROUP BY GROUPING SETS ((a), (b), ())"
+  },
+  "listagg_distinct": {
+   "column_types": [
+    "string"
+   ],
+   "rows": [
+    [
+     "a,b"
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, 'b' AS v UNION ALL SELECT 2, CAST(NULL AS STRING) UNION ALL SELECT 3, 'a' UNION ALL SELECT 4, 'b') SELECT LISTAGG(DISTINCT v, ',') WITHIN GROUP (ORDER BY v) AS s FROM t"
+  },
+  "listagg_only_null": {
+   "column_types": [
+    "string"
+   ],
+   "rows": [
+    [
+     null
+    ]
+   ],
+   "sql": "WITH t AS (SELECT CAST(NULL AS STRING) AS v) SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY v) AS s FROM t"
+  },
+  "listagg_ordered": {
+   "column_types": [
+    "string"
+   ],
+   "rows": [
+    [
+     "b,a,b"
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, 'b' AS v UNION ALL SELECT 2, CAST(NULL AS STRING) UNION ALL SELECT 3, 'a' UNION ALL SELECT 4, 'b') SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY k) AS s FROM t"
+  },
+  "rollup": {
+   "column_types": [
+    "string",
+    "string",
+    "tinyint",
+    "tinyint",
+    "bigint"
+   ],
+   "rows": [
+    [
+     null,
+     "x",
+     0,
+     0,
+     1
+    ],
+    [
+     null,
+     null,
+     1,
+     1,
+     3
+    ],
+    [
+     null,
+     null,
+     0,
+     1,
+     1
+    ],
+    [
+     "p",
+     null,
+     0,
+     1,
+     2
+    ],
+    [
+     "p",
+     "x",
+     0,
+     0,
+     1
+    ],
+    [
+     "p",
+     "y",
+     0,
+     0,
+     1
+    ]
+   ],
+   "sql": "WITH t AS (SELECT CAST(NULL AS STRING) AS a, 'x' AS b UNION ALL SELECT 'p', 'x' UNION ALL SELECT 'p', 'y') SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, COUNT(*) AS n FROM t GROUP BY ROLLUP(a, b)"
+  },
+  "sample_deviation": {
+   "column_types": [
+    "int",
+    "double"
+   ],
+   "rows": [
+    [
+     1,
+     null
+    ],
+    [
+     2,
+     1.1547005383792515
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS g, CAST(5 AS DOUBLE) AS v UNION ALL SELECT 2, CAST(2 AS DOUBLE) UNION ALL SELECT 2, CAST(4 AS DOUBLE) UNION ALL SELECT 2, CAST(4 AS DOUBLE)) SELECT g, STDDEV_SAMP(v) AS d FROM t GROUP BY g"
+  }
+ },
+ "scalar_probes": {
+  "add_months_clamps": {
+   "group": "temporal",
+   "sql": "ADD_MONTHS(DATE'2024-01-31', 1)",
+   "type": "date",
+   "value": {
+    "date": "2024-02-29"
+   }
+  },
+  "array_compact_nulls": {
+   "group": "function_map",
+   "sql": "ARRAY_COMPACT(ARRAY(1, NULL, 2, NULL, 3))",
+   "type": "array<int>",
+   "value": [
+    "1",
+    "2",
+    "3"
+   ]
+  },
+  "binary_equality": {
+   "group": "text",
+   "sql": "'ABC' = 'abc'",
+   "type": "boolean",
+   "value": false
+  },
+  "bround_negative_tie": {
+   "group": "numeric",
+   "sql": "BROUND(-2.5, 0)",
+   "type": "decimal(2,0)",
+   "value": {
+    "decimal": "-2"
+   }
+  },
+  "bround_tie_down": {
+   "group": "numeric",
+   "sql": "BROUND(2.5, 0)",
+   "type": "decimal(2,0)",
+   "value": {
+    "decimal": "2"
+   }
+  },
+  "bround_tie_up": {
+   "group": "numeric",
+   "sql": "BROUND(1.5, 0)",
+   "type": "decimal(2,0)",
+   "value": {
+    "decimal": "2"
+   }
+  },
+  "char_cast": {
+   "group": "engine",
+   "sql": "CAST('ab' AS CHAR(4))",
+   "type": "string",
+   "value": "ab"
+  },
+  "coalesce_date_with_zero": {
+   "error": {
+    "error_class": "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+    "message": "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"coalesce(DATE '2024-01-01', 0)\" due to data type mismatch: Input to `coalesce` should all be the same type, but it's (\"DATE\" or \"INT\"). SQLSTATE: 42K09; line 1 pos 7",
+    "sqlstate": "42K09"
+   },
+   "group": "compiled_form",
+   "sql": "COALESCE(DATE'2024-01-01', 0)"
+  },
+  "concat_null": {
+   "group": "text",
+   "sql": "CONCAT('a', NULL)",
+   "type": "string",
+   "value": null
+  },
+  "concat_ws_null": {
+   "group": "text",
+   "sql": "CONCAT_WS('-', 'a', NULL, 'b')",
+   "type": "string",
+   "value": "a-b"
+  },
+  "contains_empty": {
+   "group": "function_map",
+   "sql": "CONTAINS('abcdef', '')",
+   "type": "boolean",
+   "value": true
+  },
+  "contains_match": {
+   "group": "function_map",
+   "sql": "CONTAINS('abcdef', 'bcd')",
+   "type": "boolean",
+   "value": true
+  },
+  "date_add_date": {
+   "group": "temporal",
+   "sql": "DATE_ADD(DATE'2024-01-01', 5)",
+   "type": "date",
+   "value": {
+    "date": "2024-01-06"
+   }
+  },
+  "date_add_timestamp": {
+   "group": "temporal",
+   "sql": "DATE_ADD(TIMESTAMP'2024-01-01 14:30:00', 5)",
+   "type": "date",
+   "value": {
+    "date": "2024-01-06"
+   }
+  },
+  "date_format_pattern": {
+   "group": "function_map",
+   "sql": "DATE_FORMAT(TIMESTAMP'2024-05-15 13:45:09', 'yyyy-MM-dd HH:mm:ss')",
+   "type": "string",
+   "value": "2024-05-15 13:45:09"
+  },
+  "date_plus_day": {
+   "group": "temporal",
+   "sql": "DATE'2024-01-01' + INTERVAL '1' DAY",
+   "type": "date",
+   "value": {
+    "date": "2024-01-02"
+   }
+  },
+  "date_plus_week": {
+   "group": "temporal",
+   "sql": "DATE'2024-01-01' + INTERVAL '1' WEEK",
+   "type": "date",
+   "value": {
+    "date": "2024-01-08"
+   }
+  },
+  "date_sub_date": {
+   "group": "temporal",
+   "sql": "DATE_SUB(DATE'2024-01-06', 5)",
+   "type": "date",
+   "value": {
+    "date": "2024-01-01"
+   }
+  },
+  "dayofweek_sunday": {
+   "group": "temporal",
+   "sql": "DAYOFWEEK(DATE'2024-01-07')",
+   "type": "int",
+   "value": 1
+  },
+  "decimal_division": {
+   "group": "numeric",
+   "sql": "CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))",
+   "type": "decimal(23,13)",
+   "value": {
+    "decimal": "0.3333333333333"
+   }
+  },
+  "decimal_to_int": {
+   "group": "numeric",
+   "sql": "CAST(2.7 AS INT)",
+   "type": "int",
+   "value": 2
+  },
+  "dotted_text_to_timestamp": {
+   "error": {
+    "error_class": "CAST_INVALID_INPUT",
+    "message": "[CAST_INVALID_INPUT] The value '2024.01.01' of the type \"STRING\" cannot be cast to \"TIMESTAMP\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018",
+    "sqlstate": "22018"
+   },
+   "group": "compiled_form",
+   "sql": "CAST('2024.01.01' AS TIMESTAMP)"
+  },
+  "double_to_int": {
+   "group": "numeric",
+   "sql": "CAST(2.5E0 AS INT)",
+   "type": "int",
+   "value": 2
+  },
+  "endswith_match": {
+   "group": "function_map",
+   "sql": "ENDSWITH('abcdef', 'def')",
+   "type": "boolean",
+   "value": true
+  },
+  "endswith_null": {
+   "group": "function_map",
+   "sql": "ENDSWITH('abcdef', NULL)",
+   "type": "boolean",
+   "value": null
+  },
+  "extract_fractional_second": {
+   "group": "temporal",
+   "sql": "EXTRACT(SECOND FROM TIMESTAMP'2024-06-15 09:30:12.345')",
+   "type": "decimal(8,6)",
+   "value": {
+    "decimal": "12.345"
+   }
+  },
+  "greatest_null": {
+   "group": "text",
+   "sql": "GREATEST(5, NULL, 2)",
+   "type": "int",
+   "value": 5
+  },
+  "integer_case_condition": {
+   "error": {
+    "error_class": "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+    "message": "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"CASE WHEN 1 THEN 1 ELSE 0 END\" due to data type mismatch: The first parameter requires the \"BOOLEAN\" type, however \"1\" has the type \"INT\". SQLSTATE: 42K09; line 1 pos 7",
+    "sqlstate": "42K09"
+   },
+   "group": "compiled_form",
+   "sql": "CASE WHEN 1 THEN 1 ELSE 0 END"
+  },
+  "integer_div": {
+   "group": "numeric",
+   "sql": "7 DIV 2",
+   "type": "bigint",
+   "value": 3
+  },
+  "integer_division_third": {
+   "group": "numeric",
+   "sql": "1 / 3",
+   "type": "double",
+   "value": 0.3333333333333333
+  },
+  "integer_logical_not": {
+   "error": {
+    "error_class": "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+    "message": "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"(NOT 1)\" due to data type mismatch: The first parameter requires the \"BOOLEAN\" type, however \"1\" has the type \"INT\". SQLSTATE: 42K09; line 1 pos 7",
+    "sqlstate": "42K09"
+   },
+   "group": "compiled_form",
+   "sql": "NOT 1"
+  },
+  "integer_logical_or": {
+   "error": {
+    "error_class": "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE",
+    "message": "[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] Cannot resolve \"(1 OR 0)\" due to data type mismatch: the binary operator requires the input type \"BOOLEAN\", not \"INT\". SQLSTATE: 42K09; line 1 pos 7",
+    "sqlstate": "42K09"
+   },
+   "group": "compiled_form",
+   "sql": "1 OR 0"
+  },
+  "integer_slash": {
+   "group": "numeric",
+   "sql": "1 / 2",
+   "type": "double",
+   "value": 0.5
+  },
+  "json_missing": {
+   "group": "function_map",
+   "sql": "GET_JSON_OBJECT('{\"a\":1}', '$.missing')",
+   "type": "string",
+   "value": null
+  },
+  "json_nested": {
+   "group": "function_map",
+   "sql": "GET_JSON_OBJECT('{\"a\":{\"b\":42},\"c\":null}', '$.a.b')",
+   "type": "string",
+   "value": "42"
+  },
+  "json_null_member": {
+   "group": "function_map",
+   "sql": "GET_JSON_OBJECT('{\"a\":{\"b\":42},\"c\":null}', '$.c')",
+   "type": "string",
+   "value": null
+  },
+  "lcase_equality": {
+   "group": "text",
+   "sql": "'ABC' COLLATE UTF8_LCASE = 'abc'",
+   "type": "boolean",
+   "value": true
+  },
+  "least_null": {
+   "group": "text",
+   "sql": "LEAST(5, NULL, 2)",
+   "type": "int",
+   "value": 2
+  },
+  "like_escaped_percent": {
+   "group": "text",
+   "sql": "'50%' LIKE '50\\%%'",
+   "type": "boolean",
+   "value": true
+  },
+  "negative_decimal_to_int": {
+   "group": "numeric",
+   "sql": "CAST(-2.7 AS INT)",
+   "type": "int",
+   "value": -2
+  },
+  "null_safe_nulls": {
+   "group": "text",
+   "sql": "NULL <=> NULL",
+   "type": "boolean",
+   "value": true
+  },
+  "null_safe_value": {
+   "group": "text",
+   "sql": "'a' <=> NULL",
+   "type": "boolean",
+   "value": false
+  },
+  "nvl2_null": {
+   "group": "function_map",
+   "sql": "NVL2(NULL, 'yes', 'no')",
+   "type": "string",
+   "value": "no"
+  },
+  "nvl2_value": {
+   "group": "function_map",
+   "sql": "NVL2('x', 'yes', 'no')",
+   "type": "string",
+   "value": "yes"
+  },
+  "offset_timestamp": {
+   "group": "temporal",
+   "sql": "TIMESTAMP'2024-06-15 09:30:00+05:00'",
+   "type": "timestamp",
+   "value": {
+    "timestamp": "2024-06-15T04:30:00"
+   }
+  },
+  "offset_timestamp_hour": {
+   "group": "temporal",
+   "sql": "EXTRACT(HOUR FROM TIMESTAMP'2024-06-15 09:30:00+05:00')",
+   "type": "int",
+   "value": 4
+  },
+  "regex_escaped_backslash": {
+   "group": "text",
+   "sql": "REGEXP_REPLACE(TRIM(BOTH '\\\\' FROM '\\\\\\\\a\\\\\\\\b\\\\'), '\\\\\\\\+', '\\\\\\\\')",
+   "type": "string",
+   "value": "a\\b"
+  },
+  "regex_escaped_dollar": {
+   "group": "text",
+   "sql": "REGEXP_REPLACE(TRIM(BOTH '$' FROM '$$a$$b$'), '\\\\$+', '\\\\$')",
+   "type": "string",
+   "value": "a$b"
+  },
+  "regexp_extract_all_group": {
+   "group": "function_map",
+   "sql": "REGEXP_EXTRACT_ALL('a1_b2', '([a-z][0-9])', 1)",
+   "type": "array<string>",
+   "value": [
+    "a1",
+    "b2"
+   ]
+  },
+  "regexp_extract_all_no_match": {
+   "group": "function_map",
+   "sql": "REGEXP_EXTRACT_ALL('abc', '([0-9])', 1)",
+   "type": "array<string>",
+   "value": []
+  },
+  "regexp_extract_default": {
+   "group": "function_map",
+   "sql": "REGEXP_EXTRACT('a1_b2', '([a-z])([0-9])')",
+   "type": "string",
+   "value": "a"
+  },
+  "regexp_extract_group": {
+   "group": "function_map",
+   "sql": "REGEXP_EXTRACT('a1_b2', '([a-z])([0-9])', 1)",
+   "type": "string",
+   "value": "a"
+  },
+  "regexp_extract_no_match": {
+   "group": "function_map",
+   "sql": "REGEXP_EXTRACT('abc', '([0-9]+)', 1)",
+   "type": "string",
+   "value": ""
+  },
+  "regexp_extract_null": {
+   "group": "function_map",
+   "sql": "REGEXP_EXTRACT(NULL, '([0-9]+)', 1)",
+   "type": "string",
+   "value": null
+  },
+  "regexp_extract_whole": {
+   "group": "function_map",
+   "sql": "REGEXP_EXTRACT('a1_b2', '([a-z])([0-9])', 0)",
+   "type": "string",
+   "value": "a1"
+  },
+  "secret_with_one_argument": {
+   "error": {
+    "error_class": "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+    "message": "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `secret` requires 2 parameters but the actual number is 1. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix. SQLSTATE: 42605; line 1 pos 7",
+    "sqlstate": "42605"
+   },
+   "group": "compiled_form",
+   "sql": "SECRET('EXAMPLE')"
+  },
+  "startswith_match": {
+   "group": "function_map",
+   "sql": "STARTSWITH('abcdef', 'abc')",
+   "type": "boolean",
+   "value": true
+  },
+  "startswith_other_case": {
+   "group": "function_map",
+   "sql": "STARTSWITH('abcdef', 'ABC')",
+   "type": "boolean",
+   "value": false
+  },
+  "substring_index_back": {
+   "group": "function_map",
+   "sql": "SUBSTRING_INDEX('a.b.c.d', '.', -2)",
+   "type": "string",
+   "value": "c.d"
+  },
+  "substring_index_front": {
+   "group": "function_map",
+   "sql": "SUBSTRING_INDEX('a.b.c.d', '.', 2)",
+   "type": "string",
+   "value": "a.b"
+  },
+  "substring_index_no_match": {
+   "group": "function_map",
+   "sql": "SUBSTRING_INDEX('abcd', '.', 2)",
+   "type": "string",
+   "value": "abcd"
+  },
+  "substring_index_zero": {
+   "group": "function_map",
+   "sql": "SUBSTRING_INDEX('a.b', '.', 0)",
+   "type": "string",
+   "value": ""
+  },
+  "substring_negative": {
+   "group": "text",
+   "sql": "SUBSTRING('abcdef', -2, 2)",
+   "type": "string",
+   "value": "ef"
+  },
+  "substring_zero": {
+   "group": "text",
+   "sql": "SUBSTRING('abcdef', 0, 3)",
+   "type": "string",
+   "value": "abc"
+  },
+  "to_date_default": {
+   "group": "function_map",
+   "sql": "TO_DATE('2024-05-15')",
+   "type": "date",
+   "value": {
+    "date": "2024-05-15"
+   }
+  },
+  "to_date_format": {
+   "group": "function_map",
+   "sql": "TO_DATE('2024-05-15', 'yyyy-MM-dd')",
+   "type": "date",
+   "value": {
+    "date": "2024-05-15"
+   }
+  },
+  "to_date_null": {
+   "group": "function_map",
+   "sql": "TO_DATE(NULL)",
+   "type": "date",
+   "value": null
+  },
+  "to_timestamp_default": {
+   "group": "function_map",
+   "sql": "TO_TIMESTAMP('2024-05-15 13:45:00')",
+   "type": "timestamp",
+   "value": {
+    "timestamp": "2024-05-15T13:45:00"
+   }
+  },
+  "to_timestamp_epoch": {
+   "group": "function_map",
+   "sql": "TO_TIMESTAMP(1659981729)",
+   "type": "timestamp",
+   "value": {
+    "timestamp": "2022-08-08T18:02:09"
+   }
+  },
+  "trim_characters_first": {
+   "group": "text",
+   "sql": "TRIM('0', '00120030')",
+   "type": "string",
+   "value": "12003"
+  },
+  "try_cast_fraction_text": {
+   "group": "numeric",
+   "sql": "TRY_CAST('2.7' AS INT)",
+   "type": "int",
+   "value": null
+  },
+  "try_cast_invalid_text": {
+   "group": "numeric",
+   "sql": "TRY_CAST('abc' AS INT)",
+   "type": "int",
+   "value": null
+  },
+  "try_divide_zero": {
+   "group": "numeric",
+   "sql": "TRY_DIVIDE(7, 0)",
+   "type": "double",
+   "value": null
+  },
+  "varchar_cast": {
+   "group": "engine",
+   "sql": "CAST('abcdef' AS VARCHAR(3))",
+   "type": "string",
+   "value": "abcdef"
+  },
+  "weekofyear_monday": {
+   "group": "temporal",
+   "sql": "WEEKOFYEAR(DATE'2024-01-01')",
+   "type": "int",
+   "value": 1
+  },
+  "wide_decimal_division": {
+   "group": "numeric",
+   "sql": "CAST(1 AS DECIMAL(20, 4)) / CAST(3 AS DECIMAL(10, 2))",
+   "type": "decimal(33,15)",
+   "value": {
+    "decimal": "0.333333333333333"
+   }
+  }
+ },
+ "tpc_plans": {
+  "tpc-ds": {
+   "errors": {},
+   "sql_sha256": {
+    "q1": "25b58273fb6262858b492132da78d7baf5b729377bcfba891256a357b60dabf5",
+    "q10": "5a541d872b86871520b3e74f30594b80d6f9fe9915e6a98e6c26bc350aa99b36",
+    "q11": "52f4d87b391ab14bd5298f8ee47e1f74d0da809f01d49f5a55861ade1dd35d64",
+    "q12": "791e618e6eaf2b99058d4d603e47806094a62959f4521080e77823e001416eca",
+    "q13": "bf042bd92d400c49e2bf617b4cc742786fe7e49ac13dba20ced08adae05f081d",
+    "q14": "44b0d8d0f712471da9e19b96c950f9f80fb12cebf3a53b2c2f34b5e1e05fcdc0",
+    "q15": "7f03a9bf2cb4dc64c8a319e8b6513e35455288f1881032dd18f02eb8bc8b31eb",
+    "q16": "149173003aee5ccd3dfcebb2aa33f8b652d6a8c90def39fdf9dc4833a4d7fe00",
+    "q17": "3190f57765e0c6db75921e95f6a11b8c443b9b3668e80837ef5a264885ad9639",
+    "q18": "1fb248aaed026b4622b8bbb21814d6da3f397d0630fa7ad30ec938f343ecc30d",
+    "q19": "b6fb64636234b74f0c1cd06ebd45eec116919d8a1cdb1fafe8f75bf918234521",
+    "q2": "47e005c9ea938edf99bb087783da5fad7a798e89ff1f8285f5aed37b09292e69",
+    "q20": "7ad4596729e2cda2f6fae5f276aa7b4d752870404b8e22640d6d74800660c9c0",
+    "q21": "a84f5102fa31885396151eabfaa709537228f6e45fc81db7d2c3c230844cceb8",
+    "q22": "4d2175a54d386360dcd7953f053909f253ddf4bae635d93a2e9753671f44f4b2",
+    "q23": "c4ad45dba593eb95134a1d23eb3b33ab53c8d11d67e0686b9736c3c5f53d2a36",
+    "q24": "d434438fccccb2638d2105cb1a46720fa49b881eab80f1c9a43fccdb3aef2d4b",
+    "q25": "a1f78689267680bb6aefe49e03527e9c0f14c06d9d8c2cfed0b490dadba2320b",
+    "q26": "f9682576bd1ba0e1b6377aaeacaaf7c6d0adba59c32adcac38d46c20db31f93a",
+    "q27": "2774c308af366c6dfdaf752ff09702bfd67fa4f5f1a1ebfeccba7211a49749fc",
+    "q28": "1c2b124ba79ff769b9d4c6900ccd63eccb2e7c034bc232b9ada1470047f97a48",
+    "q29": "d216161f02372c4ca14b001b95821d76439decd625071be2420038541a641e31",
+    "q3": "d2da0195750646296673de8dbf095835f9efbdf1377de1c60200e15903390382",
+    "q30": "ce0f367cd429c318e0baf2a0c4176c9c8404406af400aac6fe756dc9a3d279a4",
+    "q31": "2c65af00afb970ce72989e6aafc37f9985c152de2773a3aea88f5fe8b4ca39f5",
+    "q32": "a596e05fc414eb2bedf3a116c02ac5554512a0e777aa60ea530f17be631ee33b",
+    "q33": "ec47cb3652eff2d47ea5e1dcb3cfd58d4406ff08249860099900a486c1e41bc3",
+    "q34": "9bbff274ffe264e71a60946c866dbb988102beb974b763ae3075c467a49c2577",
+    "q35": "c9df8710babf9c505a6b08bc2955fbcd81bd6bfb85dba9dd8bb2ae9e90a5b407",
+    "q36": "49eeee8325ffe2a2e896ab5906823e5a6ca0518a3d6f203e06e05cdfc0e35f93",
+    "q37": "aa18097d69cffbc28405c55999d04d9603fe9a9e5858cacaf0c9983c9a239137",
+    "q38": "7119330add667e41733cd166c985b6e67e441c8ab3b85d78a4f88e2af76beaaf",
+    "q39": "05babcd64eef68db6a405f6a0b0bf74179204609b9e77907974e88fdef9293fb",
+    "q4": "d869278da6f60246fbd565871a77835af1616c81d520ffa835f3f12a0782bdda",
+    "q40": "941a380318b3157706333297ec18a8392822af1de7b1b75b7786534e84ef549e",
+    "q41": "9e8d578a67bb47c940ab3432c04dcd31e897efe20045b2457d4f4a19c638033b",
+    "q42": "ca76082501ffc8e5784d1f756ff578ad5e16bf67054cf7e4ca1a1e3bbaf3a03e",
+    "q43": "635cc576a029872b18c02e57e88e16f4738f2785d48430a940fa79d15646dd36",
+    "q44": "956edb9c9c90bec205fea6cd598bcb7505b0ddc8e28f031a4d5057051b15318b",
+    "q45": "5dad4294bae4b34623ba7937661daf5198bbbfb79b2c62741b76a089332443ec",
+    "q46": "8473deb03fc64903c78ed3aed27430cc9783828ac9bcfde150de9101a0522ed5",
+    "q47": "66f74053872cf945655a79e84ad5cf98b8aee4a16e2e4eb6a97c64851356859d",
+    "q48": "b7f19c7e81636b22d895ca4b97e8bcb479a47442308a415a5b9d4037e9591fda",
+    "q49": "c7665613ff03abbec9e522811b5350ef5f135e764a2c28da737f4d314ce9efe5",
+    "q5": "b2ddeb3aaa4252d9c00a482507d2181583048dbf01e440e30df898a5dbf5f6c5",
+    "q50": "3d481a6c3c1c1ebab2e8d0c178d3d10e61b10b7c7b7cec473106d7cb12c53b20",
+    "q51": "d4da37351bbe262a1e2a42adcd408608bf537911e3938f26dea29bdb2afed479",
+    "q52": "e8e7a64386b5e85a39fd89ecc8e2baaa300f4deb46183a754ff70818205eb5e1",
+    "q53": "2f14e9d26fbf049727ef7bb94ae4eb7db85d6abfa3b008a9bd9a59e965dd3532",
+    "q54": "588a11e9a39cf428ad91b45452c51ea638721d16e9cad7d911460ac712c6ea38",
+    "q55": "cc0dd74deec0eb32c479405618aff57f8ff1fcd5c27c7a7884dbb49848716001",
+    "q56": "8306101a4fd7550e46859d29844e1cbcb1d2df9e13f28d4725eb93d80c24cdc2",
+    "q57": "fbcea2a11e3b56562c69b9c8627001f5f6892866de47eb8087bdd6c6c03b2dbe",
+    "q58": "e69056028c3c4c58283c9baa101f6aff8782d7b49bb4f9fb0febabd07c8cda44",
+    "q59": "f9ad60167a14726f2ae47f094eef773cb2455fd2410bd3fca6fc63d0860e4ca3",
+    "q6": "ccc5a60b5386ffa3fc818dd013ebc32b091e7d7ae46bc282701d15241dae4177",
+    "q60": "2d0d6fccdc198079d900708ecd9eb595ea4f57f27084cf6a9b74ed1bca6ce133",
+    "q61": "644ffb7caede4d2f1cf2cf40d31dfeaa0e035bee077d5c826843eb85e0ed79e5",
+    "q62": "bd0cbf45d16a4fb986c92c93014d54fe7b5e2669ba40f9ff5e52d3563c13e722",
+    "q63": "65dd305cb036c5f63a119b220fdad892851a28577d75e7741ef3434b21f174ae",
+    "q64": "bc8b71e920c550c30b42f51b655b3832f2bdec152b5d8d2f5f8528776bc2b6a4",
+    "q65": "e0ddad22c053ddd1dfa2ef6ada6f1c85a23c91fe51513bff5e87408e95eb9cfa",
+    "q66": "e35d0bc428cd7788e4b267d716bb5e758a15a93386c2b1660ca1178bded694df",
+    "q67": "1832f79545cbe0904747881c743d4dd52f362b90fd46ea77b0fd9530c3564a5e",
+    "q68": "3e8e7b26857d8c82f1f3a9b1786fded9bb31246f481c19a970fe2b7ded5e032d",
+    "q69": "9d7731bea2c84167854c5eeaf061e1fa15f70f7d7da033c40c4e3e1c1e86482c",
+    "q7": "cd25f8cfe10ead7b508305a84e8d14cb6372e1ab34605ca660a547f000c24071",
+    "q70": "add9f3ac2c6579347f49175a0a07e9ba44e81c3c80bffd9fe8db7ccf9b0828e3",
+    "q71": "bfdd912ef1db53a77505a73f8c760de7df6b3f25d5837369f4ffab23106a0442",
+    "q72": "2b451d11ad29f657d099703ab2f234592ec149fae95e5ec56bf3c7c688df7e37",
+    "q73": "bed0515093bd1872c6c8056d0ad84b819dbd690efd95ca0a10d4e9177a4ae23a",
+    "q74": "81116dc3a8fac1c9577594c48afc3291de057e642f6d9eb92818275caf4a8d57",
+    "q75": "9a9e1cbdab1442f45a317258d2047dc1a572a318e3d91a81f38f9df3d3a2b2ff",
+    "q76": "06b797e44aa9c6d01e4f25da4d9023356c9bec00fe5c8528c99c78b1de7a8ca8",
+    "q77": "849bef9cb666106052c6b64a4374e414d9273f6c149ec108a61b1fb7b687fd72",
+    "q78": "ae0051aa823f1e24f4e3ab5b5ddd5c58c0f4bdb4b3a75a8d8a4679c6a5378561",
+    "q79": "655ba2419391fe8e292b1184708756526e4822eb022f7771d2d069641238920c",
+    "q8": "4636bdd45e0f5693054c1ca4f1ef030c28a4b4f287fa2f4e97313c5a6bc4ac8d",
+    "q80": "8fb6d556e4bdba8d64bcfbaf119ac0b09a753ad8a0c0819849e38d9dae434c88",
+    "q81": "836ee99e4d6840177a9a30a79ae1ed0c795560f063ab2f7d119f3bf714fc13c7",
+    "q82": "02e4a1e791f5952773b95f8eabaec638a5f17a7a4abb520a1220f3dd63cbb5e6",
+    "q83": "3406215aeb5793492c9150c0dcf23868585ea882de24c84c97543ede334a06c2",
+    "q84": "64deab1d29373c7b692c2a0b170356e3561f8bc511331787c6c73b6fcc8c29e8",
+    "q85": "4ac6487f2810388ca7f8947a91733d43ecfcd1f981b17194dc55c728a8dc4131",
+    "q86": "706d9aae55b60f2a594548d4c33c7a5a5bb9512bfabb316f06eddc3127555c04",
+    "q87": "a5f94f84127843fee9a02d42148de3fd7701d7a4c34aabf0485aa9ca42aa2848",
+    "q88": "e81cd6916d6ad52f2b04f5e3f8fe9801c9fd37b2e7b3b13d8f665f785d2a431a",
+    "q89": "f9c73984688ef4c14d7a2eee6d2b09bd793c07779d7e064199344174d43f5094",
+    "q9": "77cf5f8fa6f20e6e01b44b313f141c170c04dbeab8a15b974750908d341bde3b",
+    "q90": "ad5a74e2753fdfab53e935f8acdc0aaa2323025fa888a1cb8bf8c5d70611ce68",
+    "q91": "67a308c2218d67b8f9734d26d069096d536392616caacbe91b91d1b293857c16",
+    "q92": "e800e380d86fb86c5f378e24219c36520bf1f466f8571303b71a82863c867cbb",
+    "q93": "e1923726c93a541fabae6608453d7d4489f5675312d7561a3dfac46960d50416",
+    "q94": "f07dbfcdbe9d86f386da78c76d1760db9d071523d7eb674b12fe4d2391e3f4d5",
+    "q95": "b11abcb2bb45e862e41171be35cf4fe49a4fefde3fefbf180e892a28cb89370a",
+    "q96": "18e5784f54767038a254f1b94e70ed91d764b2805022601f9854e2e6f3863649",
+    "q97": "d11bd23eccb2e0a4314f59e70819b06ba6a4a2c2555f9a446b20ca5e1a72e1d9",
+    "q98": "d7990d894f51fdd78b3ec38ffea4fe86fd3a591855a6d781920ff9c5a04a6fea",
+    "q99": "ea878f5a2a037f0af4976eeff1b5894a5636b180d0833f9da0acb4ae3ec32222"
+   },
+   "tables": "samples.tpcds_sf1"
+  },
+  "tpc-h": {
+   "errors": {},
+   "sql_sha256": {
+    "q1": "7f07198c499fabfdd4b3f4df9c344957297bc4ddf676228b629c6ef616c1736e",
+    "q10": "e7578211bf88a0307ea5025c9f8677343b17a3fc0f224144363cba356183c2bc",
+    "q11": "88b769c61fd8ff286fb996ef298ede7dace929a46f8f1036579edd40cb57a938",
+    "q12": "fcbed34c4b2b0fee738dd7d52b8e6db42cdbeba9f62414f9b2027c6288722a7f",
+    "q13": "db16d2ee6b06a9f3478db4eb271b1cc7e9bdd7963176dd86a723a2d6bee40667",
+    "q14": "6456f84c0e27d8068c5ef003fe1eeb3726bb43cf95d28f7a8b5893fe2d34d487",
+    "q15": "3c4920174468b91c1a6173a66af2e4bd72c843ebfe4ec64496fab39c8c82fdf4",
+    "q16": "2ba8b75c448bc8dd8a14971166208b4c2cd07c853fc237e7410594f3f103d5b2",
+    "q17": "bbf7231c367dea88100c5fcf34b67b7a56c221ac299a78f87c03adecbfb98645",
+    "q18": "5f6d37c26e39188cebde3d80bdfa65d64de3e5c93f39cb2fa8f6adef1a4c93a9",
+    "q19": "09f03dea00723796ef757a2e895089caa14a8ca32a7414877a2c3cffe2dc364f",
+    "q2": "0caf6abcfe96fd529765d1f60c4ae13b953e954636193dff646318cd45d27192",
+    "q20": "840f17453476194b688d0681413d3e6d8dcbfe77203fd05034814d539c74c2d3",
+    "q21": "e8078b2e71addcfbea278a70ef6d56538ca9ee944567a25dffb079ce129d6ef5",
+    "q22": "5754ba7549eb464367300fa0df6f5611304ae0d3c3e421398a0a45bbe8d6b649",
+    "q3": "243f9edecf9a79215ca051988ee24cfd047cb7f9bc4b3da01801a665b450caf5",
+    "q4": "81503bc264356a54ade1fefeb9a1fd6df16fa13454434f8968b6838fd9a3882d",
+    "q5": "19b921a34181834b28a21ea9aa5d8995032b1832f744321652c4e05166ffc53b",
+    "q6": "8243bebd4a7905f4edaba37783ca9ad88b55b4745ff8582e801850d89a4ada80",
+    "q7": "9f573936fd48914ca229e8204c34e45101d8a2dbc0c28a617455aec6d037acf0",
+    "q8": "ef9b673a634e21d1594390387818320e375c3b897bf9f26d81b3eb739c69d1b4",
+    "q9": "c977cf53a0e235da7ce1c1dd00937887935a7a47eaa689d6200ed0ab1a9b71f7"
+   },
+   "tables": "samples.tpch"
+  }
+ },
+ "vectors": {
+  "results": {
+   "abap_alpha_input_pads_numbers_only": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "0000000123"
+     ],
+     [
+      "0000000042"
+     ],
+     [
+      "A123"
+     ],
+     [
+      "0000000012"
+     ],
+     [
+      "0000000123"
+     ]
+    ],
+    "sql": "CASE WHEN TRIM(CAST(source_fields.matnr AS STRING)) <> '' AND TRIM(LEADING '0123456789' FROM TRIM(CAST(source_fields.matnr AS STRING))) = '' AND LENGTH(TRIM(LEADING '0' FROM TRIM(CAST(source_fields.matnr AS STRING)))) <= 10 THEN LPAD(TRIM(LEADING '0' FROM TRIM(CAST(source_fields.matnr AS STRING))), 10, '0') ELSE SUBSTRING(RTRIM(CAST(source_fields.matnr AS STRING)), 1, 10) END"
+   },
+   "abap_alpha_output_strips_leading_zeros": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "120"
+     ],
+     [
+      "A0"
+     ],
+     [
+      "X0"
+     ]
+    ],
+    "sql": "TRIM(LEADING '0' FROM CAST(source_fields.matnr AS STRING))"
+   },
+   "abap_condense_collapses_blanks": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a b"
+     ],
+     [
+      "x"
+     ],
+     [
+      "a b"
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(TRIM(BOTH ' ' FROM source_fields.maktx), ' +', ' ')"
+   },
+   "abap_div_rounds_down": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -4
+     ],
+     [
+      -3
+     ]
+    ],
+    "sql": "(source_fields.x - (source_fields.x % 2 + 2) % 2) DIV 2"
+   },
+   "abap_inequality_reads_null_as_initial": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "deleted"
+     ],
+     [
+      "active"
+     ],
+     [
+      "active"
+     ]
+    ],
+    "sql": "CASE WHEN source_fields.loekz IS NULL OR source_fields.loekz <> 'X' THEN 'active' ELSE 'deleted' END"
+   },
+   "abap_is_initial_covers_blanks_and_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "some"
+     ],
+     [
+      "none"
+     ],
+     [
+      "none"
+     ],
+     [
+      "none"
+     ]
+    ],
+    "sql": "CASE WHEN source_fields.kunnr IS NULL OR RTRIM(CAST(source_fields.kunnr AS STRING)) = '' THEN 'none' ELSE 'some' END"
+   },
+   "abap_mod_is_never_negative": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      1
+     ],
+     [
+      0
+     ]
+    ],
+    "sql": "(source_fields.x % 2 + 2) % 2"
+   },
+   "abap_offset_counts_from_zero": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "CDEF"
+     ],
+     [
+      "3456"
+     ]
+    ],
+    "sql": "SUBSTRING(CAST(source_fields.matnr AS STRING), 3, 4)"
+   },
+   "abap_template_reads_null_as_initial": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "C-17"
+     ],
+     [
+      "C-"
+     ]
+    ],
+    "sql": "'C-' || COALESCE(CAST(source_fields.kunnr AS STRING), '')"
+   },
+   "atl_decode_condition_pairs": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      3
+     ],
+     [
+      3
+     ]
+    ],
+    "sql": "CASE WHEN a = 'x' THEN 1 WHEN b = 'y' THEN 2 ELSE 3 END"
+   },
+   "atl_global_variable_default": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "2024.01.01"
+     ],
+     [
+      "2024.02.29"
+     ]
+    ],
+    "sql": "COALESCE(a, :G_START_DATE)"
+   },
+   "atl_ifthenelse_null_condition": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "Y"
+     ],
+     [
+      "N"
+     ],
+     [
+      "N"
+     ]
+    ],
+    "sql": "CASE WHEN q > 0 THEN 'Y' ELSE 'N' END"
+   },
+   "atl_lpad_truncates_long_input": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "007"
+     ],
+     [
+      "abc"
+     ],
+     [
+      "abc"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LPAD(a, 3, '0')"
+   },
+   "atl_ltrim_blanks_ext_strips_tabs": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "x "
+     ],
+     [
+      ""
+     ],
+     [
+      "x"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(LEADING (' ' || CHR(9)) FROM a)"
+   },
+   "atl_ltrim_blanks_keeps_trailing": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "x "
+     ],
+     [
+      ""
+     ],
+     [
+      "x"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(LEADING (' ' || CHR(9)) FROM a)"
+   },
+   "atl_nvl_keeps_empty_string": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "x"
+     ],
+     [
+      ""
+     ],
+     [
+      " "
+     ],
+     [
+      "v"
+     ]
+    ],
+    "sql": "COALESCE(a, 'x')"
+   },
+   "atl_replace_substr_is_literal": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      ""
+     ],
+     [
+      "abc"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REPLACE(a, '.', '')"
+   },
+   "atl_rtrim_blanks_ext_strips_tabs": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      " x"
+     ],
+     [
+      ""
+     ],
+     [
+      "x"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(TRAILING (' ' || CHR(9)) FROM a)"
+   },
+   "atl_rtrim_blanks_keeps_leading": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      " x"
+     ],
+     [
+      ""
+     ],
+     [
+      "x"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(TRAILING (' ' || CHR(9)) FROM a)"
+   },
+   "atl_substr_negative_start": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "de"
+     ],
+     [
+      "xy"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, -3, 2)"
+   },
+   "atl_substr_zero_start": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 1, 3)"
+   },
+   "atl_word_ext_is_one_based": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "y"
+     ],
+     [
+      "q"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SPLIT_PART(a, '/', 2)"
+   },
+   "bigquery_average_of_integers": {
+    "column_types": [
+     "int",
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1.5
+     ],
+     [
+      2,
+      -1.5
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, AVG(q) AS m FROM t GROUP BY g"
+   },
+   "bigquery_concat_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(a, b)"
+   },
+   "bigquery_double_quotes_are_strings": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ]
+    ],
+    "sql": "SELECT id FROM t WHERE a = 'abc'"
+   },
+   "bigquery_float_to_int64_rounds": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      3
+     ],
+     [
+      -1
+     ],
+     [
+      -3
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(f, 0) AS BIGINT)"
+   },
+   "bigquery_greatest_propagates_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      -2
+     ]
+    ],
+    "sql": "CASE WHEN q IS NULL OR r IS NULL THEN NULL ELSE GREATEST(q, r) END"
+   },
+   "bigquery_integer_division_keeps_fraction": {
+    "column_types": [
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      -3.5
+     ],
+     [
+      2.0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q / r"
+   },
+   "bigquery_order_by_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      1
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v"
+   },
+   "bigquery_safe_divide_by_zero": {
+    "column_types": [
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRY_DIVIDE(q, r)"
+   },
+   "bigquery_substr_zero_is_one": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 0, 3)"
+   },
+   "clickhouse_average_of_integers": {
+    "column_types": [
+     "int",
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1.5
+     ],
+     [
+      2,
+      -1.5
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, AVG(q) AS m FROM t GROUP BY g"
+   },
+   "clickhouse_bare_intersect_keeps_duplicates": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      1
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT v FROM t INTERSECT ALL SELECT v FROM u"
+   },
+   "clickhouse_concat_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(a, b)"
+   },
+   "clickhouse_date_diff_month_boundaries": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      1
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEDIFF(MONTH, DATE_TRUNC('month', d1), DATE_TRUNC('month', d2))"
+   },
+   "clickhouse_descending_nulls_last": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3,
+      5
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2,
+      null
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v DESC"
+   },
+   "clickhouse_integer_division_keeps_fraction": {
+    "column_types": [
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      0.25
+     ],
+     [
+      -3.5
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q / r"
+   },
+   "clickhouse_limit_binds_to_last_union_select": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT 2 AS x UNION ALL SELECT * FROM (SELECT 1 AS x ORDER BY x NULLS FIRST LIMIT 1) AS _u"
+   },
+   "clickhouse_multi_if_takes_first_true_branch": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "big"
+     ],
+     [
+      "mid"
+     ],
+     [
+      "small"
+     ],
+     [
+      "small"
+     ]
+    ],
+    "sql": "CASE WHEN x > 5 THEN 'big' WHEN x > 1 THEN 'mid' ELSE 'small' END"
+   },
+   "clickhouse_position_takes_haystack_first": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "INSTR(a, 'b')"
+   },
+   "clickhouse_substring_negative_offset": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "cd"
+     ],
+     [
+      "yz"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, -2, 2)"
+   },
+   "clickhouse_to_int32_truncates": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      -2
+     ],
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(f AS INT)"
+   },
+   "databricks_average_of_integers": {
+    "column_types": [
+     "int",
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1.5
+     ],
+     [
+      2,
+      -1.5
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, AVG(q) AS m FROM t GROUP BY g"
+   },
+   "databricks_bround_half_to_even": {
+    "column_types": [
+     "decimal(9,0)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0"
+      }
+     ],
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      {
+       "decimal": "0"
+      }
+     ],
+     [
+      {
+       "decimal": "-2"
+      }
+     ],
+     [
+      {
+       "decimal": "-2"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "BROUND(x, 0)"
+   },
+   "databricks_concat_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(a, b)"
+   },
+   "databricks_datediff_end_comes_first": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      1
+     ],
+     [
+      -1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEDIFF(d2, d1)"
+   },
+   "databricks_datediff_month_counts_whole_months": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      0
+     ],
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEDIFF(MONTH, d1, d2)"
+   },
+   "databricks_decimal_to_int_truncates": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      -1
+     ],
+     [
+      -2
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(x AS INT)"
+   },
+   "databricks_greatest_ignores_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      5
+     ],
+     [
+      3
+     ],
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      -2
+     ]
+    ],
+    "sql": "GREATEST(q, r)"
+   },
+   "databricks_integer_division_keeps_fraction": {
+    "column_types": [
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      -3.5
+     ],
+     [
+      2.0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q / r"
+   },
+   "databricks_left_anti_join_keeps_null_keys": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      3
+     ]
+    ],
+    "sql": "SELECT id FROM t LEFT ANTI JOIN u ON t.a = u.b"
+   },
+   "databricks_like_escaped_percent": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "a LIKE '50\\\\%%'"
+   },
+   "databricks_null_safe_equality": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "a <=> b"
+   },
+   "databricks_order_by_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      1
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v"
+   },
+   "databricks_regexp_replace_group_reference": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a<1>b<2>"
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(a, '([0-9])', '<$1>')"
+   },
+   "databricks_substring_zero_is_one": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 0, 3)"
+   },
+   "databricks_try_divide_by_zero": {
+    "column_types": [
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRY_DIVIDE(q, r)"
+   },
+   "datastage_field_missing_occurrence_is_empty": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "y"
+     ],
+     [
+      ""
+     ],
+     [
+      ""
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SPLIT_PART(a, '-', 2)"
+   },
+   "datastage_if_nonzero_is_true": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "Y"
+     ],
+     [
+      "N"
+     ],
+     [
+      "Y"
+     ],
+     [
+      "Y"
+     ]
+    ],
+    "sql": "CASE WHEN q <> 0 THEN 'Y' ELSE 'N' END"
+   },
+   "datastage_job_parameter_prefix": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "R7x"
+     ],
+     [
+      "R7"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": ":pRunId || a"
+   },
+   "datastage_not_of_number": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      0
+     ],
+     [
+      0
+     ]
+    ],
+    "sql": "CASE WHEN NOT (q) <> 0 THEN 1 ELSE 0 END"
+   },
+   "datastage_null_to_empty_concatenation": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a-b"
+     ],
+     [
+      "-b"
+     ],
+     [
+      "a-"
+     ],
+     [
+      "-"
+     ],
+     [
+      "-b"
+     ]
+    ],
+    "sql": "COALESCE(CAST(a AS STRING), '') || '-' || COALESCE(CAST(b AS STRING), '')"
+   },
+   "datastage_null_to_zero": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      1
+     ],
+     [
+      0
+     ]
+    ],
+    "sql": "COALESCE(q, 0) + 1"
+   },
+   "datastage_substring_dynamic_bounds": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      ""
+     ],
+     [
+      "cd"
+     ],
+     [
+      "ef"
+     ]
+    ],
+    "sql": "SUBSTRING(a, CASE WHEN s < 1 THEN 1 ELSE s END, CASE WHEN n < 0 THEN 0 ELSE n END)"
+   },
+   "datastage_substring_start_below_one": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 1, 3)"
+   },
+   "datastage_trim_all_occurrences": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      ""
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REPLACE(CAST(a AS STRING), '0', '')"
+   },
+   "datastage_trim_character_collapses_runs": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a-b"
+     ],
+     [
+      ""
+     ],
+     [
+      "a-b"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(TRIM(BOTH '-' FROM a), '-+', '-')"
+   },
+   "datastage_trim_collapses_spaces_and_tabs": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      null
+     ],
+     [
+      ""
+     ],
+     [
+      ""
+     ],
+     [
+      "a b"
+     ],
+     [
+      "a b"
+     ],
+     [
+      "x"
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(TRIM(BOTH ' \\t' FROM a), '[ \\\\t]+', ' ')"
+   },
+   "datastage_trim_leading_zeros": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "120"
+     ],
+     [
+      ""
+     ],
+     [
+      "120"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(LEADING '0' FROM a)"
+   },
+   "datastage_trim_trailing_zeros": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "00012"
+     ],
+     [
+      ""
+     ],
+     [
+      "012"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(TRAILING '0' FROM a)"
+   },
+   "datastage_trimb_strips_trailing_blanks": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      " a"
+     ],
+     [
+      "a"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(TRAILING ' \\t' FROM a)"
+   },
+   "dax_addition_reads_blank_as_zero": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      2
+     ],
+     [
+      1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CASE WHEN x IS NULL AND y IS NULL THEN NULL ELSE COALESCE(x, 0) + COALESCE(y, 0) END"
+   },
+   "dax_ampersand_reads_blank_as_empty": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      "b"
+     ],
+     [
+      "a"
+     ]
+    ],
+    "sql": "COALESCE(a, '') || COALESCE(b, '')"
+   },
+   "dax_blank_equals_zero": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "zero"
+     ],
+     [
+      "zero"
+     ],
+     [
+      "other"
+     ]
+    ],
+    "sql": "CASE WHEN COALESCE(x, 0) = 0 THEN 'zero' ELSE 'other' END"
+   },
+   "dax_divide_by_zero_is_blank": {
+    "column_types": [
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CASE WHEN r IS NULL OR r = 0 THEN NULL ELSE q / r END"
+   },
+   "dax_less_than_reads_blank_as_zero": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "low"
+     ],
+     [
+      "low"
+     ],
+     [
+      "high"
+     ]
+    ],
+    "sql": "CASE WHEN COALESCE(x, 0) < 1 THEN 'low' ELSE 'high' END"
+   },
+   "dax_mod_takes_divisor_sign": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      0
+     ]
+    ],
+    "sql": "(x % 3 + 3) % 3"
+   },
+   "dax_strict_equality_separates_blank": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "zero"
+     ],
+     [
+      "other"
+     ],
+     [
+      "other"
+     ]
+    ],
+    "sql": "CASE WHEN x <=> 0 THEN 'zero' ELSE 'other' END"
+   },
+   "dax_text_equality_ignores_case": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "same"
+     ],
+     [
+      "same"
+     ],
+     [
+      "other"
+     ]
+    ],
+    "sql": "CASE WHEN LOWER(COALESCE(a, '')) = 'abc' THEN 'same' ELSE 'other' END"
+   },
+   "dax_trim_collapses_interior_spaces": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a b"
+     ],
+     [
+      "x"
+     ],
+     [
+      "a b"
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(TRIM(BOTH ' ' FROM a), ' +', ' ')"
+   },
+   "db2_concat_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(a, b)"
+   },
+   "db2_decimal_to_integer_truncates": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      -1
+     ],
+     [
+      -2
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(x AS INT)"
+   },
+   "db2_descending_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      5
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v DESC NULLS FIRST"
+   },
+   "db2_equality_pads_trailing_spaces": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "RTRIM(a) = RTRIM(b)"
+   },
+   "db2_fetch_first_with_nulls_last": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT id FROM t ORDER BY v NULLS LAST LIMIT 2"
+   },
+   "db2_greatest_propagates_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      -2
+     ]
+    ],
+    "sql": "CASE WHEN q IS NULL OR r IS NULL THEN NULL ELSE GREATEST(q, r) END"
+   },
+   "db2_integer_division": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q DIV r"
+   },
+   "db2_locate_needle_comes_first": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "INSTR(a, 'b')"
+   },
+   "db2_value_returns_first_non_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "z"
+     ],
+     [
+      ""
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "COALESCE(a, b, 'z')"
+   },
+   "duckdb_anti_join_keeps_null_keys": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      3
+     ]
+    ],
+    "sql": "SELECT id FROM t LEFT ANTI JOIN u ON t.a = u.b"
+   },
+   "duckdb_concat_ignores_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      "b"
+     ],
+     [
+      "a"
+     ],
+     [
+      ""
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(COALESCE(CAST(a AS STRING), ''), COALESCE(CAST(b AS STRING), ''))"
+   },
+   "duckdb_date_diff_month_boundaries": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEDIFF(MONTH, DATE_TRUNC('month', d1), DATE_TRUNC('month', d2))"
+   },
+   "duckdb_descending_nulls_last": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3,
+      5
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2,
+      null
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v DESC"
+   },
+   "duckdb_substring_negative_start": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ef"
+     ],
+     [
+      "xy"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, -2, 2)"
+   },
+   "hive_average_of_integers": {
+    "column_types": [
+     "int",
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1.5
+     ],
+     [
+      2,
+      -1.5
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, AVG(q) AS m FROM t GROUP BY g"
+   },
+   "hive_bround_half_to_even": {
+    "column_types": [
+     "decimal(9,0)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0"
+      }
+     ],
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      {
+       "decimal": "0"
+      }
+     ],
+     [
+      {
+       "decimal": "-2"
+      }
+     ],
+     [
+      {
+       "decimal": "-2"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "BROUND(x, 0)"
+   },
+   "hive_concat_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(a, b)"
+   },
+   "hive_datediff_end_comes_first": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      -1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEDIFF(d2, d1)"
+   },
+   "hive_decimal_to_int_truncates": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      -1
+     ],
+     [
+      -2
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(x AS INT)"
+   },
+   "hive_division_by_zero_is_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "null"
+     ],
+     [
+      "null"
+     ],
+     [
+      "null"
+     ],
+     [
+      "value"
+     ]
+    ],
+    "sql": "CASE WHEN (q / NULLIF(r, 0)) IS NULL THEN 'null' ELSE 'value' END"
+   },
+   "hive_greatest_propagates_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      -2
+     ]
+    ],
+    "sql": "CASE WHEN q IS NULL OR r IS NULL THEN NULL ELSE GREATEST(q, r) END"
+   },
+   "hive_left_semi_join_never_duplicates": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ]
+    ],
+    "sql": "SELECT id FROM t LEFT SEMI JOIN u ON (t.a = u.b)"
+   },
+   "hive_null_safe_equality": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "a <=> b"
+   },
+   "hive_order_by_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      1
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v"
+   },
+   "hive_regexp_replace_is_global": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a#b#"
+     ],
+     [
+      "##"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(a, '[0-9]', '#')"
+   },
+   "hive_substr_zero_is_one": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 0, 3)"
+   },
+   "informatica_add_to_date_clamps_month_end": {
+    "column_types": [
+     "timestamp"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "timestamp": "2024-02-29T00:00:00"
+      }
+     ],
+     [
+      {
+       "timestamp": "2023-02-28T08:30:00"
+      }
+     ],
+     [
+      {
+       "timestamp": "2024-01-15T00:00:00"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEADD(MONTH, 1, d1)"
+   },
+   "informatica_concat_ignores_one_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      "b"
+     ],
+     [
+      "a"
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE CONCAT(COALESCE(CAST(a AS STRING), ''), COALESCE(CAST(b AS STRING), '')) END"
+   },
+   "informatica_decode_matches_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "missing"
+     ],
+     [
+      "active"
+     ],
+     [
+      "other"
+     ],
+     [
+      "other"
+     ]
+    ],
+    "sql": "CASE WHEN a <=> NULL THEN 'missing' WHEN a <=> 'A' THEN 'active' ELSE 'other' END"
+   },
+   "informatica_decode_true_first_match": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "missing"
+     ],
+     [
+      "high"
+     ],
+     [
+      "low"
+     ],
+     [
+      "low"
+     ]
+    ],
+    "sql": "CASE WHEN a IS NULL THEN 'missing' WHEN q >= 10 THEN 'high' ELSE 'low' END"
+   },
+   "informatica_iif_numeric_condition": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "Y"
+     ],
+     [
+      "N"
+     ],
+     [
+      "Y"
+     ],
+     [
+      "N"
+     ]
+    ],
+    "sql": "CASE WHEN q <> 0 THEN 'Y' ELSE 'N' END"
+   },
+   "informatica_iif_two_argument_string": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "Y"
+     ],
+     [
+      ""
+     ],
+     [
+      ""
+     ]
+    ],
+    "sql": "CASE WHEN q > 0 THEN 'Y' ELSE '' END"
+   },
+   "informatica_is_spaces_rejects_empty": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CASE WHEN a IS NULL THEN NULL ELSE LENGTH(a) > 0 AND LENGTH(TRIM(BOTH ' \\t\\r\\n' FROM a)) = 0 END"
+   },
+   "informatica_ltrim_keeps_tabs": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "x "
+     ],
+     [
+      "\tx"
+     ],
+     [
+      "\tx"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LTRIM(a)"
+   },
+   "informatica_mapping_parameter_with_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "R7x"
+     ],
+     [
+      "R7"
+     ]
+    ],
+    "sql": "CASE WHEN :RUN_ID IS NULL AND a IS NULL THEN NULL ELSE CONCAT(COALESCE(CAST(:RUN_ID AS STRING), ''), COALESCE(CAST(a AS STRING), '')) END"
+   },
+   "informatica_replacestr_null_removes": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      ""
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REPLACE(a, 'x', '')"
+   },
+   "informatica_substr_negative_start": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "de"
+     ],
+     [
+      "xy"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, -3, 2)"
+   },
+   "informatica_substr_zero_start": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 1, 3)"
+   },
+   "informatica_to_integer_rounds": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      3
+     ],
+     [
+      -1
+     ],
+     [
+      -2
+     ],
+     [
+      -3
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(CAST(ROUND(CAST(x AS DOUBLE), 0) AS DOUBLE), 0) AS BIGINT)"
+   },
+   "informatica_to_integer_truncates": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      -2
+     ],
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(CASE WHEN CAST(x AS DOUBLE) >= 0 THEN FLOOR(CAST(x AS DOUBLE)) ELSE CEIL(CAST(x AS DOUBLE)) END, 0) AS BIGINT)"
+   },
+   "informatica_trunc_toward_zero": {
+    "column_types": [
+     "decimal(19,6)"
+    ],
+    "outcome": "equal_values",
+    "rows": [
+     [
+      {
+       "decimal": "12.3"
+      }
+     ],
+     [
+      {
+       "decimal": "-12.3"
+      }
+     ],
+     [
+      {
+       "decimal": "0"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CASE WHEN x >= 0 THEN FLOOR(x * 10.0) ELSE CEIL(x * 10.0) END / 10.0"
+   },
+   "m_query_equality_is_null_safe": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "a <=> b"
+   },
+   "m_query_inequality_is_null_safe": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      true
+     ]
+    ],
+    "sql": "a IS DISTINCT FROM b"
+   },
+   "m_query_int64_from_decimal_half_to_even": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      0
+     ],
+     [
+      2
+     ],
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      -2
+     ],
+     [
+      -2
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(BROUND(x, 0) AS BIGINT)"
+   },
+   "m_query_int64_from_half_to_even": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      0
+     ],
+     [
+      2
+     ],
+     [
+      2
+     ],
+     [
+      -2
+     ],
+     [
+      4
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(BROUND(f, 0) AS BIGINT)"
+   },
+   "m_query_not_binds_tighter_than_equals": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ]
+    ],
+    "sql": "(NOT f) <=> g"
+   },
+   "m_query_round_away_from_zero": {
+    "column_types": [
+     "decimal(9,0)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "1"
+      }
+     ],
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      {
+       "decimal": "3"
+      }
+     ],
+     [
+      {
+       "decimal": "-1"
+      }
+     ],
+     [
+      {
+       "decimal": "-2"
+      }
+     ],
+     [
+      {
+       "decimal": "-3"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "ROUND(x, 0)"
+   },
+   "m_query_round_half_to_even": {
+    "column_types": [
+     "decimal(9,0)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0"
+      }
+     ],
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      {
+       "decimal": "0"
+      }
+     ],
+     [
+      {
+       "decimal": "-2"
+      }
+     ],
+     [
+      {
+       "decimal": "-2"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "BROUND(x, 0)"
+   },
+   "m_query_round_half_to_even_one_digit": {
+    "column_types": [
+     "decimal(10,1)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0.2"
+      }
+     ],
+     [
+      {
+       "decimal": "0.4"
+      }
+     ],
+     [
+      {
+       "decimal": "-0.2"
+      }
+     ],
+     [
+      {
+       "decimal": "1.2"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "BROUND(x, 1)"
+   },
+   "m_query_round_up_moves_toward_positive": {
+    "column_types": [
+     "decimal(9,0)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      {
+       "decimal": "-1"
+      }
+     ],
+     [
+      {
+       "decimal": "0"
+      }
+     ],
+     [
+      {
+       "decimal": "3"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CEIL(x)"
+   },
+   "m_query_scalar_let_binding": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      7
+     ],
+     [
+      1
+     ],
+     [
+      -1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q * 2 + 1"
+   },
+   "m_query_text_trim_control_whitespace": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a  b"
+     ],
+     [
+      ""
+     ],
+     [
+      "a"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(BOTH ' \\t\\n\\r' FROM a)"
+   },
+   "m_query_text_trim_start_only": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "x "
+     ],
+     [
+      "x\t"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(LEADING ' \\t\\n\\r' FROM a)"
+   },
+   "mysql_average_keeps_decimal_scale": {
+    "column_types": [
+     "int",
+     "decimal(38,4)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      {
+       "decimal": "1.3333"
+      }
+     ],
+     [
+      2,
+      null
+     ]
+    ],
+    "sql": "SELECT g, CAST(ROUND(AVG(q), 4) AS DECIMAL(38, 4)) AS m FROM t GROUP BY g"
+   },
+   "mysql_average_of_integers": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT g FROM t GROUP BY g HAVING CAST(ROUND(AVG(q), 4) AS DECIMAL(38, 4)) > 1 OR CAST(ROUND(AVG(q), 4) AS DECIMAL(38, 4)) < -1"
+   },
+   "mysql_concat_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(a, b)"
+   },
+   "mysql_concat_ws_skips_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a-b"
+     ],
+     [
+      "b"
+     ],
+     [
+      "a"
+     ],
+     [
+      ""
+     ],
+     [
+      "-b"
+     ]
+    ],
+    "sql": "CONCAT_WS('-', a, b)"
+   },
+   "mysql_datediff_end_comes_first": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      -1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEDIFF(d2, d1)"
+   },
+   "mysql_decimal_to_signed_rounds": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      3
+     ],
+     [
+      -1
+     ],
+     [
+      -2
+     ],
+     [
+      -3
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(x, 0) AS BIGINT)"
+   },
+   "mysql_division_by_zero_is_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "null"
+     ],
+     [
+      "null"
+     ],
+     [
+      "null"
+     ],
+     [
+      "value"
+     ]
+    ],
+    "sql": "CASE WHEN (CAST(ROUND(q / NULLIF(r, 0), 4) AS DECIMAL(38, 4))) IS NULL THEN 'null' ELSE 'value' END"
+   },
+   "mysql_division_keeps_decimal_scale": {
+    "column_types": [
+     "decimal(38,4)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0.3333"
+      }
+     ],
+     [
+      {
+       "decimal": "-0.3333"
+      }
+     ],
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(q / NULLIF(r, 0), 4) AS DECIMAL(38, 4))"
+   },
+   "mysql_double_quotes_are_strings": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ]
+    ],
+    "sql": "SELECT id FROM t WHERE a = 'abc'"
+   },
+   "mysql_greatest_propagates_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      -2
+     ]
+    ],
+    "sql": "CASE WHEN q IS NULL OR r IS NULL THEN NULL ELSE GREATEST(q, r) END"
+   },
+   "mysql_newline_escape_literal": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "a = 'x\\ny'"
+   },
+   "mysql_null_safe_equality": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "a <=> b"
+   },
+   "mysql_order_by_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      1
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v"
+   },
+   "mysql_pipes_are_logical_or": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "p"
+     ],
+     [
+      "n"
+     ],
+     [
+      "p"
+     ],
+     [
+      "p"
+     ]
+    ],
+    "sql": "CASE WHEN CAST(q AS BOOLEAN) OR CAST(r AS BOOLEAN) THEN 'p' ELSE 'n' END"
+   },
+   "mysql_substring_zero_start_is_empty": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      ""
+     ],
+     [
+      ""
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 1, 0)"
+   },
+   "mysql_truncate_toward_zero": {
+    "column_types": [
+     "decimal(10,1)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "12.3"
+      }
+     ],
+     [
+      {
+       "decimal": "-12.3"
+      }
+     ],
+     [
+      {
+       "decimal": "0"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CASE WHEN x >= 0 THEN FLOOR(x, 1) ELSE CEIL(x, 1) END"
+   },
+   "netezza_ascending_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      3,
+      5
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v"
+   },
+   "netezza_average_keeps_decimal_scale": {
+    "column_types": [
+     "int",
+     "decimal(38,6)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      {
+       "decimal": "1.333333"
+      }
+     ],
+     [
+      2,
+      null
+     ]
+    ],
+    "sql": "SELECT g, CAST(ROUND(AVG(q), 6) AS DECIMAL(38, 6)) AS m FROM t GROUP BY g"
+   },
+   "netezza_average_of_integers": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT g FROM t GROUP BY g HAVING CAST(ROUND(AVG(q), 6) AS DECIMAL(38, 6)) > 1 OR CAST(ROUND(AVG(q), 6) AS DECIMAL(38, 6)) < -1"
+   },
+   "netezza_decode_matches_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "none"
+     ],
+     [
+      "ex"
+     ],
+     [
+      "other"
+     ]
+    ],
+    "sql": "CASE WHEN a <=> NULL THEN 'none' WHEN a <=> 'x' THEN 'ex' ELSE 'other' END"
+   },
+   "netezza_instr_takes_text_first": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "INSTR(a, 'b')"
+   },
+   "netezza_integer_division_truncates": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q DIV r"
+   },
+   "netezza_last_day_of_month": {
+    "column_types": [
+     "date"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "date": "2024-02-29"
+      }
+     ],
+     [
+      {
+       "date": "2023-12-31"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LAST_DAY(d1)"
+   },
+   "netezza_nvl2_tests_first_argument": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "set"
+     ],
+     [
+      "set"
+     ],
+     [
+      "unset"
+     ]
+    ],
+    "sql": "CASE WHEN a IS NOT NULL THEN 'set' ELSE 'unset' END"
+   },
+   "netezza_pipe_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "a || b"
+   },
+   "netezza_varchar_cast_truncates": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      "a"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LEFT(CAST(a AS STRING), 2)"
+   },
+   "oracle_average_of_integers": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT g FROM t GROUP BY g HAVING AVG(q) > 1 OR AVG(q) < -1"
+   },
+   "oracle_concat_ignores_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      "b"
+     ],
+     [
+      "a"
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "NULLIF(COALESCE(CAST(a AS STRING), '') || COALESCE(CAST(b AS STRING), ''), '')"
+   },
+   "oracle_descending_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      5
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v DESC NULLS FIRST"
+   },
+   "oracle_fetch_first_with_nulls_last": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT id FROM t ORDER BY v NULLS LAST LIMIT 2"
+   },
+   "oracle_greatest_propagates_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      -2
+     ]
+    ],
+    "sql": "CASE WHEN q IS NULL OR r IS NULL THEN NULL ELSE GREATEST(q, r) END"
+   },
+   "oracle_least_propagates_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      -7
+     ]
+    ],
+    "sql": "CASE WHEN q IS NULL OR r IS NULL THEN NULL ELSE LEAST(q, r) END"
+   },
+   "oracle_lpad_default_pad_and_cut": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "  a"
+     ],
+     [
+      "abc"
+     ],
+     [
+      "abc"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LPAD(a, 3, ' ')"
+   },
+   "oracle_number_to_integer_rounds": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      3
+     ],
+     [
+      -1
+     ],
+     [
+      -2
+     ],
+     [
+      -3
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(x, 0) AS INT)"
+   },
+   "oracle_nvl2_tests_first_argument": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "y"
+     ],
+     [
+      "none"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CASE WHEN a IS NOT NULL THEN b ELSE 'none' END"
+   },
+   "oracle_regexp_replace_is_global": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a#b#"
+     ],
+     [
+      "##"
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(a, '[0-9]', '#')"
+   },
+   "oracle_set_operators_left_to_right": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ]
+    ],
+    "sql": "SELECT * FROM (SELECT id FROM t1 UNION SELECT id FROM t2) AS _u INTERSECT SELECT id FROM t3"
+   },
+   "oracle_substr_negative_position": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "de"
+     ],
+     [
+      "xy"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, -3, 2)"
+   },
+   "oracle_substr_zero_is_one": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 0, 3)"
+   },
+   "postgres_average_of_integers": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT g FROM t GROUP BY g HAVING AVG(q) > 1 OR AVG(q) < -1"
+   },
+   "postgres_concat_ignores_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      "b"
+     ],
+     [
+      "a"
+     ],
+     [
+      ""
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(COALESCE(CAST(a AS STRING), ''), COALESCE(CAST(b AS STRING), ''))"
+   },
+   "postgres_concat_ws_skips_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a-b"
+     ],
+     [
+      "b"
+     ],
+     [
+      "a"
+     ],
+     [
+      ""
+     ],
+     [
+      "-b"
+     ]
+    ],
+    "sql": "CONCAT_WS('-', a, b)"
+   },
+   "postgres_descending_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      5
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v DESC NULLS FIRST"
+   },
+   "postgres_greatest_ignores_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      5
+     ],
+     [
+      3
+     ],
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      -2
+     ]
+    ],
+    "sql": "GREATEST(q, r)"
+   },
+   "postgres_integer_division": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q DIV r"
+   },
+   "postgres_is_not_distinct_from": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "a <=> b"
+   },
+   "postgres_like_backslash_escape": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "a LIKE 'x\\\\_%'"
+   },
+   "postgres_not_in_with_null_is_empty": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [],
+    "sql": "SELECT id FROM t WHERE a NOT IN (SELECT b FROM u)"
+   },
+   "postgres_numeric_to_integer_rounds": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      3
+     ],
+     [
+      -1
+     ],
+     [
+      -2
+     ],
+     [
+      -3
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(x, 0) AS INT)"
+   },
+   "postgres_pipe_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "a || b"
+   },
+   "postgres_split_part_from_end": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "z"
+     ],
+     [
+      "x"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SPLIT_PART(a, '-', -1)"
+   },
+   "postgres_substr_negative_start_shortens": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a"
+     ],
+     [
+      "x"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 1, 1)"
+   },
+   "postgres_substring_zero_start_shortens": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      "a"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 1, 2)"
+   },
+   "redshift_average_of_decimals_keeps_scale": {
+    "column_types": [
+     "int",
+     "decimal(38,2)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      {
+       "decimal": "1.33"
+      }
+     ],
+     [
+      2,
+      null
+     ]
+    ],
+    "sql": "SELECT g, CAST(ROUND(AVG(x), 2) AS DECIMAL(38, 2)) AS m FROM t GROUP BY g"
+   },
+   "redshift_average_of_integers": {
+    "column_types": [
+     "int",
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1
+     ],
+     [
+      2,
+      -1
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, CAST(AVG(q) AS BIGINT) AS m FROM t GROUP BY g"
+   },
+   "redshift_concat_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(a, b)"
+   },
+   "redshift_datediff_month_boundaries": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      0
+     ],
+     [
+      -1
+     ]
+    ],
+    "sql": "DATEDIFF(MONTH, DATE_TRUNC('month', d1), DATE_TRUNC('month', d2))"
+   },
+   "redshift_descending_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      5
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v DESC NULLS FIRST"
+   },
+   "redshift_greatest_ignores_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      5
+     ],
+     [
+      3
+     ],
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      -2
+     ]
+    ],
+    "sql": "GREATEST(q, r)"
+   },
+   "redshift_integer_division": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q DIV r"
+   },
+   "redshift_len_counts_trailing_spaces": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      4
+     ],
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LENGTH(a)"
+   },
+   "redshift_regexp_replace_is_global": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a#b#"
+     ],
+     [
+      "##"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(a, '[0-9]', '#')"
+   },
+   "redshift_split_part_missing_is_empty": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "z"
+     ],
+     [
+      ""
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SPLIT_PART(a, '-', 3)"
+   },
+   "sapopensql_average_of_integers": {
+    "column_types": [
+     "int",
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1.5
+     ],
+     [
+      2,
+      -1.5
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, AVG(q) AS m FROM t GROUP BY g"
+   },
+   "snowflake_average_keeps_decimal_scale": {
+    "column_types": [
+     "int",
+     "decimal(38,6)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      {
+       "decimal": "1.333333"
+      }
+     ],
+     [
+      2,
+      null
+     ]
+    ],
+    "sql": "SELECT g, CAST(ROUND(AVG(q), 6) AS DECIMAL(38, 6)) AS m FROM t GROUP BY g"
+   },
+   "snowflake_average_of_integers": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT g FROM t GROUP BY g HAVING CAST(ROUND(AVG(q), 6) AS DECIMAL(38, 6)) > 1 OR CAST(ROUND(AVG(q), 6) AS DECIMAL(38, 6)) < -1"
+   },
+   "snowflake_backslash_newline_literal": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "a = 'x\\ny'"
+   },
+   "snowflake_concat_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(a, b)"
+   },
+   "snowflake_concat_ws_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a-b"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "-b"
+     ]
+    ],
+    "sql": "CASE WHEN '-' IS NULL OR a IS NULL OR b IS NULL THEN NULL ELSE CONCAT_WS('-', a, b) END"
+   },
+   "snowflake_descending_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      5
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v DESC NULLS FIRST"
+   },
+   "snowflake_division_keeps_decimal_scale": {
+    "column_types": [
+     "decimal(38,6)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0.333333"
+      }
+     ],
+     [
+      {
+       "decimal": "-0.333333"
+      }
+     ],
+     [
+      {
+       "decimal": "2"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(q / r, 6) AS DECIMAL(38, 6))"
+   },
+   "snowflake_float_to_int_rounds": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      3
+     ],
+     [
+      -1
+     ],
+     [
+      -3
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(f, 0) AS INT)"
+   },
+   "snowflake_greatest_propagates_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      -2
+     ]
+    ],
+    "sql": "CASE WHEN q IS NULL OR r IS NULL THEN NULL ELSE GREATEST(q, r) END"
+   },
+   "snowflake_least_propagates_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      -7
+     ]
+    ],
+    "sql": "CASE WHEN q IS NULL OR r IS NULL THEN NULL ELSE LEAST(q, r) END"
+   },
+   "snowflake_number_to_int_rounds": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      3
+     ],
+     [
+      -1
+     ],
+     [
+      -2
+     ],
+     [
+      -3
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(x, 0) AS INT)"
+   },
+   "snowflake_order_by_nulls_last": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3,
+      1
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2,
+      null
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v NULLS LAST"
+   },
+   "snowflake_qualify_keeps_latest_row": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      9
+     ],
+     [
+      4,
+      7
+     ]
+    ],
+    "sql": "SELECT id, v FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY g ORDER BY v DESC NULLS FIRST) = 1"
+   },
+   "snowflake_regexp_replace_is_global": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a#b#"
+     ],
+     [
+      "##"
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(a, '[0-9]', '#')"
+   },
+   "snowflake_split_part_from_end": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "z"
+     ],
+     [
+      "x"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SPLIT_PART(a, '-', CASE WHEN -1 = 0 THEN 1 ELSE -1 END)"
+   },
+   "snowflake_split_part_zero_is_one": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "x"
+     ],
+     [
+      "x"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SPLIT_PART(a, '-', 1)"
+   },
+   "snowflake_substr_zero_is_one": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 0, 3)"
+   },
+   "snowflake_varchar_cast_truncates": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LEFT(CAST(a AS STRING), 3)"
+   },
+   "spark_average_of_integers": {
+    "column_types": [
+     "int",
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1.5
+     ],
+     [
+      2,
+      -1.5
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, AVG(q) AS m FROM t GROUP BY g"
+   },
+   "spark_bround_negative_ties": {
+    "column_types": [
+     "decimal(10,1)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0.2"
+      }
+     ],
+     [
+      {
+       "decimal": "0.4"
+      }
+     ],
+     [
+      {
+       "decimal": "-0.2"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "BROUND(x, 1)"
+   },
+   "spark_concat_ws_skips_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a-b"
+     ],
+     [
+      "b"
+     ],
+     [
+      "a"
+     ],
+     [
+      ""
+     ],
+     [
+      "-b"
+     ]
+    ],
+    "sql": "CONCAT_WS('-', a, b)"
+   },
+   "spark_datediff_month_counts_whole_months": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      0
+     ],
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEDIFF(MONTH, d1, d2)"
+   },
+   "spark_descending_nulls_last": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3,
+      5
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2,
+      null
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v DESC"
+   },
+   "spark_double_to_int_truncates": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      -2
+     ],
+     [
+      3
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(f AS INT)"
+   },
+   "spark_instr_is_one_based": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "INSTR(a, 'b')"
+   },
+   "spark_least_ignores_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      3
+     ],
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      -7
+     ]
+    ],
+    "sql": "LEAST(q, r)"
+   },
+   "spark_lpad_truncates_long_input": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "007"
+     ],
+     [
+      "abc"
+     ],
+     [
+      "000"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LPAD(a, 3, '0')"
+   },
+   "spark_null_safe_equality": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "a <=> b"
+   },
+   "spark_regexp_replace_is_global": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a#b#"
+     ],
+     [
+      "##"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(a, '[0-9]', '#')"
+   },
+   "spark_tab_escape_literal": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "a = 'x\\ty'"
+   },
+   "sqlite_ascending_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      3,
+      5
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v"
+   },
+   "sqlite_average_of_integers": {
+    "column_types": [
+     "int",
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1.5
+     ],
+     [
+      2,
+      -1.5
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, AVG(q) AS m FROM t GROUP BY g"
+   },
+   "sqlite_cast_real_to_integer_truncates": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      -2
+     ],
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(f AS BIGINT)"
+   },
+   "sqlite_division_by_zero_is_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "null"
+     ],
+     [
+      "null"
+     ],
+     [
+      "null"
+     ],
+     [
+      "value"
+     ]
+    ],
+    "sql": "CASE WHEN (q / NULLIF(r, 0)) IS NULL THEN 'null' ELSE 'value' END"
+   },
+   "sqlite_integer_division_truncates": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q DIV NULLIF(r, 0)"
+   },
+   "sqlite_is_compares_null_safely": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "same"
+     ],
+     [
+      "different"
+     ],
+     [
+      "different"
+     ],
+     [
+      "same"
+     ]
+    ],
+    "sql": "CASE WHEN a <=> b THEN 'same' ELSE 'different' END"
+   },
+   "sqlite_like_ignores_ascii_case": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "yes"
+     ],
+     [
+      "yes"
+     ],
+     [
+      "no"
+     ],
+     [
+      "no"
+     ]
+    ],
+    "sql": "CASE WHEN a ILIKE 'ab%' THEN 'yes' ELSE 'no' END"
+   },
+   "sqlite_pipe_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "a || b"
+   },
+   "sqlite_remainder_keeps_dividend_sign": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      -1
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "x % 3"
+   },
+   "sqlite_scalar_max_propagates_null": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CASE WHEN q IS NULL OR r IS NULL THEN NULL ELSE GREATEST(q, r) END"
+   },
+   "ssis_concat_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a-b"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "-b"
+     ]
+    ],
+    "sql": "code || '-' || alt"
+   },
+   "ssis_conditional_null_condition": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "in"
+     ],
+     [
+      "out"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CASE WHEN qty > 0 THEN 'in' WHEN NOT qty > 0 THEN 'out' ELSE NULL END"
+   },
+   "ssis_datediff_month_boundaries": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      0
+     ],
+     [
+      -1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEDIFF(MONTH, DATE_TRUNC('month', d1), DATE_TRUNC('month', d2))"
+   },
+   "ssis_datediff_year_boundaries": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      0
+     ]
+    ],
+    "sql": "DATEDIFF(YEAR, DATE_TRUNC('year', d1), DATE_TRUNC('year', d2))"
+   },
+   "ssis_findstring_is_one_based": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      0
+     ],
+     [
+      1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "INSTR(code, 'NY')"
+   },
+   "ssis_integer_cast_truncates": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      -2
+     ],
+     [
+      2
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(CASE WHEN amt >= 0 THEN FLOOR(amt) ELSE CEIL(amt) END, 0) AS INT)"
+   },
+   "ssis_integer_division_truncates": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "qty DIV 2"
+   },
+   "ssis_replacenull_keeps_empty": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "x"
+     ],
+     [
+      ""
+     ],
+     [
+      "v"
+     ]
+    ],
+    "sql": "COALESCE(code, 'x')"
+   },
+   "ssis_string_cast_truncates": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LEFT(CAST(code AS STRING), 3)"
+   },
+   "ssis_trim_keeps_tabs": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "x"
+     ],
+     [
+      "\tx\t"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(code)"
+   },
+   "ssis_variable_reference": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": ":User_Region = code"
+   },
+   "teradata_average_of_integers": {
+    "column_types": [
+     "int",
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1.5
+     ],
+     [
+      2,
+      -1.5
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, AVG(q) AS m FROM t GROUP BY g"
+   },
+   "teradata_ordered_sum_covers_the_partition": {
+    "column_types": [
+     "int",
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      60
+     ],
+     [
+      2,
+      60
+     ],
+     [
+      3,
+      60
+     ],
+     [
+      4,
+      5
+     ]
+    ],
+    "sql": "SELECT d, SUM(v) OVER (PARTITION BY p ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS s FROM t"
+   },
+   "trino_average_of_decimals_keeps_scale": {
+    "column_types": [
+     "int",
+     "decimal(38,2)"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      {
+       "decimal": "1.33"
+      }
+     ],
+     [
+      2,
+      null
+     ]
+    ],
+    "sql": "SELECT g, CAST(ROUND(AVG(x), 2) AS DECIMAL(38, 2)) AS m FROM t GROUP BY g"
+   },
+   "trino_average_of_integers": {
+    "column_types": [
+     "int",
+     "double"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1.5
+     ],
+     [
+      2,
+      -1.5
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, AVG(q) AS m FROM t GROUP BY g"
+   },
+   "tsql_average_of_integers": {
+    "column_types": [
+     "int",
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      1
+     ],
+     [
+      2,
+      -1
+     ],
+     [
+      3,
+      null
+     ]
+    ],
+    "sql": "SELECT g, CAST(AVG(q) AS BIGINT) AS m FROM t GROUP BY g"
+   },
+   "tsql_char_cast_pads_and_truncates": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab   "
+     ],
+     [
+      "abcde"
+     ],
+     [
+      "     "
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "RPAD(LEFT(CAST(a AS STRING), 5), 5, ' ')"
+   },
+   "tsql_concat_ignores_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      "b"
+     ],
+     [
+      "a"
+     ],
+     [
+      ""
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "CONCAT(COALESCE(CAST(a AS STRING), ''), COALESCE(CAST(b AS STRING), ''))"
+   },
+   "tsql_dateadd_clamps_month_end": {
+    "column_types": [
+     "date"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "date": "2024-02-29"
+      }
+     ],
+     [
+      {
+       "date": "2023-02-28"
+      }
+     ],
+     [
+      {
+       "date": "2024-03-29"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(DATEADD(MONTH, 1, d1) AS DATE)"
+   },
+   "tsql_datediff_year_boundaries": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATEDIFF(YEAR, DATE_TRUNC('year', d1), DATE_TRUNC('year', d2))"
+   },
+   "tsql_decimal_to_int_truncates": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      -2
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(x AS INT)"
+   },
+   "tsql_eomonth_leap_year": {
+    "column_types": [
+     "date"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "date": "2024-02-29"
+      }
+     ],
+     [
+      {
+       "date": "2023-02-28"
+      }
+     ],
+     [
+      {
+       "date": "2023-12-31"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LAST_DAY(d1)"
+   },
+   "tsql_equality_pads_trailing_spaces": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      true
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "RTRIM(a) = RTRIM(b)"
+   },
+   "tsql_integer_division": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "q DIV r"
+   },
+   "tsql_len_ignores_trailing_spaces": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      2
+     ],
+     [
+      0
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LENGTH(RTRIM(a))"
+   },
+   "tsql_money_to_int_rounds": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(m, 0) AS INT)"
+   },
+   "tsql_order_by_nulls_first": {
+    "column_types": [
+     "int",
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2,
+      null
+     ],
+     [
+      3,
+      1
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT id, v FROM t ORDER BY v"
+   },
+   "tsql_plus_propagates_null": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ]
+    ],
+    "sql": "a || b"
+   },
+   "tsql_recursive_cte_without_keyword": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      3
+     ],
+     [
+      4
+     ]
+    ],
+    "sql": "WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 4) SELECT n FROM c"
+   },
+   "tsql_substring_zero_start_shortens": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "ab"
+     ],
+     [
+      "a"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SUBSTRING(a, 1, 2)"
+   },
+   "tsql_top_with_descending_nulls": {
+    "column_types": [
+     "int"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      1
+     ]
+    ],
+    "sql": "SELECT id FROM t ORDER BY v DESC LIMIT 2"
+   },
+   "tsql_varchar_cast_truncates": {
+    "column_types": [
+     "string"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "abc"
+     ],
+     [
+      "ab"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LEFT(CAST(a AS STRING), 3)"
+   }
+  },
+  "skipped": {
+   "atl_secret_global_variable": "secret_reference",
+   "bigquery_numeric_to_int64_rounds": "operator_ambiguous",
+   "bigquery_safe_cast_invalid_text": "operator_ambiguous",
+   "datastage_secret_parameter_placeholder": "secret_reference",
+   "duckdb_decimal_to_integer_rounds": "operator_ambiguous",
+   "duckdb_left_negative_count": "unsupported_construct",
+   "duckdb_regexp_replace_first_only": "function_unsupported",
+   "postgres_left_negative_count": "unsupported_construct",
+   "postgres_regexp_replace_first_only": "function_unsupported"
+  }
+ }
+}

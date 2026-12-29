@@ -1,0 +1,348 @@
+/// Parsing helpers for lambdas, null treatment clauses, star edits, and natural joins.
+namespace bloodglot.syntax
+
+/// Reports whether previously tokenized items end a DuckDB `LAMBDA x, y` parameter list.
+priv fn ends_lambda_params(source: [u8], tokens: Token.SoA) -> bool {
+    loop (position: u64 = tokens.len()) {
+        if position < 2 { break false }
+        let name = token_at(tokens, position - 1)
+        if name.kind != .Ident && name.kind != .QuotedIdent { break false }
+        let before = token_at(tokens, position - 2)
+        if token_is_keyword(source, before, "LAMBDA") { break true }
+        if before.kind != .Comma { break false }
+        continue(position - 2)
+    }
+}
+
+/// Returns the dialect-normalized lookup key for a lambda parameter identifier.
+priv fn lambda_name_key(store: bloodglot.ir.Store, name: bloodglot.ir.SymId, quoted: bool, spec: bloodglot.dialect.Spec) -> str {
+    if spec.ident_folding == .PreserveCase {
+        return if store.interner.resolve(name) is .Some(text) { text.to_owned() } else { "" }
+    }
+    window_name_key(store, name, quoted, spec)
+}
+
+/// Reports whether an identifier refers to an in-scope lambda parameter.
+priv fn names_lambda_param(state: State, store: bloodglot.ir.Store, name: bloodglot.ir.SymId, quoted: bool) -> bool {
+    if state.lambda_names.is_empty() { return false }
+    state.lambda_names.contains_str(lambda_name_key(store, name, quoted, state.spec))
+}
+
+/// Pushes an unqualified lambda parameter reference expression into the store.
+priv fn push_lambda_param(mut store: bloodglot.ir.Store, name: bloodglot.ir.SymId, quoted: bool, span: bloodglot.ir.Span) -> bloodglot.ir.ExprId {
+    store.push_lambda_ref(
+        bloodglot.ir.ColumnRefSpec {
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            qualifier: bloodglot.ir.SYM_NONE
+            qualifier_quoted: false
+            column: name
+            column_quoted: quoted
+        },
+        span
+    )
+}
+
+/// Pushes either a lambda parameter reference or a column reference into the store.
+priv fn push_name_ref(
+    mut store: bloodglot.ir.Store,
+    spec: bloodglot.ir.ColumnRefSpec,
+    reads_param: bool,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId {
+    if reads_param { store.push_lambda_ref(spec, span) } else { store.push_col_ref(spec, span) }
+}
+
+/// Reports whether any expression in an argument list is a lambda expression.
+priv fn has_lambda(store: bloodglot.ir.Store, args: Vec<bloodglot.ir.ExprId>) -> bool {
+    for arg in args {
+        if store.expr_at(arg) is .Some(.Lambda { .. }) { return true }
+    }
+    false
+}
+
+/// Reports whether `EXISTS(...)` at the cursor is a higher-order function call rather than a subquery.
+priv fn is_exists_function(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    if state.spec.kind != .Databricks && state.spec.kind != .Spark { return false }
+    let inner = peek_offset(state, tokens, 2)
+    let starts_subquery = inner.kind == .LParen || token_is_keyword(source, inner, "SELECT") || token_is_keyword(source, inner, "WITH")
+    peek_offset(state, tokens, 1).kind == .LParen && !starts_subquery
+}
+
+/// Reports whether a token is an unquoted or quoted identifier.
+priv fn is_name(tok: Token) -> bool {
+    tok.kind == .Ident || tok.kind == .QuotedIdent
+}
+
+/// Reports whether the cursor begins a DuckDB `LAMBDA p: body` argument.
+priv fn starts_keyword_lambda(state: State, source: [u8], tokens: Token.SoA, callee: view str) -> bool {
+    if state.spec.kind != .DuckDb || !bloodglot.dialect.takes_lambda(callee) || !token_is_keyword(source, peek(state, tokens), "LAMBDA") { return false }
+    let after_name = peek_offset(state, tokens, 2)
+    is_name(peek_offset(state, tokens, 1)) && (after_name.kind == .Comma || after_name.kind == .Colon)
+}
+
+/// Reports whether the cursor begins an arrow lambda `x -> ...` or `(x, y) -> ...`.
+priv fn starts_arrow_lambda(state: State, tokens: Token.SoA, callee: view str) -> bool {
+    let kind = state.spec.kind
+    if !bloodglot.dialect.supports_arrow_lambda(kind) { return false }
+    if kind == .DuckDb && !bloodglot.dialect.takes_lambda(callee) { return false }
+    if is_name(peek(state, tokens)) { return peek_offset(state, tokens, 1).kind == .Arrow }
+    if peek(state, tokens).kind != .LParen { return false }
+    loop (offset: u64 = 1) {
+        if !is_name(peek_offset(state, tokens, offset)) { break false }
+        let next = peek_offset(state, tokens, offset + 1).kind
+        if next == .RParen { break peek_offset(state, tokens, offset + 2).kind == .Arrow }
+        if next != .Comma { break false }
+        continue(offset + 2)
+    }
+}
+
+/// Parses an arrow or LAMBDA-keyword lambda expression with lexical parameter scoping.
+priv fn parse_lambda(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    keyword: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let start = peek(state, tokens).start
+    let in_parens = peek(state, tokens).kind == .LParen
+    if keyword || in_parens { state.cursor += 1 }
+
+    let items: Vec<bloodglot.ir.ExprId> = []
+    let names: Vec<str> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some((name, quoted, name_span)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected lambda parameter name")
+            return .None
+        }
+        items.push(push_lambda_param(mut store, name, quoted, name_span))
+        names.push(lambda_name_key(store, name, quoted, state.spec))
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+    }
+    if in_parens { state.cursor += 1 }
+    if peek(state, tokens).kind != (if keyword { .Colon } else { .Arrow }) {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected lambda body after parameters")
+        return .None
+    }
+    state.cursor += 1
+
+    for name in names { state.lambda_names.insert(name.clone(), (state.lambda_names.get_cloned_str(name) ?? 0) + 1) }
+    let first_rel = store.rels.len()
+    let parsed = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1)
+    for name in names {
+        let uses = state.lambda_names.get_cloned_str(name) ?? 0
+        if uses > 1 {
+            state.lambda_names.insert(name.clone(), uses - 1)
+        } else {
+            let _ = state.lambda_names.remove(name)
+        }
+    }
+    let .Some(body) = parsed else { return .None }
+
+    let span = bloodglot.ir.Span.new(start, peek(state, tokens).start)
+    if store.rels.len() > first_rel {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "a subquery inside a lambda is not supported" })
+        return .None
+    }
+    items.push(body)
+    let range = store.push_expr_list(items)
+    .Some(store.push_expr(.Lambda { items: range, keyword }, span))
+}
+
+/// Parses one function call argument, handling arrow and keyword lambdas when allowed.
+priv fn parse_call_argument(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    callee: view str,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if !check_depth(mut state, tokens, depth) { return .None }
+    let keyword = starts_keyword_lambda(state, source, tokens, callee)
+    if keyword || starts_arrow_lambda(state, tokens, callee) {
+        return parse_lambda(mut state, mut store, source, tokens, keyword, depth)
+    }
+    parse_expr_bp(mut state, mut store, source, tokens, 0, depth)
+}
+
+/// Consumes an optional `IGNORE NULLS` or `RESPECT NULLS` modifier at the cursor.
+priv fn take_null_treatment(mut state: State, source: [u8], tokens: Token.SoA) -> Option<bloodglot.ir.NullTreatment> {
+    if !token_is_keyword(source, peek_offset(state, tokens, 1), "NULLS") { return .None }
+    let ignores = token_is_keyword(source, peek(state, tokens), "IGNORE")
+    if !ignores && !token_is_keyword(source, peek(state, tokens), "RESPECT") { return .None }
+    state.cursor += 2
+    .Some(if ignores { .Ignore } else { .Respect })
+}
+
+/// Reports whether an `IGNORE/RESPECT NULLS` clause belongs to an enclosing outer call.
+priv fn leaves_null_treatment(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    let is_clause = token_is_keyword(source, peek_offset(state, tokens, 1), "NULLS")
+    is_clause && peek_offset(state, tokens, 2).kind == .RParen && bloodglot.dialect.treats_nulls_inside_call(state.spec.kind)
+}
+
+/// Validates and wraps a function call with an IGNORE NULLS or RESPECT NULLS node.
+priv fn apply_null_treatment(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    call: bloodglot.ir.ExprId,
+    treatment: bloodglot.ir.NullTreatment,
+    inside: bool,
+    start: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let is_duckdb = state.spec.kind == .DuckDb
+    let is_known_call = match store.expr_at(call) {
+        .Some(.DynamicCall { .. }) => true,
+        .Some(.AggFilter { call: filtered, .. }) => !is_duckdb && !inside && store.expr_at(filtered) is .Some(.DynamicCall { .. }),
+        _ => false,
+    }
+    if !is_known_call || !bloodglot.dialect.supports_null_treatment(state.spec.kind) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "IGNORE NULLS and RESPECT NULLS are not modeled on this call")
+        return .None
+    }
+    if is_duckdb && !token_is_keyword(source, peek(state, tokens), "OVER") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "DuckDB accepts IGNORE NULLS and RESPECT NULLS only in a window function")
+        return .None
+    }
+    .Some(store.push_expr(
+        .NullTreatment { call, treatment, inside: inside || is_duckdb },
+        bloodglot.ir.Span.new(start, peek(state, tokens).start)
+    ))
+}
+
+/// Reports whether the cursor begins a star `EXCLUDE` or `EXCEPT (...)` modifier.
+priv fn starts_star_exclusion(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    let kind = state.spec.kind
+    let word = bloodglot.dialect.star_exclusion_word(kind)
+    if word.is_empty() { return false }
+    let tok = peek(state, tokens)
+    let next = peek_offset(state, tokens, 1)
+    if word == "EXCLUDE" && token_is_keyword(source, tok, "EXCLUDE") { return next.kind == .LParen || is_name(next) }
+    if kind == .Snowflake || !token_is_keyword(source, tok, "EXCEPT") || next.kind != .LParen { return false }
+    let after_name = peek_offset(state, tokens, 3).kind
+    is_name(peek_offset(state, tokens, 2)) && (after_name == .Comma || after_name == .RParen)
+}
+
+/// Reports whether a trailing comma precedes `)` in DuckDB star edit lists.
+priv fn ends_after_comma(state: State, tokens: Token.SoA) -> bool {
+    state.spec.kind == .DuckDb && peek(state, tokens).kind == .RParen
+}
+
+/// Reports whether a token can start a parentheseless DuckDB star REPLACE value.
+priv fn starts_bare_value(source: [u8], tok: Token) -> bool {
+    match tok.kind {
+        .Int | .Number | .String | .QuotedIdent => true,
+        .Ident => !is_reserved_keyword(token_upper(source, tok)),
+        _ => false,
+    }
+}
+
+/// Parses an `EXCLUDE`/`EXCEPT` column list attached to a star projection.
+priv fn parse_excluded_columns(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ListRange> {
+    state.cursor += 1
+    let in_parens = peek(state, tokens).kind == .LParen
+    if in_parens { state.cursor += 1 }
+    let names: Vec<bloodglot.ir.ExprId> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some((name, quoted, span)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected name of excluded column")
+            return .None
+        }
+        names.push(store.push_expr(.Ident { name, quoted }, span))
+        if !in_parens { return .Some(store.push_expr_list(names)) }
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+        if ends_after_comma(state, tokens) { break }
+    }
+    if peek(state, tokens).kind != .RParen {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "expected ')' after excluded columns")
+        return .None
+    }
+    state.cursor += 1
+    .Some(store.push_expr_list(names))
+}
+
+/// Parses a `REPLACE (expr AS col, ...)` list attached to a star projection.
+priv fn parse_replaced_columns(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.ListRange> {
+    state.cursor += 1
+    let in_parens = peek(state, tokens).kind == .LParen
+    if in_parens { state.cursor += 1 }
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    loop {
+        let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        if !token_is_keyword(source, peek(state, tokens), "AS") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected AS inside star REPLACE")
+            return .None
+        }
+        state.cursor += 1
+        let .Some((alias, quoted, _)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected name of replaced column")
+            return .None
+        }
+        items.push(bloodglot.ir.ProjectItem { expr, alias, quoted })
+        if !in_parens { return .Some(store.push_project_items(items)) }
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+        if ends_after_comma(state, tokens) { break }
+    }
+    if peek(state, tokens).kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing star REPLACE")
+        return .None
+    }
+    state.cursor += 1
+    .Some(store.push_project_items(items))
+}
+
+/// Attaches optional EXCLUDE/EXCEPT and REPLACE edits to a parsed star expression.
+priv fn parse_star_edits(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    star: bloodglot.ir.ExprId,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let .Some(.Star { qualifier, quoted, edits: named }) = store.expr_at(star) else { return .Some(star) }
+    let edits = store.star_edits.get_cloned(named.to_u64()) ?? bloodglot.ir.StarEdits.at_path(bloodglot.ir.SYM_NONE, false)
+    if starts_star_exclusion(state, source, tokens) {
+        let .Some(excluded) = parse_excluded_columns(mut state, mut store, source, tokens) else { return .None }
+        edits.excluded = excluded
+    }
+    let replaces = bloodglot.dialect.supports_star_replace(state.spec.kind)
+        && token_is_keyword(source, peek(state, tokens), "REPLACE")
+        && (peek_offset(state, tokens, 1).kind == .LParen || (state.spec.kind == .DuckDb && starts_bare_value(source, peek_offset(state, tokens, 1))))
+    if replaces {
+        let .Some(replaced) = parse_replaced_columns(mut state, mut store, source, tokens, depth) else { return .None }
+        edits.replaced = replaced
+    }
+    if edits.excluded.len == 0 && edits.replaced.len == 0 { return .Some(star) }
+    let start = (store.expr_span_at(star) ?? bloodglot.ir.Span.new(0, 0)).start
+    .Some(store.push_edited_star(qualifier, quoted, edits, bloodglot.ir.Span.new(start, peek(state, tokens).start)))
+}
+
+/// Reports whether a token starts a join kind valid after NATURAL.
+priv fn starts_natural_kind(source: [u8], tok: Token) -> bool {
+    if tok.kind != .Ident { return false }
+    match token_upper(source, tok) {
+        "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "SEMI" | "ANTI" => true,
+        _ => false,
+    }
+}

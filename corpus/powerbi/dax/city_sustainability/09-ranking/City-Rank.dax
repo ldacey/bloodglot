@@ -1,0 +1,18 @@
+-- Measure: City Rank
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR ScoreDaCidade = [Avg Livability Score]
+RETURN
+IF(
+    ISBLANK(ScoreDaCidade), 
+    BLANK(),
+    RANKX(
+        ALL('City Lookup'[City]), 
+        [Avg Livability Score], 
+        ScoreDaCidade, 
+        DESC, 
+        DENSE
+    )
+)

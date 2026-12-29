@@ -1,0 +1,9 @@
+/// Manifest for bloodglot.ir pure intermediate representation, verifier, and fingerprinter.
+Package {
+    name: "bloodglot.ir"
+    caps: []
+    test_caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

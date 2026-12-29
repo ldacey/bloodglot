@@ -1,0 +1,37 @@
+namespace bloodglot.ir
+
+priv fn push_shifted_date(mut store: Store, amount: i64, unit: DatePart, unit_in_text: bool) -> ExprId {
+    let span: Span = Span.new(0, 1)
+    let base: ExprId = store.push_expr(.Ident { name: store.interner.intern("d"), quoted: false }, span)
+    let count: ExprId = store.push_expr(.IntLit { value: amount }, span)
+    let interval: ExprId = store.push_expr(.Interval { amount: count, unit, unit_in_text }, span)
+    store.push_expr(.Binary { op: .Add, left: base, right: interval }, span)
+}
+
+test "interval and time zone nodes verify their handles and fingerprint every field" {
+    let store: Store = Store.new()
+    let base: str = fingerprint_expr_sha256(store, push_shifted_date(mut store, 1, .Day, false), .FoldLower)
+    assert base == fingerprint_expr_sha256(store, push_shifted_date(mut store, 1, .Day, false), .FoldLower)
+    assert base != fingerprint_expr_sha256(store, push_shifted_date(mut store, 2, .Day, false), .FoldLower)
+    assert base != fingerprint_expr_sha256(store, push_shifted_date(mut store, 1, .Millisecond, false), .FoldLower)
+    assert base != fingerprint_expr_sha256(store, push_shifted_date(mut store, 1, .Day, true), .FoldLower)
+
+    let span: Span = Span.new(0, 1)
+    let utc: ExprId = store.push_expr(.StringLit { text: store.interner.intern("UTC"), national: false }, span)
+    let shifted: ExprId = push_shifted_date(mut store, 1, .Day, false)
+    let zoned: ExprId = store.push_expr(.AtTimeZone { expr: shifted, zone: utc }, span)
+    let swapped: ExprId = store.push_expr(.AtTimeZone { expr: utc, zone: shifted }, span)
+    assert fingerprint_expr_sha256(store, zoned, .FoldLower) != fingerprint_expr_sha256(store, swapped, .FoldLower)
+    assert verify_ir(store).is_ok()
+
+    let _bad: ExprId = store.push_expr(.Interval { amount: ExprId { raw: 9999 }, unit: .Day, unit_in_text: false }, span)
+    assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
+}
+
+test "verify_ir rejects a cycle through a time zone node" {
+    let store: Store = Store.new()
+    let span: Span = Span.new(0, 1)
+    let utc: ExprId = store.push_expr(.StringLit { text: store.interner.intern("UTC"), national: false }, span)
+    let _loop: ExprId = store.push_expr(.AtTimeZone { expr: ExprId { raw: 1 }, zone: utc }, span)
+    assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
+}

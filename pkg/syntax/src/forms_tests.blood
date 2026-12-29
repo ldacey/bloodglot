@@ -1,0 +1,109 @@
+namespace bloodglot.syntax
+
+priv fn decoded_literal(kind: bloodglot.dialect.Kind, sql: str) -> str {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.for_target(.Expr), mut store)
+    if out.stmts.is_empty() { return "failed" }
+    let .Some(.ExprFragment { expr }) = store.stmt_at(out.stmts[0]) else { return "failed" }
+    let .Some(.StringLit { text, .. }) = store.expr_at(expr) else { return "failed" }
+    if store.interner.resolve(text) is .Some(value) { value.to_owned() } else { "failed" }
+}
+
+priv fn parses(kind: bloodglot.dialect.Kind, sql: str) -> bool {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut store)
+    out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "raw strings keep every backslash" {
+    let cases: Vec<(bloodglot.dialect.Kind, str, str)> = [
+        (.Databricks, "r'\\d+'", "\\d+"),
+        (.Spark, "R\"it's \\x41\"", "it's \\x41"),
+        (.Databricks, "r'ends\\'", "ends\\"),
+        (.Databricks, "r''", ""),
+        (.BigQuery, "r'a\\'b'", "a\\'b"),
+        (.BigQuery, "R\"\"\"x\"y\\\"\"\"\"", "x\"y\\\""),
+        (.BigQuery, "r''", ""),
+        (.Databricks, "'\\d'", "d"),
+    ]
+    for (kind, sql, expected) in cases { assert decoded_literal(kind, sql) == expected }
+}
+
+test "raw string prefixes stay names on other dialects and before a space" {
+    assert !parses(.DuckDb, "SELECT r'a'") && !parses(.Snowflake, "SELECT r'a'")
+    assert !parses(.Databricks, "SELECT r'a' 'b'") && !parses(.Databricks, "SELECT r'a''b'")
+    assert parses(.Databricks, "SELECT r FROM t") && parses(.Databricks, "SELECT r.a FROM r")
+}
+
+test "unterminated raw strings fail once in linear steps" {
+    let sizes: [u64; 4] = [256, 512, 1024, 2048]
+    for kind in [bloodglot.dialect.Kind.Databricks, bloodglot.dialect.Kind.BigQuery] {
+        for size in sizes {
+            let source: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size + 2)
+            source.push_str("r'")
+            for _ in 0..size { source.push_byte('\\') }
+            let trivia: bloodglot.ir.TriviaStore = bloodglot.ir.TriviaStore.new()
+            let out: LexOutput = tokenize(source, bloodglot.dialect.spec_for(kind), mut trivia)
+            assert out.diagnostics.len() == 1 && out.diagnostics[0].code == .LexUnterminated
+            assert out.steps <= source.len() + 1
+        }
+    }
+}
+
+test "regular expression operators bind like other predicates" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: ParseOutput = parse("a || b NOT REGEXP 'x' AND c", bloodglot.dialect.spec_for(.Databricks), ParseOptions.for_target(.Expr), mut store)
+    assert out.diagnostics.is_empty()
+    let .Some(.ExprFragment { expr }) = store.stmt_at(out.stmts[0]) else { assert false }
+    let .Some(.Binary { op: .And, left, .. }) = store.expr_at(expr) else { assert false }
+    let .Some(.Binary { op, left: subject, .. }) = store.expr_at(left) else { assert false }
+    assert op == .NotRegexMatch && store.expr_at(subject) is .Some(.Binary { op: .Concat, .. })
+    assert parses(.Databricks, "SELECT RLIKE(a, 'x') FROM t") && !parses(.Databricks, "SELECT a RLIKE FROM t")
+    assert !parses(.DuckDb, "SELECT a RLIKE 'x'") && !parses(.SQLite, "SELECT a RLIKE 'x'")
+}
+
+test "struct fields, text units, and interval names parse where the dialect has them" {
+    assert parses(.Databricks, "SELECT STRUCT(a AS b, c) FROM t") && !parses(.Databricks, "SELECT STRUCT(a AS) FROM t") && !parses(.Snowflake, "SELECT STRUCT(a AS b) FROM t")
+    assert parses(.DuckDb, "SELECT EXTRACT('hour' FROM a) AS interval FROM t ORDER BY interval") && !parses(.Databricks, "SELECT EXTRACT('hour' FROM a) FROM t")
+    assert parses(.DuckDb, "SELECT interval, a + INTERVAL 1 DAY FROM t") && !parses(.MySQL, "SELECT a AS interval FROM t")
+}
+
+test "a qualified star keeps both name parts" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: ParseOutput = parse("SELECT s.t.*, t.* FROM s.t", bloodglot.dialect.spec_for(.Databricks), ParseOptions.default(), mut store)
+    assert out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+    assert store.star_edits.len() == 1 && !store.changes_star_columns(0)
+    assert store.interner.resolve(store.star_edits[0].path) == .Some("s")
+}
+
+test "GROUP BY ALL parses only where the dialect has it" {
+    assert parses(.Databricks, "SELECT a, SUM(b) FROM t GROUP BY ALL HAVING SUM(b) > 1 ORDER BY a LIMIT 1")
+    assert !parses(.Databricks, "SELECT a FROM t GROUP BY ALL, a") && !parses(.Databricks, "SELECT a FROM t GROUP BY a, ALL")
+    assert !parses(.Postgres, "SELECT a FROM t GROUP BY ALL") && !parses(.TSql, "SELECT a FROM t GROUP BY ALL a")
+}
+
+test "keywords parse as names without hiding the clauses that they start" {
+    assert parses(.Databricks, "WITH groups AS (SELECT 1 AS rows), window AS (SELECT 2 AS end) SELECT g.rows, window.end FROM groups g CROSS JOIN window")
+    assert parses(.Databricks, "SELECT limit, left, values AS offset FROM t LIMIT 5")
+    assert parses(.Databricks, "SELECT SUM(a) OVER (PARTITION BY rows ORDER BY range ROWS 1 PRECEDING) FROM t WINDOW w AS (ROWS 2 PRECEDING)")
+    assert parses(.DuckDb, "SELECT rows, groups FROM range AS partition")
+    assert !parses(.DuckDb, "SELECT window FROM t") && !parses(.MySQL, "WITH groups AS (SELECT 1 AS a) SELECT a FROM groups")
+    assert parses(.Databricks, "SELECT a FROM VALUES (1) AS t(a)") && !parses(.Databricks, "SELECT a FROM VALUES AS t")
+    assert !parses(.Databricks, "SELECT (values - 1) FROM t") && !parses(.Databricks, "SELECT a FROM left")
+}
+
+test "grouping sets, stddev_samp, and 2-arg date_add parse accurately" {
+    assert parses(.DuckDb, "SELECT a, b, GROUPING(a), STDDEV_SAMP(c) FROM t GROUP BY ROLLUP(a, b)")
+    assert parses(.DuckDb, "SELECT a, b, SUM(c) FROM t GROUP BY CUBE((a, b), c)")
+    assert parses(.DuckDb, "SELECT a, b, SUM(c) FROM t GROUP BY GROUPING SETS ((a, b), (a), ())")
+    assert parses(.DuckDb, "SELECT a, b, SUM(c) FROM t GROUP BY a, ROLLUP(b, c)")
+    assert parses(.DuckDb, "SELECT COUNT(*) FROM t GROUP BY ()")
+    assert parses(.DuckDb, "SELECT (a + b) + 1 FROM t GROUP BY (a + b) + 1")
+    assert parses(.TSql, "SELECT STDEV(c) FROM t")
+    assert !parses(.SQLite, "SELECT a, SUM(b) FROM t GROUP BY ROLLUP(a)")
+    assert !parses(.SapOpenSql, "SELECT a, SUM(b) FROM t GROUP BY GROUPING SETS ((a), ())")
+    assert parses(.Databricks, "SELECT DATE_ADD('2020-01-01', 1), DATEADD(day, 2), DATE_SUB(d, 3) FROM t")
+    assert parses(.Spark, "SELECT DATE_ADD(d, 1), DATE_SUB(d, 7) FROM t")
+    assert parses(.Hive, "SELECT DATE_ADD('2020-01-01', 1), DATE_SUB('2020-01-01', 1)")
+    assert !parses(.TSql, "SELECT DATEADD(e, 24) FROM t")
+}

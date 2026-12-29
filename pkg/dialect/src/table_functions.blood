@@ -1,0 +1,95 @@
+/// Dialect rules for table-valued functions, table hints, and fixed output schemas.
+namespace bloodglot.dialect
+
+/// Reports whether a dialect writes a table function inside TABLE( ).
+pub fn supports_table_wrapper(kind: Kind) -> bool {
+    match kind {
+        .Snowflake | .Oracle | .Trino | .Teradata | .Db2 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect accepts LATERAL in front of a table function.
+pub fn supports_lateral_function(kind: Kind) -> bool {
+    match kind {
+        .Postgres | .DuckDb | .Databricks | .Spark | .Snowflake => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect accepts WITH ORDINALITY after a table function.
+pub fn supports_ordinality(kind: Kind) -> bool {
+    kind == .Postgres || kind == .DuckDb || kind == .Trino
+}
+
+/// Reports whether a dialect names table function arguments with an equals sign.
+pub fn names_arguments_with_equals(kind: Kind) -> bool {
+    kind == .TSql || kind == .DuckDb || kind == .ClickHouse
+}
+
+/// Reports whether a T-SQL function takes a WITH clause that declares its columns.
+pub fn declares_columns(kind: Kind, upper_name: view str) -> bool {
+    if kind != .TSql { return false }
+    match upper_name {
+        "OPENROWSET" | "OPENJSON" | "OPENXML" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a name in parentheses after a T-SQL table is a table hint.
+pub fn is_table_hint(upper_name: view str) -> bool {
+    match upper_name {
+        "NOLOCK" | "READUNCOMMITTED" | "READCOMMITTED" | "READCOMMITTEDLOCK" | "REPEATABLEREAD"
+        | "SERIALIZABLE" | "SNAPSHOT" | "HOLDLOCK" | "UPDLOCK" | "XLOCK" | "ROWLOCK" | "PAGLOCK"
+        | "TABLOCK" | "TABLOCKX" | "READPAST" | "NOWAIT" | "NOEXPAND" | "FORCESEEK" | "FORCESCAN"
+        | "KEEPIDENTITY" | "KEEPDEFAULTS" | "IGNORE_CONSTRAINTS" | "IGNORE_TRIGGERS" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether every column of a table function comes from its arguments alone.
+pub fn reshapes_arguments(upper_name: view str) -> bool {
+    match upper_name {
+        "UNNEST" | "EXPLODE" | "EXPLODE_OUTER" | "POSEXPLODE" | "POSEXPLODE_OUTER" | "INLINE" | "INLINE_OUTER"
+        | "FLATTEN" | "SPLIT_TO_TABLE" | "STRING_SPLIT" | "OPENJSON" | "JSON_ARRAY_ELEMENTS"
+        | "JSON_ARRAY_ELEMENTS_TEXT" | "JSONB_ARRAY_ELEMENTS" | "JSONB_ARRAY_ELEMENTS_TEXT" | "JSON_EACH"
+        | "JSONB_EACH" | "JSON_TREE" => true,
+        _ => false,
+    }
+}
+
+/// Returns the fixed output columns of a table function, or none when they depend on the arguments.
+pub fn output_columns(kind: Kind, upper_name: view str) -> Vec<str> {
+    match kind {
+        .Snowflake => match upper_name {
+            "FLATTEN" => ["seq", "key", "path", "index", "value", "this"],
+            "SPLIT_TO_TABLE" => ["seq", "index", "value"],
+            _ => [],
+        },
+        .TSql => match upper_name {
+            "OPENJSON" => ["key", "value", "type"],
+            "GENERATE_SERIES" => ["value"],
+            _ => [],
+        },
+        _ => [],
+    }
+}
+
+/// Reports whether a table function returns one column that takes the alias of the function as its name.
+pub fn names_column_after_alias(kind: Kind, upper_name: view str) -> bool {
+    match upper_name {
+        "UNNEST" => kind == .DuckDb || kind == .Postgres || kind == .BigQuery,
+        "GENERATE_SERIES" => kind == .DuckDb || kind == .Postgres,
+        "RANGE" => kind == .DuckDb,
+        _ => false,
+    }
+}
+
+/// Reports whether the first argument of a table function is a file location.
+pub fn reads_files(kind: Kind, upper_name: view str) -> bool {
+    if kind != .DuckDb && kind != .Databricks { return false }
+    match upper_name {
+        "PARQUET_SCAN" | "DELTA_SCAN" | "ICEBERG_SCAN" => kind == .DuckDb,
+        _ => upper_name.starts_with("READ_"),
+    }
+}

@@ -1,0 +1,209 @@
+/// Iterative expression traversal for column uses, star expansions, and nested subqueries.
+namespace bloodglot.resolve
+
+/// Column reference with every normalized name part kept apart.
+@derive(Eq, Show)
+pub struct ColumnUse {
+    pub schema: str
+    pub qualifier: str
+    pub column: str
+}
+
+/// Returns the dotted name of a column reference.
+pub fn ColumnUse.dotted(column_use: ColumnUse) -> str {
+    let full = ""
+    if !column_use.schema.is_empty() {
+        full.push(column_use.schema)
+        full.push(".")
+    }
+    if !column_use.qualifier.is_empty() {
+        full.push(column_use.qualifier)
+        full.push(".")
+    }
+    full.push(column_use.column)
+    full
+}
+
+/// Pushes a non-empty column use if its schema, qualifier, and column key has not been seen.
+priv fn push_unique_use(
+    mut uses: Vec<ColumnUse>,
+    mut seen: std.SecureMap<str, bool>,
+    move column_use: ColumnUse,
+) {
+    if column_use.column.is_empty() { return }
+    let key = "${column_use.schema}\u{1F}${column_use.qualifier}\u{1F}${column_use.column}"
+    if !seen.contains_str(key) {
+        seen.insert(key, true)
+        uses.push(move column_use)
+    }
+}
+
+/// Pushes every expression in a list range onto the traversal stack.
+priv fn push_expr_range(
+    store: bloodglot.ir.Store,
+    range: bloodglot.ir.ListRange,
+    mut stack: Vec<bloodglot.ir.ExprId>,
+) {
+    let start = range.start.to_u64()
+    let count = range.len.to_u64()
+    for offset in 0..count {
+        stack.push(store.expr_lists[start + offset])
+    }
+}
+
+/// Collects normalized column references and star expansions from an expression using dialect quote rules.
+pub fn collect_expr_columns_for_spec(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+    mut used_columns: bloodglot.ir.UniqueStrs,
+    mut star_tables: bloodglot.ir.UniqueStrs,
+    mut subqueries: Vec<bloodglot.ir.RelId>,
+) {
+    let uses: Vec<ColumnUse> = []
+    collect_expr_uses(store, root, spec, mut uses, mut star_tables, mut subqueries)
+    for column_use in uses {
+        let _ = used_columns.push(column_use.dotted())
+    }
+}
+
+/// Collects column references, star expansions, and direct subqueries from an expression iteratively.
+pub fn collect_expr_uses(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+    mut uses: Vec<ColumnUse>,
+    mut star_tables: bloodglot.ir.UniqueStrs,
+    mut subqueries: Vec<bloodglot.ir.RelId>,
+) {
+    if root.is_none() { return }
+    let seen_uses = std.SecureMap.with_key<str, bool>(store.sip_key())
+    for existing in uses {
+        let existing_key = "${existing.schema}\u{1F}${existing.qualifier}\u{1F}${existing.column}"
+        seen_uses.insert(existing_key, true)
+    }
+    let stack: Vec<bloodglot.ir.ExprId> = [root]
+
+    while (try stack.pop()).ok() is .Some(curr) {
+        let .Some(node) = store.expr_at(curr) else { continue }
+        visit_expr_use_node(store, node, spec, mut uses, mut seen_uses, mut star_tables, mut subqueries, mut stack)
+    }
+}
+
+/// Processes one expression node during column-use collection and enqueues its child expressions.
+priv fn visit_expr_use_node(
+    store: bloodglot.ir.Store,
+    node: bloodglot.ir.ExprNode,
+    spec: bloodglot.dialect.Spec,
+    mut uses: Vec<ColumnUse>,
+    mut seen_uses: std.SecureMap<str, bool>,
+    mut star_tables: bloodglot.ir.UniqueStrs,
+    mut subqueries: Vec<bloodglot.ir.RelId>,
+    mut stack: Vec<bloodglot.ir.ExprId>,
+) {
+    match node {
+        .Ident { name, quoted } => {
+            if store.interner.resolve(name) is .Some(text) {
+                push_unique_use(mut uses, mut seen_uses, ColumnUse {
+                    schema: ""
+                    qualifier: ""
+                    column: normalize_ident_for_spec(text, quoted, spec)
+                })
+            }
+        },
+        .ColumnRef { ref_idx } => {
+            if store.col_ref_at(ref_idx) is .Some(cr) {
+                push_unique_use(mut uses, mut seen_uses, ColumnUse {
+                    schema: normalized_symbol(store, cr.schema, cr.schema_quoted, spec)
+                    qualifier: normalized_symbol(store, cr.qualifier, cr.qualifier_quoted, spec)
+                    column: normalized_symbol(store, cr.column, cr.column_quoted, spec)
+                })
+            }
+        },
+        .Star { qualifier, quoted, edits } => {
+            for value in store.star_values(edits) { stack.push(value) }
+            if store.interner.resolve(qualifier) is .Some(q) {
+                let _ = star_tables.push(normalize_ident_for_spec(q, quoted, spec))
+            } else {
+                let _ = star_tables.push("*")
+            }
+        },
+        .InSubquery { expr, rel, .. } => {
+            subqueries.push(rel)
+            stack.push(expr)
+        },
+        .Subquery { rel, .. } => { subqueries.push(rel) },
+        _ => { enqueue_expr_use_children(store, node, mut stack) },
+    }
+}
+
+/// Pushes child expression handles for non-leaf expression nodes onto the traversal stack.
+priv fn enqueue_expr_use_children(
+    store: bloodglot.ir.Store,
+    node: bloodglot.ir.ExprNode,
+    mut stack: Vec<bloodglot.ir.ExprId>,
+) {
+    match node {
+        .Unary { operand, .. } | .Interval { amount: operand, .. } => { stack.push(operand) },
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } | .NullIf { left, right } | .AtTimeZone { expr: left, zone: right } => {
+            stack.push(right)
+            stack.push(left)
+        },
+        .Like { spec_idx } => {
+            if store.like_spec_at(spec_idx) is .Some(ls) {
+                if !ls.escape.is_none() { stack.push(ls.escape) }
+                stack.push(ls.pattern)
+                stack.push(ls.expr)
+            }
+        },
+        .IsNull { expr, .. } | .IsBool { expr, .. } | .Cast { expr, .. } | .Collate { expr, .. } | .FieldAccess { expr, .. } | .Group { inner: expr } => {
+            stack.push(expr)
+        },
+        .Trim { expr, chars, .. } => {
+            if !chars.is_none() { stack.push(chars) }
+            stack.push(expr)
+        },
+        .Subscript { spec_idx } => { store.collect_subscript_exprs(spec_idx, mut stack) },
+        .InList { items, .. } | .Between { items, .. } | .Lambda { items, .. } | .ListLit { items } | .StructLit { entries: items, .. } | .Tuple { items } | .GroupingSet { items, .. } => {
+            push_expr_range(store, items, mut stack)
+        },
+        .Case { spec_idx } => {
+            if store.case_spec_at(spec_idx) is .Some(cs) {
+                if !cs.else_expr.is_none() { stack.push(cs.else_expr) }
+                let start = cs.branches.start.to_u64()
+                for offset in 0..cs.branches.len.to_u64() {
+                    let branch = store.case_branches[start + offset]
+                    stack.push(branch.then_expr)
+                    stack.push(branch.when_expr)
+                }
+                if !cs.operand.is_none() { stack.push(cs.operand) }
+            }
+        },
+        .Coalesce { args } | .Substring { args } | .Pad { args, .. } | .BuiltinCall { args, .. } | .VendorCall { args, .. } => {
+            push_expr_range(store, args, mut stack)
+        },
+        .DynamicCall { spec_idx } => {
+            if store.dynamic_call_at(spec_idx) is .Some(dc) {
+                push_expr_range(store, dc.args, mut stack)
+            }
+        },
+        .StringAgg { spec_idx } => { store.collect_string_agg_exprs(spec_idx, mut stack) },
+        .ArrayAgg { spec_idx } => { store.collect_array_agg_exprs(spec_idx, mut stack) },
+        .NullTreatment { call, .. } => { stack.push(call) },
+        .StyledCast { spec_idx } => {
+            if store.styled_cast_at(spec_idx) is .Some(styled) {
+                stack.push(styled.style)
+                stack.push(styled.expr)
+            }
+        },
+        .AggFilter { call, predicate } => {
+            stack.push(predicate)
+            stack.push(call)
+        },
+        .Window { func, spec_idx } => {
+            store.collect_window_exprs(spec_idx, mut stack)
+            stack.push(func)
+        },
+        _ => {},
+    }
+}

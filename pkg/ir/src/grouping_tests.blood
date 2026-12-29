@@ -1,0 +1,97 @@
+namespace bloodglot.ir
+
+test "grouping scan keeps columns outside aggregates apart" {
+    let store: Store = Store.new()
+    let span: Span = Span.new(0, 1)
+    let a: ExprId = store.push_expr(.Ident { name: store.interner.intern("a"), quoted: false }, span)
+    let b: ExprId = store.push_expr(.Ident { name: store.interner.intern("b"), quoted: false }, span)
+    let total: ExprId = store.push_expr(.BuiltinCall { kind: .Sum, distinct: false, args: store.push_expr_list([b]) }, span)
+    let mixed: ExprId = store.push_expr(.Binary { op: .Add, left: total, right: a }, span)
+    let spec: WindowSpec = WindowSpec.inline(store.push_expr_list([a]), LIST_EMPTY, WindowFrame.unwritten())
+    let running: ExprId = store.push_window(total, spec, span)
+
+    let plain: GroupingItem = store.scan_grouping_item(a)
+    assert plain.outside_columns == [a] && !plain.has_aggregate && plain.is_proven
+    let summed: GroupingItem = store.scan_grouping_item(total)
+    assert summed.outside_columns.is_empty() && summed.has_aggregate && summed.is_proven
+    let both: GroupingItem = store.scan_grouping_item(mixed)
+    assert both.outside_columns == [a] && both.has_aggregate
+    let windowed: GroupingItem = store.scan_grouping_item(running)
+    assert windowed.outside_columns.len() == 2 && !windowed.has_aggregate && !windowed.is_proven
+}
+
+test "ir verification rejects uneven value rows and keys beside GROUP BY ALL" {
+    let span: Span = Span.new(0, 1)
+    let widths: [u32; 3] = [0, 2, 3]
+    for width in widths {
+        let store: Store = Store.new()
+        let one: ExprId = store.push_expr(.IntLit { value: 1 }, span)
+        let rows: ListRange = store.push_expr_list([one, one, one])
+        let _ = store.push_rel(.Values { rows, width }, span)
+        assert verify_ir(store).is_ok() == (width == 3)
+    }
+
+    let store: Store = Store.new()
+    let input: RelId = store.push_rel(.EmptyScan, span)
+    let key: ExprId = store.push_expr(.IntLit { value: 1 }, span)
+    let grouped: RelId = store.push_rel(.Aggregate { input, group_by: LIST_EMPTY, having: EXPR_NONE, by_all: true }, span)
+    assert verify_ir(store).is_ok() && store.groups_by_all(grouped) && !store.groups_by_all(input)
+    let _ = store.push_rel(.Aggregate { input, group_by: store.push_expr_list([key]), having: EXPR_NONE, by_all: true }, span)
+    assert verify_ir(store).is_err()
+}
+
+test "fingerprints tell GROUP BY ALL, value rows, and schema kinds apart" {
+    let store: Store = Store.new()
+    let span: Span = Span.new(0, 1)
+    let one: ExprId = store.push_expr(.IntLit { value: 1 }, span)
+    let input: RelId = store.push_rel(.EmptyScan, span)
+    let cells: ListRange = store.push_expr_list([one, one])
+    let rels: Vec<RelId> = [
+        store.push_rel(.Aggregate { input, group_by: LIST_EMPTY, having: EXPR_NONE, by_all: false }, span),
+        store.push_rel(.Aggregate { input, group_by: LIST_EMPTY, having: EXPR_NONE, by_all: true }, span),
+        store.push_rel(.Values { rows: cells, width: 1 }, span),
+        store.push_rel(.Values { rows: cells, width: 2 }, span),
+    ]
+    let seen: Set<str> = Set.new()
+    for rel in rels {
+        let stmt: StmtId = store.push_stmt(.Query { rel }, span)
+        assert seen.insert(fingerprint_stmt_sha256(store, stmt, .FoldLower))
+    }
+
+    let target: TableScanSpec = TableScanSpec {
+        catalog: SYM_NONE
+        catalog_quoted: false
+        schema: SYM_NONE
+        schema_quoted: false
+        table: store.interner.intern("s")
+        table_quoted: false
+        alias: SYM_NONE
+        alias_quoted: false
+    }
+    for kind in [WriteKind.CreateSchema, WriteKind.CreateDatabase] {
+        let stmt: StmtId = store.push_namespace(WriteSpec.for_target(kind, .Plain, target), span)
+        assert seen.insert(fingerprint_stmt_sha256(store, stmt, .FoldLower))
+    }
+    assert verify_ir(store).is_ok()
+}
+
+test "grouping set variants and stddev aggregate have distinct fingerprints" {
+    let store: Store = Store.new()
+    let span: Span = Span.new(0, 1)
+    let a: ExprId = store.push_expr(.Ident { name: store.interner.intern("a"), quoted: false }, span)
+    let b: ExprId = store.push_expr(.Ident { name: store.interner.intern("b"), quoted: false }, span)
+    let pair: ListRange = store.push_expr_list([a, b])
+    let seen: Set<str> = Set.new()
+    for kind in [GroupingKind.Rollup, GroupingKind.Cube, GroupingKind.Sets, GroupingKind.Tuple] {
+        let node: ExprId = store.push_expr(.GroupingSet { kind, items: pair }, span)
+        assert seen.insert(fingerprint_expr_sha256(store, node, .FoldLower))
+    }
+    let sd: ExprId = store.push_expr(.BuiltinCall { kind: .StddevSamp, distinct: false, args: store.push_expr_list([a]) }, span)
+    let grp: ExprId = store.push_expr(.BuiltinCall { kind: .Grouping, distinct: false, args: store.push_expr_list([a]) }, span)
+    assert seen.insert(fingerprint_expr_sha256(store, sd, .FoldLower))
+    assert seen.insert(fingerprint_expr_sha256(store, grp, .FoldLower))
+    assert BuiltinFunc.is_aggregate(.StddevSamp) && !BuiltinFunc.is_aggregate(.Grouping)
+    let scanned: GroupingItem = store.scan_grouping_item(sd)
+    assert scanned.has_aggregate && scanned.outside_columns.is_empty() && scanned.is_proven
+    assert verify_ir(store).is_ok()
+}

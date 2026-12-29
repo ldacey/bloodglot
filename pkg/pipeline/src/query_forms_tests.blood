@@ -1,0 +1,73 @@
+namespace bloodglot.pipeline
+
+test "query forms round trip on their own dialect" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str, str)> = [
+        ("duckdb", .DuckDb, "SELECT list_transform(a, lambda x, i:x + i) AS y FROM t", "SELECT list_transform(a, LAMBDA x, i : x + i) AS y FROM t"),
+        ("duckdb", .DuckDb, "SELECT list_reduce(a, (x, y) -> x + y) AS y FROM t", "SELECT list_reduce(a, (x, y) -> x + y) AS y FROM t"),
+        ("databricks", .Databricks, "SELECT exists(a, x -> x > k) AS y FROM t", "SELECT exists(a, x -> x > k) AS y FROM t"),
+        ("duckdb", .DuckDb, "SELECT LAG(x) IGNORE NULLS OVER (ORDER BY d) AS y FROM t", "SELECT LAG(x IGNORE NULLS) OVER (ORDER BY d) AS y FROM t"),
+        ("snowflake", .Snowflake, "SELECT LAG(x) IGNORE NULLS OVER (ORDER BY d) AS y FROM t", "SELECT LAG(x) IGNORE NULLS OVER (ORDER BY d) AS y FROM t"),
+        ("duckdb", .DuckDb, "SELECT * EXCEPT (a) FROM t", "SELECT * EXCLUDE (a) FROM t"),
+        ("bigquery", .BigQuery, "SELECT t.* EXCEPT (a) REPLACE (b + 1 AS b) FROM t", "SELECT t.* EXCEPT (a) REPLACE (b + 1 AS b) FROM t"),
+        ("duckdb", .DuckDb, "SELECT q.m FROM t, LATERAL (SELECT t.a AS m) AS q", "SELECT q.m FROM t CROSS JOIN LATERAL (SELECT t.a AS m) AS q"),
+        ("bigquery", .DuckDb, "SELECT * EXCEPT (a) REPLACE (b + 1 AS b) FROM t WHERE a > 1", "SELECT * EXCLUDE (a) REPLACE (b + 1 AS b) FROM t WHERE a > 1"),
+        ("duckdb", .Databricks, "SELECT * EXCLUDE (a) FROM s.t", "SELECT * EXCEPT (a) FROM s.t"),
+        ("duckdb", .Postgres, "SELECT q.m FROM t LEFT JOIN LATERAL (SELECT t.a AS m) AS q ON TRUE", "SELECT q.m FROM t LEFT JOIN LATERAL (SELECT t.a AS m) AS q ON TRUE"),
+    ]
+    for (source, target, sql, expected) in cases {
+        let req: Request = Request.sql(source, target, sql)
+        req.allow_unverified_target = true
+        let out: Outcome = compile(req)
+        assert out.status == .Compiled && out.sql == expected
+    }
+}
+
+test "query forms fail closed on a target without a proven equivalent" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str)> = [
+        ("duckdb", .Databricks, "SELECT list_transform(a, LAMBDA x : x) AS y FROM t"),
+        ("databricks", .Spark, "SELECT transform(a, x -> x) AS y FROM t"),
+        ("snowflake", .DuckDb, "SELECT LAG(x) IGNORE NULLS OVER (ORDER BY d) AS y FROM t"),
+        ("duckdb", .Databricks, "SELECT * REPLACE (a + 1 AS a) FROM t"),
+        ("duckdb", .Postgres, "SELECT * EXCLUDE (a) FROM t"),
+        ("bigquery", .DuckDb, "SELECT * EXCEPT (a) FROM t JOIN u ON t.k = u.k"),
+        ("bigquery", .DuckDb, "WITH c AS (SELECT a, b FROM t) SELECT * EXCEPT (a) FROM c"),
+        ("clickhouse", .DuckDb, "SELECT * EXCEPT (a) FROM t"),
+        ("duckdb", .TSql, "SELECT q.m FROM t, LATERAL (SELECT t.a AS m) AS q"),
+        ("duckdb", .Snowflake, "SELECT q.m FROM t, LATERAL (SELECT t.a AS m) AS q"),
+        ("duckdb", .Trino, "SELECT q.m FROM t LEFT JOIN LATERAL (SELECT t.a AS m) AS q ON TRUE"),
+    ]
+    for (source, target, sql) in cases {
+        let req: Request = Request.sql(source, target, sql)
+        req.allow_unverified_target = true
+        assert compile(req).status == .FailedClosed
+    }
+}
+
+test "lineage reads outside columns of a lambda and not its parameters" {
+    assert schema_lineage("duckdb", [], "SELECT list_transform(a, LAMBDA x : x + k) AS y, x FROM t") == "y=derived t.a,t.k; x=exact t.x"
+    assert schema_lineage("duckdb", [], "SELECT list_transform(a, LAMBDA t : t.f + b) AS y FROM t") == "y=derived t.a,t.b"
+    assert schema_lineage("duckdb", [], "SELECT list_transform(a, LAMBDA x : list_filter(b, LAMBDA y : x > y)) AS y FROM t") == "y=derived t.a,t.b"
+    assert schema_lineage("duckdb", [], "SELECT LAG(x IGNORE NULLS) OVER (PARTITION BY k ORDER BY d) AS y FROM t") == "y=derived t.d,t.k,t.x"
+}
+
+test "lineage applies star edits before and after star expansion" {
+    let sql: str = "SELECT * EXCLUDE (k) REPLACE (a + b AS b) FROM t"
+    assert schema_lineage("duckdb", [], sql) == "*=star ?t.*; b=derived t.a,t.b"
+    assert schema_lineage("duckdb", sample_schemas(), sql) == "a=exact t.a; b=derived t.a,t.b"
+    assert schema_lineage("duckdb", [], "SELECT b, c, k FROM ($sql) AS s") == "b=derived t.a,t.b; c=exact t.c; k=partial ?k"
+    assert schema_lineage("duckdb", [], "SELECT b FROM ($sql UNION ALL SELECT * FROM u) AS s") == "b=partial t.a,t.b ?u.*"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT * EXCLUDE (v) FROM t JOIN u USING (k)") == "k=derived t.k,u.k; a=exact t.a; b=exact t.b"
+
+    let out: Outcome = compile(Request.sql("duckdb", .DuckDb, sql))
+    assert out.outputs[0].excluded == ["b", "k"] && out.outputs[1].excluded.is_empty()
+    assert out.used_columns == ["a", "b"]
+}
+
+test "lineage traces correlated references of a lateral subquery" {
+    assert schema_lineage("duckdb", [], "SELECT q.m, n FROM t, LATERAL (SELECT t.a + u.v AS m, t.b AS n FROM u) AS q") == "m=derived t.a,u.v; n=exact t.b"
+    assert schema_lineage("duckdb", [], "SELECT r.p FROM t, LATERAL (SELECT t.a AS m) AS q, LATERAL (SELECT q.m + t.b AS p) AS r") == "p=derived t.a,t.b"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT m FROM t, LATERAL (SELECT b + v AS m FROM u) AS q") == "m=derived t.b,u.v"
+    assert schema_lineage("duckdb", [], "SELECT m, n FROM t, LATERAL (SELECT t.a, t.b) AS q(m, n)") == "m=exact t.a; n=exact t.b"
+    assert schema_lineage("duckdb", [], "SELECT m FROM t, LATERAL (SELECT * REPLACE (t.a AS v) FROM u) AS q(m)") == "m=partial ?*,t.a,u.*"
+    assert schema_lineage("postgres", [], "SELECT q.m FROM a, t JOIN LATERAL (SELECT t.b + a.k AS m) AS q ON TRUE RIGHT JOIN c ON TRUE") == "m=derived a.k,t.b"
+}

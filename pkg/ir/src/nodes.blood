@@ -1,0 +1,605 @@
+/// Expression, relational, and statement AST node definitions and expression specs.
+namespace bloodglot.ir
+
+/// Unary expression operator.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum UnaryOp {
+    Neg
+    Pos
+    Not
+}
+
+/// Binary expression operator.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    IntDiv
+    SafeDiv
+    Mod
+    Concat
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    And
+    Or
+    Like
+    ILike
+    NotLike
+    NotILike
+    RegexMatch
+    NotRegexMatch
+    InList
+    JsonGet
+    JsonGetText
+}
+
+/// Parameter syntax marker preserved for diagnostics and re-emission.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ParamStyle {
+    At
+    Colon
+    Hash
+    Question
+    SecretRef
+}
+
+/// Trim side mode for canonical string trimming.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TrimMode {
+    Both
+    Leading
+    Trailing
+}
+
+/// Explicit three-state NULL ordering for ORDER BY and window sort keys.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NullOrder {
+    Default
+    NullsFirst
+    NullsLast
+}
+
+/// Canonical temporal unit literal, where the day-of-week and week variants name their numbering.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DatePart {
+    Year
+    Quarter
+    Month
+    Week
+    Day
+    Hour
+    Minute
+    Second
+    Millisecond
+    Microsecond
+    DayOfYear
+    WeekIso
+    YearIso
+    YearOfWeek
+    YearWeek
+    DayOfWeekFromZero
+    DayOfWeekFromOne
+    DayOfWeekIso
+    DayOfWeekSession
+    Nanosecond
+    Epoch
+    EpochSecond
+    EpochMillisecond
+    EpochMicrosecond
+    EpochNanosecond
+    TimezoneOffset
+    TimezoneHour
+    TimezoneMinute
+    Era
+    Decade
+    Century
+    Millennium
+    Julian
+}
+
+/// Returns the canonical lowercase name of a temporal unit.
+pub fn DatePart.as_lower(part: DatePart) -> str {
+    match part {
+        .Year => "year",
+        .Quarter => "quarter",
+        .Month => "month",
+        .Week => "week",
+        .Day => "day",
+        .Hour => "hour",
+        .Minute => "minute",
+        .Second => "second",
+        .Millisecond => "millisecond",
+        .Microsecond => "microsecond",
+        .DayOfYear => "dayofyear",
+        .WeekIso => "iso_week",
+        .YearIso => "isoyear",
+        .YearOfWeek => "yearofweek",
+        .YearWeek => "yearweek",
+        .DayOfWeekFromZero => "dow",
+        .DayOfWeekFromOne => "dayofweek",
+        .DayOfWeekIso => "isodow",
+        .DayOfWeekSession => "weekday",
+        .Nanosecond => "nanosecond",
+        .Epoch => "epoch",
+        .EpochSecond => "epoch_second",
+        .EpochMillisecond => "epoch_millisecond",
+        .EpochMicrosecond => "epoch_microsecond",
+        .EpochNanosecond => "epoch_nanosecond",
+        .TimezoneOffset => "timezone",
+        .TimezoneHour => "timezone_hour",
+        .TimezoneMinute => "timezone_minute",
+        .Era => "era",
+        .Decade => "decade",
+        .Century => "century",
+        .Millennium => "millennium",
+        .Julian => "julian",
+    }
+}
+
+/// Returns the canonical uppercase SQL keyword for a temporal unit.
+pub fn DatePart.as_upper(part: DatePart) -> str {
+    match part {
+        .Year => "YEAR",
+        .Quarter => "QUARTER",
+        .Month => "MONTH",
+        .Week => "WEEK",
+        .Day => "DAY",
+        .Hour => "HOUR",
+        .Minute => "MINUTE",
+        .Second => "SECOND",
+        .Millisecond => "MILLISECOND",
+        .Microsecond => "MICROSECOND",
+        .DayOfYear => "DAYOFYEAR",
+        .WeekIso => "ISO_WEEK",
+        .YearIso => "ISOYEAR",
+        .YearOfWeek => "YEAROFWEEK",
+        .YearWeek => "YEARWEEK",
+        .DayOfWeekFromZero => "DOW",
+        .DayOfWeekFromOne => "DAYOFWEEK",
+        .DayOfWeekIso => "ISODOW",
+        .DayOfWeekSession => "WEEKDAY",
+        .Nanosecond => "NANOSECOND",
+        .Epoch => "EPOCH",
+        .EpochSecond => "EPOCH_SECOND",
+        .EpochMillisecond => "EPOCH_MILLISECOND",
+        .EpochMicrosecond => "EPOCH_MICROSECOND",
+        .EpochNanosecond => "EPOCH_NANOSECOND",
+        .TimezoneOffset => "TIMEZONE",
+        .TimezoneHour => "TIMEZONE_HOUR",
+        .TimezoneMinute => "TIMEZONE_MINUTE",
+        .Era => "ERA",
+        .Decade => "DECADE",
+        .Century => "CENTURY",
+        .Millennium => "MILLENNIUM",
+        .Julian => "JULIAN",
+    }
+}
+
+/// Canonical positional scalar and aggregate builtin function identifiers.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BuiltinFunc {
+    Upper
+    Lower
+    Length
+    Left
+    Right
+    Replace
+    RegexpReplace
+    Repeat
+    Concat
+    ConcatWs
+    SplitPart
+    StrPosition
+    Chr
+    Abs
+    Ceil
+    Floor
+    Trunc
+    Round
+    RoundEven
+    Bround
+    CurrentDate
+    CurrentTimestamp
+    DateAdd
+    DateAddDays
+    DateSubDays
+    AddMonths
+    DateDiff
+    DateDiffElapsed
+    DateTrunc
+    LastDay
+    Extract
+    Year
+    Month
+    Day
+    DayOfWeek
+    WeekOfYear
+    StartsWith
+    EndsWith
+    Contains
+    SubstringIndex
+    GetJsonObject
+    RegexpExtract
+    RegexpExtractAll
+    ToDate
+    ToTimestamp
+    DateFormat
+    ArrayCompact
+    Count
+    Sum
+    Avg
+    Min
+    Max
+    StddevSamp
+    Grouping
+    RowNumber
+    Rank
+    DenseRank
+    Greatest
+    Least
+}
+
+/// Reports whether a builtin function aggregates rows.
+pub fn BuiltinFunc.is_aggregate(func: BuiltinFunc) -> bool {
+    match func {
+        .Count | .Sum | .Avg | .Min | .Max | .StddevSamp => true,
+        _ => false,
+    }
+}
+
+/// Grouping set combinator used inside GROUP BY clauses.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GroupingKind {
+    Rollup
+    Cube
+    Sets
+    Tuple
+}
+
+/// Vendor-specific scalar semantic operator preserved explicitly until target lowering.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum VendorOp {
+    DsTrim { collapse_tabs: bool }
+    DsTrimB { trim_tabs: bool }
+    DsTrimF { trim_tabs: bool }
+    DsTrimChar { trim_char: SymId }
+    DsSubstring
+    DsField
+    TSqlLen
+    MTrim { mode: TrimMode }
+    MEq
+    MNeq
+    MRoundEven
+    ConversionExit { name: SymId }
+    StageHole { stage_id: u32 }
+    AtlNormalizeDate
+}
+
+/// NULL handling clause of a window or aggregate function.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NullTreatment {
+    Ignore
+    Respect
+}
+
+/// Subquery usage context inside scalar expressions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SubqueryKind {
+    Scalar
+    Exists
+    In
+}
+
+/// Out-of-line qualified column reference supporting 2-part and 3-part names with per-part quote flags.
+@derive(Copy, Eq, Hash, Show)
+pub struct ColumnRefSpec {
+    pub schema: SymId
+    pub schema_quoted: bool
+    pub qualifier: SymId
+    pub qualifier_quoted: bool
+    pub column: SymId
+    pub column_quoted: bool
+}
+
+/// Out-of-line LIKE/ILIKE specification supporting optional ESCAPE expression.
+@derive(Copy, Eq, Hash, Show)
+pub struct LikeSpec {
+    pub expr: ExprId
+    pub pattern: ExprId
+    pub escape: ExprId
+    pub ilike: bool
+    pub negated: bool
+}
+
+/// Out-of-line dynamic function call payload carrying the optional catalog and schema, callee, DISTINCT flag, and arguments.
+@derive(Copy, Eq, Hash, Show)
+pub struct DynamicCallSpec {
+    pub catalog: SymId
+    pub catalog_quoted: bool
+    pub schema: SymId
+    pub schema_quoted: bool
+    pub callee: SymId
+    pub callee_quoted: bool
+    pub distinct: bool
+    pub args: ListRange
+}
+
+/// Out-of-line ordered string aggregation call supporting optional DISTINCT, separator, and ORDER BY keys.
+@derive(Copy, Eq, Hash, Show)
+pub struct StringAggSpec {
+    pub expr: ExprId
+    pub separator: ExprId
+    pub order_by: ListRange
+    pub distinct: bool
+    pub within_group: bool
+    pub is_listagg: bool
+}
+
+/// Explicit three-state NULL handling on ARRAY_AGG calls.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ArrayAggNulls {
+    Default
+    Ignore
+    Respect
+}
+
+/// Out-of-line ordered array aggregation call supporting DISTINCT, NULL handling, and ORDER BY / WITHIN GROUP.
+@derive(Copy, Eq, Hash, Show)
+pub struct ArrayAggSpec {
+    pub expr: ExprId
+    pub order_by: ListRange
+    pub distinct: bool
+    pub null_treatment: ArrayAggNulls
+    pub within_group: bool
+    pub is_collect_list: bool
+}
+
+/// Compact 16-byte Copy expression node storing only handles and small scalars.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExprNode {
+    NullLit
+    BoolLit { value: bool }
+    IntLit { value: i64 }
+    FloatLit { bits: u64 }
+    DecimalLit { text: SymId }
+    HexLit { text: SymId }
+    StringLit { text: SymId, national: bool }
+    DatePartLit { part: DatePart }
+    Interval { amount: ExprId, unit: DatePart, unit_in_text: bool }
+    AtTimeZone { expr: ExprId, zone: ExprId }
+    Ident { name: SymId, quoted: bool }
+    ColumnRef { ref_idx: u32 }
+    LambdaRef { ref_idx: u32 }
+    Star { qualifier: SymId, quoted: bool, edits: u32 }
+    Param { name: SymId, style: ParamStyle }
+    Unary { op: UnaryOp, operand: ExprId }
+    Binary { op: BinaryOp, left: ExprId, right: ExprId }
+    Like { spec_idx: u32 }
+    IsNull { expr: ExprId, negated: bool }
+    IsBool { expr: ExprId, expected: bool, negated: bool }
+    IsDistinctFrom { left: ExprId, right: ExprId, negated: bool }
+    InList { items: ListRange, negated: bool }
+    InSubquery { expr: ExprId, rel: RelId, negated: bool }
+    Between { items: ListRange, negated: bool }
+    Case { spec_idx: u32 }
+    Cast { expr: ExprId, target_type: TypeId, try_cast: bool }
+    StyledCast { spec_idx: u32 }
+    Collate { expr: ExprId, collation: SymId, quoted: bool }
+    ListLit { items: ListRange }
+    StructLit { entries: ListRange, is_map: bool }
+    Tuple { items: ListRange }
+    GroupingSet { kind: GroupingKind, items: ListRange }
+    Subscript { spec_idx: u32 }
+    FieldAccess { expr: ExprId, field: SymId, quoted: bool }
+    Coalesce { args: ListRange }
+    NullIf { left: ExprId, right: ExprId }
+    Trim { expr: ExprId, chars: ExprId, mode: TrimMode }
+    Substring { args: ListRange }
+    Pad { args: ListRange, is_left: bool }
+    BuiltinCall { kind: BuiltinFunc, distinct: bool, args: ListRange }
+    StringAgg { spec_idx: u32 }
+    ArrayAgg { spec_idx: u32 }
+    DynamicCall { spec_idx: u32 }
+    Lambda { items: ListRange, keyword: bool }
+    NullTreatment { call: ExprId, treatment: NullTreatment, inside: bool }
+    VendorCall { op_idx: u32, args: ListRange }
+    AggFilter { call: ExprId, predicate: ExprId }
+    Window { func: ExprId, spec_idx: u32 }
+    Group { inner: ExprId }
+    Subquery { rel: RelId, kind: SubqueryKind }
+    Error { diag_idx: u32 }
+}
+
+/// Out-of-line element or slice access, where an empty handle means that the source left the bound open.
+@derive(Copy, Eq, Hash, Show)
+pub struct SubscriptSpec {
+    pub expr: ExprId
+    pub lower: ExprId
+    pub upper: ExprId
+    pub step: ExprId
+    pub is_slice: bool
+}
+
+/// Named field of a struct type.
+@derive(Copy, Eq, Hash, Show)
+pub struct StructField {
+    pub name: SymId
+    pub quoted: bool
+    pub dtype: TypeId
+}
+
+/// Out-of-line cast that formats or parses text with a T-SQL CONVERT style.
+@derive(Copy, Eq, Hash, Show)
+pub struct StyledCastSpec {
+    pub expr: ExprId
+    pub style: ExprId
+    pub target_type: TypeId
+    pub try_cast: bool
+}
+
+/// Index of a star that has neither column edits nor a second name part.
+pub const STAR_PLAIN: u32 = 0xFFFF_FFFF
+
+/// Columns that a star leaves out, columns whose value it replaces, and the name part before its qualifier.
+@derive(Copy, Eq, Hash, Show)
+pub struct StarEdits {
+    pub excluded: ListRange
+    pub replaced: ListRange
+    pub path: SymId
+    pub path_quoted: bool
+}
+
+/// Returns star details that change no column.
+pub fn StarEdits.at_path(path: SymId, path_quoted: bool) -> StarEdits {
+    StarEdits { excluded: LIST_EMPTY, replaced: LIST_EMPTY, path, path_quoted }
+}
+
+/// Single WHEN/THEN branch stored in the flat case branch pool.
+@derive(Copy, Eq, Hash, Show)
+pub struct CaseBranch {
+    pub when_expr: ExprId
+    pub then_expr: ExprId
+}
+
+/// Out-of-line CASE expression payload keeping ExprNode compact at 16 bytes.
+@derive(Copy, Eq, Hash, Show)
+pub struct CaseSpec {
+    pub operand: ExprId
+    pub branches: ListRange
+    pub else_expr: ExprId
+}
+
+/// Window frame unit, where Default means that the source wrote no frame clause.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FrameUnit {
+    Default
+    Rows
+    Range
+    Groups
+}
+
+/// Window frame boundary in the order that boundaries must follow inside a frame.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FrameBound {
+    UnboundedPreceding
+    Preceding
+    CurrentRow
+    Following
+    UnboundedFollowing
+}
+
+/// Window frame clause with one optional offset expression per boundary.
+@derive(Copy, Eq, Hash, Show)
+pub struct WindowFrame {
+    pub unit: FrameUnit
+    pub between: bool
+    pub start: FrameBound
+    pub start_offset: ExprId
+    pub end: FrameBound
+    pub end_offset: ExprId
+}
+
+/// Returns the frame of a window that has no frame clause.
+pub fn WindowFrame.unwritten() -> WindowFrame {
+    WindowFrame {
+        unit: .Default
+        between: false
+        start: .UnboundedPreceding
+        start_offset: EXPR_NONE
+        end: .CurrentRow
+        end_offset: EXPR_NONE
+    }
+}
+
+/// Way in which a window specification uses a named window.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WindowBase {
+    Inline
+    Named
+    Extended
+}
+
+/// Window specification holding its effective clauses and the named window that supplied them.
+@derive(Copy, Eq, Hash, Show)
+pub struct WindowSpec {
+    pub partition_by: ListRange
+    pub order_by: ListRange
+    pub frame: WindowFrame
+    pub base: WindowBase
+    pub base_name: SymId
+    pub base_quoted: bool
+    pub own_partition: bool
+    pub own_order: bool
+    pub sorts_output: bool
+}
+
+/// Returns a window specification that uses no named window.
+pub fn WindowSpec.inline(partition_by: ListRange, order_by: ListRange, frame: WindowFrame) -> WindowSpec {
+    WindowSpec {
+        partition_by
+        order_by
+        frame
+        base: .Inline
+        base_name: SYM_NONE
+        base_quoted: false
+        own_partition: true
+        own_order: true
+        sorts_output: false
+    }
+}
+
+/// Single definition in a WINDOW clause.
+@derive(Copy, Eq, Hash, Show)
+pub struct WindowDef {
+    pub name: SymId
+    pub quoted: bool
+    pub spec_idx: u32
+}
+
+/// Single ORDER BY sort key entry with explicit three-state NULL ordering.
+@derive(Copy, Eq, Hash, Show)
+pub struct SortKey {
+    pub expr: ExprId
+    pub descending: bool
+    pub null_order: NullOrder
+}
+
+/// Flat Copy relational algebra node.
+@derive(Copy, Eq, Hash, Show)
+pub enum RelNode {
+    EmptyScan
+    TableScan { spec_idx: u32 }
+    TableFunction { spec_idx: u32 }
+    SubqueryScan { rel: RelId, alias: SymId, alias_quoted: bool, lateral: bool }
+    RenameColumns { input: RelId, columns: ListRange }
+    Project { input: RelId, items: ListRange, distinct: bool }
+    Filter { input: RelId, predicate: ExprId }
+    Join { spec_idx: u32 }
+    Aggregate { input: RelId, group_by: ListRange, having: ExprId, by_all: bool }
+    Windows { input: RelId, defs: ListRange }
+    Qualify { input: RelId, predicate: ExprId }
+    Sort { input: RelId, keys: ListRange, limit: ExprId, offset: ExprId }
+    SetOp { op: SetOpKind, left: RelId, right: RelId, all: bool }
+    WithCte { ctes: ListRange, body: RelId, recursive: bool }
+    Values { rows: ListRange, width: u32 }
+    Error { diag_idx: u32 }
+}
+
+/// Top-level statement or fragment root node.
+@derive(Copy, Eq, Hash, Show)
+pub enum StmtNode {
+    Query { rel: RelId }
+    ExprFragment { expr: ExprId }
+    TypeFragment { dtype: TypeId }
+    TableFragment { rel: RelId }
+    Write { spec_idx: u32, query: RelId }
+    CreateNamespace { spec_idx: u32 }
+    CreateFunction { spec_idx: u32 }
+    Unsupported { keyword: SymId, span: Span }
+}

@@ -1,0 +1,12 @@
+-- Measure: Analysis - Period Change %
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR FirstYear = CALCULATE([Selected City Metric], 'City Metrics'[Year] = 2015)
+VAR LastYear = CALCULATE([Selected City Metric], 'City Metrics'[Year] = 2024)
+VAR Change = LastYear - FirstYear
+VAR PctChange = DIVIDE(Change, FirstYear, 0)
+
+RETURN
+PctChange

@@ -1,0 +1,486 @@
+/// Structural invariant verification and iterative DAG acyclicity checks for the IR store.
+namespace bloodglot.ir
+
+/// Constructs an internal invariant error result with a zero source span.
+priv fn invariant_err(message: str) -> Result<(), Diagnostic> {
+    .Err(Diagnostic {
+        code: .InternalInvariant
+        span: Span.new(0, 0)
+        message: message.clone()
+    })
+}
+
+/// Reports whether a list range lies within a pool of the given length.
+priv fn range_in_bounds(range: ListRange, pool_len: u64) -> bool {
+    let start = range.start.to_u64()
+    let len = range.len.to_u64()
+    start <= pool_len && len <= pool_len - start
+}
+
+/// Reports whether an expression handle is in bounds or allowed to be none.
+priv fn expr_id_ok(id: ExprId, expr_count: u64, allow_none: bool) -> bool {
+    if id.is_none() { return allow_none }
+    id.index() < expr_count
+}
+
+/// Reports whether a relational handle is in bounds or allowed to be none.
+priv fn rel_id_ok(id: RelId, rel_count: u64, allow_none: bool) -> bool {
+    if id.is_none() { return allow_none }
+    id.index() < rel_count
+}
+
+/// Reports whether a symbol handle is in bounds or allowed to be none.
+priv fn sym_id_ok(id: SymId, sym_count: u64, allow_none: bool) -> bool {
+    if id.is_none() { return allow_none }
+    id.index() < sym_count
+}
+
+/// Reports whether a type handle is in bounds or allowed to be none.
+priv fn type_id_ok(id: TypeId, type_count: u64, allow_none: bool) -> bool {
+    if id.is_none() { return allow_none }
+    id.index() < type_count
+}
+
+/// Validates handles and ranges inside a table function specification.
+priv fn table_function_ok(store: Store, spec: TableFunctionSpec) -> bool {
+    let sym_count = store.interner.len()
+    let list_len = store.expr_lists.len()
+    let function = spec.function
+    if !sym_id_ok(function.catalog, sym_count, true) || !sym_id_ok(function.schema, sym_count, true) { return false }
+    if !sym_id_ok(function.table, sym_count, false) || !sym_id_ok(function.alias, sym_count, true) { return false }
+    if !sym_id_ok(spec.offset_name, sym_count, true) || !range_in_bounds(spec.column_aliases, list_len) { return false }
+    if !range_in_bounds(spec.args, store.table_args.len()) || !range_in_bounds(spec.declared, store.declared_columns.len()) { return false }
+
+    let arg_start = spec.args.start.to_u64()
+    for offset in 0..spec.args.len.to_u64() {
+        let arg = store.table_args[arg_start + offset]
+        if !sym_id_ok(arg.name, sym_count, arg.style == .Positional) || !range_in_bounds(arg.values, list_len) { return false }
+        if (arg.style == .Word) != (arg.values.len == 0) { return false }
+    }
+    let column_start = spec.declared.start.to_u64()
+    for offset in 0..spec.declared.len.to_u64() {
+        let column = store.declared_columns[column_start + offset]
+        if !sym_id_ok(column.name, sym_count, false) || !sym_id_ok(column.type_text, sym_count, false) { return false }
+        if !sym_id_ok(column.collation, sym_count, true) || !expr_id_ok(column.source, store.exprs.len(), true) { return false }
+    }
+    true
+}
+
+/// Validates handles and option ranges inside a DDL/DML write specification.
+priv fn write_spec_ok(store: Store, spec: WriteSpec) -> bool {
+    let sym_count = store.interner.len()
+    let expr_count = store.exprs.len()
+    let list_len = store.expr_lists.len()
+    let target = spec.target
+    if !sym_id_ok(target.catalog, sym_count, true) || !sym_id_ok(target.schema, sym_count, true) { return false }
+    if !sym_id_ok(target.table, sym_count, false) || !target.alias.is_none() { return false }
+    if !range_in_bounds(spec.columns, list_len) || !range_in_bounds(spec.column_comments, list_len) { return false }
+    if spec.column_comments.len > 0 && spec.column_comments.len != spec.columns.len { return false }
+    if !range_in_bounds(spec.options, store.write_options.len()) { return false }
+
+    let start = spec.options.start.to_u64()
+    for offset in 0..spec.options.len.to_u64() {
+        let option_ok = match store.write_options[start + offset] {
+            .SchemaBinding | .ClusterByAuto => true,
+            .Comment { text: value } | .Using { format: value } | .Location { path: value } => expr_id_ok(value, expr_count, false),
+            .PartitionedBy { columns } | .ClusterBy { columns } => columns.len > 0 && range_in_bounds(columns, list_len),
+            .Properties { entries } => entries.len > 0 && entries.len % 2 == 0 && range_in_bounds(entries, list_len),
+        }
+        if !option_ok { return false }
+    }
+    true
+}
+
+/// Validates a contiguous range of function parameters or return columns.
+priv fn function_params_ok(store: Store, range: ListRange) -> bool {
+    let sym_count = store.interner.len()
+    let expr_count = store.exprs.len()
+    let type_count = store.types.len()
+    if !range_in_bounds(range, store.function_params.len()) { return false }
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        let param = store.function_params[start + offset]
+        if !sym_id_ok(param.name, sym_count, false) { return false }
+        if !type_id_ok(param.dtype, type_count, true) { return false }
+        if !expr_id_ok(param.default_expr, expr_count, true) { return false }
+        if !expr_id_ok(param.comment, expr_count, true) { return false }
+    }
+    true
+}
+
+/// Validates handles and body exclusivity inside a SQL function specification.
+priv fn function_spec_ok(store: Store, spec: FunctionSpec) -> bool {
+    let sym_count = store.interner.len()
+    let expr_count = store.exprs.len()
+    let rel_count = store.rels.len()
+    let type_count = store.types.len()
+    let target = spec.target
+    if !sym_id_ok(target.catalog, sym_count, true) || !sym_id_ok(target.schema, sym_count, true) { return false }
+    if !sym_id_ok(target.table, sym_count, false) || !target.alias.is_none() { return false }
+    if !function_params_ok(store, spec.params) || !function_params_ok(store, spec.return_columns) { return false }
+    if !type_id_ok(spec.return_type, type_count, true) || !expr_id_ok(spec.comment, expr_count, true) { return false }
+    let has_expr = !spec.body_expr.is_none()
+    let has_query = !spec.body_query.is_none()
+    if has_expr == has_query { return false }
+    if has_expr && !expr_id_ok(spec.body_expr, expr_count, false) { return false }
+    if has_query && !rel_id_ok(spec.body_query, rel_count, false) { return false }
+    true
+}
+
+/// Validates basic expression node handles (literals, references, operators, casts, lists).
+priv fn verify_expr_basic(store: Store, node: ExprNode) -> Result<(), Diagnostic> {
+    let expr_count = store.exprs.len()
+    let rel_count = store.rels.len()
+    let sym_count = store.interner.len()
+    let type_count = store.types.len()
+    match node {
+        .DecimalLit { text } | .HexLit { text } | .StringLit { text, .. } => {
+            if !sym_id_ok(text, sym_count, false) { return invariant_err("literal symbol out of bounds") }
+        },
+        .Ident { name, .. } => {
+            if !sym_id_ok(name, sym_count, false) { return invariant_err("ident symbol out of bounds") }
+        },
+        .ColumnRef { ref_idx } | .LambdaRef { ref_idx } => {
+            let .Some(spec) = store.col_ref_at(ref_idx) else { return invariant_err("column ref index out of bounds") }
+            if !sym_id_ok(spec.schema, sym_count, true) || !sym_id_ok(spec.qualifier, sym_count, true) || !sym_id_ok(spec.column, sym_count, false) {
+                return invariant_err("column ref symbol out of bounds")
+            }
+        },
+        .Star { qualifier, edits, .. } => {
+            if !sym_id_ok(qualifier, sym_count, true) { return invariant_err("star qualifier out of bounds") }
+            if edits != STAR_PLAIN && edits.to_u64() >= store.star_edits.len() { return invariant_err("star edits out of bounds") }
+        },
+        .Param { name, .. } => {
+            if !sym_id_ok(name, sym_count, true) { return invariant_err("param symbol out of bounds") }
+        },
+        .Unary { operand, .. } | .Interval { amount: operand, .. } => {
+            if !expr_id_ok(operand, expr_count, false) { return invariant_err("unary operand out of bounds") }
+        },
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } | .NullIf { left, right } | .AtTimeZone { expr: left, zone: right } => {
+            if !expr_id_ok(left, expr_count, false) || !expr_id_ok(right, expr_count, false) {
+                return invariant_err("binary operand out of bounds")
+            }
+        },
+        .IsNull { expr, .. } | .IsBool { expr, .. } => {
+            if !expr_id_ok(expr, expr_count, false) { return invariant_err("predicate operand out of bounds") }
+        },
+        .InList { items, .. } => {
+            if items.len < 1 || !range_in_bounds(items, store.expr_lists.len()) { return invariant_err("in_list bounds invalid") }
+        },
+        .Lambda { items, .. } => {
+            if items.len < 2 || !range_in_bounds(items, store.expr_lists.len()) { return invariant_err("lambda bounds invalid") }
+        },
+        .NullTreatment { call, .. } => {
+            if !expr_id_ok(call, expr_count, false) { return invariant_err("null treatment call out of bounds") }
+        },
+        .InSubquery { expr, rel, .. } => {
+            if !expr_id_ok(expr, expr_count, false) || !rel_id_ok(rel, rel_count, false) {
+                return invariant_err("in_subquery handle out of bounds")
+            }
+        },
+        .Between { items, .. } => {
+            if items.len != 3 || !range_in_bounds(items, store.expr_lists.len()) { return invariant_err("between bounds invalid") }
+        },
+        .Cast { expr, target_type, .. } => {
+            if !expr_id_ok(expr, expr_count, false) || !type_id_ok(target_type, type_count, false) {
+                return invariant_err("cast handle out of bounds")
+            }
+        },
+        .Collate { expr, collation, .. } => {
+            if !expr_id_ok(expr, expr_count, false) || !sym_id_ok(collation, sym_count, false) {
+                return invariant_err("collate handle out of bounds")
+            }
+        },
+        .FieldAccess { expr, field, .. } => {
+            if !expr_id_ok(expr, expr_count, false) || !sym_id_ok(field, sym_count, false) {
+                return invariant_err("field access handle out of bounds")
+            }
+        },
+        .Group { inner } => {
+            if !expr_id_ok(inner, expr_count, false) { return invariant_err("group inner out of bounds") }
+        },
+        .Subquery { rel, .. } => {
+            if !rel_id_ok(rel, rel_count, false) { return invariant_err("subquery rel out of bounds") }
+        },
+        _ => { return verify_expr_specs(store, node) },
+    }
+    .Ok(())
+}
+
+/// Validates out-of-line expression specifications, calls, aggregates, and windows.
+priv fn verify_expr_specs(store: Store, node: ExprNode) -> Result<(), Diagnostic> {
+    let expr_count = store.exprs.len()
+    let sym_count = store.interner.len()
+    let type_count = store.types.len()
+    match node {
+        .Like { spec_idx } => {
+            let .Some(ls) = store.like_spec_at(spec_idx) else { return invariant_err("like spec index out of bounds") }
+            if !expr_id_ok(ls.expr, expr_count, false) || !expr_id_ok(ls.pattern, expr_count, false) || !expr_id_ok(ls.escape, expr_count, true) {
+                return invariant_err("like spec handle out of bounds")
+            }
+        },
+        .StyledCast { spec_idx } => {
+            let .Some(styled) = store.styled_cast_at(spec_idx) else { return invariant_err("styled cast index out of bounds") }
+            if !expr_id_ok(styled.expr, expr_count, false) || !expr_id_ok(styled.style, expr_count, false) || !type_id_ok(styled.target_type, type_count, false) {
+                return invariant_err("styled cast handle out of bounds")
+            }
+        },
+        .Case { spec_idx } => {
+            let .Some(spec) = store.case_spec_at(spec_idx) else { return invariant_err("case spec index out of bounds") }
+            if !expr_id_ok(spec.operand, expr_count, true) || !expr_id_ok(spec.else_expr, expr_count, true) || !range_in_bounds(spec.branches, store.case_branches.len()) {
+                return invariant_err("case spec handle out of bounds")
+            }
+        },
+        .Subscript { spec_idx } => {
+            let .Some(access) = store.subscript_at(spec_idx) else { return invariant_err("subscript spec index out of bounds") }
+            let bounds_ok = expr_id_ok(access.lower, expr_count, access.is_slice) && expr_id_ok(access.upper, expr_count, true) && expr_id_ok(access.step, expr_count, true)
+            if !expr_id_ok(access.expr, expr_count, false) || !bounds_ok { return invariant_err("subscript handle out of bounds") }
+        },
+        .StructLit { entries, .. } => {
+            if entries.len % 2 != 0 || !range_in_bounds(entries, store.expr_lists.len()) { return invariant_err("struct literal entries invalid") }
+        },
+        .Coalesce { args } | .Substring { args } | .Pad { args, .. } | .BuiltinCall { args, .. } | .ListLit { items: args } | .Tuple { items: args } | .GroupingSet { items: args, .. } => {
+            if !range_in_bounds(args, store.expr_lists.len()) { return invariant_err("argument list range out of bounds") }
+        },
+        .DynamicCall { spec_idx } => {
+            let .Some(dc) = store.dynamic_call_at(spec_idx) else { return invariant_err("dynamic call index out of bounds") }
+            if !sym_id_ok(dc.callee, sym_count, false) || !sym_id_ok(dc.schema, sym_count, true) || !sym_id_ok(dc.catalog, sym_count, true) || !range_in_bounds(dc.args, store.expr_lists.len()) {
+                return invariant_err("dynamic call handle out of bounds")
+            }
+        },
+        .StringAgg { spec_idx } => {
+            let .Some(agg) = store.string_agg_at(spec_idx) else { return invariant_err("string agg index out of bounds") }
+            if !expr_id_ok(agg.expr, expr_count, false) || !expr_id_ok(agg.separator, expr_count, true) || !range_in_bounds(agg.order_by, store.sort_keys.len()) {
+                return invariant_err("string agg handle out of bounds")
+            }
+        },
+        .ArrayAgg { spec_idx } => {
+            let .Some(agg) = store.array_agg_at(spec_idx) else { return invariant_err("array agg index out of bounds") }
+            if !expr_id_ok(agg.expr, expr_count, false) || !range_in_bounds(agg.order_by, store.sort_keys.len()) {
+                return invariant_err("array agg handle out of bounds")
+            }
+        },
+        .VendorCall { op_idx, args } => {
+            if op_idx.to_u64() >= store.vendor_ops.len() || !range_in_bounds(args, store.expr_lists.len()) {
+                return invariant_err("vendor call handle out of bounds")
+            }
+        },
+        .Trim { expr, chars, .. } => {
+            if !expr_id_ok(expr, expr_count, false) || !expr_id_ok(chars, expr_count, true) { return invariant_err("trim handle out of bounds") }
+        },
+        .AggFilter { call, predicate } => {
+            if !expr_id_ok(call, expr_count, false) || !expr_id_ok(predicate, expr_count, false) { return invariant_err("aggregate filter handle out of bounds") }
+        },
+        .Window { func, spec_idx } => {
+            if !expr_id_ok(func, expr_count, false) || spec_idx.to_u64() >= store.window_specs.len() { return invariant_err("window handle out of bounds") }
+        },
+        _ => {},
+    }
+    .Ok(())
+}
+
+/// Validates all flat arena list pools (expr lists, case branches, sort keys, windows, projections, CTEs).
+priv fn verify_pools(store: Store) -> Result<(), Diagnostic> {
+    let expr_count = store.exprs.len()
+    let rel_count = store.rels.len()
+    let sym_count = store.interner.len()
+
+    for item in store.expr_lists {
+        if !expr_id_ok(item, expr_count, false) { return invariant_err("expr_lists element out of bounds") }
+    }
+    for branch in store.case_branches {
+        if !expr_id_ok(branch.when_expr, expr_count, false) || !expr_id_ok(branch.then_expr, expr_count, false) {
+            return invariant_err("case branch expr out of bounds")
+        }
+    }
+    for key in store.sort_keys {
+        if !expr_id_ok(key.expr, expr_count, false) { return invariant_err("sort key expr out of bounds") }
+    }
+    for spec in store.window_specs {
+        if !range_in_bounds(spec.partition_by, store.expr_lists.len()) || !range_in_bounds(spec.order_by, store.sort_keys.len()) {
+            return invariant_err("window spec range out of bounds")
+        }
+        if !expr_id_ok(spec.frame.start_offset, expr_count, true) || !expr_id_ok(spec.frame.end_offset, expr_count, true) || !sym_id_ok(spec.base_name, sym_count, spec.base == .Inline) {
+            return invariant_err("window spec handle out of bounds")
+        }
+    }
+    for def in store.window_defs {
+        if !sym_id_ok(def.name, sym_count, false) || def.spec_idx.to_u64() >= store.window_specs.len() {
+            return invariant_err("window definition handle out of bounds")
+        }
+    }
+    for item in store.project_items {
+        if !expr_id_ok(item.expr, expr_count, false) || !sym_id_ok(item.alias, sym_count, true) {
+            return invariant_err("project item handle out of bounds")
+        }
+    }
+    for edits in store.star_edits {
+        if !range_in_bounds(edits.excluded, store.expr_lists.len()) || !range_in_bounds(edits.replaced, store.project_items.len()) || !sym_id_ok(edits.path, sym_count, true) {
+            return invariant_err("star edit range out of bounds")
+        }
+    }
+    for cte in store.cte_defs {
+        if !sym_id_ok(cte.name, sym_count, false) || !rel_id_ok(cte.rel, rel_count, false) {
+            return invariant_err("cte def handle out of bounds")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates handles and ranges inside a single relational node.
+priv fn verify_rel_node(store: Store, node: RelNode) -> Result<(), Diagnostic> {
+    let expr_count = store.exprs.len()
+    let rel_count = store.rels.len()
+    let sym_count = store.interner.len()
+    match node {
+        .EmptyScan | .Error { .. } => {},
+        .TableScan { spec_idx } => {
+            let .Some(ts) = store.table_scan_at(spec_idx) else { return invariant_err("table scan spec index out of bounds") }
+            if !sym_id_ok(ts.catalog, sym_count, true) || !sym_id_ok(ts.schema, sym_count, true) || !sym_id_ok(ts.table, sym_count, false) || !sym_id_ok(ts.alias, sym_count, true) {
+                return invariant_err("table scan symbol out of bounds")
+            }
+        },
+        .TableFunction { spec_idx } => {
+            let .Some(spec) = store.table_function_at(spec_idx) else { return invariant_err("table function spec index out of bounds") }
+            if !table_function_ok(store, spec) { return invariant_err("table function handle out of bounds") }
+        },
+        .SubqueryScan { rel, alias, .. } => {
+            if !rel_id_ok(rel, rel_count, false) || !sym_id_ok(alias, sym_count, true) { return invariant_err("subquery scan handle out of bounds") }
+        },
+        .RenameColumns { input, columns } => {
+            if !rel_id_ok(input, rel_count, false) || columns.len < 1 || !range_in_bounds(columns, store.expr_lists.len()) {
+                return invariant_err("column list handle out of bounds")
+            }
+        },
+        .Project { input, items, .. } => {
+            if !rel_id_ok(input, rel_count, true) || !range_in_bounds(items, store.project_items.len()) {
+                return invariant_err("project handle out of bounds")
+            }
+        },
+        .Filter { input, predicate } | .Qualify { input, predicate } => {
+            if !rel_id_ok(input, rel_count, false) || !expr_id_ok(predicate, expr_count, false) {
+                return invariant_err("filter or qualify handle out of bounds")
+            }
+        },
+        .Join { spec_idx } => {
+            let .Some(js) = store.join_spec_at(spec_idx) else { return invariant_err("join spec index out of bounds") }
+            if !rel_id_ok(js.left, rel_count, false) || !rel_id_ok(js.right, rel_count, false) || !expr_id_ok(js.condition, expr_count, true) || !range_in_bounds(js.using_cols, store.expr_lists.len()) {
+                return invariant_err("join handle out of bounds")
+            }
+        },
+        .Aggregate { input, group_by, having, by_all } => {
+            if !rel_id_ok(input, rel_count, false) || !range_in_bounds(group_by, store.expr_lists.len()) || !expr_id_ok(having, expr_count, true) {
+                return invariant_err("aggregate handle out of bounds")
+            }
+            if by_all && group_by.len > 0 { return invariant_err("GROUP BY ALL has explicit grouping keys") }
+        },
+        .Windows { input, defs } => {
+            if !rel_id_ok(input, rel_count, false) || !range_in_bounds(defs, store.window_defs.len()) {
+                return invariant_err("window clause handle out of bounds")
+            }
+        },
+        .Sort { input, keys, limit, offset } => {
+            if !rel_id_ok(input, rel_count, false) || !range_in_bounds(keys, store.sort_keys.len()) || !expr_id_ok(limit, expr_count, true) || !expr_id_ok(offset, expr_count, true) {
+                return invariant_err("sort handle out of bounds")
+            }
+        },
+        .SetOp { left, right, .. } => {
+            if !rel_id_ok(left, rel_count, false) || !rel_id_ok(right, rel_count, false) { return invariant_err("set_op handle out of bounds") }
+        },
+        .WithCte { ctes, body, .. } => {
+            if !range_in_bounds(ctes, store.cte_defs.len()) || !rel_id_ok(body, rel_count, false) { return invariant_err("with_cte handle out of bounds") }
+        },
+        .Values { rows, width } => {
+            if !range_in_bounds(rows, store.expr_lists.len()) { return invariant_err("values rows out of bounds") }
+            if width == 0 || rows.len == 0 || rows.len % width != 0 { return invariant_err("values rows have uneven widths") }
+        },
+    }
+    .Ok(())
+}
+
+/// Validates handles inside a single top-level statement node.
+priv fn verify_stmt_node(store: Store, stmt: StmtNode) -> Result<(), Diagnostic> {
+    let expr_count = store.exprs.len()
+    let rel_count = store.rels.len()
+    let sym_count = store.interner.len()
+    let type_count = store.types.len()
+    match stmt {
+        .Query { rel } | .TableFragment { rel } => {
+            if !rel_id_ok(rel, rel_count, false) { return invariant_err("stmt rel out of bounds") }
+        },
+        .ExprFragment { expr } => {
+            if !expr_id_ok(expr, expr_count, false) { return invariant_err("stmt expr out of bounds") }
+        },
+        .TypeFragment { dtype } => {
+            if !type_id_ok(dtype, type_count, false) { return invariant_err("stmt type out of bounds") }
+        },
+        .Write { spec_idx, query } => {
+            let .Some(spec) = store.write_spec_at(spec_idx) else { return invariant_err("write spec index out of bounds") }
+            if !write_spec_ok(store, spec) || !rel_id_ok(query, rel_count, false) { return invariant_err("write statement handle out of bounds") }
+        },
+        .CreateNamespace { spec_idx } => {
+            let .Some(spec) = store.write_spec_at(spec_idx) else { return invariant_err("namespace spec index out of bounds") }
+            if !write_spec_ok(store, spec) { return invariant_err("namespace statement handle out of bounds") }
+        },
+        .CreateFunction { spec_idx } => {
+            let .Some(spec) = store.function_spec_at(spec_idx) else { return invariant_err("function spec index out of bounds") }
+            if !function_spec_ok(store, spec) { return invariant_err("function statement handle out of bounds") }
+        },
+        .Unsupported { keyword, .. } => {
+            if !sym_id_ok(keyword, sym_count, true) { return invariant_err("stmt keyword out of bounds") }
+        },
+    }
+    .Ok(())
+}
+
+/// Iteratively checks the combined expression and relation graph for cycles using three-color DFS.
+priv fn verify_acyclic(store: Store) -> Result<(), Diagnostic> {
+    let expr_count = store.exprs.len()
+    let total_vertices = expr_count + store.rels.len()
+    let color: Vec<u8> = Vec.with_capacity<u8>(total_vertices)
+    for _ in 0..total_vertices { color.push(0) }
+    let stack: Vec<(u64, bool)> = []
+    let kids: Vec<u64> = []
+
+    for root_v in 0..total_vertices {
+        if color[root_v] != 0 { continue }
+        stack.push((root_v, false))
+        while (try stack.pop()).ok() is .Some((curr, exiting)) {
+            if exiting {
+                color[curr] = 2
+                continue
+            }
+            if color[curr] == 2 { continue }
+            if color[curr] == 1 { return invariant_err("cycle detected in combined expression/relation IR graph") }
+            color[curr] = 1
+            stack.push((curr, true))
+            kids.clear()
+            push_combined_children(store, curr, expr_count, mut kids)
+            for kid in kids {
+                if color[kid] == 1 { return invariant_err("cycle detected in combined expression/relation IR graph") }
+                if color[kid] == 0 { stack.push((kid, false)) }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Iteratively verifies handle bounds, list slice ranges, parallel tables, and combined expression/relation DAG acyclicity.
+pub fn verify_ir(store: Store) -> Result<(), Diagnostic> {
+    if store.expr_spans.len() != store.exprs.len() || store.expr_types.len() != store.exprs.len() {
+        return invariant_err("expression parallel side-table length mismatch")
+    }
+    if store.rel_spans.len() != store.rels.len() {
+        return invariant_err("relation parallel side-table length mismatch")
+    }
+    if store.stmt_spans.len() != store.stmts.len() {
+        return invariant_err("statement parallel side-table length mismatch")
+    }
+    check_nested_types(store)?
+
+    for node in store.exprs { verify_expr_basic(store, node)? }
+    verify_pools(store)?
+    for node in store.rels { verify_rel_node(store, node)? }
+    for stmt in store.stmts { verify_stmt_node(store, stmt)? }
+    verify_acyclic(store)
+}

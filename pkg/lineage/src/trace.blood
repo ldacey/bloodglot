@@ -1,0 +1,600 @@
+/// Core provenance shapes, tracer state, shape combinators, and public lineage entrypoints.
+namespace bloodglot.lineage
+
+/// Base table column that feeds an output column.
+@derive(Eq, Ord, Show)
+pub struct Origin {
+    pub table: str
+    pub column: str
+}
+
+/// Returns the dotted name of a base column.
+pub fn Origin.dotted(origin: Origin) -> str {
+    if origin.table.is_empty() {
+        return origin.column.clone()
+    }
+    "${origin.table}.${origin.column}"
+}
+
+/// Provenance accumulator for one column or expression during tracing.
+@derive(Eq, Show)
+priv struct Trace {
+    pub origins: Vec<Origin>
+    pub unresolved: Vec<str>
+    pub missing: Vec<str>
+    pub parameter: str
+    pub direct: bool
+}
+
+/// Creates an empty trace with no recorded origins or doubts.
+priv fn new_trace() -> Trace {
+    Trace { origins: [], unresolved: [], missing: [], parameter: "", direct: false }
+}
+
+/// Adds a unique base table column origin to a trace.
+priv fn trace_add_origin(mut trace: Trace, table: str, column: str) {
+    let origin = Origin { table: table.clone(), column: column.clone() }
+    if !trace.origins.contains(origin) {
+        trace.origins.push(move origin)
+    }
+}
+
+/// Records an unresolved column or wildcard reference on a trace.
+priv fn trace_add_unresolved(mut trace: Trace, name: str) {
+    if !trace.unresolved.contains(name) {
+        trace.unresolved.push(name.clone())
+    }
+}
+
+/// Records a missing column proven absent by an active schema catalog.
+priv fn trace_add_missing(mut trace: Trace, name: str) {
+    if !trace.missing.contains(name) { trace.missing.push(name.clone()) }
+}
+
+/// Merges origins, unresolved names, and missing names from another trace.
+priv fn trace_absorb(mut trace: Trace, other: Trace) {
+    for origin in other.origins {
+        trace_add_origin(mut trace, origin.table, origin.column)
+    }
+    for name in other.unresolved {
+        trace_add_unresolved(mut trace, name)
+    }
+    for name in other.missing { trace_add_missing(mut trace, name) }
+}
+
+/// Absorbs another trace while downgrading its origins into unresolved doubts.
+priv fn trace_absorb_as_unresolved(mut trace: Trace, other: Trace) {
+    for origin in other.origins { trace_add_unresolved(mut trace, origin.dotted()) }
+    for name in other.unresolved { trace_add_unresolved(mut trace, name) }
+    for name in other.missing { trace_add_missing(mut trace, name) }
+}
+
+/// Returns the fuel weight of a trace based on its recorded items.
+priv fn trace_size(trace: Trace) -> u64 {
+    trace.origins.len() + trace.unresolved.len() + trace.missing.len() + 1
+}
+
+/// One EXCEPT or REPLACE edit attached to an unexpanded star slot.
+@derive(Eq, Show)
+priv struct ColumnEdit {
+    pub name: str
+    pub trace: Option<Trace>
+}
+
+/// One named column or unexpanded wildcard slot in a relation's output shape.
+@derive(Eq, Show)
+priv struct Slot {
+    pub name: str
+    pub trace: Trace
+    pub open: bool
+    pub tables: Vec<str>
+    pub edits: Vec<ColumnEdit>
+}
+
+/// Output schema shape of one relational node during tracing.
+priv struct Shape {
+    pub slots: Vec<Slot>
+    pub positions: std.SecureMap<str, u64>
+    pub row: Option<Trace>
+    pub has_open: bool
+}
+
+/// Creates an empty shape seeded with a SipHash key.
+priv fn new_shape(key: std.crypto.SipKey) -> Shape {
+    Shape { slots: [], positions: std.SecureMap.with_key<str, u64>(key), row: .None, has_open: false }
+}
+
+/// Appends a named column slot and indexes its first occurrence.
+priv fn shape_push_named(mut shape: Shape, name: str, trace: Trace) {
+    if !shape.positions.contains_str(name) {
+        shape.positions.insert(name.clone(), shape.slots.len())
+    }
+    shape.slots.push(Slot { name: name.clone(), trace: trace.clone(), open: false, tables: [], edits: [] })
+}
+
+/// Appends an open wildcard slot covering the given candidate tables.
+priv fn shape_push_open(mut shape: Shape, tables: Vec<str>) {
+    shape.has_open = true
+    shape.slots.push(Slot { name: "", trace: new_trace(), open: true, tables: tables.clone(), edits: [] })
+}
+
+/// Appends an open wildcard slot that also carries traced input provenance.
+priv fn shape_push_traced_open(mut shape: Shape, tables: Vec<str>, trace: Trace) {
+    shape.has_open = true
+    shape.slots.push(Slot { name: "", trace: trace.clone(), open: true, tables: tables.clone(), edits: [] })
+}
+
+/// Appends an existing slot while preserving open flags and star edits.
+priv fn shape_push_slot(mut shape: Shape, slot: Slot) {
+    if slot.open {
+        shape_push_traced_open(mut shape, slot.tables, slot.trace)
+        shape.slots[shape.slots.len() - 1].edits = slot.edits.clone()
+    } else {
+        shape_push_named(mut shape, slot.name, slot.trace)
+    }
+}
+
+/// Returns the fuel weight of a shape across all slots and edits.
+priv fn shape_size(shape: Shape) -> u64 {
+    let total: u64 = 1
+    for slot in shape.slots {
+        total += trace_size(slot.trace) + slot.tables.len() + edits_size(slot.edits)
+    }
+    total
+}
+
+/// One FROM-clause relation binding visible within a scope frame.
+priv struct Binding {
+    pub alias: str
+    pub schema: str
+    pub key: u32
+    pub merged_columns: bloodglot.ir.UniqueStrs
+}
+
+/// Lexical scope frame for resolving column references inside a query block.
+priv struct Frame {
+    pub bindings: Vec<Binding>
+    pub vague_columns: bloodglot.ir.UniqueStrs
+    pub hides_shared: bool
+    pub parent: u64
+}
+
+/// Lateral SELECT alias definition visible to later projection expressions.
+priv struct AliasDef {
+    pub trace: Trace
+    pub shadows_base: bool
+}
+
+/// Linked CTE environment entry mapping a normalized CTE name to its relation root.
+priv struct EnvEntry {
+    pub name: str
+    pub rel: bloodglot.ir.RelId
+    pub parent: u64
+}
+
+/// Outcome of looking up a column name in a binding or frame.
+@derive(Copy, Eq)
+priv enum Lookup {
+    Named
+    Open
+    Absent
+}
+
+priv const NO_KEY: u32 = 0xFFFF_FFFF
+
+/// Remaining work budget and recursive-CTE settlement rounds for tracing.
+@derive(Copy)
+priv struct Fuel {
+    pub left: u64
+    pub rounds: u64
+}
+
+/// Subtracts spent units from remaining fuel, saturating at zero.
+priv fn fuel_burn(mut fuel: Fuel, amount: u64) {
+    fuel.left = if fuel.left > amount { fuel.left - amount } else { 0 }
+}
+
+/// Iterative lineage tracer storing resolved relation shapes, scopes, and CTE links.
+priv struct Tracer {
+    pub sip_key: std.crypto.SipKey
+    pub shapes: Map<u32, Shape>
+    pub targets: Map<u32, bloodglot.ir.RelId>
+    pub settled: Set<u32>
+    pub frames: Vec<Frame>
+    pub envs: Vec<EnvEntry>
+    pub described: Described
+    pub bound_params: std.SecureMap<str, bool>
+    pub bound_func: str
+}
+
+/// Creates a tracer initialized with catalog descriptions and empty root scopes.
+priv fn new_tracer(move described: Described, sip_key: std.crypto.SipKey) -> Tracer {
+    Tracer {
+        sip_key
+        described
+        shapes: Map.new()
+        targets: Map.new()
+        settled: Set.new()
+        frames: [Frame { bindings: [], vague_columns: bloodglot.ir.UniqueStrs.with_key(sip_key), hides_shared: false, parent: 0 }]
+        envs: [EnvEntry { name: "", rel: bloodglot.ir.REL_NONE, parent: 0 }]
+        bound_params: std.SecureMap.with_key<str, bool>(sip_key)
+        bound_func: ""
+    }
+}
+
+/// Reports whether a column reference names a bound SQL function parameter.
+priv fn tracer_is_bound_param_use(tracer: Tracer, column_use: bloodglot.resolve.ColumnUse) -> bool {
+    if tracer.bound_params.is_empty() { return false }
+    if column_use.schema.is_empty() && column_use.qualifier.is_empty() {
+        return tracer.bound_params.contains_str(column_use.column)
+    }
+    if column_use.schema.is_empty() && !tracer.bound_func.is_empty() && column_use.qualifier == tracer.bound_func {
+        return tracer.bound_params.contains_str(column_use.column)
+    }
+    false
+}
+
+/// Stores a relation's computed shape and marks it settled if unchanged.
+priv fn tracer_keep_shape(mut tracer: Tracer, key: u32, move shape: Shape) {
+    let unchanged = if tracer.shapes.get_view(key) is .Some(previous) {
+        previous.slots == shape.slots
+    } else {
+        false
+    }
+    if unchanged {
+        let _ = tracer.settled.insert(key)
+    } else {
+        let _ = tracer.settled.remove(key)
+        tracer.shapes.insert(key, move shape)
+    }
+}
+
+/// Looks up a CTE definition by normalized name walking up the linked environment chain.
+priv fn tracer_find_cte(tracer: Tracer, name: str, env: u64, mut fuel: Fuel) -> bloodglot.ir.RelId {
+    let cursor = env
+    while cursor != 0 {
+        fuel_burn(mut fuel, 1)
+        if tracer.envs[cursor].name == name {
+            return tracer.envs[cursor].rel
+        }
+        cursor = tracer.envs[cursor].parent
+    }
+    bloodglot.ir.REL_NONE
+}
+
+/// Resolves a relation handle through transparent wrappers to the key owning its output shape.
+priv fn tracer_shape_key(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.RelId,
+    mut fuel: Fuel,
+) -> u32 {
+    let current = root
+    while fuel.left > 0 {
+        fuel_burn(mut fuel, 1)
+        let .Some(node) = store.rel_at(current) else { return NO_KEY }
+        match node {
+            .Project { .. } | .TableFunction { .. } | .RenameColumns { .. } | .Values { .. } => { return current.raw },
+            .SetOp { left, .. } => {
+                if tracer.shapes.contains(current.raw) { return current.raw }
+                current = left
+            },
+            .TableScan { .. } => {
+                let .Some(target) = tracer.targets.lookup(current.raw) else { return current.raw }
+                current = target
+            },
+            .Sort { input, .. } | .Qualify { input, .. } | .Filter { input, .. } | .Windows { input, .. } => { current = input },
+            .SubqueryScan { rel, .. } => { current = rel },
+            .WithCte { body, .. } => { current = body },
+            _ => { return NO_KEY },
+        }
+    }
+    NO_KEY
+}
+
+/// Reports whether two shapes have matching slot counts and open-slot positions.
+priv fn aligned(left: Shape, right: Shape) -> bool {
+    if left.slots.len() != right.slots.len() { return false }
+    for position in 0..left.slots.len() {
+        if left.slots[position].open != right.slots[position].open { return false }
+    }
+    true
+}
+
+/// Combines two aligned union-branch shapes position by position.
+priv fn combine_aligned_shapes(left: Shape, right: Shape, key: std.crypto.SipKey) -> Shape {
+    let combined = new_shape(key)
+    for position in 0..left.slots.len() {
+        let first = left.slots[position]
+        let second = right.slots[position]
+        if first.open {
+            let tables = bloodglot.ir.UniqueStrs.with_key(key)
+            tables.extend(first.tables)
+            tables.extend(second.tables)
+            let trace = first.trace.clone()
+            trace_absorb(mut trace, second.trace)
+            absorb_edits_as_unresolved(second.edits, mut trace)
+            shape_push_traced_open(mut combined, tables.into_vec(), trace)
+            combined.slots[position].edits = doubted_edits(first.edits, slot_doubts(second))
+            continue
+        }
+        let trace = first.trace.clone()
+        trace_absorb(mut trace, second.trace)
+        trace.direct = first.trace.direct && second.trace.direct && trace.origins.len() == 1
+        trace.parameter = ""
+        trace.origins.sort()
+        trace.unresolved.sort()
+        trace.missing.sort()
+        shape_push_named(mut combined, first.name, trace)
+    }
+    combined
+}
+
+/// Combines two union-branch shapes, degrading unaligned branches into doubts.
+priv fn combine_shapes(left: Shape, right: Shape, key: std.crypto.SipKey) -> Shape {
+    if aligned(left, right) { return combine_aligned_shapes(left, right, key) }
+
+    let combined = new_shape(key)
+    let doubts = bloodglot.ir.UniqueStrs.with_key(key)
+    let tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let missing = new_trace()
+    for slot in right.slots {
+        for name in slot.trace.missing { trace_add_missing(mut missing, name) }
+        for origin in slot.trace.origins { let _ = tables.push(origin.table) }
+        for name in slot.trace.unresolved { let _ = doubts.push(name) }
+        for table in slot.tables { let _ = tables.push(table) }
+        for name in slot_doubts(slot) { let _ = doubts.push(name) }
+    }
+    let table_list = tables.into_vec()
+    for table in table_list { let _ = doubts.push("$table.*") }
+    let doubt_list = doubts.into_vec()
+    if doubt_list.is_empty() { doubt_list.push("*") }
+    doubt_list.sort()
+    for slot in left.slots {
+        if slot.open {
+            let candidates = bloodglot.ir.UniqueStrs.with_key(key)
+            candidates.extend(slot.tables)
+            candidates.extend(table_list)
+            let cand_list = candidates.into_vec()
+            if cand_list.len() < 2 { cand_list.clear() }
+            let trace = slot.trace.clone()
+            if trace_size(trace) > 1 {
+                for doubt in doubt_list { trace_add_unresolved(mut trace, doubt) }
+            }
+            shape_push_traced_open(mut combined, cand_list, trace)
+            combined.slots[combined.slots.len() - 1].edits = doubted_edits(slot.edits, doubt_list)
+            continue
+        }
+        let trace = slot.trace.clone()
+        for doubt in doubt_list { trace_add_unresolved(mut trace, doubt) }
+        trace_absorb(mut trace, missing)
+        trace.direct = false
+        trace.parameter = ""
+        shape_push_named(mut combined, slot.name, trace)
+    }
+    combined
+}
+
+/// Renames the leading slots of a shape according to a CTE or derived-table column list.
+priv fn rename_shape(
+    store: bloodglot.ir.Store,
+    source: Shape,
+    columns: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) -> Shape {
+    let key = store.sip_key()
+    let renamed = new_shape(key)
+    let start = columns.start.to_u64()
+    let hidden_tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let hidden_edits: Vec<ColumnEdit> = []
+    let is_open = false
+    for offset in 0..columns.len.to_u64() {
+        let name = if store.expr_at(store.expr_lists[start + offset]) is .Some(.Ident { name: symbol, quoted }) {
+            bloodglot.resolve.normalized_symbol(store, symbol, quoted, spec)
+        } else {
+            ""
+        }
+        if !is_open && offset < source.slots.len() && !source.slots[offset].open {
+            shape_push_named(mut renamed, name, source.slots[offset].trace)
+            continue
+        }
+        if !is_open {
+            is_open = true
+            for position in offset..source.slots.len() {
+                hidden_tables.extend(source.slots[position].tables)
+                for edit in doubted_edits(source.slots[position].edits, ["*"]) { hidden_edits.push(edit.clone()) }
+            }
+        }
+        let trace = new_trace()
+        for table in hidden_tables.items_view() { trace_add_unresolved(mut trace, "$table.*") }
+        if hidden_tables.is_empty() { trace_add_unresolved(mut trace, "*") }
+        absorb_edits_as_unresolved(hidden_edits, mut trace)
+        shape_push_named(mut renamed, name, trace)
+    }
+
+    if !bloodglot.dialect.allows_short_column_list(spec.kind) { return renamed }
+    if is_open {
+        shape_push_open(mut renamed, hidden_tables.into_vec())
+        renamed.slots[renamed.slots.len() - 1].edits = hidden_edits.clone()
+        return renamed
+    }
+    for position in columns.len.to_u64()..source.slots.len() { shape_push_slot(mut renamed, source.slots[position]) }
+    renamed
+}
+
+/// Builds the initial shape for a physical table scan from catalog columns or an open wildcard.
+priv fn base_shape(described: Described, scan: u32, table: str, key: std.crypto.SipKey) -> Shape {
+    let shape = new_shape(key)
+    let .Some(columns) = described.columns.lookup(scan) else {
+        shape_push_open(mut shape, [table.clone()])
+        return shape
+    }
+    for column in columns {
+        let trace = new_trace()
+        trace_add_origin(mut trace, table, column)
+        trace.direct = true
+        shape_push_named(mut shape, column, trace)
+    }
+    shape
+}
+
+/// Computes the initial lineage work budget from the store node count.
+priv fn fuel_for(store: bloodglot.ir.Store) -> Fuel {
+    let nodes = store.exprs.len() + store.rels.len() + store.project_items.len()
+    Fuel { left: nodes * 64 + 262144, rounds: 64 }
+}
+
+/// Converts an accumulated trace into its public Provenance lattice value.
+priv fn provenance_of(trace: Trace, key: std.crypto.SipKey) -> Provenance {
+    if !trace.parameter.is_empty() {
+        return .ExternalParam { name: trace.parameter.clone() }
+    }
+    let inputs_set = bloodglot.ir.UniqueStrs.with_key(key)
+    for origin in trace.origins { let _ = inputs_set.push(origin.dotted()) }
+    let inputs = inputs_set.into_vec()
+    inputs.sort()
+    if !trace.missing.is_empty() {
+        let missing = trace.missing.clone()
+        missing.sort()
+        let unresolved = trace.unresolved.clone()
+        unresolved.sort()
+        return .Missing { inputs, unresolved, missing }
+    }
+    if !trace.unresolved.is_empty() {
+        let unresolved = trace.unresolved.clone()
+        unresolved.sort()
+        if trace.direct && inputs.is_empty() && unresolved.len() > 1 {
+            return .Ambiguous { candidates: unresolved }
+        }
+        return .Partial { inputs, unresolved }
+    }
+    if inputs.is_empty() { return .NoColumns }
+    if trace.direct && trace.origins.len() == 1 {
+        return .Exact { table: trace.origins[0].table.clone(), column: trace.origins[0].column.clone() }
+    }
+    .Derived { inputs }
+}
+
+/// Converts candidate tables on an unexpanded star slot into a Provenance value.
+priv fn open_provenance(tables: Vec<str>) -> Provenance {
+    if tables.is_empty() { return .Unknown }
+    if tables.len() == 1 { return .UnexpandedStar { relation: tables[0].clone() } }
+    let candidates: Vec<str> = []
+    for table in tables { candidates.push("$table.*") }
+    .Ambiguous { candidates }
+}
+
+/// Traces every output column of a query back to base table columns without table schemas.
+pub fn trace_query(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.RelId,
+    spec: bloodglot.dialect.Spec,
+) -> Vec<OutputColumn> {
+    trace_query_with_catalog(store, root, spec, Catalog.with_key(store.sip_key()))
+}
+
+/// Traces every output column of a query back to base table columns.
+pub fn trace_query_with_catalog(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.RelId,
+    spec: bloodglot.dialect.Spec,
+    catalog: Catalog,
+) -> Vec<OutputColumn> {
+    trace_query_with_params(store, root, spec, catalog, std.SecureMap.with_key<str, bool>(store.sip_key()), "")
+}
+
+/// Traces every output column of a query with bound SQL function parameters excluded from table column resolution.
+pub fn trace_query_with_params(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.RelId,
+    spec: bloodglot.dialect.Spec,
+    catalog: Catalog,
+    bound_params: std.SecureMap<str, bool>,
+    bound_func: str,
+) -> Vec<OutputColumn> {
+    let sip_key = store.sip_key()
+    let fuel = fuel_for(store)
+    let described = describe_store(store, catalog, spec)
+    fuel.left += described_column_count(described) * 64
+    let tracer = new_tracer(move described, sip_key)
+    tracer.bound_params = bound_params.clone()
+    tracer.bound_func = bound_func.clone()
+    tracer_run(mut tracer, store, root, spec, mut fuel)
+    let key = tracer_shape_key(tracer, store, root, mut fuel)
+    let outputs: Vec<OutputColumn> = []
+    let .Some(shape) = tracer.shapes.get_view(key) else {
+        return [OutputColumn { name: "*", provenance: .Unknown, excluded: [] }]
+    }
+    if fuel.left == 0 {
+        return [OutputColumn { name: "*", provenance: .Unknown, excluded: [] }]
+    }
+    for slot in shape.slots {
+        if slot.open && trace_size(slot.trace) > 1 {
+            let trace = slot.trace.clone()
+            for table in slot.tables { trace_add_unresolved(mut trace, "$table.*") }
+            if slot.tables.is_empty() { trace_add_unresolved(mut trace, "*") }
+            trace.direct = false
+            outputs.push(OutputColumn { name: "*", provenance: provenance_of(trace, sip_key), excluded: edited_names(slot.edits) })
+            push_replaced_outputs(slot.edits, mut outputs, sip_key)
+        } else if slot.open {
+            outputs.push(OutputColumn { name: "*", provenance: open_provenance(slot.tables), excluded: edited_names(slot.edits) })
+            push_replaced_outputs(slot.edits, mut outputs, sip_key)
+        } else {
+            outputs.push(OutputColumn { name: slot.name.clone(), provenance: provenance_of(slot.trace, sip_key), excluded: [] })
+        }
+    }
+    outputs
+}
+
+/// Traces a standalone expression to the names that it reads.
+pub fn trace_fragment(
+    store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+    catalog: Catalog,
+) -> Provenance {
+    trace_fragment_with_params(store, expr, spec, catalog, std.SecureMap.with_key<str, bool>(store.sip_key()), "")
+}
+
+/// Traces a standalone expression while excluding bound SQL function parameters.
+pub fn trace_fragment_with_params(
+    store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+    catalog: Catalog,
+    bound_params: std.SecureMap<str, bool>,
+    bound_func: str,
+) -> Provenance {
+    if store.expr_at(expr) is .Some(.Param { name, .. }) {
+        return .ExternalParam { name: if store.interner.resolve(name) is .Some(text) { text.to_owned() } else { "?" } }
+    }
+    let sip_key = store.sip_key()
+    let uses: Vec<bloodglot.resolve.ColumnUse> = []
+    let stars = bloodglot.ir.UniqueStrs.with_key(sip_key)
+    let subqueries: Vec<bloodglot.ir.RelId> = []
+    bloodglot.resolve.collect_expr_uses(store, expr, spec, mut uses, mut stars, mut subqueries)
+
+    let fuel = fuel_for(store)
+    let described = describe_store(store, catalog, spec)
+    fuel.left += described_column_count(described) * 64
+    let tracer = new_tracer(move described, sip_key)
+    tracer.bound_params = bound_params.clone()
+    tracer.bound_func = bound_func.clone()
+    let total = new_trace()
+    for column_use in uses {
+        if tracer_is_bound_param_use(tracer, column_use) { continue }
+        let table = if column_use.schema.is_empty() {
+            column_use.qualifier.clone()
+        } else {
+            "${column_use.schema}.${column_use.qualifier}"
+        }
+        trace_add_origin(mut total, table, column_use.column)
+        total.direct = !table.is_empty() && store.expr_at(expr) is .Some(.ColumnRef { .. })
+    }
+    for subquery in subqueries {
+        tracer_run(mut tracer, store, subquery, spec, mut fuel)
+        tracer_absorb_subquery(tracer, store, subquery, mut total, mut fuel)
+    }
+    if fuel.left == 0 { return .Unknown }
+    provenance_of(total, sip_key)
+}

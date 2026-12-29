@@ -1,0 +1,81 @@
+namespace bloodglot.syntax
+
+priv fn parse_temporal(kind: bloodglot.dialect.Kind, text: str, mut store: bloodglot.ir.Store) -> str {
+    let out: ParseOutput = parse(text, bloodglot.dialect.spec_for(kind), ParseOptions.for_target(.Expr), mut store)
+    if !out.diagnostics.is_empty() { return out.diagnostics[0].code.as_str() }
+    for node in store.exprs {
+        if node is .Interval { amount, unit, unit_in_text } {
+            let size: str = match store.expr_at(amount) {
+                .Some(.StringLit { text: symbol, .. }) => if store.interner.resolve(symbol) is .Some(raw) { "'$raw'" } else { "?" },
+                .Some(.IntLit { value }) => "$value",
+                .Some(.Group { .. }) => "group",
+                .Some(.Unary { .. }) => "signed",
+                .Some(.Binary { .. }) => "binary",
+                _ => "other",
+            }
+            let form: str = if unit_in_text { "text" } else { "keyword" }
+            return "$size ${unit.as_lower()} $form"
+        }
+    }
+    "no interval"
+}
+
+test "interval literals keep their amount, unit and form" {
+    let cases: Vec<(bloodglot.dialect.Kind, str, str)> = [
+        (.DuckDb, "INTERVAL '1' DAY", "'1' day keyword"),
+        (.DuckDb, "INTERVAL 3 MONTHS", "3 month keyword"),
+        (.DuckDb, "INTERVAL '90 mins'", "'90' minute text"),
+        (.DuckDb, "INTERVAL (n + 1) DAY", "group day keyword"),
+        (.Postgres, "INTERVAL '-1.5 days'", "'-1.5' day text"),
+        (.Postgres, "INTERVAL '30'", "'30' second text"),
+        (.Trino, "INTERVAL -'6' DAY", "signed day keyword"),
+        (.MySQL, "INTERVAL n * 2 DAY", "binary day keyword"),
+        (.ClickHouse, "INTERVAL 5 MINUTE", "5 minute keyword"),
+    ]
+    for item in cases {
+        let (kind, text, expected) = item
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        assert parse_temporal(kind, text, mut store) == expected
+    }
+}
+
+test "interval forms that a dialect rejects or that hold several units fail closed" {
+    let cases: Vec<(bloodglot.dialect.Kind, str)> = [
+        (.DuckDb, "INTERVAL n DAY"),
+        (.DuckDb, "INTERVAL '1 day 2 hours'"),
+        (.DuckDb, "INTERVAL '1 day' HOUR"),
+        (.DuckDb, "INTERVAL ''"),
+        (.DuckDb, "INTERVAL '-'"),
+        (.DuckDb, "INTERVAL '1. day'"),
+        (.Spark, "INTERVAL (n) DAY"),
+        (.Spark, "INTERVAL 5 HOURS 30 MINUTES"),
+        (.Trino, "INTERVAL '1-2' YEAR TO MONTH"),
+        (.Trino, "INTERVAL 1 DAY"),
+        (.Postgres, "INTERVAL '3' WEEKS"),
+        (.TSql, "INTERVAL '1' DAY"),
+    ]
+    for item in cases {
+        let (kind, text) = item
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        assert parse_temporal(kind, text, mut store) == "unsupported_construct"
+    }
+}
+
+test "at time zone binds tighter than arithmetic and nests to the left" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Postgres)
+    let out: ParseOutput = parse("a + b AT TIME ZONE 'UTC' AT TIME ZONE z", spec, ParseOptions.for_target(.Expr), mut store)
+    assert out.diagnostics.is_empty()
+    let .Some(.ExprFragment { expr }) = store.stmt_at(out.stmts[0]) else { assert false }
+    let .Some(.Binary { op: .Add, right, .. }) = store.expr_at(expr) else { assert false }
+    let .Some(.AtTimeZone { expr: inner, zone }) = store.expr_at(right) else { assert false }
+    assert store.expr_at(inner) is .Some(.AtTimeZone { .. })
+    assert store.expr_at(zone) is .Some(.Ident { .. })
+}
+
+test "nested interval amounts respect the depth budget" {
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..300 { text.push_str("INTERVAL (") }
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    assert parse_temporal(.DuckDb, text.to_str() ?? "", mut store) == "limit_depth"
+}

@@ -1,0 +1,10 @@
+/// Manifest for bloodglot.resolve bottom-up SQL scope graph and table resolution.
+Package {
+    name: "bloodglot.resolve"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+        Dep { name: "bloodglot.dialect", caps: [] }
+    ]
+}

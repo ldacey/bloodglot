@@ -1,0 +1,454 @@
+/// ABAP parser state, token navigation, value facts, and IR node construction helpers.
+namespace bloodglot.frontend.abap
+
+/// ABAP enum ValueKind.
+@derive(Copy, Eq, Show)
+priv enum ValueKind {
+    Unknown
+    Null
+    Bool
+    Int
+    Numeric
+    String
+    Temporal
+}
+
+/// ABAP enum VariableType.
+@derive(Copy, Eq, Show)
+priv enum VariableType {
+    Unknown
+    Text { width: u32 }
+    Integer
+    Packed { precision: u8, scale: u8 }
+    Float
+    Date
+    Unsupported
+}
+
+/// ABAP struct Facts.
+@derive(Copy, Eq, Show)
+priv struct Facts {
+    pub weight: u64
+    pub kind: ValueKind
+    pub width: u32
+    pub fixed: u32
+    pub non_null: bool
+}
+
+/// ABAP struct Variable.
+@derive(Copy, Eq, Show)
+priv struct Variable {
+    pub name: Tok
+    pub declared: bool
+    pub value_type: VariableType
+    pub value: bloodglot.ir.ExprId
+    pub assigned: bool
+    pub stamp: u32
+    pub slot: u32
+}
+
+/// ABAP struct UndoEntry.
+@derive(Copy, Eq, Show)
+priv struct UndoEntry {
+    pub variable: u64
+    pub previous: bloodglot.ir.ExprId
+}
+
+/// ABAP struct BranchWrite.
+@derive(Copy, Eq, Show)
+priv struct BranchWrite {
+    pub branch: u64
+    pub variable: u64
+    pub value: bloodglot.ir.ExprId
+}
+
+/// ABAP struct Parameter.
+@derive(Copy, Eq, Show)
+priv struct Parameter {
+    pub name: bloodglot.ir.SymId
+    pub secret: bool
+}
+
+/// ABAP struct Argument.
+@derive(Copy, Eq, Show)
+priv struct Argument {
+    pub name: bloodglot.ir.SymId
+    pub value: bloodglot.ir.ExprId
+    pub first_token: u64
+    pub end_token: u64
+}
+
+/// ABAP enum AlphaOverflow.
+@derive(Copy, Eq, Show)
+priv enum AlphaOverflow {
+    Keep
+    Strip
+    Truncate
+}
+
+/// ABAP enum Infix.
+@derive(Copy, Eq, Show)
+priv enum Infix {
+    Concat
+    Arithmetic { op: bloodglot.ir.BinaryOp }
+    Compare { op: bloodglot.ir.BinaryOp }
+    And
+    Or
+    Is
+    Between
+    NotBetween
+    Unsupported
+}
+
+/// Constructs a diagnostic for an ABAP lex, parse, or semantic failure.
+priv fn fault(code: bloodglot.ir.ReasonCode, span: bloodglot.ir.Span, message: str) -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic.new(code, span, message)
+}
+
+
+/// ABAP struct Parser.
+priv struct Parser {
+    pub tokens: Vec<Tok>
+    pub cursor: u64
+    pub steps: u64
+    pub max_steps: u64
+    pub max_depth: u32
+    pub budget: bloodglot.ir.OutputBudget
+    pub facts: Vec<Facts>
+    pub variables: Vec<Variable>
+    pub variable_index: Map<u32, u64>
+    pub undo: Vec<UndoEntry>
+    pub next_stamp: u32
+    pub parameters: Map<u32, Parameter>
+    pub column_types: Map<u32, bloodglot.ir.DataType>
+    pub stages: Vec<bloodglot.ir.StageRequirement>
+    pub stage_weight: u64
+}
+
+/// Handles ABAP peek ahead.
+priv fn peek_ahead(parser: Parser, distance: u64) -> Tok {
+    let last = parser.tokens.len() - 1
+    let idx = parser.cursor + distance
+    parser.tokens[if idx > last { last } else { idx }]
+}
+
+/// Handles ABAP peek.
+priv fn peek(parser: Parser) -> Tok {
+    peek_ahead(parser, 0)
+}
+
+/// Handles ABAP advance.
+priv fn advance(mut parser: Parser) {
+    if parser.cursor + 1 < parser.tokens.len() {
+        parser.cursor += 1
+    }
+}
+
+/// Handles ABAP span of.
+priv fn span_of(tok: Tok) -> bloodglot.ir.Span {
+    bloodglot.ir.Span.new(tok.start, tok.end)
+}
+
+/// Handles ABAP span since.
+priv fn span_since(parser: Parser, first: Tok) -> bloodglot.ir.Span {
+    let last = if parser.cursor == 0 { first } else { parser.tokens[parser.cursor - 1] }
+    bloodglot.ir.Span.new(first.start, if last.end > first.start { last.end } else { first.end })
+}
+
+/// Handles ABAP span between.
+priv fn span_between(store: bloodglot.ir.Store, left: bloodglot.ir.ExprId, right: bloodglot.ir.ExprId) -> bloodglot.ir.Span {
+    let first = store.expr_span_at(left) ?? bloodglot.ir.Span.new(0, 0)
+    let last = store.expr_span_at(right) ?? first
+    bloodglot.ir.Span.new(if last.start < first.start { last.start } else { first.start }, if last.end > first.end { last.end } else { first.end })
+}
+
+/// Handles ABAP symbol text.
+priv fn symbol_text(store: bloodglot.ir.Store, symbol: bloodglot.ir.SymId) -> str {
+    (store.interner.resolve(symbol) ?? "").to_owned()
+}
+
+/// Handles ABAP word of.
+priv fn word_of(store: bloodglot.ir.Store, tok: Tok) -> str {
+    if tok.kind == .Ident { symbol_text(store, tok.text) } else { "" }
+}
+
+/// Handles ABAP at word.
+priv fn at_word(parser: Parser, store: bloodglot.ir.Store, expected: str) -> bool {
+    word_of(store, peek(parser)) == expected
+}
+
+/// Handles ABAP accept.
+priv fn accept(mut parser: Parser, kind: TokKind) -> bool {
+    if peek(parser).kind != kind { return false }
+    advance(mut parser)
+    true
+}
+
+/// Handles ABAP accept word.
+priv fn accept_word(mut parser: Parser, store: bloodglot.ir.Store, expected: str) -> bool {
+    if !at_word(parser, store, expected) { return false }
+    advance(mut parser)
+    true
+}
+
+/// Handles ABAP unexpected.
+priv fn unexpected(parser: Parser, message: str) -> bloodglot.ir.Diagnostic {
+    let tok = peek(parser)
+    fault(if tok.kind == .Eof { .ParseIncomplete } else { .ParseUnexpectedToken }, span_of(tok), message)
+}
+
+/// Handles ABAP expect.
+priv fn expect(mut parser: Parser, kind: TokKind, message: str) -> Tok fails { bloodglot.ir.Diagnostic } {
+    let tok = peek(parser)
+    if tok.kind != kind { fail unexpected(parser, message) }
+    advance(mut parser)
+    tok
+}
+
+/// Handles ABAP expect word.
+priv fn expect_word(mut parser: Parser, store: bloodglot.ir.Store, expected: str) fails { bloodglot.ir.Diagnostic } {
+    if !accept_word(mut parser, store, expected) {
+        let shown = bloodglot.ir.ascii_upper(expected)
+        fail unexpected(parser, "expected $shown in ABAP statement")
+    }
+}
+
+/// Handles ABAP charge steps.
+priv fn charge_steps(mut parser: Parser, amount: u64) fails { bloodglot.ir.Diagnostic } {
+    parser.steps += amount
+    if parser.steps > parser.max_steps {
+        fail fault(.LimitSteps, span_of(peek(parser)), "ABAP parser step budget exceeded")
+    }
+}
+
+/// Handles ABAP check depth.
+priv fn check_depth(parser: Parser, depth: u32) fails { bloodglot.ir.Diagnostic } {
+    if depth > parser.max_depth {
+        fail fault(.LimitDepth, span_of(peek(parser)), "ABAP nesting depth limit exceeded")
+    }
+}
+
+/// Handles ABAP plain facts.
+priv fn plain_facts(weight: u64, kind: ValueKind) -> Facts {
+    Facts { weight, kind, width: WIDTH_UNKNOWN, fixed: 0, non_null: false }
+}
+
+/// Handles ABAP facts of.
+priv fn facts_of(parser: Parser, id: bloodglot.ir.ExprId) -> Facts {
+    if id.is_none() { return plain_facts(0, .Unknown) }
+    parser.facts.get_cloned(id.index()) ?? plain_facts(1, .Unknown)
+}
+
+/// Handles ABAP check weight.
+priv fn check_weight(parser: Parser, weight: u64, span: bloodglot.ir.Span) fails { bloodglot.ir.Diagnostic } {
+    if weight > parser.budget.limit {
+        fail fault(.LimitOutputNodes, span, "expanded ABAP expression exceeded the output node budget")
+    }
+}
+
+/// Handles ABAP record.
+priv fn record(
+    mut parser: Parser,
+    id: bloodglot.ir.ExprId,
+    facts: Facts,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    check_weight(parser, facts.weight, span)?
+    if !parser.budget.charge(1) {
+        fail fault(.LimitOutputNodes, span, "ABAP output node budget exceeded")
+    }
+    while parser.facts.len() <= id.index() {
+        parser.facts.push(plain_facts(1, .Unknown))
+    }
+    parser.facts[id.index()] = facts
+    id
+}
+
+/// Handles ABAP add node.
+priv fn add_node(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    node: bloodglot.ir.ExprNode,
+    facts: Facts,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    check_weight(parser, facts.weight, span)?
+    let id = store.push_expr(node, span)
+    record(mut parser, id, facts, span)?
+}
+
+/// Handles ABAP add text.
+priv fn add_text(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    text: str,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = plain_facts(1, .String)
+    facts.width = char_count(text)
+    facts.non_null = true
+    let symbol = store.interner.intern(text)
+    add_node(mut parser, mut store, .StringLit { text: symbol, national: false }, facts, span)?
+}
+
+/// Handles ABAP add int.
+priv fn add_int(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: i64,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = plain_facts(1, .Int)
+    facts.non_null = true
+    add_node(mut parser, mut store, .IntLit { value }, facts, span)?
+}
+
+/// Handles ABAP add null.
+priv fn add_null(mut parser: Parser, mut store: bloodglot.ir.Store, span: bloodglot.ir.Span) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    add_node(mut parser, mut store, .NullLit, plain_facts(1, .Null), span)?
+}
+
+/// Handles ABAP add binary.
+priv fn add_binary(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    kind: ValueKind,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let left_facts = facts_of(parser, left)
+    let right_facts = facts_of(parser, right)
+    let facts = plain_facts(1 + left_facts.weight + right_facts.weight, kind)
+    facts.non_null = left_facts.non_null && right_facts.non_null
+    add_node(mut parser, mut store, .Binary { op, left, right }, facts, span)?
+}
+
+/// Handles ABAP add null test.
+priv fn add_null_test(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    negated: bool,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = plain_facts(1 + facts_of(parser, subject).weight, .Bool)
+    facts.non_null = true
+    add_node(mut parser, mut store, .IsNull { expr: subject, negated }, facts, span)?
+}
+
+/// Handles ABAP add builtin.
+priv fn add_builtin(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    kind: bloodglot.ir.BuiltinFunc,
+    args: Vec<bloodglot.ir.ExprId>,
+    result_kind: ValueKind,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = plain_facts(1, result_kind)
+    facts.non_null = true
+    for arg in args {
+        let arg_facts = facts_of(parser, arg)
+        facts.weight += arg_facts.weight
+        facts.non_null = facts.non_null && arg_facts.non_null
+    }
+    check_weight(parser, facts.weight, span)?
+    let range = store.push_expr_list(args)
+    add_node(mut parser, mut store, .BuiltinCall { kind, distinct: false, args: range }, facts, span)?
+}
+
+/// Handles ABAP add cast.
+priv fn add_cast(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    target: bloodglot.ir.DataType,
+    kind: ValueKind,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = facts_of(parser, subject)
+    let keeps_width = kind == .String && (facts.kind == .String || facts.kind == .Unknown)
+    if !keeps_width {
+        facts.width = WIDTH_UNKNOWN
+        facts.fixed = 0
+    }
+    facts.weight += 1
+    facts.kind = kind
+    let target_type = store.push_type(target)
+    add_node(mut parser, mut store, .Cast { expr: subject, target_type, try_cast: false }, facts, span)?
+}
+
+/// Handles ABAP add trim.
+priv fn add_trim(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    chars: bloodglot.ir.ExprId,
+    mode: bloodglot.ir.TrimMode,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = facts_of(parser, subject)
+    facts.weight += 1 + facts_of(parser, chars).weight
+    facts.kind = .String
+    facts.fixed = 0
+    add_node(mut parser, mut store, .Trim { expr: subject, chars, mode }, facts, span)?
+}
+
+/// Handles ABAP add coalesce.
+priv fn add_coalesce(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    fallback: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = facts_of(parser, subject)
+    facts.weight += 1 + facts_of(parser, fallback).weight
+    facts.non_null = true
+    let range = store.push_expr_list([subject, fallback])
+    add_node(mut parser, mut store, .Coalesce { args: range }, facts, span)?
+}
+
+/// Handles ABAP merge kinds.
+priv fn merge_kinds(left: ValueKind, right: ValueKind) -> ValueKind {
+    if left == .Null || left == right { return right }
+    if right == .Null { return left }
+    let both_numeric = (left == .Int || left == .Numeric) && (right == .Int || right == .Numeric)
+    if both_numeric { .Numeric } else { .Unknown }
+}
+
+/// Handles ABAP widest.
+priv fn widest(left: u32, right: u32) -> u32 {
+    if left > right { left } else { right }
+}
+
+/// Handles ABAP add case.
+priv fn add_case(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    branches: Vec<bloodglot.ir.CaseBranch>,
+    else_expr: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = facts_of(parser, else_expr)
+    facts.weight += 1
+    facts.fixed = 0
+    if facts.kind == .Null { facts.width = 0 }
+    for branch in branches {
+        let value_facts = facts_of(parser, branch.then_expr)
+        facts.weight += facts_of(parser, branch.when_expr).weight + value_facts.weight
+        facts.width = widest(facts.width, if value_facts.kind == .Null { 0 } else { value_facts.width })
+        facts.kind = merge_kinds(facts.kind, value_facts.kind)
+        facts.non_null = facts.non_null && value_facts.non_null
+    }
+    check_weight(parser, facts.weight, span)?
+    let range = store.push_case_branches(branches)
+    let id = store.push_case(
+        bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: range, else_expr },
+        span
+    )
+    record(mut parser, id, facts, span)?
+}
+

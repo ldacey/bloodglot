@@ -1,0 +1,15 @@
+namespace bloodglot.lineage
+
+test "value rows report one output for each column" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let one: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 1 }, span)
+    let bound: bloodglot.ir.ExprId = store.push_expr(.Param { name: store.interner.intern("p"), style: .Colon }, span)
+    let single: bloodglot.ir.RelId = store.push_rel(.Values { rows: store.push_expr_list([one, bound]), width: 2 }, span)
+    let outputs: Vec<OutputColumn> = trace_query(store, single, bloodglot.dialect.spec_for(.Databricks))
+    assert outputs.len() == 2 && outputs[0].provenance == .NoColumns
+    assert outputs[1].provenance == .ExternalParam { name: "p" }
+
+    let several: bloodglot.ir.RelId = store.push_rel(.Values { rows: store.push_expr_list([one, one, one]), width: 1 }, span)
+    assert trace_query(store, several, bloodglot.dialect.spec_for(.Databricks)).len() == 1
+}

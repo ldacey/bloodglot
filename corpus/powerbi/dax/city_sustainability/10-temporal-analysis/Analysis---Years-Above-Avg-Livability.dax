@@ -1,0 +1,26 @@
+-- Measure: Analysis - Years Above Avg (Livability)
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CitySelected = SELECTEDVALUE('City Lookup'[City])
+
+VAR YearsAbove = 
+    COUNTROWS(
+        FILTER(
+            VALUES('City Metrics'[Year]),
+            VAR CityScore = 
+                CALCULATE(
+                    [Avg Livability Score],
+                    'City Lookup'[City] = CitySelected
+                )
+            VAR GlobalAvg = 
+                CALCULATE(
+                    [Avg Livability Score],
+                    ALL('City Lookup'[City])
+                )
+            RETURN CityScore > GlobalAvg
+        )
+    )
+
+RETURN YearsAbove

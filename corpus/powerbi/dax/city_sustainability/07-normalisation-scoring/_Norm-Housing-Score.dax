@@ -1,0 +1,19 @@
+-- Measure: _Norm Housing Score
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+// Normalise Housing Affordability (inverted: lower is better)
+// Range: 24.58 a 53.39
+VAR CurrentValue = AVERAGE('City Metrics'[HousingAffordabilityIndex])
+VAR MinValue = 24.58
+VAR MaxValue = 53.39
+
+// Invert the scale: the LOWER the housing index, the HIGHER the score
+VAR NormalizedScore = 
+    DIVIDE(
+        MaxValue - CurrentValue,
+        MaxValue - MinValue,
+        0
+    ) * 100
+
+RETURN NormalizedScore

@@ -1,0 +1,185 @@
+namespace bloodglot.frontend.datastage
+
+test "datastage parses context-sensitive hash param vs hash not-equal operator" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("L.A # #ParamX#", Options.default(), mut store)
+    assert out.status == .Compiled
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.Binary { op, left, right }) = store.expr_at(root) else { assert false }
+    assert op == .Neq
+    assert store.expr_at(left) is .Some(.ColumnRef { .. })
+    assert store.expr_at(right) is .Some(.Param { style: .Hash, .. })
+}
+
+test "datastage preserves Trim as DsTrim and fails closed on unknown functions" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("Trim(src.name)", Options.default(), mut store)
+    assert out.status == .Compiled
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.VendorCall { op_idx, .. }) = store.expr_at(root) else { assert false }
+    assert store.vendor_op_at(op_idx) == .Some(.DsTrim { collapse_tabs: true })
+
+    let store_bad: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let bad: Result = compile("MysteryFunc(src.name)", Options.default(), mut store_bad)
+    assert bad.status == .FailedClosed
+    assert !bad.diagnostics.is_empty() && bad.diagnostics[0].code == .FunctionUnsupported
+}
+
+test "datastage respects binding precedence stage variable over job parameter over link column" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let name: bloodglot.ir.SymId = store.interner.intern("Rate")
+
+    let opts_param: Options = Options {
+        collapse_tabs: true
+        max_depth: 256
+        bindings: [
+            bloodglot.ir.Binding { name, kind: .LinkColumn, data_type: .Int32, secrecy: .Public },
+            bloodglot.ir.Binding { name, kind: .JobParameter, data_type: .Int32, secrecy: .Public },
+        ]
+    }
+    let res_param: Result = compile("Rate", opts_param, mut store)
+    assert res_param.status == .Compiled
+    let .Some(ep) = res_param.expr else { assert false }
+    assert store.expr_at(ep) is .Some(.Param { .. })
+
+    let opts_sv: Options = Options {
+        collapse_tabs: true
+        max_depth: 256
+        bindings: [
+            bloodglot.ir.Binding { name, kind: .JobParameter, data_type: .Int32, secrecy: .Public },
+            bloodglot.ir.Binding { name, kind: .StageVariable, data_type: .Int32, secrecy: .Public },
+        ]
+    }
+    let res_sv: Result = compile("Rate", opts_sv, mut store)
+    assert res_sv.status == .Compiled
+    let .Some(esv) = res_sv.expr else { assert false }
+    assert store.expr_at(esv) is .Some(.Ident { .. })
+}
+
+test "datastage preserves multiple lookups as separate stage holes" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("Lookup(dim_a, src.k1, 'x') : Lookup(dim_b, src.k2, 'y')", Options.default(), mut store)
+    assert out.status == .NeedsStage
+    assert out.stages.len() == 2
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "verify property datastage arbitrary bytes terminate linearly" {
+    verify.property(seed: 313, trials: 150, name: "datastage_arbitrary_bytes") { mut tape =>
+        let raw: Vec<u8> = tape.bytes(96)
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(raw, Options.default(), mut store)
+        out.lex_steps <= raw.len() + 2
+    }
+}
+
+priv fn first_reason(text: str) -> Option<bloodglot.ir.ReasonCode> {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    if out.status != .FailedClosed || out.diagnostics.is_empty() { return .None }
+    .Some(out.diagnostics[0].code)
+}
+
+priv fn case_condition_is_coerced(text: str) -> bool {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    let .Some(root) = out.expr else { return false }
+    let .Some(.Case { spec_idx }) = store.expr_at(root) else { return false }
+    let .Some(spec) = store.case_spec_at(spec_idx) else { return false }
+    let condition: bloodglot.ir.ExprId = store.case_branches[spec.branches.start.to_u64()].when_expr
+    let .Some(.Binary { op: .Neq, right, .. }) = store.expr_at(condition) else { return false }
+    store.expr_at(right) == .Some(.IntLit { value: 0 })
+}
+
+test "datastage coerces only non-boolean if conditions to not-equal zero" {
+    assert case_condition_is_coerced("If Len(Trim(x)) Then a Else b")
+    assert case_condition_is_coerced("If flag_col Then a Else b")
+    assert case_condition_is_coerced("If (a + 1) Then a Else b")
+    assert case_condition_is_coerced("If (If a = 1 Then 1 Else 0) Then a Else b")
+    assert !case_condition_is_coerced("If a > 1 Then a Else b")
+    assert !case_condition_is_coerced("If (IsNull(a)) Then a Else b")
+    assert !case_condition_is_coerced("If @TRUE Then a Else b")
+    assert !case_condition_is_coerced("If a And b Then a Else b")
+    assert !case_condition_is_coerced("If Not(a) Then a Else b")
+    assert !case_condition_is_coerced("If (If a = 1 Then @TRUE Else @FALSE) Then a Else b")
+}
+
+test "datastage coerces and, or, and not operands" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("flag And Not Len(x)", Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.Binary { op: .And, left, right }) = store.expr_at(root) else { assert false }
+    assert store.expr_at(left) is .Some(.Binary { op: .Neq, .. })
+    let .Some(.Unary { op: .Not, operand }) = store.expr_at(right) else { assert false }
+    assert store.expr_at(operand) is .Some(.Binary { op: .Neq, .. })
+}
+
+test "datastage maps character trim options" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let modes: Vec<(str, bloodglot.ir.TrimMode)> = [
+        ("Trim(x, '0', 'L')", .Leading),
+        ("Trim(x, '0', 'T')", .Trailing),
+        ("Trim(x, '0', 'B')", .Both),
+    ]
+    for item in modes {
+        let (text, expected) = item
+        let out: Result = compile(text, Options.default(), mut store)
+        let .Some(root) = out.expr else { assert false }
+        let .Some(.Trim { mode, .. }) = store.expr_at(root) else { assert false }
+        assert mode == expected
+    }
+
+    let whitespace_ops: Vec<(str, bloodglot.ir.VendorOp)> = [
+        ("Trim(x, '0', 'D')", .DsTrim { collapse_tabs: true }),
+        ("Trim(x, '0', 'E')", .DsTrimB { trim_tabs: true }),
+        ("Trim(x, '', 'F')", .DsTrimF { trim_tabs: true }),
+    ]
+    for item in whitespace_ops {
+        let (text, expected) = item
+        let out: Result = compile(text, Options.default(), mut store)
+        let .Some(root) = out.expr else { assert false }
+        let .Some(.VendorCall { op_idx, args }) = store.expr_at(root) else { assert false }
+        assert store.vendor_op_at(op_idx) == .Some(expected) && args.len == 1
+    }
+
+    let removed: Result = compile("Trim(x, '0', 'A')", Options.default(), mut store)
+    let .Some(removed_root) = removed.expr else { assert false }
+    assert store.expr_at(removed_root) is .Some(.BuiltinCall { kind: .Replace, .. })
+
+    let collapsed: Result = compile("Trim(x, '0')", Options.default(), mut store)
+    let .Some(collapsed_root) = collapsed.expr else { assert false }
+    let .Some(.VendorCall { op_idx, .. }) = store.expr_at(collapsed_root) else { assert false }
+    assert store.vendor_op_at(op_idx) is .Some(.DsTrimChar { .. })
+}
+
+test "datastage fails closed on unsupported arguments and slices" {
+    let unsupported: Vec<str> = [
+        "Trim(x, c, 'L')",
+        "Trim(x, c, 'E')",
+        "Trim(x, 'ab')",
+        "Trim(x, '')",
+        "Trim(x, '0', o)",
+        "Trim(x, '0', 'Z')",
+        "Ereplace(x, 'a', 'b', 1)",
+        "Ereplace(x, '', 'b')",
+        "Field(x, '-', 1, 2)",
+        "Field(x, '--', 1)",
+    ]
+    for text in unsupported { assert first_reason(text) == .Some(.FunctionUnsupported) }
+
+    let arity: Vec<str> = ["Trim()", "Ereplace(x, 'a')", "Field(x, '-')", "Cats(x)", "Str(x)", "Char()", "Substrings(x, 1)"]
+    for text in arity { assert first_reason(text) == .Some(.ArityInvalid) }
+
+    assert first_reason("x[3]") == .Some(.UnsupportedConstruct)
+    assert first_reason("x[1, 2, 3]") == .Some(.UnsupportedConstruct)
+    assert first_reason("x[1, 2") == .Some(.ParseUnexpectedToken)
+}
+
+test "datastage slice binds tighter than concatenation" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("a : b[2, 3]", Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.Binary { op: .Concat, right, .. }) = store.expr_at(root) else { assert false }
+    let .Some(.VendorCall { op_idx, args }) = store.expr_at(right) else { assert false }
+    assert store.vendor_op_at(op_idx) == .Some(.DsSubstring) && args.len == 3
+}

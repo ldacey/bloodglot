@@ -1,0 +1,14 @@
+-- Measure: YoY - Green Space
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR AnoAtual = MAX('City Metrics'[Year])
+VAR AnoAnterior = AnoAtual - 1
+VAR ValorAtual = [Avg Green Space]
+VAR ValorAnterior = CALCULATE([Avg Green Space], 'City Metrics'[Year] = AnoAnterior)
+RETURN
+IF(
+    NOT(ISBLANK(ValorAtual)) && NOT(ISBLANK(ValorAnterior)),
+    ValorAtual - ValorAnterior,
+    BLANK()
+)

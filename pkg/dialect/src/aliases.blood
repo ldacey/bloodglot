@@ -1,0 +1,472 @@
+/// Dialect-aware SQL function and data type alias resolution.
+namespace bloodglot.dialect
+
+/// Canonical resolution outcome for a SQL function call name.
+@derive(Copy, Eq, Hash, Show)
+pub enum FunctionAlias {
+    Coalesce
+    IsNullOrCoalesce
+    Nvl2
+    NullIf
+    IfCase
+    MultiIf
+    Decode
+    IntDiv
+    CastFn { target_type: bloodglot.ir.DataType, try_cast: bool }
+    TrimBoth
+    TrimLeading
+    TrimTrailing
+    Substring
+    LeftPad
+    RightPad
+    TryDivide
+    CharIndex
+    Locate
+    Convert
+    TryConvert
+    DatePart
+    Extract
+    EoMonth
+    Replicate
+    TSqlLen
+    DateAdd
+    DateSub
+    DateDiff
+    StringAgg { is_listagg: bool }
+    ArrayAgg { is_collect_list: bool }
+    ArrayCtor
+    Builtin { func: bloodglot.ir.BuiltinFunc }
+    Dynamic
+}
+
+/// Resolves ClickHouse conversion functions like toInt32 and toDateOrNull.
+priv fn resolve_clickhouse_cast_alias(upper_name: view str) -> FunctionAlias {
+    match upper_name {
+        "MULTIIF" => .MultiIf,
+        "INTDIV" => .IntDiv,
+        "TOINT8" => .CastFn { target_type: .Int8, try_cast: false },
+        "TOINT16" => .CastFn { target_type: .Int16, try_cast: false },
+        "TOINT32" => .CastFn { target_type: .Int32, try_cast: false },
+        "TOINT64" => .CastFn { target_type: .Int64, try_cast: false },
+        "TOFLOAT32" => .CastFn { target_type: .Float32, try_cast: false },
+        "TOFLOAT64" => .CastFn { target_type: .Float64, try_cast: false },
+        "TOSTRING" => .CastFn { target_type: .Varchar { max_len: 0 }, try_cast: false },
+        "TODATE" => .CastFn { target_type: .Date, try_cast: false },
+        "TOINT8ORNULL" => .CastFn { target_type: .Int8, try_cast: true },
+        "TOUINT8ORNULL" => .CastFn { target_type: .TinyIntUnsigned, try_cast: true },
+        "TOINT16ORNULL" => .CastFn { target_type: .Int16, try_cast: true },
+        "TOINT32ORNULL" => .CastFn { target_type: .Int32, try_cast: true },
+        "TOINT64ORNULL" => .CastFn { target_type: .Int64, try_cast: true },
+        "TOFLOAT32ORNULL" => .CastFn { target_type: .Float32, try_cast: true },
+        "TOFLOAT64ORNULL" => .CastFn { target_type: .Float64, try_cast: true },
+        "TODATEORNULL" => .CastFn { target_type: .Date, try_cast: true },
+        _ => .Dynamic,
+    }
+}
+
+/// Resolves special-syntax, conditional, string-trim, and temporal function aliases.
+priv fn resolve_special_function_alias(kind: Kind, upper_name: view str) -> FunctionAlias {
+    match upper_name {
+        "COALESCE" | "NVL" | "IFNULL" => .Coalesce,
+        "VALUE" => if kind == .Db2 { .Coalesce } else { .Dynamic },
+        "NVL2" => .Nvl2,
+        "ISNULL" => .IsNullOrCoalesce,
+        "NULLIF" => .NullIf,
+        "IIF" | "IF" => .IfCase,
+        "DECODE" => if kind == .Oracle || kind == .Netezza { .Decode } else { .Dynamic },
+        "TRIM" => .TrimBoth,
+        "LTRIM" => .TrimLeading,
+        "RTRIM" => .TrimTrailing,
+        "SUBSTRING" | "SUBSTR" => .Substring,
+        "LPAD" => .LeftPad,
+        "RPAD" => .RightPad,
+        "TRY_DIVIDE" => .TryDivide,
+        "SAFE_DIVIDE" => if kind == .BigQuery { .TryDivide } else { .Dynamic },
+        "CHARINDEX" => .CharIndex,
+        "LOCATE" => .Locate,
+        "CONVERT" => .Convert,
+        "TRY_CONVERT" => .TryConvert,
+        "DATEPART" => .DatePart,
+        "EXTRACT" => .Extract,
+        "EOMONTH" => .EoMonth,
+        "REPLICATE" => .Replicate,
+        "DATEADD" | "DATE_ADD" => .DateAdd,
+        "DATE_SUB" => if kind == .Databricks || kind == .Spark || kind == .Hive { .DateSub } else { .Dynamic },
+        "DATEDIFF" | "DATE_DIFF" => .DateDiff,
+        "STRING_AGG" => match kind {
+            .DuckDb | .Postgres | .BigQuery | .TSql | .Databricks | .Spark | .SQLite => .StringAgg { is_listagg: false },
+            _ => .Dynamic,
+        },
+        "LISTAGG" => match kind {
+            .Databricks | .Spark | .Snowflake | .Redshift | .Oracle | .Teradata | .Db2 | .DuckDb => .StringAgg { is_listagg: true },
+            _ => .Dynamic,
+        },
+        "ARRAY_AGG" => match kind {
+            .DuckDb | .Postgres | .BigQuery | .Trino | .Databricks | .Spark | .Snowflake => .ArrayAgg { is_collect_list: false },
+            _ => .Dynamic,
+        },
+        "COLLECT_LIST" => match kind {
+            .Databricks | .Spark | .Hive => .ArrayAgg { is_collect_list: true },
+            _ => .Dynamic,
+        },
+        "ARRAY" => if kind == .Databricks || kind == .Spark || kind == .Hive { .ArrayCtor } else { .Dynamic },
+        "LEN" => if kind == .TSql { .TSqlLen } else { .Builtin { func: .Length } },
+        _ => .Dynamic,
+    }
+}
+
+/// Resolves dialect-gated builtin function aliases.
+priv fn resolve_gated_builtin_alias(kind: Kind, upper_name: view str) -> FunctionAlias {
+    match upper_name {
+        "ADD_MONTHS" => match kind {
+            .Databricks | .Spark | .Hive | .Snowflake | .Oracle | .Teradata | .Db2 | .Netezza => .Builtin { func: .AddMonths },
+            _ => .Dynamic,
+        },
+        "STARTSWITH" => if kind == .Databricks || kind == .Spark || kind == .Snowflake { .Builtin { func: .StartsWith } } else { .Dynamic },
+        "STARTS_WITH" => match kind {
+            .DuckDb | .Postgres | .BigQuery | .Trino | .ClickHouse => .Builtin { func: .StartsWith },
+            _ => .Dynamic,
+        },
+        "ENDSWITH" => if kind == .Databricks || kind == .Spark || kind == .Snowflake { .Builtin { func: .EndsWith } } else { .Dynamic },
+        "ENDS_WITH" => match kind {
+            .DuckDb | .BigQuery | .Trino | .ClickHouse => .Builtin { func: .EndsWith },
+            _ => .Dynamic,
+        },
+        "CONTAINS" => match kind {
+            .Databricks | .Spark | .Snowflake | .DuckDb => .Builtin { func: .Contains },
+            _ => .Dynamic,
+        },
+        "DAYOFWEEK" => match kind {
+            .Databricks | .Spark | .Hive | .MySQL | .DuckDb | .Snowflake => .Builtin { func: .DayOfWeek },
+            _ => .Dynamic,
+        },
+        "WEEKOFYEAR" => match kind {
+            .Databricks | .Spark | .Hive | .MySQL | .DuckDb | .Snowflake => .Builtin { func: .WeekOfYear },
+            _ => .Dynamic,
+        },
+        "SUBSTRING_INDEX" => match kind {
+            .Databricks | .Spark | .MySQL | .Hive => .Builtin { func: .SubstringIndex },
+            _ => .Dynamic,
+        },
+        "GET_JSON_OBJECT" => match kind {
+            .Databricks | .Spark | .Hive => .Builtin { func: .GetJsonObject },
+            _ => .Dynamic,
+        },
+        "REGEXP_EXTRACT" => match kind {
+            .Databricks | .Spark | .Hive | .DuckDb | .BigQuery | .Trino => .Builtin { func: .RegexpExtract },
+            _ => .Dynamic,
+        },
+        "REGEXP_EXTRACT_ALL" => match kind {
+            .Databricks | .Spark | .DuckDb | .BigQuery | .Trino => .Builtin { func: .RegexpExtractAll },
+            _ => .Dynamic,
+        },
+        "TO_DATE" => match kind {
+            .Databricks | .Spark | .Hive | .Snowflake | .Oracle | .Postgres | .Redshift | .Teradata | .Db2 | .Netezza => .Builtin { func: .ToDate },
+            _ => .Dynamic,
+        },
+        "TO_TIMESTAMP" => match kind {
+            .Databricks | .Spark | .Hive | .DuckDb | .Snowflake | .Oracle | .Postgres | .Redshift | .Db2 | .Netezza => .Builtin { func: .ToTimestamp },
+            _ => .Dynamic,
+        },
+        "DATE_FORMAT" => match kind {
+            .Databricks | .Spark | .Hive | .MySQL => .Builtin { func: .DateFormat },
+            _ => .Dynamic,
+        },
+        "ARRAY_COMPACT" => match kind {
+            .Databricks | .Spark | .Snowflake => .Builtin { func: .ArrayCompact },
+            _ => .Dynamic,
+        },
+        "LENGTH" => if kind == .MySQL || kind == .ClickHouse { .Dynamic } else { .Builtin { func: .Length } },
+        "LENGTHUTF8" => if kind == .ClickHouse { .Builtin { func: .Length } } else { .Dynamic },
+        "POSITION" => if kind == .ClickHouse { .Builtin { func: .StrPosition } } else { .Dynamic },
+        "STDEV" => if kind == .TSql { .Builtin { func: .StddevSamp } } else { .Dynamic },
+        _ => .Dynamic,
+    }
+}
+
+/// Resolves portable builtin SQL function names shared across dialects.
+priv fn resolve_common_builtin_alias(upper_name: view str) -> FunctionAlias {
+    match upper_name {
+        "REPEAT" => .Builtin { func: .Repeat },
+        "LAST_DAY" => .Builtin { func: .LastDay },
+        "UPPER" | "UCASE" => .Builtin { func: .Upper },
+        "LOWER" | "LCASE" => .Builtin { func: .Lower },
+        "CHAR_LENGTH" | "CHARACTER_LENGTH" => .Builtin { func: .Length },
+        "LEFT" => .Builtin { func: .Left },
+        "RIGHT" => .Builtin { func: .Right },
+        "REPLACE" => .Builtin { func: .Replace },
+        "REGEXP_REPLACE" => .Builtin { func: .RegexpReplace },
+        "CONCAT" => .Builtin { func: .Concat },
+        "CONCAT_WS" => .Builtin { func: .ConcatWs },
+        "SPLIT_PART" => .Builtin { func: .SplitPart },
+        "STRPOS" | "INSTR" => .Builtin { func: .StrPosition },
+        "CHR" | "CHAR" => .Builtin { func: .Chr },
+        "ABS" => .Builtin { func: .Abs },
+        "CEIL" | "CEILING" => .Builtin { func: .Ceil },
+        "FLOOR" => .Builtin { func: .Floor },
+        "TRUNC" | "TRUNCATE" => .Builtin { func: .Trunc },
+        "ROUND" => .Builtin { func: .Round },
+        "ROUND_EVEN" => .Builtin { func: .RoundEven },
+        "BROUND" => .Builtin { func: .Bround },
+        "CURRENT_DATE" | "CURDATE" => .Builtin { func: .CurrentDate },
+        "CURRENT_TIMESTAMP" | "GETDATE" | "NOW" => .Builtin { func: .CurrentTimestamp },
+        "DATE_TRUNC" => .Builtin { func: .DateTrunc },
+        "YEAR" => .Builtin { func: .Year },
+        "MONTH" => .Builtin { func: .Month },
+        "DAY" => .Builtin { func: .Day },
+        "COUNT" => .Builtin { func: .Count },
+        "SUM" => .Builtin { func: .Sum },
+        "AVG" => .Builtin { func: .Avg },
+        "MIN" => .Builtin { func: .Min },
+        "MAX" => .Builtin { func: .Max },
+        "STDDEV_SAMP" => .Builtin { func: .StddevSamp },
+        "GROUPING" => .Builtin { func: .Grouping },
+        "ROW_NUMBER" => .Builtin { func: .RowNumber },
+        "RANK" => .Builtin { func: .Rank },
+        "DENSE_RANK" => .Builtin { func: .DenseRank },
+        "GREATEST" => .Builtin { func: .Greatest },
+        "LEAST" => .Builtin { func: .Least },
+        _ => .Dynamic,
+    }
+}
+
+/// Maps an uppercase SQL function name to its canonical IR constructor.
+pub fn resolve_function_alias(kind: Kind, upper_name: view str) -> FunctionAlias {
+    if kind == .ClickHouse {
+        let ch = resolve_clickhouse_cast_alias(upper_name)
+        if ch != .Dynamic { return ch }
+    }
+    let special = resolve_special_function_alias(kind, upper_name)
+    if special != .Dynamic { return special }
+    let gated = resolve_gated_builtin_alias(kind, upper_name)
+    if gated != .Dynamic { return gated }
+    resolve_common_builtin_alias(upper_name)
+}
+
+/// Upgrades a resolved character type to its national character variant.
+priv fn to_national_type(dtype: Option<bloodglot.ir.DataType>) -> Option<bloodglot.ir.DataType> {
+    match dtype {
+        .Some(.Varchar { max_len }) => .Some(.NationalVarchar { max_len }),
+        .Some(.Char { len }) => .Some(.NationalChar { len }),
+        _ => dtype,
+    }
+}
+
+/// Maps an uppercase SQL type name and validated parameters into canonical DataType or None on unknown or invalid widths.
+pub fn resolve_type_alias(
+    kind: Kind,
+    upper_name: view str,
+    arg1: Option<i64>,
+    arg2: Option<i64>,
+    is_max: bool,
+) -> Option<bloodglot.ir.DataType> {
+    let is_national = (kind == .TSql || kind == .Netezza) && (upper_name == "NVARCHAR" || upper_name == "NCHAR")
+    let resolved = resolve_plain_type_alias(kind, upper_name, arg1, arg2, is_max)
+    if is_national { to_national_type(resolved) } else { resolved }
+}
+
+/// Returns the fractional second digits that a time type keeps without an explicit precision.
+pub fn default_fraction_digits(kind: Kind) -> u8 {
+    match kind {
+        .TSql => 7,
+        .Snowflake | .Hive => 9,
+        .Trino => 3,
+        .MySQL | .ClickHouse => 0,
+        _ => 6,
+    }
+}
+
+/// Validates and extracts fractional second precision digits for a time or timestamp type.
+priv fn fraction_digits(kind: Kind, arg1: Option<i64>, arg2: Option<i64>) -> Option<u8> {
+    match kind {
+        .Databricks | .Spark | .Hive | .BigQuery | .ClickHouse | .SQLite | .Redshift => { return .None },
+        _ => {},
+    }
+    let digits = arg1 ?? -1
+    let ceiling: i64 = match kind {
+        .TSql => 7,
+        .Trino | .Db2 => 12,
+        .Snowflake | .Oracle => 9,
+        .DuckDb => 9,
+        _ => 6,
+    }
+    if arg2 is .Some(_) || digits < 0 || digits > ceiling { return .None }
+    .Some(digits.to_u8())
+}
+
+/// Resolves boolean, integer, floating-point, money, and decimal SQL type aliases.
+priv fn resolve_numeric_type_alias(
+    kind: Kind,
+    upper_name: view str,
+    arg1: Option<i64>,
+    arg2: Option<i64>,
+    is_max: bool,
+) -> Option<bloodglot.ir.DataType> {
+    match upper_name {
+        "MONEY" => if kind == .TSql || kind == .Postgres { .Some(.Money) } else { .None },
+        "SMALLMONEY" => if kind == .TSql { .Some(.SmallMoney) } else { .None },
+        "BOOLEAN" | "BOOL" => if arg1 is .None && arg2 is .None && !is_max { .Some(.Bool) } else { .None },
+        "BIT" => if kind == .TSql && arg1 is .None && arg2 is .None && !is_max { .Some(.Bool) } else { .None },
+        "TINYINT" => if kind == .TSql { .Some(.TinyIntUnsigned) } else if kind == .SQLite { .Some(.Int64) } else { .Some(.Int8) },
+        "BYTEINT" | "INT1" => if kind == .SQLite { .Some(.Int64) } else { .Some(.Int8) },
+        "UINT8" => if kind == .ClickHouse && arg1 is .None && arg2 is .None && !is_max { .Some(.TinyIntUnsigned) } else { .None },
+        "UINT16" => if kind == .ClickHouse && arg1 is .None && arg2 is .None && !is_max { .Some(.Int32) } else { .None },
+        "UINT32" => if kind == .ClickHouse && arg1 is .None && arg2 is .None && !is_max { .Some(.Int64) } else { .None },
+        "UINT64" => .None,
+        "SMALLINT" | "INT2" | "INT16" => if kind == .SQLite { .Some(.Int64) } else { .Some(.Int16) },
+        "INT" | "INTEGER" | "INT4" | "INT32" => if kind == .SQLite { .Some(.Int64) } else { .Some(.Int32) },
+        "INT8" => if kind == .ClickHouse { .Some(.Int8) } else { .Some(.Int64) },
+        "BIGINT" | "INT64" | "LONG" => .Some(.Int64),
+        "REAL" => if kind == .SQLite { .Some(.Float64) } else { .Some(.Float32) },
+        "FLOAT4" | "FLOAT32" => .Some(.Float32),
+        "FLOAT" => resolve_float_type_alias(kind, arg1, arg2),
+        "DOUBLE" | "DOUBLE PRECISION" | "FLOAT8" | "FLOAT64" => .Some(.Float64),
+        "DECIMAL" | "NUMERIC" | "DEC" => resolve_decimal_type_alias(arg1, arg2, 18),
+        "NUMBER" => {
+            if (kind != .Snowflake && kind != .Oracle) || is_max { return .None }
+            resolve_decimal_type_alias(arg1, arg2, 38)
+        },
+        _ => .None,
+    }
+}
+
+/// Resolves FLOAT with optional mantissa bit width according to dialect rules.
+priv fn resolve_float_type_alias(kind: Kind, arg1: Option<i64>, arg2: Option<i64>) -> Option<bloodglot.ir.DataType> {
+    let reads_mantissa_bits = match kind {
+        .TSql | .Postgres | .Redshift | .Db2 | .MySQL => true,
+        _ => false,
+    }
+    if reads_mantissa_bits && arg2 is .None {
+        if arg1 is .Some(bits) {
+            return if bits < 1 || bits > 53 { .None } else if bits <= 24 { .Some(.Float32) } else { .Some(.Float64) }
+        }
+    }
+    if kind == .DuckDb || kind == .Databricks || kind == .Spark || kind == .Trino || kind == .MySQL || kind == .Hive {
+        .Some(.Float32)
+    } else {
+        .Some(.Float64)
+    }
+}
+
+/// Validates optional precision and scale arguments for DECIMAL or NUMBER types.
+priv fn resolve_decimal_type_alias(arg1: Option<i64>, arg2: Option<i64>, default_precision: i64) -> Option<bloodglot.ir.DataType> {
+    if arg1 is .None && arg2 is .None {
+        return .Some(.DecimalBare)
+    }
+    let p_raw = arg1 ?? default_precision
+    let s_raw = arg2 ?? 0
+    if p_raw < 1 || p_raw > 38 || s_raw < 0 || s_raw > p_raw {
+        return .None
+    }
+    .Some(.Decimal { precision: p_raw.to_u8(), scale: s_raw.to_u8() })
+}
+
+/// Resolves character, fixed-width string, and binary SQL type aliases.
+priv fn resolve_string_type_alias(
+    kind: Kind,
+    upper_name: view str,
+    arg1: Option<i64>,
+    arg2: Option<i64>,
+    is_max: bool,
+) -> Option<bloodglot.ir.DataType> {
+    match upper_name {
+        "VARCHAR" | "NVARCHAR" => {
+            if is_max { return .Some(.Varchar { max_len: 0 }) }
+            if arg1 is .Some(n) {
+                if n < 1 || n > 1_000_000_000 { return .None }
+                return .Some(.Varchar { max_len: n.to_u32() })
+            }
+            .Some(.Varchar { max_len: if kind == .TSql { 30 } else { 0 } })
+        },
+        "TEXT" | "STRING" | "VARCHAR2" | "NVARCHAR2" => {
+            if is_max { return .Some(.Varchar { max_len: 0 }) }
+            if arg1 is .Some(n) {
+                if n < 1 || n > 1_000_000_000 { return .None }
+                return .Some(.Varchar { max_len: n.to_u32() })
+            }
+            .Some(.Varchar { max_len: 0 })
+        },
+        "CHAR" | "NCHAR" | "CHARACTER" => {
+            if kind == .BigQuery { return .None }
+            if is_max { return .Some(.Char { len: 0 }) }
+            if kind == .MySQL && arg1 is .None && arg2 is .None { return .Some(.Varchar { max_len: 0 }) }
+            let default_len: i64 = if kind == .TSql { 30 } else { 1 }
+            let n = arg1 ?? default_len
+            if n < 1 || n > 1_000_000_000 { return .None }
+            .Some(.Char { len: n.to_u32() })
+        },
+        "FIXEDSTRING" => {
+            if kind != .ClickHouse || is_max || arg2 is .Some(_) { return .None }
+            if arg1 is .Some(n) {
+                if n < 1 || n > 1_000_000_000 { return .None }
+                return .Some(.Char { len: n.to_u32() })
+            }
+            .None
+        },
+        "VARBINARY" | "BINARY" | "BYTES" | "BYTEA" | "BLOB" => {
+            if is_max { return .Some(.Varbinary { max_len: 0 }) }
+            if arg1 is .Some(n) {
+                if n < 1 || n > 1_000_000_000 { return .None }
+                return .Some(.Varbinary { max_len: n.to_u32() })
+            }
+            .Some(.Varbinary { max_len: if kind == .TSql { 30 } else { 0 } })
+        },
+        _ => .None,
+    }
+}
+
+/// Resolves date, time, timestamp, and UUID SQL type aliases.
+priv fn resolve_temporal_type_alias(
+    kind: Kind,
+    upper_name: view str,
+    arg1: Option<i64>,
+    arg2: Option<i64>,
+    is_max: bool,
+) -> Option<bloodglot.ir.DataType> {
+    match upper_name {
+        "DATE" => .Some(.Date),
+        "DATE32" => if kind == .ClickHouse && arg1 is .None && arg2 is .None && !is_max { .Some(.Date) } else { .None },
+        "TIME" => {
+            if arg1 is .None { return .Some(.Time) }
+            let .Some(digits) = fraction_digits(kind, arg1, arg2) else { return .None }
+            .Some(.TimeDigits { digits })
+        },
+        "TIMESTAMP" | "DATETIME" | "DATETIME2" | "SMALLDATETIME" | "TIMESTAMP_NTZ" => {
+            if kind == .TSql && upper_name == "TIMESTAMP" { return .None }
+            if kind == .TSql && upper_name != "DATETIME2" {
+                if arg1 is .Some(_) { return .None }
+                return .Some(if upper_name == "DATETIME" { .DateTime } else { .SmallDateTime })
+            }
+            if (kind == .Databricks || kind == .Spark) && upper_name == "TIMESTAMP_NTZ" { return .None }
+            if arg1 is .Some(_) {
+                let .Some(digits) = fraction_digits(kind, arg1, arg2) else { return .None }
+                return .Some(.TimestampDigits { digits })
+            }
+            if kind == .BigQuery && upper_name == "TIMESTAMP" { return .Some(.TimestampTz) }
+            .Some(.Timestamp)
+        },
+        "TIMESTAMPTZ" | "TIMESTAMP_TZ" | "DATETIMEOFFSET" => {
+            if arg1 is .None { return .Some(.TimestampTz) }
+            let .Some(digits) = fraction_digits(kind, arg1, arg2) else { return .None }
+            .Some(.TimestampTzDigits { digits })
+        },
+        "TIMESTAMP_NS" => .Some(.TimestampNs),
+        "UUID" | "UNIQUEIDENTIFIER" => .Some(.Uuid),
+        _ => .None,
+    }
+}
+
+/// Dispatches non-national type alias resolution across numeric, string, and temporal families.
+priv fn resolve_plain_type_alias(
+    kind: Kind,
+    upper_name: view str,
+    arg1: Option<i64>,
+    arg2: Option<i64>,
+    is_max: bool,
+) -> Option<bloodglot.ir.DataType> {
+    let numeric = resolve_numeric_type_alias(kind, upper_name, arg1, arg2, is_max)
+    if numeric.is_some() { return numeric }
+    let text = resolve_string_type_alias(kind, upper_name, arg1, arg2, is_max)
+    if text.is_some() { return text }
+    resolve_temporal_type_alias(kind, upper_name, arg1, arg2, is_max)
+}

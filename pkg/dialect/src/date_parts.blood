@@ -1,0 +1,166 @@
+/// Dialect-specific EXTRACT and DATEPART unit resolution and naming.
+namespace bloodglot.dialect
+
+/// Resolves common plural and abbreviated calendar extract units.
+priv fn plural_extract_unit(upper: view str) -> Option<bloodglot.ir.DatePart> {
+    match upper {
+        "Y" | "YR" | "YRS" | "YEARS" => .Some(.Year),
+        "QTR" | "QTRS" | "QUARTERS" => .Some(.Quarter),
+        "MONS" | "MONTHS" => .Some(.Month),
+        "W" | "WEEKS" => .Some(.Week),
+        "DAYS" | "DAYOFMONTH" => .Some(.Day),
+        "H" | "HR" | "HRS" | "HOURS" => .Some(.Hour),
+        "M" | "MIN" | "MINS" | "MINUTES" => .Some(.Minute),
+        "SEC" | "SECS" | "SECONDS" => .Some(.Second),
+        _ => .None,
+    }
+}
+
+/// Resolves extended ISO, epoch, timezone, and subsecond extract units.
+priv fn calendar_extract_unit(upper: view str) -> Option<bloodglot.ir.DatePart> {
+    match upper {
+        "ISODOW" => .Some(.DayOfWeekIso),
+        "DOY" => .Some(.DayOfYear),
+        "ISOYEAR" => .Some(.YearIso),
+        "EPOCH" => .Some(.Epoch),
+        "DECADE" => .Some(.Decade),
+        "CENTURY" => .Some(.Century),
+        "MILLENNIUM" => .Some(.Millennium),
+        "JULIAN" => .Some(.Julian),
+        "TIMEZONE" => .Some(.TimezoneOffset),
+        "TIMEZONE_HOUR" => .Some(.TimezoneHour),
+        "TIMEZONE_MINUTE" => .Some(.TimezoneMinute),
+        "MILLISECOND" | "MILLISECONDS" => .Some(.Millisecond),
+        "MICROSECOND" | "MICROSECONDS" => .Some(.Microsecond),
+        _ => .None,
+    }
+}
+
+/// Resolves Snowflake-specific EXTRACT and DATE_PART unit names.
+priv fn snowflake_extract_unit(upper: view str) -> Option<bloodglot.ir.DatePart> {
+    match upper {
+        "DAYOFWEEK" | "WEEKDAY" | "DOW" | "DW" => .Some(.DayOfWeekSession),
+        "DAYOFWEEKISO" | "DAYOFWEEK_ISO" | "WEEKDAY_ISO" | "DOW_ISO" | "DW_ISO" => .Some(.DayOfWeekIso),
+        "YEARDAY" | "DOY" | "DY" => .Some(.DayOfYear),
+        "WEEKOFYEAR" | "WOY" | "WY" => .Some(.Week),
+        "WEEKISO" | "WEEK_ISO" | "WEEKOFYEARISO" | "WEEKOFYEAR_ISO" => .Some(.WeekIso),
+        "YEAROFWEEK" => .Some(.YearOfWeek),
+        "YEAROFWEEKISO" => .Some(.YearIso),
+        "NANOSECOND" | "NANOSECONDS" | "NANOSEC" | "NANOSECS" | "NSECOND" | "NSECONDS" | "NSEC" | "NS" => .Some(.Nanosecond),
+        "EPOCH_SECOND" | "EPOCH_SECONDS" | "EPOCH" => .Some(.EpochSecond),
+        "EPOCH_MILLISECOND" | "EPOCH_MILLISECONDS" => .Some(.EpochMillisecond),
+        "EPOCH_MICROSECOND" | "EPOCH_MICROSECONDS" => .Some(.EpochMicrosecond),
+        "EPOCH_NANOSECOND" | "EPOCH_NANOSECONDS" => .Some(.EpochNanosecond),
+        "TIMEZONE_HOUR" | "TZH" => .Some(.TimezoneHour),
+        "TIMEZONE_MINUTE" | "TZM" => .Some(.TimezoneMinute),
+        _ => plural_extract_unit(upper),
+    }
+}
+
+/// Resolves a unit of EXTRACT or DATEPART whose meaning depends on the dialect.
+pub fn resolve_extract_part(kind: Kind, upper: view str) -> Option<bloodglot.ir.DatePart> {
+    match kind {
+        .Databricks | .Spark => match upper {
+            "DAYOFWEEK" | "DOW" => .Some(.DayOfWeekFromOne),
+            "DAYOFWEEK_ISO" | "DOW_ISO" => .Some(.DayOfWeekIso),
+            "DOY" => .Some(.DayOfYear),
+            "YEAROFWEEK" => .Some(.YearIso),
+            _ => plural_extract_unit(upper),
+        },
+        .DuckDb => match upper {
+            "DAYOFWEEK" | "WEEKDAY" | "DOW" => .Some(.DayOfWeekFromZero),
+            "WEEKOFYEAR" => .Some(.Week),
+            "YEARWEEK" => .Some(.YearWeek),
+            "ERA" => .Some(.Era),
+            "MS" | "MSEC" | "MSECS" => .Some(.Millisecond),
+            "US" | "USEC" | "USECS" => .Some(.Microsecond),
+            _ => {
+                let calendar = calendar_extract_unit(upper)
+                if calendar.is_some() { calendar } else { plural_extract_unit(upper) }
+            },
+        },
+        .Postgres => if upper == "DOW" { .Some(.DayOfWeekFromZero) } else { calendar_extract_unit(upper) },
+        .Snowflake => snowflake_extract_unit(upper),
+        .TSql => match upper {
+            "WEEKDAY" | "DW" | "W" => .Some(.DayOfWeekSession),
+            "ISO_WEEK" | "ISOWK" | "ISOWW" => .Some(.WeekIso),
+            "MILLISECOND" | "MS" => .Some(.Millisecond),
+            "MICROSECOND" | "MCS" => .Some(.Microsecond),
+            "NANOSECOND" | "NS" => .Some(.Nanosecond),
+            "TZOFFSET" | "TZ" => .Some(.TimezoneOffset),
+            _ => .None,
+        },
+        .BigQuery => match upper {
+            "DAYOFWEEK" => .Some(.DayOfWeekFromOne),
+            "ISOWEEK" => .Some(.WeekIso),
+            "ISOYEAR" => .Some(.YearIso),
+            "MILLISECOND" => .Some(.Millisecond),
+            "MICROSECOND" => .Some(.Microsecond),
+            _ => .None,
+        },
+        .Trino => match upper {
+            "DAY_OF_WEEK" | "DOW" => .Some(.DayOfWeekIso),
+            "DAY_OF_YEAR" | "DOY" => .Some(.DayOfYear),
+            "YEAR_OF_WEEK" | "YOW" => .Some(.YearIso),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Reports whether EXTRACT accepts its unit as a string literal.
+pub fn accepts_text_extract_unit(kind: Kind) -> bool {
+    kind == .DuckDb || kind == .Postgres || kind == .Snowflake
+}
+
+/// Returns the EXTRACT unit that a dialect uses for this meaning.
+pub fn extract_part_name(kind: Kind, part: bloodglot.ir.DatePart) -> Option<str> {
+    let is_lakehouse = kind == .Databricks || kind == .Spark
+    match part {
+        .Year | .Quarter | .Month | .Week | .Day | .Hour | .Minute | .Second => .Some(part.as_upper()),
+        .DayOfYear => if is_lakehouse || kind == .Postgres || kind == .Trino { .Some("DOY") } else { .Some("DAYOFYEAR") },
+        .WeekIso => match kind {
+            .Snowflake => .Some("WEEKISO"),
+            .TSql => .Some("ISO_WEEK"),
+            .BigQuery => .Some("ISOWEEK"),
+            _ => if spec_for(kind).week_start_iso_monday { .Some("WEEK") } else { .None },
+        },
+        .YearIso => match kind {
+            .Databricks | .Spark => .Some("YEAROFWEEK"),
+            .Snowflake => .Some("YEAROFWEEKISO"),
+            .Trino => .Some("YEAR_OF_WEEK"),
+            .DuckDb | .Postgres | .BigQuery => .Some("ISOYEAR"),
+            _ => .None,
+        },
+        .DayOfWeekIso => match kind {
+            .Databricks | .Spark => .Some("DAYOFWEEK_ISO"),
+            .Snowflake => .Some("DAYOFWEEKISO"),
+            .Trino => .Some("DAY_OF_WEEK"),
+            .DuckDb | .Postgres => .Some("ISODOW"),
+            _ => .None,
+        },
+        .DayOfWeekFromOne => if is_lakehouse || kind == .BigQuery { .Some("DAYOFWEEK") } else { .None },
+        .DayOfWeekFromZero => if kind == .DuckDb || kind == .Postgres { .Some("DOW") } else { .None },
+        .DayOfWeekSession => if kind == .Snowflake { .Some("DAYOFWEEK") } else { .Some("WEEKDAY") },
+        .TimezoneOffset => if kind == .TSql { .Some("TZOFFSET") } else { .Some("TIMEZONE") },
+        .Millisecond | .Microsecond => if kind == .Postgres { .Some("${part.as_upper()}S") } else { .Some(part.as_upper()) },
+        _ => .Some(part.as_upper()),
+    }
+}
+
+/// Reports whether a date part has one documented meaning in every dialect that names it.
+pub fn is_portable_part(part: bloodglot.ir.DatePart) -> bool {
+    match part {
+        .Year | .Quarter | .Month | .Day | .Hour | .Minute | .Second | .DayOfYear | .WeekIso | .YearIso
+        | .DayOfWeekIso | .DayOfWeekFromOne | .DayOfWeekFromZero => true,
+        _ => false,
+    }
+}
+
+/// Reports whether EXTRACT(SECOND FROM x) returns the fraction of the second.
+pub fn keeps_second_fraction(kind: Kind) -> bool {
+    match kind {
+        .Databricks | .Spark | .Postgres | .Oracle | .Teradata | .Db2 => true,
+        _ => false,
+    }
+}

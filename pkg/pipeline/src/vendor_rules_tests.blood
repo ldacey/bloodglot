@@ -1,0 +1,86 @@
+namespace bloodglot.pipeline
+
+test "pipeline keeps types and functions that have no other spelling on their own dialect" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str)> = [
+        ("tsql", .TSql, "SELECT CAST(x AS MONEY), CAST(x AS SMALLMONEY), CAST(x AS TIME(4)), CAST(x AS DATETIME2(6))"),
+        ("postgres", .Postgres, "SELECT CAST(x AS MONEY), CAST(x AS TIMESTAMP(3)), CAST(x AS TIMESTAMPTZ(2))"),
+        ("trino", .Trino, "SELECT TRIM(a, b), CAST(x AS TIMESTAMP(6) WITH TIME ZONE)"),
+        ("snowflake", .Snowflake, "SELECT SYSDATE()"),
+        ("spark", .Spark, "SELECT DATEDIFF(a, b), DATEDIFF(DAY, a, b)"),
+    ]
+    for item in cases {
+        let (source, target, text) = item
+        assert sql_text(source, target, text) == text
+    }
+    assert sql_text("spark", .Spark, "SELECT TRIM('x', a), LTRIM('x', a)") == "SELECT TRIM(BOTH 'x' FROM a), TRIM(LEADING 'x' FROM a)"
+}
+
+test "pipeline reads short date parts by dialect" {
+    assert sql_text("snowflake", .Snowflake, "SELECT DATEADD(y, 1, d), DATEADD(m, 1, d)") == "SELECT DATEADD(YEAR, 1, d), DATEADD(MINUTE, 1, d)"
+    assert sql_text("tsql", .TSql, "SELECT DATEADD(y, 1, d), DATEADD(m, 1, d)") == "SELECT DATEADD(DAYOFYEAR, 1, d), DATEADD(MONTH, 1, d)"
+    assert sql_text("databricks", .Databricks, "SELECT DATEADD(m, 1, d)") == "failed: unsupported_construct"
+}
+
+test "pipeline rejects types that a dialect does not have" {
+    assert sql_text("bigquery", .BigQuery, "SELECT CAST(x AS CHAR)") == "failed: type_unsupported"
+    assert sql_text("tsql", .TSql, "SELECT CAST(x AS TIMESTAMP)") == "failed: type_unsupported"
+    assert sql_text("databricks", .Databricks, "SELECT CAST(x AS TIMESTAMP_NTZ)") == "failed: type_unsupported"
+    assert sql_text("postgres", .DuckDb, "SELECT CAST(x AS MONEY)") == "failed: type_unsupported"
+    assert sql_text("snowflake", .DuckDb, "SELECT CAST(x AS TIMESTAMP(3))") == "failed: type_unsupported"
+    assert sql_text("trino", .DuckDb, "SELECT CAST(x AS TIMESTAMP(6))") == "SELECT CAST(x AS TIMESTAMP)"
+}
+
+test "pipeline lowers hexadecimal literals only when they are integers" {
+    assert sql_text("bigquery", .DuckDb, "SELECT 0xfF") == "SELECT 255"
+    assert sql_text("sqlite", .DuckDb, "SELECT 0x7FFFFFFFFFFFFFFF") == "SELECT 9223372036854775807"
+    assert sql_text("sqlite", .DuckDb, "SELECT 0x8000000000000000") == "failed: unsupported_construct"
+    assert sql_text("mysql", .DuckDb, "SELECT 0xF") == "failed: unsupported_construct"
+    assert sql_text("mysql", .MySQL, "SELECT 0xF") == "SELECT 0xF"
+}
+
+test "pipeline turns division by zero into null for sources that return null" {
+    assert sql_text("mysql", .DuckDb, "SELECT a / b, a % b, a / 2") == "SELECT a / NULLIF(b, 0), a % NULLIF(b, 0), a / 2"
+    assert sql_text("mysql", .Hive, "SELECT a / b") == "SELECT a / b"
+    assert sql_text("bigquery", .DuckDb, "SELECT a / b") == "SELECT a / b"
+}
+
+test "pipeline keeps text that oracle joins with null" {
+    assert sql_text("oracle", .DuckDb, "SELECT a || b || c") == "SELECT NULLIF(COALESCE(CAST(a AS VARCHAR), '') || COALESCE(CAST(b AS VARCHAR), '') || COALESCE(CAST(c AS VARCHAR), ''), '')"
+    assert sql_text("oracle", .DuckDb, "SELECT 'x' || a") == "SELECT 'x' || COALESCE(CAST(a AS VARCHAR), '')"
+    assert sql_text("oracle", .Oracle, "SELECT a || b") == "SELECT a || b"
+}
+
+test "pipeline rounds floating-point ties like the source" {
+    assert typed_sql("snowflake", .DuckDb, "SELECT CAST(n AS INT) FROM t") == "SELECT CAST(n AS INT) FROM t"
+    assert sql_text("snowflake", .DuckDb, "SELECT CAST(x AS INT) FROM t") == "SELECT CASE WHEN CAST(x AS VARCHAR) LIKE '%.5' THEN CAST(CAST(x AS VARCHAR) AS INT) ELSE CAST(x AS INT) END FROM t"
+    assert sql_text("snowflake", .Postgres, "SELECT CAST(x AS INT) FROM t") == "failed: unsupported_construct"
+    assert sql_text("postgres", .Snowflake, "SELECT CAST(CAST(x AS FLOAT8) AS INT)") == "failed: unsupported_construct"
+}
+
+test "pipeline separates elapsed units from unit boundaries in datediff" {
+    assert sql_text("databricks", .DuckDb, "SELECT DATEDIFF(HOUR, a, b)") == "SELECT DATE_SUB('hour', a, b)"
+    assert sql_text("databricks", .DuckDb, "SELECT DATEDIFF(MONTH, a, b)") == "failed: operator_ambiguous"
+    assert sql_text("databricks", .Snowflake, "SELECT DATEDIFF(DAY, a, b)") == "failed: operator_ambiguous"
+    assert sql_text("spark", .Trino, "SELECT DATEDIFF(MONTH, a, b)") == "failed: unsupported_construct"
+    assert sql_text("spark", .Databricks, "SELECT DATEDIFF(MONTH, a, b)") == "SELECT DATEDIFF(MONTH, a, b)"
+    assert sql_text("tsql", .Databricks, "SELECT DATEDIFF(month, a, b)") == "SELECT DATEDIFF(MONTH, DATE_TRUNC('month', a), DATE_TRUNC('month', b))"
+    assert sql_text("tsql", .Databricks, "SELECT DATEDIFF(day, a, b)") == "SELECT DATEDIFF(b, a)"
+    assert sql_text("spark", .DuckDb, "SELECT DATEDIFF(a, b)") == "SELECT DATE_DIFF('day', CAST(b AS DATE), CAST(a AS DATE))"
+}
+
+test "pipeline empties substrings that start before the text" {
+    assert sql_text("trino", .Databricks, "SELECT SUBSTR(a, -4, 2)") == "SELECT SUBSTRING(a, -4, CASE WHEN -4 + LENGTH(a) < 0 THEN 0 ELSE 2 END)"
+    assert sql_text("databricks", .Snowflake, "SELECT SUBSTR(a, -4)") == "SELECT SUBSTRING(a, CASE WHEN -4 + LENGTH(a) < 0 THEN 1 ELSE -4 END)"
+    assert sql_text("databricks", .Snowflake, "SELECT SUBSTR(a, -4, 2)") == "failed: unsupported_construct"
+    assert sql_text("databricks", .DuckDb, "SELECT SUBSTR(a, -4, 2)") == "SELECT SUBSTRING(CAST(a AS VARCHAR), CAST(-4 AS BIGINT), CAST(2 AS BIGINT))"
+}
+
+test "pipeline rejects temporal and numeric arguments that the target reads differently" {
+    assert sql_text("snowflake", .DuckDb, "SELECT DATEDIFF('second', a, '2025-10-12 00:56:42+07:00')") == "failed: unsupported_construct"
+    assert sql_text("snowflake", .DuckDb, "SELECT DATE_TRUNC('HOUR', CAST(x AS TIME))") == "failed: function_unsupported"
+    assert sql_text("snowflake", .DuckDb, "SELECT ROUND(x, 1.8)") == "failed: operator_ambiguous"
+    assert sql_text("snowflake", .DuckDb, "SELECT SYSDATE()") == "failed: function_unsupported"
+    assert sql_text("postgres", .Databricks, "SELECT LEFT(a, -1)") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Databricks, "SELECT RIGHT(a, -1)") == "failed: unsupported_construct"
+    assert sql_text("mysql", .Postgres, "SELECT SUBSTRING(a, -2)") == "failed: unsupported_construct"
+}

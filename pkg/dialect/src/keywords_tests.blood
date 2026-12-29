@@ -1,0 +1,23 @@
+namespace bloodglot.dialect
+
+test "keyword names follow the reserved list of each dialect" {
+    assert accepts_keyword_name(.Databricks, "GROUPS", .Relation) && accepts_keyword_name(.Databricks, "LEFT", .Column)
+    assert !accepts_keyword_name(.Databricks, "LEFT", .Relation) && !accepts_keyword_name(.Databricks, "VALUES", .Relation)
+    assert !accepts_keyword_name(.MySQL, "GROUPS", .Relation) && !accepts_keyword_name(.BigQuery, "ROWS", .Column)
+    assert accepts_keyword_name(.Snowflake, "RANGE", .Column) && !accepts_keyword_name(.Snowflake, "ROWS", .Column)
+    assert accepts_keyword_name(.DuckDb, "OVER", .Column) && !accepts_keyword_name(.DuckDb, "WINDOW", .Column)
+    for kind in [Kind.Databricks, Kind.DuckDb, Kind.Snowflake, Kind.TSql] {
+        assert !accepts_keyword_name(kind, "SELECT", .Column) && !accepts_keyword_name(kind, "NULL", .Column)
+    }
+}
+
+test "aliases without AS accept only words that start no clause" {
+    assert accepts_keyword_alias(.Databricks, "GROUPS") && accepts_keyword_alias(.BigQuery, "ISNULL")
+    assert !accepts_keyword_alias(.Databricks, "WINDOW") && !accepts_keyword_alias(.Databricks, "LIMIT")
+    assert !accepts_keyword_alias(.Databricks, "LEFT") && !accepts_keyword_alias(.TSql, "PERCENT")
+}
+
+test "names gain quotes where the dialect reserves the word" {
+    assert needs_keyword_quotes(.DuckDb, "WINDOW") && needs_keyword_quotes(.MySQL, "GROUPS")
+    assert !needs_keyword_quotes(.Databricks, "WINDOW") && !needs_keyword_quotes(.DuckDb, "AMOUNT")
+}

@@ -1,0 +1,60 @@
+-- Measure: Page 1 - Line Chart - Subtitle
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR PeakYr = [Analysis - Peak Year]
+VAR LowestYr = [Analysis - Lowest Year]
+VAR YearsAbove = [Analysis - Years Above Average]
+VAR CurrentGap = [Analysis - Current Gap vs Benchmark]
+VAR YoYChange = [Analysis - YoY Change]
+VAR YoYPct = [Analysis - YoY Change %]
+VAR DropYear = [Analysis - Biggest Drop Year]
+
+VAR MaxYear = MAX('City Metrics'[Year])
+VAR PrevYear = MaxYear - 1
+
+VAR YoYText = 
+    IF(
+        ABS(YoYChange) < 0.5,
+        "YoY (" & MaxYear & " vs " & PrevYear & "): Flat (" & FORMAT(YoYPct, "+0.0%;-0.0%") & ")",
+        "YoY (" & MaxYear & " vs " & PrevYear & "): " & FORMAT(YoYChange, "+0.0;-0.0") & " pts (" & FORMAT(YoYPct, "+0.0%;-0.0%") & ")"
+    )
+
+VAR PerformanceText = 
+    IF(
+        YearsAbove >= 7,
+        "outperformed avg " & YearsAbove & "/10 years",
+        IF(
+            YearsAbove <= 3,
+            "underperformed avg " & (10 - YearsAbove) & "/10 years",
+            "mixed performance (" & YearsAbove & "/10 years above avg)"
+        )
+    )
+
+VAR GapText = 
+    IF(
+        ABS(CurrentGap) < 1,
+        "at par with benchmark",
+        IF(
+            CurrentGap > 0,
+            FORMAT(CurrentGap, "+0.0") & " pts above benchmark",
+            FORMAT(ABS(CurrentGap), "0.0") & " pts below benchmark"
+        )
+    )
+
+
+VAR DropText = 
+    IF(
+        NOT(ISBLANK(DropYear)),
+        " • ⚠ Significant drop in " & DropYear,
+        ""
+    )
+
+VAR SubtitleText = 
+    YoYText & " • Peak: " & PeakYr & ", Low: " & LowestYr & " • " &
+    PerformanceText & " • " & GapText &
+    DropText
+
+RETURN
+SubtitleText

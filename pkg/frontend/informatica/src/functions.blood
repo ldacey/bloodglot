@@ -1,0 +1,368 @@
+/// Informatica conditional, string, concatenation, and numeric truncation lowering helpers.
+namespace bloodglot.frontend.informatica
+
+/// Verifies exact argument count and records an ArityInvalid diagnostic on mismatch.
+priv fn require_arity(
+    mut parser: Parser,
+    args_len: u64,
+    expected: u64,
+    span: bloodglot.ir.Span,
+    name: view str,
+) -> bool {
+    if args_len != expected {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, span, "invalid argument count for Informatica function $name"))
+        return false
+    }
+    true
+}
+
+/// Records a FunctionUnsupported diagnostic at span.
+priv fn push_unsupported(mut parser: Parser, span: bloodglot.ir.Span, message: str) {
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, span, message))
+}
+
+/// Reports whether an expression unwraps to a non-null literal constant.
+priv fn is_non_null_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) {
+        .Some(.BoolLit { .. } | .IntLit { .. } | .FloatLit { .. } | .DecimalLit { .. } | .StringLit { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Extracts the string value of a StringLit expression if present.
+priv fn string_literal_text(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<str> {
+    let .Some(.StringLit { text, .. }) = store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) else { return .None }
+    if store.interner.resolve(text) is .Some(raw) { return .Some(raw.to_owned()) }
+    .None
+}
+
+/// Parses an Informatica date part format string into a canonical DatePart.
+priv fn parse_infa_date_part(raw_unit: view str) -> Option<bloodglot.ir.DatePart> {
+    match bloodglot.ir.ascii_upper(raw_unit.trim()) {
+        "YYYY" | "YY" => .Some(.Year),
+        "MM" => .Some(.Month),
+        "DD" => .Some(.Day),
+        "HH" | "HH24" => .Some(.Hour),
+        "MI" => .Some(.Minute),
+        "SS" => .Some(.Second),
+        _ => .None,
+    }
+}
+
+/// Coerces a non-boolean Informatica condition expression into `expr <> 0`.
+priv fn coerce_condition(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    condition: bloodglot.ir.ExprId,
+) -> Option<bloodglot.ir.ExprId> {
+    if bloodglot.ir.is_boolean_predicate(store, condition) { return .Some(condition) }
+    let span = store.expr_span_at(condition) ?? bloodglot.ir.Span.new(0, 0)
+    let zero = store.push_expr(.IntLit { value: 0 }, span)
+    let id = store.push_expr(.Binary { op: .Neq, left: condition, right: zero }, span)
+    if !record_node(mut parser, id, 2 + get_weight(parser, condition), .Bool, span) { return .None }
+    .Some(id)
+}
+
+/// Lowers Informatica `||` and `CONCAT`, returning NULL only when all operands are NULL.
+priv fn build_infa_concat_many(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    parts: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if parts.is_empty() { return .None }
+    if parts.len() == 1 { return .Some(parts[0]) }
+
+    let has_non_null_lit = false
+    let parts_weight: u64 = 0
+    for part in parts {
+        if is_non_null_literal(store, part) { has_non_null_lit = true }
+        parts_weight += get_weight(parser, part)
+    }
+
+    let range = store.push_expr_list(parts)
+    let call_id = store.push_expr(.BuiltinCall { kind: .Concat, distinct: false, args: range }, span)
+    if has_non_null_lit {
+        if !record_node(mut parser, call_id, 1 + parts_weight, .String, span) { return .None }
+        return .Some(call_id)
+    }
+
+    let total_w = 3 + parts.len() * 2 + parts_weight * 2
+    if total_w > parser.max_output_nodes {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, span, "Informatica concatenation expansion exceeded output node budget"))
+        return .None
+    }
+
+    let all_null = bloodglot.ir.EXPR_NONE
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        let is_n = store.push_expr(.IsNull { expr: store.expr_lists[start + offset], negated: false }, span)
+        all_null = if all_null.is_none() { is_n } else { store.push_expr(.Binary { op: .And, left: all_null, right: is_n }, span) }
+    }
+    let null_lit = store.push_expr(.NullLit, span)
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: all_null, then_expr: null_lit }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: call_id }, span)
+    if !record_node(mut parser, id, total_w, .String, span) { return .None }
+    .Some(id)
+}
+
+/// Lowers Informatica numeric TRUNC toward zero at the given decimal scale.
+priv fn build_numeric_trunc(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    x: bloodglot.ir.ExprId,
+    scale: i64,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if scale < -15 || scale > 15 {
+        push_unsupported(mut parser, span, "Informatica numeric TRUNC scale must be between -15 and 15")
+        return .None
+    }
+    let total_w = 12 + get_weight(parser, x) * 3
+    if total_w > parser.max_output_nodes {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, span, "Informatica TRUNC expansion exceeded output node budget"))
+        return .None
+    }
+    let zero_lit = store.push_expr(.IntLit { value: 0 }, span)
+    let ge_zero = store.push_expr(.Binary { op: .Gte, left: x, right: zero_lit }, span)
+
+    if scale == 0 {
+        let fl_expr = store.push_expr(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([x]) }, span)
+        let ce_expr = store.push_expr(.BuiltinCall { kind: .Ceil, distinct: false, args: store.push_expr_list([x]) }, span)
+        let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: ge_zero, then_expr: fl_expr }])
+        let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: ce_expr }, span)
+        if !record_node(mut parser, id, total_w, .Numeric, span) { return .None }
+        return .Some(id)
+    }
+
+    let abs_scale = if scale < 0 { (0 - scale).to_u64() } else { scale.to_u64() }
+    let factor_sym = store.interner.intern(bloodglot.ir.decimal_power_of_ten(abs_scale))
+    let f1 = store.push_expr(.DecimalLit { text: factor_sym }, span)
+    let f2 = store.push_expr(.DecimalLit { text: factor_sym }, span)
+    let f3 = store.push_expr(.DecimalLit { text: factor_sym }, span)
+    let inner_op: bloodglot.ir.BinaryOp = if scale > 0 { .Mul } else { .Div }
+    let outer_op: bloodglot.ir.BinaryOp = if scale > 0 { .Div } else { .Mul }
+    let scaled_pos = store.push_expr(.Binary { op: inner_op, left: x, right: f1 }, span)
+    let scaled_neg = store.push_expr(.Binary { op: inner_op, left: x, right: f2 }, span)
+    let fl_expr = store.push_expr(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([scaled_pos]) }, span)
+    let ce_expr = store.push_expr(.BuiltinCall { kind: .Ceil, distinct: false, args: store.push_expr_list([scaled_neg]) }, span)
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: ge_zero, then_expr: fl_expr }])
+    let trunced = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: ce_expr }, span)
+    let id = store.push_expr(.Binary { op: outer_op, left: trunced, right: f3 }, span)
+    if !record_node(mut parser, id, total_w, .Numeric, span) { return .None }
+    .Some(id)
+}
+
+/// Lowers 2- or 3-argument Informatica `IIF(cond, val1[, val2])`.
+priv fn lower_iif(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() < 2 || args.len() > 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica IIF requires 2 or 3 arguments"))
+        return .None
+    }
+    let .Some(cond_expr) = coerce_condition(mut parser, mut store, args[0]) else { return .None }
+    let val1_kind = get_kind(parser, args[1])
+    let (else_expr, out_kind): (bloodglot.ir.ExprId, ExprKind) = if args.len() == 3 {
+        (args[2], merge_kinds([val1_kind, get_kind(parser, args[2])]))
+    } else {
+        match val1_kind {
+            .String => (store.push_expr(.StringLit { text: store.interner.intern(""), national: false }, call_span), .String),
+            .Numeric => (store.push_expr(.IntLit { value: 0 }, call_span), .Numeric),
+            .Temporal => (store.push_expr(.NullLit, call_span), .Temporal),
+            _ => {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.OperatorAmbiguous, call_span, "2-argument Informatica IIF default depends on value1 type; supply an explicit false branch"))
+                return .None
+            },
+        }
+    }
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_expr, then_expr: args[1] }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr }, call_span)
+    let w = 2 + get_weight(parser, cond_expr) + get_weight(parser, args[1]) + get_weight(parser, else_expr)
+    if !record_node(mut parser, id, w, out_kind, call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers Informatica `DECODE(value, search1, result1, ..., [default])` with null-safe equality.
+priv fn lower_decode(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() < 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica DECODE requires at least 3 arguments"))
+        return .None
+    }
+    let value_expr = args[0]
+    let rem = args.len() - 1
+    let has_default = rem % 2 == 1
+    let pair_count = rem / 2
+    let else_expr = if has_default { args[args.len() - 1] } else { store.push_expr(.NullLit, call_span) }
+    let is_searched_true = store.expr_at(bloodglot.ir.unwrap_group_expr(store, value_expr)) is .Some(.BoolLit { value: true })
+
+    let branch_list: Vec<bloodglot.ir.CaseBranch> = []
+    let result_kinds: Vec<ExprKind> = []
+    let total_w = 2 + get_weight(parser, else_expr)
+    for p_idx in 0..pair_count {
+        let search_arg = args[1 + p_idx * 2]
+        let result_arg = args[2 + p_idx * 2]
+        result_kinds.push(get_kind(parser, result_arg))
+        let when_expr = if is_searched_true {
+            let .Some(pred) = coerce_condition(mut parser, mut store, search_arg) else { return .None }
+            pred
+        } else {
+            let eq_id = store.push_expr(.IsDistinctFrom { left: value_expr, right: search_arg, negated: true }, call_span)
+            let eq_w = 1 + get_weight(parser, value_expr) + get_weight(parser, search_arg)
+            if !record_node(mut parser, eq_id, eq_w, .Bool, call_span) { return .None }
+            eq_id
+        }
+        total_w += get_weight(parser, when_expr) + get_weight(parser, result_arg)
+        if total_w > parser.max_output_nodes {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, call_span, "Informatica DECODE expansion exceeded output node budget"))
+            return .None
+        }
+        branch_list.push(bloodglot.ir.CaseBranch { when_expr, then_expr: result_arg })
+    }
+    if has_default { result_kinds.push(get_kind(parser, else_expr)) }
+
+    let branches = store.push_case_branches(branch_list)
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr }, call_span)
+    if !record_node(mut parser, id, total_w, merge_kinds(result_kinds), call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers Informatica `IS_SPACES(x)` preserving NULL propagation and rejecting empty strings.
+priv fn lower_is_spaces(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 1, call_span, "IS_SPACES") { return .None }
+    let x = args[0]
+    let total_w = 10 + get_weight(parser, x) * 3
+    if total_w > parser.max_output_nodes {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, call_span, "Informatica IS_SPACES expansion exceeded output node budget"))
+        return .None
+    }
+    let is_n = store.push_expr(.IsNull { expr: x, negated: false }, call_span)
+    let null_lit = store.push_expr(.NullLit, call_span)
+    let zero_a = store.push_expr(.IntLit { value: 0 }, call_span)
+    let zero_b = store.push_expr(.IntLit { value: 0 }, call_span)
+    let len_x = store.push_expr(.BuiltinCall { kind: .Length, distinct: false, args: store.push_expr_list([x]) }, call_span)
+    let gt_zero = store.push_expr(.Binary { op: .Gt, left: len_x, right: zero_a }, call_span)
+    let ws_lit = store.push_expr(.StringLit { text: store.interner.intern(" \t\r\n"), national: false }, call_span)
+    let trimmed = store.push_expr(.Trim { expr: x, chars: ws_lit, mode: .Both }, call_span)
+    let len_trim = store.push_expr(.BuiltinCall { kind: .Length, distinct: false, args: store.push_expr_list([trimmed]) }, call_span)
+    let eq_zero = store.push_expr(.Binary { op: .Eq, left: len_trim, right: zero_b }, call_span)
+    let both_ok = store.push_expr(.Binary { op: .And, left: gt_zero, right: eq_zero }, call_span)
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: is_n, then_expr: null_lit }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: both_ok }, call_span)
+    if !record_node(mut parser, id, total_w, .Bool, call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers Informatica `SUBSTR(s, start[, len])` clamping zero start to 1 and non-positive lengths to 0.
+priv fn lower_substr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() < 2 || args.len() > 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica SUBSTR requires 2 or 3 arguments"))
+        return .None
+    }
+    let start_raw = args[1]
+    let (norm_start, extra_w): (bloodglot.ir.ExprId, u64) = match bloodglot.ir.signed_int_literal(store, start_raw) {
+        .Some(0) => (store.push_expr(.IntLit { value: 1 }, call_span), 1),
+        .Some(_) => (start_raw, 0),
+        .None => {
+            let zero_lit = store.push_expr(.IntLit { value: 0 }, call_span)
+            let one_lit = store.push_expr(.IntLit { value: 1 }, call_span)
+            let cond_eq = store.push_expr(.Binary { op: .Eq, left: start_raw, right: zero_lit }, call_span)
+            let br = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_eq, then_expr: one_lit }])
+            (store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: br, else_expr: start_raw }, call_span), 4 + get_weight(parser, start_raw))
+        },
+    }
+    let (sub_args, len_extra_w): (Vec<bloodglot.ir.ExprId>, u64) = if args.len() == 3 {
+        let len_raw = args[2]
+        let (norm_len, lw): (bloodglot.ir.ExprId, u64) = match bloodglot.ir.signed_int_literal(store, len_raw) {
+            .Some(v) => if v <= 0 { (store.push_expr(.IntLit { value: 0 }, call_span), 1) } else { (len_raw, 0) },
+            .None => {
+                let zero_a = store.push_expr(.IntLit { value: 0 }, call_span)
+                let zero_b = store.push_expr(.IntLit { value: 0 }, call_span)
+                let cond_lt = store.push_expr(.Binary { op: .Lt, left: len_raw, right: zero_a }, call_span)
+                let lbr = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_lt, then_expr: zero_b }])
+                (store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: lbr, else_expr: len_raw }, call_span), 4 + get_weight(parser, len_raw))
+            },
+        }
+        ([args[0], norm_start, norm_len], lw)
+    } else {
+        ([args[0], norm_start], 0)
+    }
+    let id = store.push_expr(.Substring { args: store.push_expr_list(sub_args) }, call_span)
+    if !record_node(mut parser, id, 1 + args_weight + extra_w + len_extra_w, .String, call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers Informatica `INSTR` and `REPLACESTR` calls.
+priv fn lower_instr_or_replace(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if upper_name == "INSTR" {
+        if args.len() < 2 || args.len() > 4 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica INSTR requires 2 to 4 arguments"))
+            return .None
+        }
+        if args.len() >= 3 && bloodglot.ir.signed_int_literal(store, args[2]) != .Some(1) {
+            push_unsupported(mut parser, call_span, "Informatica INSTR with start position other than literal 1 is not supported")
+            return .None
+        }
+        if args.len() == 4 && bloodglot.ir.signed_int_literal(store, args[3]) != .Some(1) {
+            push_unsupported(mut parser, call_span, "Informatica INSTR with occurrence other than literal 1 is not supported")
+            return .None
+        }
+        let id = store.push_expr(.BuiltinCall { kind: .StrPosition, distinct: false, args: store.push_expr_list([args[0], args[1]]) }, call_span)
+        if !record_node(mut parser, id, 1 + args_weight, .Numeric, call_span) { return .None }
+        return .Some(id)
+    }
+
+    if args.len() < 4 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica REPLACESTR requires at least 4 arguments"))
+        return .None
+    }
+    if args.len() > 4 {
+        push_unsupported(mut parser, call_span, "Informatica REPLACESTR with multiple search strings is not supported")
+        return .None
+    }
+    let flag_node = bloodglot.ir.unwrap_group_expr(store, args[0])
+    let case_sensitive = match store.expr_at(flag_node) {
+        .Some(.BoolLit { value: true }) => true,
+        _ => match bloodglot.ir.signed_int_literal(store, flag_node) {
+            .Some(v) => v != 0,
+            .None => false,
+        },
+    }
+    if !case_sensitive {
+        push_unsupported(mut parser, call_span, "Informatica REPLACESTR requires literal case-sensitive flag (1 or TRUE)")
+        return .None
+    }
+    let repl_expr = match store.expr_at(bloodglot.ir.unwrap_group_expr(store, args[3])) {
+        .Some(.NullLit) => store.push_expr(.StringLit { text: store.interner.intern(""), national: false }, call_span),
+        _ => args[3],
+    }
+    let id = store.push_expr(.BuiltinCall { kind: .Replace, distinct: false, args: store.push_expr_list([args[1], args[2], repl_expr]) }, call_span)
+    if !record_node(mut parser, id, 2 + args_weight, .String, call_span) { return .None }
+    .Some(id)
+}

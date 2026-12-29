@@ -1,0 +1,84 @@
+/// SQL Server Integration Services (SSIS) expression frontend entrypoint, options, and result.
+namespace bloodglot.frontend.ssis
+
+/// Configuration options for SSIS expression parsing and variable resolution.
+pub struct Options {
+    pub max_depth: u32
+    pub bindings: Vec<bloodglot.ir.Binding>
+    pub max_input_bytes: u64 = bloodglot.ir.MAX_INPUT_BYTES
+}
+
+/// Returns default SSIS frontend options with depth budget 256.
+pub fn Options.default() -> Options {
+    Options {
+        max_depth: 256
+        bindings: []
+        max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES
+    }
+}
+
+/// Fail-closed compilation result for an SSIS expression.
+pub struct Result {
+    pub status: bloodglot.ir.FrontendStatus
+    pub expr: Option<bloodglot.ir.ExprId>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub lex_steps: u64
+    pub parse_steps: u64
+}
+
+/// Builds a FailedClosed result carrying diagnostics and step counts.
+priv fn failed(move diagnostics: Vec<bloodglot.ir.Diagnostic>, lex_steps: u64, parse_steps: u64) -> Result {
+    Result {
+        status: .FailedClosed
+        expr: .None
+        diagnostics
+        lex_steps
+        parse_steps
+    }
+}
+
+/// Compiles an SSIS expression into canonical IR nodes, returning FailedClosed with diagnostics for unsupported input.
+pub fn compile(source: [u8], options: Options, mut store: bloodglot.ir.Store) -> Result {
+    if bloodglot.ir.check_frontend_input_limit(source.len(), options.max_input_bytes) is .Some(diag) {
+        return failed([diag], 0, 0)
+    }
+
+    let (tokens, lex_diags, lex_steps) = lex_ssis(source)
+    if !lex_diags.is_empty() {
+        return failed(move lex_diags, lex_steps, 0)
+    }
+
+    let parser = Parser {
+        cursor: 0
+        steps: 0
+        max_steps: bloodglot.ir.frontend_step_budget(tokens.len())
+        max_depth: bloodglot.ir.clamp_frontend_depth(options.max_depth)
+        max_output_nodes: store.budget.limit
+        weights: []
+        kinds: []
+        variable_uses: Map.new()
+        lineage_uses: Map.new()
+        diagnostics: []
+    }
+
+    let parsed = parse_expr(mut parser, mut store, source, tokens, options.bindings, 0, 0)
+    let trailing = peek(parser, tokens)
+    if parsed.is_some() && trailing.kind != .Eof {
+        parsed = fail_at(mut parser, .ParseIncomplete, tok_span(trailing), "unexpected trailing token in SSIS expression")
+    }
+    if parsed.is_some() {
+        for idx in 0..parser.kinds.len() {
+            if parser.kinds[idx] != .PendingAdd { continue }
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.OperatorAmbiguous, store.expr_spans[idx], "SSIS '+' with untyped operands is ambiguous between addition and concatenation"))
+            break
+        }
+    }
+
+    Result {
+        status: if parser.diagnostics.is_empty() && parsed.is_some() { .Compiled } else { .FailedClosed }
+        expr: parsed
+        diagnostics: parser.diagnostics
+        lex_steps
+        parse_steps: parser.steps
+    }
+}

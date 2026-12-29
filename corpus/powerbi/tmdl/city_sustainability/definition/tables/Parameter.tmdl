@@ -1,0 +1,49 @@
+﻿table Parameter
+	isHidden
+
+	column Parameter
+		isHidden
+		summarizeBy: none
+		sourceColumn: [Value1]
+		sortByColumn: 'Parameter Order'
+
+		relatedColumnDetails
+			groupByColumn: 'Parameter Fields'
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Parameter Fields'
+		isHidden
+		summarizeBy: none
+		sourceColumn: [Value2]
+		sortByColumn: 'Parameter Order'
+
+		extendedProperty ParameterMetadata =
+				{
+				  "version": 3,
+				  "kind": 2
+				}
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Parameter Order'
+		isHidden
+		formatString: 0
+		summarizeBy: sum
+		sourceColumn: [Value3]
+
+		annotation SummarizationSetBy = Automatic
+
+	partition Parameter = calculated
+		mode: import
+		source =
+				{
+				    ("Livability Index", NAMEOF('_Measures'[Avg Livability Score]), 0),
+				    ("Housing Affordability", NAMEOF('_Measures'[Avg Housing Affordability]), 1),
+				    ("Transit Quality", NAMEOF('_Measures'[Avg Transit Score]), 2),
+				    ("Green Space", NAMEOF('_Measures'[Avg Green Space]), 3),
+				    ("Emissions", NAMEOF('_Measures'[Avg Emissions]), 4)
+				}
+
+	annotation PBI_Id = 31d8798458d64be7a3d4a183aed24800
+

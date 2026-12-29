@@ -1,0 +1,105 @@
+namespace bloodglot.pipeline
+
+test "natural joins keep their kind and their comma group" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str, str)> = [
+        ("duckdb", .DuckDb, "SELECT a FROM t NATURAL INNER JOIN u", "SELECT a FROM t NATURAL JOIN u"),
+        ("postgres", .Postgres, "SELECT a FROM t NATURAL FULL JOIN u", "SELECT a FROM t NATURAL FULL OUTER JOIN u"),
+        ("databricks", .Databricks, "SELECT a FROM t NATURAL LEFT ANTI JOIN u", "SELECT a FROM t NATURAL LEFT ANTI JOIN u"),
+        ("duckdb", .DuckDb, "SELECT a FROM s, t NATURAL JOIN u", "SELECT a FROM s CROSS JOIN (t NATURAL JOIN u)"),
+        ("sqlite", .SQLite, "SELECT a FROM s, t NATURAL JOIN u", "SELECT a FROM s CROSS JOIN t NATURAL JOIN u"),
+        ("sqlite", .SQLite, "SELECT a FROM s, t RIGHT JOIN u ON t.k = u.k", "SELECT a FROM s CROSS JOIN t RIGHT JOIN u ON t.k = u.k"),
+        ("duckdb", .Databricks, "SELECT k FROM t NATURAL RIGHT JOIN u", "SELECT k FROM t NATURAL RIGHT JOIN u"),
+    ]
+    for (source, target, sql, expected) in cases {
+        let req: Request = Request.sql(source, target, sql)
+        req.allow_unverified_target = true
+        let out: Outcome = compile(req)
+        assert out.status == .Compiled && out.sql == expected
+    }
+    let plain: Outcome = compile(Request.sql("duckdb", .DuckDb, "SELECT a FROM t CROSS JOIN u"))
+    let natural: Outcome = compile(Request.sql("duckdb", .DuckDb, "SELECT a FROM t NATURAL JOIN u"))
+    assert plain.fingerprint_sha256 != natural.fingerprint_sha256
+}
+
+test "natural joins fail closed where the shared columns can differ" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str)> = [
+        ("duckdb", .Databricks, "SELECT * FROM t NATURAL JOIN u"),
+        ("duckdb", .Postgres, "SELECT k FROM t NATURAL JOIN u"),
+        ("postgres", .DuckDb, "SELECT k FROM t NATURAL JOIN u"),
+        ("duckdb", .Databricks, "SELECT k FROM t NATURAL JOIN (SELECT 1) AS q"),
+        ("duckdb", .MySQL, "SELECT k FROM t NATURAL FULL JOIN u"),
+        ("tsql", .TSql, "SELECT k FROM t NATURAL JOIN u"),
+        ("duckdb", .DuckDb, "SELECT k FROM t NATURAL JOIN u USING (k)"),
+        ("sqlite", .SQLite, "SELECT k FROM t NATURAL CROSS JOIN u"),
+    ]
+    for (source, target, sql) in cases {
+        let req: Request = Request.sql(source, target, sql)
+        req.allow_unverified_target = true
+        assert compile(req).status == .FailedClosed
+    }
+}
+
+test "lineage merges the shared columns of a natural join only when both sides are known" {
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT * FROM t NATURAL JOIN u") == "k=derived t.k,u.k; a=exact t.a; b=exact t.b; v=exact u.v"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT * FROM s.w NATURAL LEFT JOIN t") == "k=derived s.w.k,t.k; a=derived s.w.a,t.a; z=exact s.w.z; b=exact t.b"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT k, v FROM t NATURAL JOIN u") == "k=derived t.k,u.k; v=exact u.v"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT * FROM t NATURAL SEMI JOIN u") == "k=exact t.k; a=exact t.a; b=exact t.b"
+    assert schema_lineage("duckdb", [], "SELECT * FROM t NATURAL JOIN u") == "*=ambiguous ?t.*,u.*"
+    assert schema_lineage("duckdb", [], "SELECT k, t.a FROM t NATURAL JOIN u") == "k=ambiguous ?t.k,u.k; a=exact t.a"
+    assert schema_lineage("duckdb", [], "SELECT k FROM (SELECT k, a FROM t) AS x NATURAL JOIN u") == "k=partial t.k ?u.k"
+    assert schema_lineage("duckdb", [], "SELECT * FROM (SELECT k, a FROM t) AS x NATURAL JOIN (SELECT k, b FROM u) AS y") == "k=derived t.k,u.k; a=exact t.a; b=exact u.b"
+    let first: Vec<(str, str, Vec<str>, Vec<str>)> = lineage_of("postgres", .Postgres, "SELECT * FROM (SELECT a, k FROM t) AS x NATURAL JOIN (SELECT b, k FROM u) AS y")
+    assert first[0].0 == "k" && first[1].0 == "a" && first[2].0 == "b"
+}
+
+test "output names follow the rule of the source dialect" {
+    assert schema_lineage("duckdb", [], "SELECT (a), ((t.b)), (s.f) FROM t") == "a=exact t.a; b=exact t.b; f=derived t.s"
+    assert schema_lineage("duckdb", [], "SELECT CAST(a AS INT), a + 1 FROM t") == "col_0=derived t.a; col_1=derived t.a"
+    let cast: Vec<(str, str, Vec<str>, Vec<str>)> = lineage_of("postgres", .Postgres, "SELECT (a)::INT, 1::INT FROM t")
+    assert cast[0].0 == "a" && cast[1].0 == "col_1"
+    let tried: Vec<(str, str, Vec<str>, Vec<str>)> = lineage_of("databricks", .Databricks, "SELECT CAST(a AS INT), TRY_CAST(b AS INT) FROM t")
+    assert tried[0].0 == "a" && tried[1].0 == "col_1"
+    assert lineage_of("snowflake", .Snowflake, "SELECT (a) FROM t")[0].0 == "col_0"
+}
+
+test "null clause after a nested call belongs to the enclosing window function" {
+    let nested: str = "SELECT g(LAST_VALUE(COALESCE(s, 'x') IGNORE NULLS) OVER (ORDER BY k), 'y') AS v FROM t"
+    let out: Outcome = compile(Request.sql("duckdb", .DuckDb, nested))
+    assert out.status == .Compiled && out.sql == nested
+    let after: str = "SELECT COALESCE(0, FIRST(x) IGNORE NULLS) AS y FROM t"
+    assert compile(Request.sql("databricks", .Databricks, after)).sql == after
+}
+
+test "convert styles stay on tsql and lower only as iso text" {
+    let native: str = "SELECT CONVERT(VARCHAR(10), d, 120) AS a, TRY_CONVERT(DATE, s, 103) AS b, CONVERT(VARCHAR(32), d, @style) AS c FROM t"
+    let native_req: Request = Request.sql("tsql", .TSql, native)
+    native_req.allow_unverified_target = true
+    assert compile(native_req).sql == native
+    let legacy: str = "SELECT CONVERT(DATETIME, s, 126) AS a, CONVERT(VARCHAR(19), CAST(d AS DATETIME2), 121) AS b FROM t"
+    let legacy_req: Request = Request.sql("tsql", .TSql, legacy)
+    legacy_req.allow_unverified_target = true
+    assert compile(legacy_req).sql == legacy
+    let fraction: str = "SELECT CONVERT(VARCHAR(30), CAST(d AS DATETIME), 121) AS a FROM t"
+    let fraction_req: Request = Request.sql("tsql", .TSql, fraction)
+    fraction_req.allow_unverified_target = true
+    assert compile(fraction_req).sql == fraction
+    let cases: Vec<(bloodglot.dialect.Kind, str, str)> = [
+        (.DuckDb, "SELECT CONVERT(VARCHAR(10), CAST(d AS DATETIME2), 120) AS y FROM t", "SELECT CAST(CAST(CAST(d AS TIMESTAMP) AS DATE) AS VARCHAR) AS y FROM t"),
+        (.Databricks, "SELECT CONVERT(VARCHAR(6), CAST(d AS DATE), 112) AS y FROM t", "SELECT LEFT(REPLACE(CAST(CAST(d AS DATE) AS STRING), '-', ''), 6) AS y FROM t"),
+        (.DuckDb, "SELECT CONVERT(VARCHAR(19), CAST(d AS DATETIME2), 120) AS y FROM t", "SELECT CAST(DATE_TRUNC('second', CAST(d AS TIMESTAMP)) AS VARCHAR) AS y FROM t"),
+    ]
+    for (target, sql, expected) in cases { assert compile(Request.sql("tsql", target, sql)).sql == expected }
+    for sql in [
+        "SELECT CONVERT(VARCHAR(10), d, 120) AS y FROM t",
+        "SELECT CONVERT(VARCHAR(10), CAST(d AS DATE), 101) AS y FROM t",
+        "SELECT CONVERT(CHAR(12), CAST(d AS DATE), 112) AS y FROM t",
+        "SELECT CONVERT(VARCHAR(30), CAST(d AS DATETIME2), 121) AS y FROM t",
+        "SELECT CONVERT(DATE, s, 103) AS y FROM t",
+        "SELECT CONVERT(VARCHAR(10), CAST(d AS DATE), @style) AS y FROM t",
+    ] {
+        assert compile(Request.sql("tsql", .DuckDb, sql)).status == .FailedClosed
+    }
+    let pg_convert: Request = Request.sql("postgres", .Postgres, "SELECT CONVERT(bytes, 'LATIN1', 'UTF8') AS y FROM t")
+    pg_convert.allow_unverified_target = true
+    assert compile(pg_convert).status == .FailedClosed
+}

@@ -1,0 +1,13 @@
+-- Measure: Bar Chart Color - Emissions
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR CidadeNoEixo = SELECTEDVALUE('City Slicer'[City])
+VAR CidadeSelecionadaNoSlicer = SELECTEDVALUE('City Lookup'[City])
+
+RETURN
+IF(
+    CidadeNoEixo = CidadeSelecionadaNoSlicer && NOT(ISBLANK(CidadeSelecionadaNoSlicer)),
+    "#0066CC",
+    "#E0E0E0"
+)

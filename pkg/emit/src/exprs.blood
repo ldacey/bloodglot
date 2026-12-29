@@ -1,0 +1,698 @@
+/// Expression worklist helpers for operators, predicates, casts, calls, and windows.
+namespace bloodglot.emit
+
+/// Pushes comma-separated ORDER BY sort keys onto the worklist.
+priv fn push_sort_keys(store: bloodglot.ir.Store, mut work: Vec<Work>, range: bloodglot.ir.ListRange) {
+    let start = range.start.to_u64()
+    let count = range.len.to_u64()
+    loop (rem: u64 = count) {
+        if rem == 0 { break }
+        let sk = store.sort_keys[start + rem - 1]
+        match sk.null_order {
+            .NullsFirst => { work.push(.Text { text: " NULLS FIRST" }) },
+            .NullsLast => { work.push(.Text { text: " NULLS LAST" }) },
+            .Default => {},
+        }
+        if sk.descending { work.push(.Text { text: " DESC" }) }
+        work.push(.Expr { id: sk.expr, parent_prec: 0 })
+        if rem > 1 { work.push(.Text { text: ", " }) }
+        continue(rem - 1)
+    }
+}
+
+/// Pushes one window frame bound and its optional offset expression.
+priv fn push_frame_bound(mut work: Vec<Work>, bound: bloodglot.ir.FrameBound, offset: bloodglot.ir.ExprId) {
+    let text = match bound {
+        .UnboundedPreceding => "UNBOUNDED PRECEDING",
+        .Preceding => " PRECEDING",
+        .CurrentRow => "CURRENT ROW",
+        .Following => " FOLLOWING",
+        .UnboundedFollowing => "UNBOUNDED FOLLOWING",
+    }
+    work.push(.Text { text })
+    if !offset.is_none() { work.push(.Expr { id: offset, parent_prec: 50 }) }
+}
+
+/// Pushes a parenthesized or named window specification onto the worklist.
+priv fn push_window_spec(store: bloodglot.ir.Store, mut work: Vec<Work>, window: bloodglot.ir.WindowSpec) {
+    if window.base == .Named {
+        work.push(.Ident { symbol: window.base_name, quoted: window.base_quoted })
+        return
+    }
+    let extends = window.base == .Extended
+    let has_partition = window.partition_by.len > 0 && (!extends || window.own_partition)
+    let has_order = window.order_by.len > 0 && (!extends || window.own_order)
+    let frame = window.frame
+
+    work.push(.Text { text: ")" })
+    if frame.unit != .Default {
+        if frame.between {
+            push_frame_bound(mut work, frame.end, frame.end_offset)
+            work.push(.Text { text: " AND " })
+        }
+        push_frame_bound(mut work, frame.start, frame.start_offset)
+        if frame.between { work.push(.Text { text: "BETWEEN " }) }
+        let unit = match frame.unit {
+            .Default => "",
+            .Rows => "ROWS ",
+            .Range => "RANGE ",
+            .Groups => "GROUPS ",
+        }
+        work.push(.Text { text: unit })
+        if extends || has_partition || has_order { work.push(.Text { text: " " }) }
+    }
+    if has_order {
+        push_sort_keys(store, mut work, window.order_by)
+        work.push(.Text { text: if extends || has_partition { " ORDER BY " } else { "ORDER BY " } })
+    }
+    if has_partition {
+        push_comma_exprs(store, mut work, window.partition_by)
+        work.push(.Text { text: if extends { " PARTITION BY " } else { "PARTITION BY " } })
+    }
+    if extends { work.push(.Ident { symbol: window.base_name, quoted: window.base_quoted }) }
+    work.push(.Text { text: "(" })
+}
+
+/// Pushes a SELECT WINDOW definition clause onto the worklist.
+priv fn push_window_clause(store: bloodglot.ir.Store, mut work: Vec<Work>, defs: bloodglot.ir.ListRange) {
+    if defs.len == 0 { return }
+    let start = defs.start.to_u64()
+    loop (rem: u64 = defs.len.to_u64()) {
+        if rem == 0 { break }
+        let def = store.window_defs[start + rem - 1]
+        if store.window_spec_at(def.spec_idx) is .Some(window) { push_window_spec(store, mut work, window) }
+        work.push(.Text { text: " AS " })
+        work.push(.Ident { symbol: def.name, quoted: def.quoted })
+        if rem > 1 { work.push(.Text { text: ", " }) }
+        continue(rem - 1)
+    }
+    work.push(.Text { text: " WINDOW " })
+}
+
+/// Pushes a parameter placeholder or SECRET('<name>') reference.
+priv fn push_param_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    name: bloodglot.ir.SymId,
+    style: bloodglot.ir.ParamStyle,
+    spec: bloodglot.dialect.Spec,
+    mut out: std.bytes.Bytes,
+) {
+    if name.is_none() || style == .Question {
+        out.push_byte('?')
+    } else if style == .SecretRef {
+        work.push(.Text { text: "')" })
+        work.push(.Ident { symbol: name, quoted: false })
+        work.push(.Text { text: "SECRET('" })
+    } else {
+        let prefix = if spec.kind == .SQLite {
+            if style == .At { "@" } else { ":" }
+        } else if spec.supports_at_params {
+            "@"
+        } else {
+            ":"
+        }
+        push_bare_name(store, mut work, name, false, spec)
+        work.push(.Text { text: prefix })
+    }
+}
+
+/// Pushes a unary operator expression onto the worklist.
+priv fn push_unary_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    op: bloodglot.ir.UnaryOp,
+    operand: bloodglot.ir.ExprId,
+    parent_prec: u8,
+) {
+    if op == .Neg && needs_neg_parens(store, operand) {
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: operand, parent_prec: 0 })
+        work.push(.Text { text: "-(" })
+    } else if op == .Not {
+        let need_parens = 25 < parent_prec
+        if need_parens { work.push(.Text { text: ")" }) }
+        work.push(.Expr { id: operand, parent_prec: 25 })
+        work.push(.Text { text: "NOT " })
+        if need_parens { work.push(.Text { text: "(" }) }
+    } else {
+        let prefix = if op == .Neg { "-" } else { "+" }
+        work.push(.Expr { id: operand, parent_prec: 70 })
+        work.push(.Text { text: prefix })
+    }
+}
+
+/// Pushes integer division using the target dialect's operator or function.
+priv fn push_int_div_item(
+    mut work: Vec<Work>,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    parent_prec: u8,
+    spec: bloodglot.dialect.Spec,
+) {
+    if spec.kind == .DuckDb || spec.kind == .TSql || spec.kind == .Databricks || spec.kind == .Spark || spec.kind == .MySQL || spec.kind == .Hive {
+        let need_parens = 60 < parent_prec
+        let op_text = if spec.kind == .DuckDb { " // " } else if spec.kind == .TSql { " / " } else { " DIV " }
+        if need_parens { work.push(.Text { text: ")" }) }
+        work.push(.Expr { id: right, parent_prec: 61 })
+        work.push(.Text { text: op_text })
+        work.push(.Expr { id: left, parent_prec: 60 })
+        if need_parens { work.push(.Text { text: "(" }) }
+    } else if spec.kind == .ClickHouse || spec.kind == .BigQuery {
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: right, parent_prec: 0 })
+        work.push(.Text { text: ", " })
+        work.push(.Expr { id: left, parent_prec: 0 })
+        work.push(.Text { text: if spec.kind == .ClickHouse { "intDiv(" } else { "DIV(" } })
+    } else if spec.kind == .SQLite {
+        work.push(.Text { text: " AS INTEGER)" })
+        work.push(.Expr { id: right, parent_prec: 61 })
+        work.push(.Text { text: " / " })
+        work.push(.Expr { id: left, parent_prec: 60 })
+        work.push(.Text { text: "CAST(" })
+    } else if spec.kind == .Snowflake {
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: right, parent_prec: 61 })
+        work.push(.Text { text: " / " })
+        work.push(.Expr { id: left, parent_prec: 60 })
+        work.push(.Text { text: "TRUNC(" })
+    } else {
+        work.push(.Text { text: ") AS BIGINT)" })
+        work.push(.Expr { id: right, parent_prec: 61 })
+        work.push(.Text { text: " / " })
+        work.push(.Expr { id: left, parent_prec: 60 })
+        work.push(.Text { text: "CAST(TRUNC(" })
+    }
+}
+
+/// Pushes a binary expression onto the worklist.
+priv fn push_binary_item(
+    mut work: Vec<Work>,
+    op: bloodglot.ir.BinaryOp,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    parent_prec: u8,
+    spec: bloodglot.dialect.Spec,
+) {
+    if op == .InList {
+        push_membership(mut work, left, right, parent_prec)
+    } else if op == .IntDiv {
+        push_int_div_item(mut work, left, right, parent_prec, spec)
+    } else if op == .Mod && (spec.kind == .Oracle || spec.kind == .BigQuery || spec.kind == .SapOpenSql) {
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: right, parent_prec: 0 })
+        work.push(.Text { text: ", " })
+        work.push(.Expr { id: left, parent_prec: 0 })
+        work.push(.Text { text: "MOD(" })
+    } else if op == .SafeDiv && spec.supports_safe_div {
+        let safe_fn = if spec.kind == .BigQuery { "SAFE_DIVIDE(" } else { "TRY_DIVIDE(" }
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: right, parent_prec: 0 })
+        work.push(.Text { text: ", " })
+        work.push(.Expr { id: left, parent_prec: 0 })
+        work.push(.Text { text: safe_fn })
+    } else {
+        let prec = op_prec(op)
+        let need_parens = prec < parent_prec
+        if need_parens { work.push(.Text { text: ")" }) }
+        work.push(.Expr { id: right, parent_prec: prec + 1 })
+        work.push(.Text { text: op_sql(op, spec) })
+        work.push(.Expr { id: left, parent_prec: if prec == 30 { 31 } else { prec } })
+        if need_parens { work.push(.Text { text: "(" }) }
+    }
+}
+
+/// Pushes LIKE/ILIKE or IS [NOT] DISTINCT FROM predicates onto the worklist.
+priv fn push_like_or_distinct_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    node: bloodglot.ir.ExprNode,
+    need_parens: bool,
+    spec: bloodglot.dialect.Spec,
+) {
+    match node {
+        .Like { spec_idx } => {
+            let .Some(ls) = store.like_spec_at(spec_idx) else { return }
+            if need_parens { work.push(.Text { text: ")" }) }
+            if !ls.escape.is_none() {
+                if store.expr_at(ls.escape) is .Some(.StringLit { text, .. }) {
+                    work.push(.EscapeLit { symbol: text })
+                } else {
+                    work.push(.Expr { id: ls.escape, parent_prec: 31 })
+                }
+                work.push(.Text { text: " ESCAPE " })
+            }
+            work.push(.Expr { id: ls.pattern, parent_prec: 31 })
+            let op_txt = if ls.ilike && spec.supports_ilike {
+                if ls.negated { " NOT ILIKE " } else { " ILIKE " }
+            } else {
+                if ls.negated { " NOT LIKE " } else { " LIKE " }
+            }
+            work.push(.Text { text: op_txt })
+            work.push(.Expr { id: ls.expr, parent_prec: 31 })
+            if need_parens { work.push(.Text { text: "(" }) }
+        },
+        .IsDistinctFrom { left, right, negated } => {
+            if need_parens { work.push(.Text { text: ")" }) }
+            if spec.kind == .Oracle || spec.kind == .Netezza {
+                work.push(.Text { text: if negated { ", 1, 0) = 1" } else { ", 1, 0) = 0" } })
+                work.push(.Expr { id: right, parent_prec: 0 })
+                work.push(.Text { text: ", " })
+                work.push(.Expr { id: left, parent_prec: 0 })
+                work.push(.Text { text: "DECODE(" })
+            } else {
+                work.push(.Expr { id: right, parent_prec: 31 })
+                let op_txt = if negated && (spec.kind == .Databricks || spec.kind == .Spark || spec.kind == .MySQL || spec.kind == .Hive) {
+                    " <=> "
+                } else if negated {
+                    " IS NOT DISTINCT FROM "
+                } else {
+                    " IS DISTINCT FROM "
+                }
+                work.push(.Text { text: op_txt })
+                work.push(.Expr { id: left, parent_prec: 31 })
+            }
+            if need_parens { work.push(.Text { text: "(" }) }
+        },
+        _ => {},
+    }
+}
+
+/// Pushes LIKE, IS NULL, IS BOOL, IS DISTINCT FROM, IN, and BETWEEN predicates.
+priv fn push_predicate_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    node: bloodglot.ir.ExprNode,
+    parent_prec: u8,
+    spec: bloodglot.dialect.Spec,
+) {
+    let need_parens = 30 < parent_prec
+    match node {
+        .Like { .. } | .IsDistinctFrom { .. } => {
+            push_like_or_distinct_item(store, mut work, node, need_parens, spec)
+        },
+        .IsNull { expr, negated } => {
+            if need_parens { work.push(.Text { text: ")" }) }
+            work.push(.Text { text: if negated { " IS NOT NULL" } else { " IS NULL" } })
+            work.push(.Expr { id: expr, parent_prec: 31 })
+            if need_parens { work.push(.Text { text: "(" }) }
+        },
+        .IsBool { expr, expected, negated } => {
+            if need_parens { work.push(.Text { text: ")" }) }
+            let suffix = if expected {
+                if negated { " IS NOT TRUE" } else { " IS TRUE" }
+            } else {
+                if negated { " IS NOT FALSE" } else { " IS FALSE" }
+            }
+            work.push(.Text { text: suffix })
+            work.push(.Expr { id: expr, parent_prec: 31 })
+            if need_parens { work.push(.Text { text: "(" }) }
+        },
+        .InList { items, negated } => {
+            if items.len < 1 { return }
+            if need_parens { work.push(.Text { text: ")" }) }
+            let start = items.start.to_u64()
+            let list_range = bloodglot.ir.ListRange { start: items.start + 1, len: items.len - 1 }
+            work.push(.Text { text: ")" })
+            push_comma_exprs(store, mut work, list_range)
+            work.push(.Text { text: if negated { " NOT IN (" } else { " IN (" } })
+            work.push(.Expr { id: store.expr_lists[start], parent_prec: 31 })
+            if need_parens { work.push(.Text { text: "(" }) }
+        },
+        .InSubquery { expr, rel, negated } => {
+            if need_parens { work.push(.Text { text: ")" }) }
+            work.push(.Text { text: ")" })
+            work.push(.Rel { id: rel })
+            work.push(.Text { text: if negated { " NOT IN (" } else { " IN (" } })
+            work.push(.Expr { id: expr, parent_prec: 31 })
+            if need_parens { work.push(.Text { text: "(" }) }
+        },
+        .Between { items, negated } => {
+            if items.len != 3 { return }
+            let start = items.start.to_u64()
+            if need_parens { work.push(.Text { text: ")" }) }
+            work.push(.Expr { id: store.expr_lists[start + 2], parent_prec: 35 })
+            work.push(.Text { text: " AND " })
+            work.push(.Expr { id: store.expr_lists[start + 1], parent_prec: 35 })
+            work.push(.Text { text: if negated { " NOT BETWEEN " } else { " BETWEEN " } })
+            work.push(.Expr { id: store.expr_lists[start], parent_prec: 35 })
+            if need_parens { work.push(.Text { text: "(" }) }
+        },
+        _ => {},
+    }
+}
+
+/// Pushes a CASE WHEN expression onto the worklist.
+priv fn push_case_item(store: bloodglot.ir.Store, mut work: Vec<Work>, spec_idx: u32) {
+    let .Some(cs) = store.case_spec_at(spec_idx) else { return }
+    work.push(.Text { text: " END" })
+    if !cs.else_expr.is_none() {
+        work.push(.Expr { id: cs.else_expr, parent_prec: 0 })
+        work.push(.Text { text: " ELSE " })
+    }
+    let start = cs.branches.start.to_u64()
+    let count = cs.branches.len.to_u64()
+    loop (rem: u64 = count) {
+        if rem == 0 { break }
+        let br = store.case_branches[start + rem - 1]
+        work.push(.Expr { id: br.then_expr, parent_prec: 0 })
+        work.push(.Text { text: " THEN " })
+        work.push(.Expr { id: br.when_expr, parent_prec: 0 })
+        work.push(.Text { text: " WHEN " })
+        continue(rem - 1)
+    }
+    if !cs.operand.is_none() {
+        work.push(.Expr { id: cs.operand, parent_prec: 0 })
+        work.push(.Text { text: " " })
+    }
+    work.push(.Text { text: "CASE" })
+}
+
+/// Pushes a CAST or TRY_CAST expression, applying dialect-specific cast rules.
+priv fn push_cast_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    expr: bloodglot.ir.ExprId,
+    target_type: bloodglot.ir.TypeId,
+    try_cast: bool,
+    spec: bloodglot.dialect.Spec,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if try_cast && spec.kind == .ClickHouse {
+        let .Some(dt) = store.type_at(target_type) else {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .TypeUnsupported
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "cannot emit unknown ClickHouse TRY_CAST target type"
+            })
+        }
+        let .Some(fn_name) = clickhouse_try_cast_fn(dt) else {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .FunctionUnsupported
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "ClickHouse has no OrNull cast equivalent for this data type"
+            })
+        }
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: expr, parent_prec: 0 })
+        work.push(.Text { text: "(" })
+        work.push(.Text { text: fn_name })
+        return .Ok(())
+    }
+    if !try_cast {
+        if temporal_literal_keyword(store, expr, target_type, spec) is .Some(keyword) {
+            work.push(.Expr { id: expr, parent_prec: 0 })
+            work.push(.Text { text: keyword })
+            return .Ok(())
+        }
+    }
+    if !try_cast && spec.kind == .ClickHouse {
+        work.push(.Text { text: "))" })
+        work.push(.DataType { id: target_type })
+        work.push(.Text { text: " AS Nullable(" })
+        work.push(.Expr { id: expr, parent_prec: 0 })
+        work.push(.Text { text: "CAST(" })
+        return .Ok(())
+    }
+    let cast_open = if try_cast {
+        match spec.kind {
+            .BigQuery => "SAFE_CAST(",
+            .Teradata => "TRYCAST(",
+            _ => "TRY_CAST(",
+        }
+    } else {
+        "CAST("
+    }
+    work.push(.Text { text: ")" })
+    work.push(.DataType { id: target_type })
+    work.push(.Text { text: " AS " })
+    work.push(.Expr { id: expr, parent_prec: 0 })
+    work.push(.Text { text: cast_open })
+    .Ok(())
+}
+
+/// Pushes a builtin, aggregate, dynamic, or vendor function call onto the worklist.
+priv fn push_call_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    node: bloodglot.ir.ExprNode,
+    spec: bloodglot.dialect.Spec,
+) {
+    match node {
+        .Coalesce { args } => {
+            work.push(.Text { text: ")" })
+            push_comma_exprs(store, mut work, args)
+            work.push(.Text { text: "COALESCE(" })
+        },
+        .NullIf { left, right } => {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: right, parent_prec: 0 })
+            work.push(.Text { text: ", " })
+            work.push(.Expr { id: left, parent_prec: 0 })
+            work.push(.Text { text: "NULLIF(" })
+        },
+        .Trim { expr, chars, mode } => { push_trim(store, mut work, expr, chars, mode, spec) },
+        .Substring { args } => {
+            work.push(.Text { text: ")" })
+            push_comma_exprs(store, mut work, args)
+            work.push(.Text { text: if spec.kind == .Oracle || spec.kind == .Teradata || spec.kind == .SQLite { "SUBSTR(" } else { "SUBSTRING(" } })
+        },
+        .Pad { args, is_left } => {
+            work.push(.Text { text: ")" })
+            push_comma_exprs(store, mut work, args)
+            work.push(.Text { text: if is_left { "LPAD(" } else { "RPAD(" } })
+        },
+        .BuiltinCall { kind, distinct, args } => {
+            if !push_native_builtin(store, mut work, kind, args, spec) {
+                let fname = builtin_sql_name(kind, spec)
+                if args.len == 0 && (kind == .CurrentDate || kind == .CurrentTimestamp) {
+                    work.push(.Text { text: fname })
+                } else {
+                    work.push(.Text { text: ")" })
+                    push_comma_exprs(store, mut work, args)
+                    if distinct { work.push(.Text { text: "DISTINCT " }) }
+                    work.push(.Text { text: "(" })
+                    work.push(.Text { text: fname })
+                }
+            }
+        },
+        .StringAgg { spec_idx } => {
+            if store.string_agg_at(spec_idx) is .Some(agg) { push_string_agg(store, mut work, agg) }
+        },
+        .ArrayAgg { spec_idx } => {
+            if store.array_agg_at(spec_idx) is .Some(agg) { push_array_agg(store, mut work, agg) }
+        },
+        .DynamicCall { spec_idx } => {
+            if store.dynamic_call_at(spec_idx) is .Some(dc) { push_dynamic_call(store, mut work, dc, "", spec) }
+        },
+        .VendorCall { op_idx, args } => {
+            work.push(.Text { text: ")" })
+            push_comma_exprs(store, mut work, args)
+            let label = match store.vendor_op_at(op_idx) {
+                .Some(.StageHole { stage_id }) => "__stage_$stage_id(",
+                .Some(.DsTrim { .. }) => "DS_TRIM(",
+                .Some(.DsTrimB { .. }) => "DS_TRIMB(",
+                .Some(.DsTrimF { .. }) => "DS_TRIMF(",
+                .Some(.DsTrimChar { .. }) => "DS_TRIM_CHAR(",
+                .Some(.DsSubstring) => "DS_SUBSTRINGS(",
+                .Some(.DsField) => "DS_FIELD(",
+                .Some(.TSqlLen) => "LEN(",
+                .Some(.MTrim { .. }) => "M_TRIM(",
+                .Some(.MEq) => "M_EQ(",
+                .Some(.MNeq) => "M_NEQ(",
+                .Some(.MRoundEven) => "ROUND_EVEN(",
+                .Some(.AtlNormalizeDate) => "ATL_NORMALIZE_DATE(",
+                _ => "VENDOR_OP(",
+            }
+            work.push(.Text { text: label })
+        },
+        _ => {},
+    }
+}
+
+/// Pushes a column reference or star expression onto the worklist.
+priv fn push_name_or_star_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    node: bloodglot.ir.ExprNode,
+    spec: bloodglot.dialect.Spec,
+) {
+    match node {
+        .ColumnRef { ref_idx } | .LambdaRef { ref_idx } => {
+            let .Some(cr) = store.col_ref_at(ref_idx) else { return }
+            work.push(.Ident { symbol: cr.column, quoted: cr.column_quoted })
+            if !cr.qualifier.is_none() {
+                work.push(.Text { text: "." })
+                work.push(.Ident { symbol: cr.qualifier, quoted: cr.qualifier_quoted })
+            }
+            if !cr.schema.is_none() {
+                work.push(.Text { text: "." })
+                work.push(.Ident { symbol: cr.schema, quoted: cr.schema_quoted })
+            }
+        },
+        .Star { qualifier, quoted, edits } => {
+            push_star_edits(store, mut work, edits, spec)
+            work.push(.Text { text: "*" })
+            if !qualifier.is_none() {
+                work.push(.Text { text: "." })
+                work.push(.Ident { symbol: qualifier, quoted })
+            }
+            if store.star_edits.get_cloned(edits.to_u64()) is .Some(details) && !details.path.is_none() {
+                work.push(.Text { text: "." })
+                work.push(.Ident { symbol: details.path, quoted: details.path_quoted })
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Pushes composite literals, groupings, postfix accesses, and wrappers onto the worklist.
+priv fn push_compound_expr_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    node: bloodglot.ir.ExprNode,
+    parent_prec: u8,
+    spec: bloodglot.dialect.Spec,
+) {
+    match node {
+        .Interval { amount, unit, unit_in_text } => { push_interval(store, mut work, amount, unit, unit_in_text) },
+        .AtTimeZone { expr, zone } => {
+            let need_parens = 66 < parent_prec
+            if need_parens { work.push(.Text { text: ")" }) }
+            work.push(.Expr { id: zone, parent_prec: 67 })
+            work.push(.Text { text: " AT TIME ZONE " })
+            work.push(.Expr { id: expr, parent_prec: 66 })
+            if need_parens { work.push(.Text { text: "(" }) }
+        },
+        .Collate { expr, collation, quoted } => {
+            work.push(.Ident { symbol: collation, quoted })
+            work.push(.Text { text: " COLLATE " })
+            work.push(.Expr { id: expr, parent_prec: 80 })
+        },
+        .StyledCast { spec_idx } => {
+            if store.styled_cast_at(spec_idx) is .Some(styled) {
+                work.push(.Text { text: ")" })
+                work.push(.Expr { id: styled.style, parent_prec: 0 })
+                work.push(.Text { text: ", " })
+                work.push(.Expr { id: styled.expr, parent_prec: 0 })
+                work.push(.Text { text: ", " })
+                work.push(.DataType { id: styled.target_type })
+                work.push(.Text { text: if styled.try_cast { "TRY_CONVERT(" } else { "CONVERT(" } })
+            }
+        },
+        .ListLit { items } => { push_list_literal(store, mut work, items, spec) },
+        .StructLit { entries, is_map } => {
+            if !is_map && bloodglot.dialect.has_aliased_struct(spec.kind) {
+                push_aliased_struct(store, mut work, entries)
+            } else {
+                push_brace_literal(store, mut work, entries, is_map)
+            }
+        },
+        .Tuple { items } => {
+            work.push(.Text { text: ")" })
+            push_comma_exprs(store, mut work, items)
+            work.push(.Text { text: "(" })
+        },
+        .GroupingSet { kind, items } => {
+            work.push(.Text { text: ")" })
+            push_comma_exprs(store, mut work, items)
+            let prefix = match kind {
+                .Rollup => "ROLLUP(",
+                .Cube => "CUBE(",
+                .Sets => "GROUPING SETS (",
+                .Tuple => "(",
+            }
+            work.push(.Text { text: prefix })
+        },
+        .Subscript { spec_idx } => {
+            if store.subscript_at(spec_idx) is .Some(access) { push_subscript(store, mut work, access) }
+        },
+        .FieldAccess { expr, field, quoted } => {
+            work.push(.Ident { symbol: field, quoted })
+            work.push(.Text { text: "." })
+            push_postfix_operand(store, mut work, expr)
+        },
+        .Lambda { items, keyword } => { push_lambda(store, mut work, items, keyword) },
+        .NullTreatment { call, treatment, inside } => { push_null_treatment(store, mut work, call, treatment, inside, spec) },
+        .AggFilter { call, predicate } => {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: predicate, parent_prec: 0 })
+            work.push(.Text { text: " FILTER (WHERE " })
+            work.push(.Expr { id: call, parent_prec: 0 })
+        },
+        .Window { func, spec_idx } => {
+            if store.window_spec_at(spec_idx) is .Some(window) {
+                push_window_spec(store, mut work, window)
+                work.push(.Text { text: " OVER " })
+                work.push(.Expr { id: func, parent_prec: 0 })
+            }
+        },
+        .Group { inner } => {
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: inner, parent_prec: 0 })
+            work.push(.Text { text: "(" })
+        },
+        .Subquery { rel, kind } => {
+            work.push(.Text { text: ")" })
+            work.push(.Rel { id: rel })
+            work.push(.Text { text: if kind == .Exists { "EXISTS (" } else { "(" } })
+        },
+        _ => {},
+    }
+}
+
+/// Dispatches one expression work item to its category emitter.
+priv fn push_expr_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    id: bloodglot.ir.ExprId,
+    parent_prec: u8,
+    spec: bloodglot.dialect.Spec,
+    mut out: std.bytes.Bytes,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let .Some(node) = store.expr_at(id) else { return .Ok(()) }
+    match node {
+        .NullLit => { out.push_str("NULL") },
+        .BoolLit { value } => { out.push_str(if value { "TRUE" } else { "FALSE" }) },
+        .IntLit { value } => { out.push_i64(value) },
+        .FloatLit { bits } => { out.push_u64(bits) },
+        .DecimalLit { text } | .HexLit { text } => {
+            if store.interner.resolve(text) is .Some(t) {
+                out.push_bytes(t)
+            }
+        },
+        .StringLit { text, national } => { work.push(.StringLit { symbol: text, national }) },
+        .DatePartLit { part } => { out.push_str(part.as_upper()) },
+        .Ident { name, quoted } => { work.push(.Ident { symbol: name, quoted }) },
+        .ColumnRef { .. } | .LambdaRef { .. } | .Star { .. } => {
+            push_name_or_star_item(store, mut work, node, spec)
+        },
+        .Param { name, style } => { push_param_item(store, mut work, name, style, spec, mut out) },
+        .Unary { op, operand } => { push_unary_item(store, mut work, op, operand, parent_prec) },
+        .Binary { op, left, right } => { push_binary_item(mut work, op, left, right, parent_prec, spec) },
+        .Like { .. } | .IsNull { .. } | .IsBool { .. } | .IsDistinctFrom { .. }
+        | .InList { .. } | .InSubquery { .. } | .Between { .. } => {
+            push_predicate_item(store, mut work, node, parent_prec, spec)
+        },
+        .Case { spec_idx } => { push_case_item(store, mut work, spec_idx) },
+        .Cast { expr, target_type, try_cast } => { push_cast_item(store, mut work, expr, target_type, try_cast, spec)? },
+        .Coalesce { .. } | .NullIf { .. } | .Trim { .. } | .Substring { .. } | .Pad { .. }
+        | .BuiltinCall { .. } | .StringAgg { .. } | .ArrayAgg { .. } | .DynamicCall { .. }
+        | .VendorCall { .. } => {
+            push_call_item(store, mut work, node, spec)
+        },
+        .Interval { .. } | .AtTimeZone { .. } | .Collate { .. } | .StyledCast { .. }
+        | .ListLit { .. } | .StructLit { .. } | .Tuple { .. } | .GroupingSet { .. }
+        | .Subscript { .. } | .FieldAccess { .. } | .Lambda { .. } | .NullTreatment { .. }
+        | .AggFilter { .. } | .Window { .. } | .Group { .. } | .Subquery { .. } => {
+            push_compound_expr_item(store, mut work, node, parent_prec, spec)
+        },
+        .Error { .. } => {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .InternalInvariant
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "cannot emit error expression node"
+            })
+        },
+    }
+    .Ok(())
+}

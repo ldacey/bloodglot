@@ -1,0 +1,177 @@
+namespace bloodglot.frontend.atl
+
+test "atl parses 2-part, 3-part, and quoted column paths plus global variables and secrets" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let secret_sym: bloodglot.ir.SymId = store.interner.intern("$$G_API_KEY")
+    let opts: Options = Options {
+        max_depth: 256
+        bindings: [
+            bloodglot.ir.Binding {
+                name: secret_sym
+                kind: .JobParameter
+                data_type: .Unknown
+                secrecy: .Secret
+            }
+        ]
+    }
+    let out: Result = compile(
+        "Mapping1.TABLE.COL || \"Quoted\".\"Col\" || $$G_START_DATE || $$G_API_KEY",
+        opts,
+        mut store
+    )
+    assert out.status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    let found_secret: bool = false
+    let found_public: bool = false
+    let found_three_part: bool = false
+    let found_quoted_two_part: bool = false
+    for node in store.exprs {
+        match node {
+            .Param { name, style: .SecretRef } => {
+                if store.interner.resolve(name) == .Some("G_API_KEY") {
+                    found_secret = true
+                }
+            },
+            .Param { name, style: .Colon } => {
+                if store.interner.resolve(name) == .Some("G_START_DATE") {
+                    found_public = true
+                }
+            },
+            .ColumnRef { ref_idx } => {
+                if store.col_ref_at(ref_idx) is .Some(cr) {
+                    if !cr.schema.is_none() && store.interner.resolve(cr.schema) == .Some("Mapping1") {
+                        found_three_part = true
+                    }
+                    if cr.qualifier_quoted && cr.column_quoted && store.interner.resolve(cr.column) == .Some("Col") {
+                        found_quoted_two_part = true
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    assert found_secret && found_public && found_three_part && found_quoted_two_part
+}
+
+test "atl lowers decode condition pairs and rejects even or short decode arities" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let ok_out: Result = compile(
+        "decode(Query.STATUS = 'A', 10, Query.STATUS = 'B', 20, 0)",
+        Options.default(),
+        mut store
+    )
+    assert ok_out.status == .Compiled
+    let .Some(root) = ok_out.expr else { assert false }
+    let .Some(.Case { spec_idx }) = store.expr_at(root) else { assert false }
+    let .Some(cs) = store.case_spec_at(spec_idx) else { assert false }
+    assert cs.operand.is_none()
+    assert cs.branches.len == 2
+    assert !cs.else_expr.is_none()
+
+    let store_even: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let even_out: Result = compile("decode(Query.A = 1, 'x', Query.A = 2, 'y')", Options.default(), mut store_even)
+    assert even_out.status == .FailedClosed
+    assert !even_out.diagnostics.is_empty() && even_out.diagnostics[0].code == .ArityInvalid
+
+    let store_short: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let short_out: Result = compile("decode(Query.A = 1, 'x')", Options.default(), mut store_short)
+    assert short_out.status == .FailedClosed
+    assert !short_out.diagnostics.is_empty() && short_out.diagnostics[0].code == .ArityInvalid
+}
+
+test "atl validates index start offset, cast type strings, lookup_ext staging, and unmapped functions" {
+    let store_idx_ok: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let idx_ok: Result = compile("index(Query.NAME, 'abc', 1)", Options.default(), mut store_idx_ok)
+    assert idx_ok.status == .Compiled
+
+    let store_idx_bad: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let idx_bad: Result = compile("index(Query.NAME, 'abc', 2)", Options.default(), mut store_idx_bad)
+    assert idx_bad.status == .FailedClosed
+    assert !idx_bad.diagnostics.is_empty() && idx_bad.diagnostics[0].code == .FunctionUnsupported
+
+    let store_cast_ok: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let cast_ok: Result = compile("cast(Query.AMT, 'decimal(18, 4)')", Options.default(), mut store_cast_ok)
+    assert cast_ok.status == .Compiled
+
+    let store_cast_bad: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let cast_bad: Result = compile("cast(Query.AMT, 'xml_clob')", Options.default(), mut store_cast_bad)
+    assert cast_bad.status == .FailedClosed
+    assert !cast_bad.diagnostics.is_empty() && cast_bad.diagnostics[0].code == .TypeUnsupported
+
+    let store_lkp: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let lkp: Result = compile(
+        "lookup_ext([DS_CORE.DIM_ITEM, 'PRE_LOAD_CACHE', 'MAX'], [ITEM_DESC], ['MISSING'], [ITEM_ID, '=', Query.ITEM_ID])",
+        Options.default(),
+        mut store_lkp
+    )
+    assert lkp.status == .NeedsStage
+    assert lkp.stages.len() == 1
+    assert bloodglot.ir.verify_ir(store_lkp).is_ok()
+
+    let store_unmapped: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let unmapped: Result = compile("to_date(Query.RAW_DT, 'YYYYMMDD')", Options.default(), mut store_unmapped)
+    assert unmapped.status == .FailedClosed
+    assert !unmapped.diagnostics.is_empty() && unmapped.diagnostics[0].code == .FunctionUnsupported
+}
+
+test "atl fails closed on unterminated literals, comments, deep parens, and nested substr budgets" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2060)
+    buf.push_str("'")
+    for _ in 0..2048 {
+        buf.push_byte('x')
+    }
+    let store_str: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_str: Result = compile(buf, Options.default(), mut store_str)
+    assert out_str.status == .FailedClosed
+    assert !out_str.diagnostics.is_empty() && out_str.diagnostics[0].code == .LexUnterminated
+    assert out_str.lex_steps <= buf.len() + 2
+
+    let deep_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(620)
+    for _ in 0..300 { deep_buf.push_byte('(') }
+    deep_buf.push_byte('1')
+    for _ in 0..300 { deep_buf.push_byte(')') }
+    let store_deep: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_deep: Result = compile(deep_buf, Options.default(), mut store_deep)
+    assert out_deep.status == .FailedClosed
+    assert !out_deep.diagnostics.is_empty() && out_deep.diagnostics[0].code == .LimitDepth
+
+    let nested_sub: str = "Query.POS"
+    for _ in 0..22 {
+        nested_sub = "length(substr(Query.TXT, $nested_sub, 2))"
+    }
+    let store_budget: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_budget: Result = compile(nested_sub, Options.default(), mut store_budget)
+    assert out_budget.status == .FailedClosed
+    assert !out_budget.diagnostics.is_empty() && out_budget.diagnostics[0].code == .LimitOutputNodes
+}
+
+test "atl parses comments, string escapes, predicates, and all scalar bods builtins" {
+    let expr_text: str = """
+        # BODS header comment
+        // secondary comment
+        /* inline block */
+        ifthenelse(
+            Query.A IS NOT NULL AND Query.B NOT IN (1, 2) AND Query.C BETWEEN 10 AND 20 AND Query.D NOT LIKE 'X%',
+            lpad(rpad(replace_substr(word_ext(ltrim_blanks(rtrim_blanks_ext('it''s\\'ok')), 1, '/'), 'ok', 'good'), 8), 10, '0'),
+            nvl(cast(round(trunc(abs(ceil(floor(-12.34))), 1), 0), 'varchar(20)'), 'fallback')
+        )
+    """
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(expr_text, Options.default(), mut store)
+    assert out.status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    let store_sys: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_sys: Result = compile("sysdate()", Options.default(), mut store_sys)
+    assert out_sys.status == .Compiled
+}
+
+test "verify property atl arbitrary bytes terminate linearly" {
+    verify.property(seed: 717, trials: 180, name: "atl_arbitrary_bytes") { mut tape =>
+        let raw: Vec<u8> = tape.bytes(96)
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(raw, Options.default(), mut store)
+        out.lex_steps <= raw.len() + 2
+    }
+}

@@ -1,0 +1,305 @@
+/// Emission helpers for WITH clauses, DDL/DML write statements, and CREATE FUNCTION/MACRO.
+namespace bloodglot.emit
+
+/// Pushes a WITH or WITH RECURSIVE common table expression list onto the worklist.
+priv fn push_with_clause(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    ctes: bloodglot.ir.ListRange,
+    recursive: bool,
+    spec: bloodglot.dialect.Spec,
+) {
+    let start = ctes.start.to_u64()
+    let count = ctes.len.to_u64()
+    loop (rem: u64 = count) {
+        if rem == 0 { break }
+        let cte = store.cte_defs[start + rem - 1]
+        let renamed = store.rel_at(cte.rel)
+        work.push(.Text { text: ")" })
+        if renamed is .Some(.RenameColumns { input, columns }) {
+            work.push(.Rel { id: input })
+            work.push(.Text { text: ") AS (" })
+            push_comma_exprs(store, mut work, columns)
+            work.push(.Text { text: "(" })
+        } else {
+            work.push(.Rel { id: cte.rel })
+            work.push(.Text { text: " AS (" })
+        }
+        work.push(.Ident { symbol: cte.name, quoted: cte.name_quoted })
+        if rem > 1 {
+            work.push(.Text { text: ", " })
+        }
+        continue(rem - 1)
+    }
+    let with_kw = if recursive && spec.kind != .TSql { "WITH RECURSIVE " } else { "WITH " }
+    work.push(.Text { text: with_kw })
+}
+
+/// Returns the leading DDL or DML statement verb for a write target.
+priv fn write_verb(target: bloodglot.ir.WriteSpec, kind: bloodglot.dialect.Kind) -> str {
+    match target.kind {
+        .CreateView => match target.mode {
+            .Plain => "CREATE VIEW ",
+            .IfNotExists => "CREATE VIEW IF NOT EXISTS ",
+            .Replace => match kind {
+                .TSql => "CREATE OR ALTER VIEW ",
+                .Teradata => "REPLACE VIEW ",
+                _ => "CREATE OR REPLACE VIEW ",
+            },
+        },
+        .CreateTable => match target.mode {
+            .Plain => "CREATE TABLE ",
+            .IfNotExists => "CREATE TABLE IF NOT EXISTS ",
+            .Replace => "CREATE OR REPLACE TABLE ",
+        },
+        .CreateSchema => match target.mode {
+            .Plain => "CREATE SCHEMA ",
+            .IfNotExists => "CREATE SCHEMA IF NOT EXISTS ",
+            .Replace => "CREATE OR REPLACE SCHEMA ",
+        },
+        .CreateDatabase => match target.mode {
+            .Plain => "CREATE DATABASE ",
+            .IfNotExists => "CREATE DATABASE IF NOT EXISTS ",
+            .Replace => "CREATE OR REPLACE DATABASE ",
+        },
+        .InsertInto => "INSERT INTO ",
+        .InsertOverwrite => if kind == .Snowflake { "INSERT OVERWRITE INTO " } else { "INSERT OVERWRITE TABLE " },
+    }
+}
+
+/// Reverses a forward-ordered work chunk onto the LIFO worklist stack.
+priv fn append_in_order(mut header: Vec<Work>, mut reversed: Vec<Work>) {
+    while (try reversed.pop()).ok() is .Some(item) { header.push(move item) }
+}
+
+/// Appends a literal expression to a forward-ordered statement header.
+priv fn append_literal(store: bloodglot.ir.Store, mut header: Vec<Work>, value: bloodglot.ir.ExprId) {
+    match store.expr_at(value) {
+        .Some(.StringLit { text, .. }) => { header.push(.EscapeLit { symbol: text }) },
+        _ => { header.push(.Expr { id: value, parent_prec: 0 }) },
+    }
+}
+
+/// Appends a parenthesized column list with optional per-column comments.
+priv fn append_columns(
+    store: bloodglot.ir.Store,
+    mut header: Vec<Work>,
+    columns: bloodglot.ir.ListRange,
+    comments: bloodglot.ir.ListRange,
+) {
+    header.push(.Text { text: " (" })
+    let start = columns.start.to_u64()
+    for offset in 0..columns.len.to_u64() {
+        if offset > 0 { header.push(.Text { text: ", " }) }
+        header.push(.Expr { id: store.expr_lists[start + offset], parent_prec: 0 })
+        if comments.len == 0 { continue }
+
+        let comment = store.expr_lists[comments.start.to_u64() + offset]
+        if store.expr_at(comment) is .Some(.StringLit { .. }) {
+            header.push(.Text { text: " COMMENT " })
+            append_literal(store, mut header, comment)
+        }
+    }
+    header.push(.Text { text: ")" })
+}
+
+/// Appends a single DDL option clause to a forward-ordered statement header.
+priv fn append_option(
+    store: bloodglot.ir.Store,
+    mut header: Vec<Work>,
+    option: bloodglot.ir.WriteOption,
+    kind: bloodglot.dialect.Kind,
+) {
+    header.push(.Text { text: " " })
+    header.push(.Text { text: option.clause() })
+    match option {
+        .SchemaBinding | .ClusterByAuto => {},
+        .Comment { text } => {
+            header.push(.Text { text: if kind == .Snowflake { " = " } else { " " } })
+            append_literal(store, mut header, text)
+        },
+        .Location { path } => {
+            header.push(.Text { text: " " })
+            append_literal(store, mut header, path)
+        },
+        .Using { format } => {
+            header.push(.Text { text: " " })
+            header.push(.Expr { id: format, parent_prec: 0 })
+        },
+        .PartitionedBy { columns } | .ClusterBy { columns } => {
+            append_columns(store, mut header, columns, bloodglot.ir.LIST_EMPTY)
+        },
+        .Properties { entries } => {
+            header.push(.Text { text: " (" })
+            let start = entries.start.to_u64()
+            for offset in 0..entries.len.to_u64() {
+                if offset % 2 == 1 {
+                    header.push(.Text { text: " = " })
+                } else if offset > 0 {
+                    header.push(.Text { text: ", " })
+                }
+                append_literal(store, mut header, store.expr_lists[start + offset])
+            }
+            header.push(.Text { text: ")" })
+        },
+    }
+}
+
+/// Builds the forward-ordered header work items for a CREATE or INSERT statement.
+priv fn write_header(
+    store: bloodglot.ir.Store,
+    target: bloodglot.ir.WriteSpec,
+    spec: bloodglot.dialect.Spec,
+) -> Vec<Work> {
+    let header: Vec<Work> = [.Text { text: write_verb(target, spec.kind) }]
+    let name: Vec<Work> = []
+    if !push_quoted_path(mut name, target.target, spec) {
+        push_qualified_name(mut name, target.target)
+    }
+    append_in_order(mut header, mut name)
+    if target.columns.len > 0 { append_columns(store, mut header, target.columns, target.column_comments) }
+
+    let start = target.options.start.to_u64()
+    for offset in 0..target.options.len.to_u64() {
+        append_option(store, mut header, store.write_options[start + offset], spec.kind)
+    }
+    header
+}
+
+/// Pushes a CREATE VIEW/TABLE or INSERT statement onto the worklist.
+priv fn push_write_stmt(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    target: bloodglot.ir.WriteSpec,
+    query: bloodglot.ir.RelId,
+    spec: bloodglot.dialect.Spec,
+) {
+    let header = write_header(store, target, spec)
+    let is_insert = target.kind == .InsertInto || target.kind == .InsertOverwrite
+    header.push(.Text { text: if is_insert { " " } else { " AS " } })
+
+    if target.leading_with && store.rel_at(query) is .Some(.WithCte { ctes, body, recursive }) {
+        work.push(.Rel { id: body })
+        append_in_order(mut work, mut header)
+        work.push(.Text { text: " " })
+        push_with_clause(store, mut work, ctes, recursive, spec)
+        return
+    }
+    work.push(.Rel { id: query })
+    append_in_order(mut work, mut header)
+}
+
+/// Appends a parenthesized function parameter or return-column list to a header.
+priv fn append_function_params(
+    store: bloodglot.ir.Store,
+    mut header: Vec<Work>,
+    range: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) {
+    header.push(.Text { text: "(" })
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        if offset > 0 { header.push(.Text { text: ", " }) }
+        let param = store.function_params[start + offset]
+        header.push(.Ident { symbol: param.name, quoted: param.quoted })
+        if !param.dtype.is_none() {
+            header.push(.Text { text: " " })
+            header.push(.DataType { id: param.dtype })
+        }
+        if !param.default_expr.is_none() {
+            header.push(.Text { text: if spec.kind == .DuckDb { " := " } else { " DEFAULT " } })
+            header.push(.Expr { id: param.default_expr, parent_prec: 0 })
+        }
+        if !param.comment.is_none() {
+            header.push(.Text { text: " COMMENT " })
+            append_literal(store, mut header, param.comment)
+        }
+    }
+    header.push(.Text { text: ")" })
+}
+
+/// Pushes a CREATE FUNCTION or CREATE MACRO statement onto the worklist.
+priv fn push_function_stmt(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    fn_spec: bloodglot.ir.FunctionSpec,
+    spec: bloodglot.dialect.Spec,
+) {
+    let header: Vec<Work> = [.Text { text: "CREATE " }]
+    if fn_spec.mode == .Replace { header.push(.Text { text: "OR REPLACE " }) }
+    if fn_spec.temporary {
+        let temp_kw = if spec.kind == .DuckDb || spec.kind == .BigQuery { "TEMP " } else { "TEMPORARY " }
+        header.push(.Text { text: temp_kw })
+    }
+    let obj_kw = if spec.kind == .DuckDb && fn_spec.is_macro { "MACRO " } else { "FUNCTION " }
+    header.push(.Text { text: obj_kw })
+    if fn_spec.mode == .IfNotExists { header.push(.Text { text: "IF NOT EXISTS " }) }
+
+    let name: Vec<Work> = []
+    if !push_quoted_path(mut name, fn_spec.target, spec) {
+        push_qualified_name(mut name, fn_spec.target)
+    }
+    append_in_order(mut header, mut name)
+    append_function_params(store, mut header, fn_spec.params, spec)
+
+    if spec.kind == .DuckDb {
+        if !fn_spec.body_query.is_none() {
+            header.push(.Text { text: " AS TABLE " })
+            work.push(.Rel { id: fn_spec.body_query })
+            append_in_order(mut work, mut header)
+        } else {
+            header.push(.Text { text: " AS (" })
+            work.push(.Text { text: ")" })
+            work.push(.Expr { id: fn_spec.body_expr, parent_prec: 0 })
+            append_in_order(mut work, mut header)
+        }
+        return
+    }
+
+    if spec.kind == .BigQuery {
+        if !fn_spec.return_type.is_none() {
+            header.push(.Text { text: " RETURNS " })
+            header.push(.DataType { id: fn_spec.return_type })
+        }
+        header.push(.Text { text: " AS (" })
+        work.push(.Text { text: ")" })
+        work.push(.Expr { id: fn_spec.body_expr, parent_prec: 0 })
+        append_in_order(mut work, mut header)
+        return
+    }
+
+    if fn_spec.returns_table {
+        header.push(.Text { text: " RETURNS TABLE" })
+        if fn_spec.return_columns.len > 0 {
+            header.push(.Text { text: " " })
+            append_function_params(store, mut header, fn_spec.return_columns, spec)
+        }
+    } else if !fn_spec.return_type.is_none() {
+        header.push(.Text { text: " RETURNS " })
+        header.push(.DataType { id: fn_spec.return_type })
+    }
+
+    if fn_spec.language_sql { header.push(.Text { text: " LANGUAGE SQL" }) }
+    match fn_spec.determinism {
+        .Deterministic => { header.push(.Text { text: " DETERMINISTIC" }) },
+        .NotDeterministic => { header.push(.Text { text: " NOT DETERMINISTIC" }) },
+        .Default => {},
+    }
+    match fn_spec.data_access {
+        .ContainsSql => { header.push(.Text { text: " CONTAINS SQL" }) },
+        .ReadsSqlData => { header.push(.Text { text: " READS SQL DATA" }) },
+        .Default => {},
+    }
+    if !fn_spec.comment.is_none() {
+        header.push(.Text { text: " COMMENT " })
+        append_literal(store, mut header, fn_spec.comment)
+    }
+
+    header.push(.Text { text: " RETURN " })
+    if !fn_spec.body_query.is_none() {
+        work.push(.Rel { id: fn_spec.body_query })
+    } else {
+        work.push(.Expr { id: fn_spec.body_expr, parent_prec: 0 })
+    }
+    append_in_order(mut work, mut header)
+}

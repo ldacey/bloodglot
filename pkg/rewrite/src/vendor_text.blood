@@ -1,0 +1,310 @@
+/// Vendor-specific text, Oracle concat, SUBSTRING start-position, ATL date, and collation drift rules.
+namespace bloodglot.rewrite
+
+/// Wraps an Oracle '||' operand in COALESCE(CAST(... AS VARCHAR), '') unless known non-null.
+priv fn oracle_concat_part(
+    mut store: bloodglot.ir.Store,
+    operand: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<(bloodglot.ir.ExprId, bool), bloodglot.ir.Diagnostic> {
+    match store.expr_at(peel_groups(store, operand)) {
+        .Some(.NullIf { left, right }) => {
+            let joined = store.expr_at(left) is .Some(.Binary { op: .Concat, .. })
+            if joined && store.expr_at(right) is .Some(.StringLit { .. }) { return .Ok((left, false)) }
+        },
+        .Some(.Binary { op: .Concat, .. }) | .Some(.IntLit { .. }) | .Some(.DecimalLit { .. }) => { return .Ok((operand, true)) },
+        .Some(.StringLit { text, .. }) => {
+            let is_filled = if store.interner.resolve(text) is .Some(raw) { !raw.is_empty() } else { false }
+            return .Ok((operand, is_filled))
+        },
+        .Some(.BuiltinCall { kind: .Chr, args, .. }) => {
+            let code = signed_int_literal(store, store.expr_lists[args.start.to_u64()])
+            if args.len == 1 && (code ?? 0) > 0 { return .Ok((operand, true)) }
+        },
+        _ => {},
+    }
+
+    let as_text = ensure_cast(mut store, operand, .Varchar { max_len: 0 }, span, mut weights)?
+    let empty = push_text_literal(mut store, "", span)?
+    let weight = 2 + get_weight(weights, as_text)
+    charge_tree_weight(mut store, weight, span)?
+    let part = store.push_expr_budgeted(.Coalesce { args: store.push_expr_list([as_text, empty]) }, span)?
+    set_weight(mut weights, part, weight)
+    .Ok((part, false))
+}
+
+/// Lowers Oracle '||' concatenation preserving NULL-as-empty-string semantics and empty-result NULLIF.
+priv fn lower_oracle_concat(
+    mut store: bloodglot.ir.Store,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let (left_part, left_filled) = oracle_concat_part(mut store, left, span, mut weights)?
+    let (right_part, right_filled) = oracle_concat_part(mut store, right, span, mut weights)?
+    let joined = push_binary(mut store, .Concat, left_part, right_part, span, mut weights)?
+    set_kind(mut kinds, joined, .String)
+    if left_filled || right_filled { return .Ok(joined) }
+
+    let empty = push_text_literal(mut store, "", span)?
+    let weight = 2 + get_weight(weights, joined)
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.NullIf { left: joined, right: empty }, span)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, .String)
+    .Ok(id)
+}
+
+/// Reports whether LEFT/RIGHT with a negative length drops trailing/leading characters on the source dialect.
+priv fn left_drops_from_end(opts: Options) -> bool {
+    opts.source_dialect == .Postgres || (opts.source_dialect == .DuckDb && opts.reads_sql)
+}
+
+/// Reports whether a dialect treats non-positive SUBSTRING start positions as preceding character 1.
+priv fn starts_before_text(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Postgres || kind == .Redshift || kind == .TSql || kind == .Netezza
+}
+
+/// Adjusts SUBSTRING start and length when lowering from dialects where start <= 0 consumes length before index 1.
+priv fn shorten_early_substring(
+    mut store: bloodglot.ir.Store,
+    items: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<Vec<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let start = items[1]
+    let first = clamp_lower_bound(mut store, start, 1, span, mut weights)?
+    if items.len() == 2 { return .Ok([items[0], first]) }
+
+    let length = items[2]
+    let one = push_int(mut store, 1, span)?
+    if signed_int_literal(store, start) is .Some(position) {
+        if position >= 1 { return .Ok(items.clone()) }
+        if signed_int_literal(store, length) is .Some(size) {
+            if size < 0 { return .Err(rejection(.UnsupportedConstruct, span, "SUBSTRING with a negative length is an error on source dialect")) }
+            let kept = position + size - 1
+            let kept_lit = push_int(mut store, if kept > 0 { kept } else { 0 }, span)?
+            return .Ok([items[0], first, kept_lit])
+        }
+        let skipped = push_int(mut store, 1 - position, span)?
+        let rest = push_binary(mut store, .Sub, length, skipped, span, mut weights)?
+        return .Ok([items[0], first, clamp_lower_bound(mut store, rest, 0, span, mut weights)?])
+    }
+
+    let end = push_binary(mut store, .Add, start, length, span, mut weights)?
+    let last = push_binary(mut store, .Sub, end, one, span, mut weights)?
+    let kept = clamp_lower_bound(mut store, last, 0, span, mut weights)?
+    let is_early = push_binary(mut store, .Lt, start, one, span, mut weights)?
+    .Ok([items[0], first, push_when(mut store, is_early, kept, length, span, mut weights)?])
+}
+
+/// Reports whether a dialect returns an empty string when a negative SUBSTRING start precedes the string.
+priv fn empties_before_text(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .MySQL || kind == .Trino || kind == .Snowflake || kind == .Hive
+}
+
+/// Reports whether a dialect overlaps into the start of the string when a negative SUBSTRING start precedes it.
+priv fn overlaps_before_text(opts: Options, kind: bloodglot.dialect.Kind) -> bool {
+    is_spark_family(kind) || kind == .SQLite || (kind == .DuckDb && opts.reads_sql)
+}
+
+/// Pushes LENGTH(text) with VARCHAR coercion on DuckDB targets.
+priv fn push_text_length(
+    mut store: bloodglot.ir.Store,
+    text: bloodglot.ir.ExprId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let subject = if opts.target_dialect == .DuckDb { ensure_cast(mut store, text, .Varchar { max_len: 0 }, span, mut weights)? } else { text }
+    push_builtin(mut store, .Length, [subject], .Int, span, mut weights, mut kinds)
+}
+
+/// Forces SUBSTRING to return an empty string when start is 0 or falls before the string start.
+priv fn empty_missed_substring(
+    mut store: bloodglot.ir.Store,
+    items: Vec<bloodglot.ir.ExprId>,
+    zero_is_empty: bool,
+    early_is_empty: bool,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<Vec<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let start = items[1]
+    let position = signed_int_literal(store, start)
+    let zero = push_int(mut store, 0, span)?
+    if position is .Some(value) {
+        if value == 0 && zero_is_empty { return .Ok([items[0], push_int(mut store, 1, span)?, zero]) }
+        if value >= 0 || !early_is_empty { return .Ok(items.clone()) }
+    }
+
+    let text_length = push_text_length(mut store, items[0], opts, span, mut weights, mut kinds)?
+    let misses = bloodglot.ir.EXPR_NONE
+    if early_is_empty {
+        let end = push_binary(mut store, .Add, start, text_length, span, mut weights)?
+        misses = push_binary(mut store, .Lt, end, zero, span, mut weights)?
+    }
+    if zero_is_empty && position.is_none() {
+        let is_zero = push_binary(mut store, .Eq, start, zero, span, mut weights)?
+        misses = if misses.is_none() { is_zero } else { push_binary(mut store, .Or, is_zero, misses, span, mut weights)? }
+    }
+    let length = if items.len() == 3 { items[2] } else { text_length }
+    .Ok([items[0], start, push_when(mut store, misses, zero, length, span, mut weights)?])
+}
+
+/// Clamps negative SUBSTRING start positions that precede the text to index 1.
+priv fn clamp_early_start(
+    mut store: bloodglot.ir.Store,
+    items: Vec<bloodglot.ir.ExprId>,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<Vec<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let text_length = push_text_length(mut store, items[0], opts, span, mut weights, mut kinds)?
+    let zero = push_int(mut store, 0, span)?
+    let end = push_binary(mut store, .Add, items[1], text_length, span, mut weights)?
+    let is_early = push_binary(mut store, .Lt, end, zero, span, mut weights)?
+    let first = push_int(mut store, 1, span)?
+    let aligned = items.clone()
+    aligned[1] = push_when(mut store, is_early, first, items[1], span, mut weights)?
+    .Ok(aligned)
+}
+
+/// Aligns SUBSTRING start-position conventions across source and target dialects.
+priv fn align_substring_start(
+    mut store: bloodglot.ir.Store,
+    items: Vec<bloodglot.ir.ExprId>,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<Vec<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let source = opts.source_dialect
+    let target = opts.target_dialect
+    if source == target || items.len() < 2 { return .Ok(items.clone()) }
+    if starts_before_text(source) {
+        return if starts_before_text(target) { .Ok(items.clone()) } else { shorten_early_substring(mut store, items, span, mut weights) }
+    }
+
+    let position = signed_int_literal(store, items[1])
+    let is_negative = (position ?? 1) < 0
+    if is_negative && starts_before_text(target) {
+        return .Err(rejection(.UnsupportedConstruct, span, "SUBSTRING with a negative start counts from the end on source dialect only"))
+    }
+    if position == .Some(0) && source == .DuckDb && opts.reads_sql && !starts_before_text(target) {
+        return shorten_early_substring(mut store, items, span, mut weights)
+    }
+
+    let reaches_start = source == .BigQuery || (overlaps_before_text(opts, source) && empties_before_text(target))
+    if reaches_start && (is_negative || (source == .BigQuery && position.is_none())) {
+        if source != .BigQuery && items.len() == 3 {
+            return .Err(rejection(.UnsupportedConstruct, span, "SUBSTRING with a negative start before the text returns other characters on target dialect"))
+        }
+        return clamp_early_start(mut store, items, opts, span, mut weights, mut kinds)
+    }
+    let source_empties_zero = source == .MySQL || source == .Trino
+    let target_empties_zero = target == .MySQL || target == .Trino
+    let zero_is_empty = source_empties_zero && !target_empties_zero
+    let early_is_empty = empties_before_text(source) && (is_spark_family(target) || target == .SQLite || target == .DuckDb)
+    if !zero_is_empty && !early_is_empty { return .Ok(items.clone()) }
+    empty_missed_substring(mut store, items, zero_is_empty, early_is_empty, opts, span, mut weights, mut kinds)
+}
+
+/// Reports whether a byte is an ASCII decimal digit.
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Rewrites an ATL YYYY.MM.DD date prefix literal into ISO YYYY-MM-DD form.
+priv fn rewrite_dotted_date_text(raw: view str) -> Option<str> {
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    if len < 10 || bytes[4] != '.' || bytes[7] != '.' { return .None }
+    let digits_ok = is_ascii_digit_byte(bytes[0]) && is_ascii_digit_byte(bytes[1])
+        && is_ascii_digit_byte(bytes[2]) && is_ascii_digit_byte(bytes[3])
+        && is_ascii_digit_byte(bytes[5]) && is_ascii_digit_byte(bytes[6])
+        && is_ascii_digit_byte(bytes[8]) && is_ascii_digit_byte(bytes[9])
+    if !digits_ok { return .None }
+    if len > 10 && bytes[10] != ' ' && bytes[10] != 'T' && bytes[10] != 't' { return .None }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for idx in 0..len {
+        if idx == 4 || idx == 7 { out.push_byte('-') } else { out.push_byte(bytes[idx]) }
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Lowers an ATL dotted-date normalizer to a rewritten literal or REGEXP_REPLACE.
+priv fn lower_atl_normalize_date(
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if is_temporal_kind(get_kind(kinds, subject)) { return .Ok(subject) }
+    if store.expr_at(peel_groups(store, subject)) is .Some(.StringLit { text, national }) {
+        if store.interner.resolve(text) is .Some(raw) {
+            if rewrite_dotted_date_text(raw) is .Some(fixed) {
+                let sym = store.interner.intern(fixed)
+                let lit = store.push_expr_budgeted(.StringLit { text: sym, national }, span)?
+                set_weight(mut weights, lit, 1)
+                set_kind(mut kinds, lit, .String)
+                return .Ok(lit)
+            }
+        }
+        return .Ok(subject)
+    }
+
+    let as_text = ensure_cast(mut store, subject, .Varchar { max_len: 0 }, span, mut weights)?
+    let pattern = push_text_literal(mut store, "^([0-9]{4})\\.([0-9]{2})\\.([0-9]{2})", span)?
+    let replacement = push_text_literal(mut store, if target_spec.regexp_dollar_backrefs { "$1-$2-$3" } else { "\\1-\\2-\\3" }, span)?
+    push_builtin(mut store, .RegexpReplace, [as_text, pattern, replacement], .String, span, mut weights, mut kinds)
+}
+
+/// Reports whether a dialect uses case-insensitive default text collation.
+priv fn has_case_insensitive_collation(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .TSql || kind == .MySQL
+}
+
+/// Emits a warning (or error under strict_collation) when comparing strings from case-insensitive to case-sensitive dialects.
+priv fn check_text_collation_drift(
+    operands: [bloodglot.ir.ExprId],
+    opts: Options,
+    kinds: Vec<ValueKind>,
+    span: bloodglot.ir.Span,
+    mut warnings: Vec<bloodglot.ir.Diagnostic>,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if !opts.reads_sql || opts.source_dialect == opts.target_dialect { return .Ok(()) }
+    if !has_case_insensitive_collation(opts.source_dialect) || has_case_insensitive_collation(opts.target_dialect) {
+        return .Ok(())
+    }
+    let compares_string = for operand in operands {
+        if get_kind(kinds, operand) == .String { break true }
+    } else {
+        false
+    }
+    if !compares_string { return .Ok(()) }
+
+    let message = "source dialect uses case-insensitive default text collation, while target dialect uses case-sensitive collation unless a case-insensitive column collation (such as UTF8_LCASE, NOCASE, or en-ci) is configured"
+    if opts.strict_collation {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message })
+    }
+    let already_warned = for existing in warnings {
+        if existing.severity == .Warning && existing.code == .UnsupportedConstruct && existing.message == message {
+            break true
+        }
+    } else {
+        false
+    }
+    if !already_warned {
+        warnings.push(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message, severity: .Warning })
+    }
+    .Ok(())
+}

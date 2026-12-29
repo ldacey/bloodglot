@@ -1,0 +1,14 @@
+-- Measure: Analysis - Lowest Year
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MinValue = MINX(ALL('City Metrics'[Year]), [Selected City Metric])
+VAR LowestYear = 
+    CALCULATE(
+        SELECTEDVALUE('City Metrics'[Year]),
+        FILTER(ALL('City Metrics'[Year]), [Selected City Metric] = MinValue)
+    )
+
+RETURN
+LowestYear

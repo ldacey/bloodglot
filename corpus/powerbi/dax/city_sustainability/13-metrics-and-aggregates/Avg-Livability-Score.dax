@@ -1,0 +1,5 @@
+-- Measure: Avg Livability Score
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+AVERAGE('City Metrics'[LivabilityComposite])

@@ -1,0 +1,49 @@
+namespace bloodglot.ir
+
+priv fn push_test_name(mut store: Store, name: str) -> ExprId {
+    store.push_expr(.Ident { name: store.interner.intern(name), quoted: false }, Span.new(0, 1))
+}
+
+priv fn push_test_star(mut store: Store, excluded: str, value: str) -> ExprId {
+    let left_out: ExprId = push_test_name(mut store, excluded)
+    let replacement: ExprId = push_test_name(mut store, value)
+    let edits: StarEdits = StarEdits {
+        excluded: store.push_expr_list([left_out])
+        replaced: store.push_project_items([ProjectItem { expr: replacement, alias: store.interner.intern("c"), quoted: false }])
+        path: SYM_NONE
+        path_quoted: false
+    }
+    store.push_edited_star(SYM_NONE, false, edits, Span.new(0, 1))
+}
+
+test "lambda, null treatment and star edits verify and fingerprint their parts" {
+    let store: Store = Store.new()
+    let span: Span = Span.new(0, 1)
+    let param: ExprId = store.push_lambda_ref(
+        ColumnRefSpec { schema: SYM_NONE, schema_quoted: false, qualifier: SYM_NONE, qualifier_quoted: false, column: store.interner.intern("x"), column_quoted: false },
+        span
+    )
+    let column: ExprId = push_test_name(mut store, "x")
+    assert fingerprint_expr_sha256(store, param, .FoldLower) != fingerprint_expr_sha256(store, column, .FoldLower)
+
+    let reads_param: ListRange = store.push_expr_list([param, param])
+    let reads_column: ListRange = store.push_expr_list([param, column])
+    let arrow: ExprId = store.push_expr(.Lambda { items: reads_param, keyword: false }, span)
+    let keyword: ExprId = store.push_expr(.Lambda { items: reads_param, keyword: true }, span)
+    let outside: ExprId = store.push_expr(.Lambda { items: reads_column, keyword: false }, span)
+    assert fingerprint_expr_sha256(store, arrow, .FoldLower) == fingerprint_expr_sha256(store, keyword, .FoldLower)
+    assert fingerprint_expr_sha256(store, arrow, .FoldLower) != fingerprint_expr_sha256(store, outside, .FoldLower)
+
+    let ignores: ExprId = store.push_expr(.NullTreatment { call: column, treatment: .Ignore, inside: true }, span)
+    let respects: ExprId = store.push_expr(.NullTreatment { call: column, treatment: .Respect, inside: true }, span)
+    assert fingerprint_expr_sha256(store, ignores, .FoldLower) != fingerprint_expr_sha256(store, respects, .FoldLower)
+
+    let star: str = fingerprint_expr_sha256(store, push_test_star(mut store, "a", "b"), .FoldLower)
+    assert star == fingerprint_expr_sha256(store, push_test_star(mut store, "a", "b"), .FoldLower)
+    assert star != fingerprint_expr_sha256(store, push_test_star(mut store, "d", "b"), .FoldLower)
+    assert star != fingerprint_expr_sha256(store, push_test_star(mut store, "a", "d"), .FoldLower)
+    assert verify_ir(store).is_ok()
+
+    let _bad: ExprId = store.push_expr(.Star { qualifier: SYM_NONE, quoted: false, edits: 99 }, span)
+    assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
+}

@@ -1,0 +1,85 @@
+namespace bloodglot.pipeline
+
+test "three-tier language catalog covers all 25 languages and every alias resolves cleanly" {
+    let catalog: Vec<LanguageInfo> = language_catalog()
+    assert catalog.len() == 25
+
+    let verified_count: u64 = 0
+    let source_sql_count: u64 = 0
+    let expr_count: u64 = 0
+    let seen_names: Set<str> = Set.new()
+    let seen_aliases: Set<str> = Set.new()
+
+    for info in catalog {
+        assert seen_names.insert(info.name.clone())
+        assert !info.aliases.is_empty()
+        assert info.aliases[0] == info.name
+        assert !info.verification.is_empty()
+
+        match info.tier {
+            .VerifiedSqlTarget => {
+                verified_count += 1
+                assert info.direction == "source_and_target"
+                assert info.modes.len() == 2 && info.modes[0] == "stmt" && info.modes[1] == "expr"
+                for alias in info.aliases {
+                    assert seen_aliases.insert(alias.clone())
+                    let .Some(kind) = bloodglot.dialect.Kind.from_name(alias) else { assert false; return }
+                    assert kind.as_str() == info.name
+                    assert kind.is_supported_target()
+                    assert !is_expression_frontend(alias)
+                }
+            },
+            .SourceOnlySql => {
+                source_sql_count += 1
+                assert info.direction == "source_only"
+                assert info.modes.len() == 2 && info.modes[0] == "stmt" && info.modes[1] == "expr"
+                for alias in info.aliases {
+                    assert seen_aliases.insert(alias.clone())
+                    let .Some(kind) = bloodglot.dialect.Kind.from_name(alias) else { assert false; return }
+                    assert kind.as_str() == info.name
+                    assert !kind.is_supported_target()
+                    assert !is_expression_frontend(alias)
+                }
+            },
+            .SourceOnlyExpression => {
+                expr_count += 1
+                assert info.direction == "source_only"
+                assert info.modes.len() == 1 && info.modes[0] == "expr"
+                for alias in info.aliases {
+                    assert seen_aliases.insert(alias.clone())
+                    let .Some(frontend) = ExpressionFrontend.from_name(alias) else { assert false; return }
+                    assert frontend.as_str() == info.name
+                    assert is_expression_frontend(alias)
+                    assert bloodglot.dialect.Kind.from_name(alias) == .None
+                }
+            },
+        }
+    }
+
+    assert verified_count == 4
+    assert source_sql_count == 14
+    assert expr_count == 7
+}
+
+test "encode_languages_json serializes valid three-tier JSON for all 25 languages" {
+    let raw: str = encode_languages_json()
+    let cursor: std.json.Cursor = std.json.Cursor.new(raw)
+    let valid: bool = try {
+        let kind: std.json.Kind = cursor.kind()?
+        cursor.skip_value()?
+        kind == .Object && cursor.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert valid
+    assert raw.contains("\"verified_sql_target\"")
+    assert raw.contains("\"source_only_sql\"")
+    assert raw.contains("\"source_only_expression\"")
+    assert raw.contains("\"direction\":\"source_and_target\"")
+    assert raw.contains("\"direction\":\"source_only\"")
+    assert raw.contains("\"databricks\"")
+    assert raw.contains("\"recorded Snowflake 10.44 + sqlglot\"")
+    assert raw.contains("\"netezza\"")
+    assert raw.contains("\"datastage\"")
+    assert raw.contains("\"abap\"")
+}

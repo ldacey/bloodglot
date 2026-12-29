@@ -1,0 +1,48 @@
+-- Measure: Page 1 - Ranking YoY Display
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR CurrentYear = MAX('City Metrics'[Year])
+VAR PrevYear = CurrentYear - 1
+VAR CurrentValue = CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear)
+VAR PrevValue = CALCULATE([Selected Metric], 'City Metrics'[Year] = PrevYear)
+VAR Change = CurrentValue - PrevValue
+
+
+VAR AllCitiesYoY = 
+    ADDCOLUMNS(
+        ALL('City Lookup'[City]),
+        "@YoYChange", 
+            VAR Curr = CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear)
+            VAR Prev = CALCULATE([Selected Metric], 'City Metrics'[Year] = PrevYear)
+            RETURN Curr - Prev
+    )
+
+VAR Top3Positive = TOPN(3, AllCitiesYoY, [@YoYChange], DESC)
+VAR Top3Negative = TOPN(3, AllCitiesYoY, [@YoYChange], ASC)
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City])
+
+VAR IsTop3Positive = COUNTROWS(FILTER(Top3Positive, 'City Lookup'[City] = CurrentCity)) > 0
+VAR IsTop3Negative = COUNTROWS(FILTER(Top3Negative, 'City Lookup'[City] = CurrentCity)) > 0
+
+
+VAR _BgColor = 
+    IF(IsTop3Positive, "#E3F2FD",     
+    IF(IsTop3Negative, "#FFEBEE",     
+    "transparent"))                   
+
+VAR _TextColor = 
+    IF(IsTop3Positive, "#1565C0",     
+    IF(IsTop3Negative, "#C62828",     
+    "#252423"))                       
+
+VAR FormattedValue = FORMAT(Change, "+0.0;-0.0")
+
+
+VAR SVGOutput = 
+    "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='75'>
+    <rect x='0' y='0' width='240' height='75' rx='38' fill='" & _BgColor & "'/>
+    <text x='120' y='50' text-anchor='middle' font-family='system-ui,-apple-system,Segoe UI,sans-serif' font-size='40' font-weight='600' letter-spacing='-0.02em' fill='" & _TextColor & "'>" & FormattedValue & "</text>
+    </svg>"
+
+RETURN SVGOutput

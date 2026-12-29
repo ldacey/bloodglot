@@ -1,0 +1,576 @@
+/// Canonical structural AST worklist serialization for expression, relational, and statement nodes.
+namespace bloodglot.ir
+
+/// Explicit worklist entry for iterative AST fingerprint serialization.
+@derive(Copy)
+priv enum WorkItem {
+    Expr { id: ExprId }
+    Rel { id: RelId }
+    Tag { value: u32 }
+    Sym { id: SymId, quoted: bool }
+}
+
+/// Drains an explicit heap worklist to serialize expressions and relations into a byte buffer.
+priv fn serialize_worklist_into(
+    store: Store,
+    mut stack: Vec<WorkItem>,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    while (try stack.pop()).ok() is .Some(item) {
+        match item {
+            .Tag { value } => { append_u32_le(mut out, value) },
+            .Sym { id, quoted } => {
+                append_symbol(mut out, store.interner, id, quoted, folding, quoted_case_sensitive)
+            },
+            .Expr { id } => {
+                serialize_expr_item(store, id, mut stack, folding, quoted_case_sensitive, mut out)
+            },
+            .Rel { id } => {
+                serialize_rel_item(store, id, mut stack, folding, quoted_case_sensitive, mut out)
+            },
+        }
+    }
+}
+
+/// Serializes a single expression worklist item, emitting its tag and pushing children.
+priv fn serialize_expr_item(
+    store: Store,
+    id: ExprId,
+    mut stack: Vec<WorkItem>,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if id.is_none() {
+        append_u32_le(mut out, 0)
+        return
+    }
+    let .Some(node) = store.expr_at(id) else {
+        append_u32_le(mut out, 0)
+        return
+    }
+    match node {
+        .Group { inner } => { stack.push(.Expr { id: inner }) },
+        .NullLit => { append_u32_le(mut out, 1) },
+        .BoolLit { value } => {
+            append_u32_le(mut out, 2)
+            out.push_byte(if value { 1 } else { 0 })
+        },
+        .IntLit { value } => { append_u32_le(mut out, 3); append_i64_le(mut out, value) },
+        .FloatLit { bits } => { append_u32_le(mut out, 4); out.push_u64_le(bits) },
+        .DecimalLit { text } => { append_u32_le(mut out, 5); append_raw_symbol(mut out, store.interner, text) },
+        .HexLit { text } => { append_u32_le(mut out, 30); append_raw_symbol(mut out, store.interner, text) },
+        .StringLit { text, national } => {
+            append_u32_le(mut out, 6)
+            out.push_byte(if national { 1 } else { 0 })
+            append_raw_symbol(mut out, store.interner, text)
+        },
+        .DatePartLit { part } => { append_u32_le(mut out, 31); append_u32_le(mut out, date_part_tag(part)) },
+        .Interval { amount, unit, unit_in_text } => {
+            append_u32_le(mut out, 40)
+            append_u32_le(mut out, date_part_tag(unit))
+            out.push_byte(if unit_in_text { 1 } else { 0 })
+            stack.push(.Expr { id: amount })
+        },
+        .StyledCast { spec_idx } => {
+            append_u32_le(mut out, 54)
+            if store.styled_cast_at(spec_idx) is .Some(styled) {
+                out.push_byte(if styled.try_cast { 1 } else { 0 })
+                append_type_tree(mut out, store, styled.target_type, folding, quoted_case_sensitive)
+                stack.push(.Expr { id: styled.style })
+                stack.push(.Expr { id: styled.expr })
+            }
+        },
+        .AtTimeZone { expr, zone } => {
+            append_u32_le(mut out, 41)
+            stack.push(.Expr { id: zone })
+            stack.push(.Expr { id: expr })
+        },
+        .Ident { name, quoted } => {
+            append_u32_le(mut out, 7)
+            append_symbol(mut out, store.interner, name, quoted, folding, quoted_case_sensitive)
+        },
+        .ColumnRef { ref_idx } => {
+            append_u32_le(mut out, 8)
+            append_col_ref_into(store, ref_idx, folding, quoted_case_sensitive, mut out)
+        },
+        .LambdaRef { ref_idx } => {
+            append_u32_le(mut out, 51)
+            append_col_ref_into(store, ref_idx, folding, quoted_case_sensitive, mut out)
+        },
+        .Star { qualifier, quoted, edits } => {
+            append_u32_le(mut out, if edits == STAR_PLAIN { 9 } else { 53 })
+            append_symbol(mut out, store.interner, qualifier, quoted, folding, quoted_case_sensitive)
+            if store.star_edits.get_cloned(edits.to_u64()) is .Some(changed) {
+                if !changed.path.is_none() {
+                    append_symbol(mut out, store.interner, changed.path, changed.path_quoted, folding, quoted_case_sensitive)
+                }
+                append_u32_le(mut out, changed.excluded.len)
+                append_u32_le(mut out, changed.replaced.len)
+                push_star_edit_items(store, changed, mut stack)
+            }
+        },
+        .Param { name, .. } => {
+            append_u32_le(mut out, 10)
+            append_symbol(mut out, store.interner, name, false, folding, quoted_case_sensitive)
+        },
+        _ => { serialize_expr_op_or_call(store, node, mut stack, folding, quoted_case_sensitive, mut out) },
+    }
+}
+
+/// Serializes unary, binary, predicate, and cast expression nodes.
+priv fn serialize_expr_op_or_call(
+    store: Store,
+    node: ExprNode,
+    mut stack: Vec<WorkItem>,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match node {
+        .Unary { op, operand } => {
+            append_u32_le(mut out, 11)
+            append_u32_le(mut out, unary_tag(op))
+            stack.push(.Expr { id: operand })
+        },
+        .Binary { op, left, right } => {
+            append_u32_le(mut out, 12)
+            append_u32_le(mut out, binary_tag(op))
+            stack.push(.Expr { id: right })
+            stack.push(.Expr { id: left })
+        },
+        .Like { spec_idx } => {
+            append_u32_le(mut out, 34)
+            if store.like_spec_at(spec_idx) is .Some(ls) {
+                out.push_byte(if ls.ilike { 1 } else { 0 })
+                out.push_byte(if ls.negated { 1 } else { 0 })
+                stack.push(.Expr { id: ls.escape })
+                stack.push(.Expr { id: ls.pattern })
+                stack.push(.Expr { id: ls.expr })
+            }
+        },
+        .IsNull { expr, negated } => {
+            append_u32_le(mut out, 13)
+            out.push_byte(if negated { 1 } else { 0 })
+            stack.push(.Expr { id: expr })
+        },
+        .IsBool { expr, expected, negated } => {
+            append_u32_le(mut out, 32)
+            out.push_byte(if expected { 1 } else { 0 })
+            out.push_byte(if negated { 1 } else { 0 })
+            stack.push(.Expr { id: expr })
+        },
+        .IsDistinctFrom { left, right, negated } => {
+            append_u32_le(mut out, 14)
+            out.push_byte(if negated { 1 } else { 0 })
+            stack.push(.Expr { id: right })
+            stack.push(.Expr { id: left })
+        },
+        .InList { items, negated } => {
+            append_u32_le(mut out, 15)
+            out.push_byte(if negated { 1 } else { 0 })
+            append_u32_le(mut out, items.len)
+            push_list_items(store, mut stack, items)
+        },
+        .InSubquery { expr, rel, negated } => {
+            append_u32_le(mut out, 33)
+            out.push_byte(if negated { 1 } else { 0 })
+            stack.push(.Rel { id: rel })
+            stack.push(.Expr { id: expr })
+        },
+        .Between { items, negated } => {
+            append_u32_le(mut out, 16)
+            out.push_byte(if negated { 1 } else { 0 })
+            push_list_items(store, mut stack, items)
+        },
+        .Cast { expr, target_type, try_cast } => {
+            append_u32_le(mut out, 18)
+            out.push_byte(if try_cast { 1 } else { 0 })
+            append_type_tree(mut out, store, target_type, folding, quoted_case_sensitive)
+            stack.push(.Expr { id: expr })
+        },
+        _ => { serialize_expr_container_or_call(store, node, mut stack, folding, quoted_case_sensitive, mut out) },
+    }
+}
+
+/// Serializes container literals, subscripts, CASE, and canonical string/null expressions.
+priv fn serialize_expr_container_or_call(
+    store: Store,
+    node: ExprNode,
+    mut stack: Vec<WorkItem>,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match node {
+        .ListLit { items } => { append_u32_le(mut out, 44); append_u32_le(mut out, items.len); push_list_items(store, mut stack, items) },
+        .StructLit { entries, is_map } => {
+            append_u32_le(mut out, 45)
+            out.push_byte(if is_map { 1 } else { 0 })
+            append_u32_le(mut out, entries.len)
+            push_list_items(store, mut stack, entries)
+        },
+        .Tuple { items } => { append_u32_le(mut out, 46); append_u32_le(mut out, items.len); push_list_items(store, mut stack, items) },
+        .GroupingSet { kind, items } => {
+            append_u32_le(mut out, 55)
+            append_u32_le(mut out, grouping_kind_tag(kind))
+            append_u32_le(mut out, items.len)
+            push_list_items(store, mut stack, items)
+        },
+        .Subscript { spec_idx } => {
+            append_u32_le(mut out, 47)
+            if store.subscript_at(spec_idx) is .Some(access) {
+                out.push_byte(if access.is_slice { 1 } else { 0 })
+                stack.push(.Expr { id: access.step })
+                stack.push(.Expr { id: access.upper })
+                stack.push(.Expr { id: access.lower })
+                stack.push(.Expr { id: access.expr })
+            }
+        },
+        .FieldAccess { expr, field, quoted } => {
+            append_u32_le(mut out, 48)
+            append_symbol(mut out, store.interner, field, quoted, folding, quoted_case_sensitive)
+            stack.push(.Expr { id: expr })
+        },
+        .Case { spec_idx } => {
+            append_u32_le(mut out, 17)
+            if store.case_spec_at(spec_idx) is .Some(spec) {
+                append_u32_le(mut out, spec.branches.len)
+                stack.push(.Expr { id: spec.else_expr })
+                let start = spec.branches.start.to_u64()
+                loop (rem: u64 = spec.branches.len.to_u64()) {
+                    if rem == 0 { break }
+                    let branch = store.case_branches[start + rem - 1]
+                    stack.push(.Expr { id: branch.then_expr })
+                    stack.push(.Expr { id: branch.when_expr })
+                    continue(rem - 1)
+                }
+                stack.push(.Expr { id: spec.operand })
+            }
+        },
+        .Coalesce { args } => { append_u32_le(mut out, 19); append_u32_le(mut out, args.len); push_list_items(store, mut stack, args) },
+        .NullIf { left, right } => { append_u32_le(mut out, 20); stack.push(.Expr { id: right }); stack.push(.Expr { id: left }) },
+        .Trim { expr, chars, mode } => {
+            append_u32_le(mut out, 21)
+            append_u32_le(mut out, trim_tag(mode))
+            stack.push(.Expr { id: chars })
+            stack.push(.Expr { id: expr })
+        },
+        .Substring { args } => { append_u32_le(mut out, 22); append_u32_le(mut out, args.len); push_list_items(store, mut stack, args) },
+        .Pad { args, is_left } => {
+            append_u32_le(mut out, 23)
+            out.push_byte(if is_left { 1 } else { 0 })
+            append_u32_le(mut out, args.len)
+            push_list_items(store, mut stack, args)
+        },
+        _ => { serialize_expr_call_or_agg(store, node, mut stack, folding, quoted_case_sensitive, mut out) },
+    }
+}
+
+/// Serializes builtin calls, aggregates, dynamic/vendor calls, lambdas, windows, and subqueries.
+priv fn serialize_expr_call_or_agg(
+    store: Store,
+    node: ExprNode,
+    mut stack: Vec<WorkItem>,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match node {
+        .BuiltinCall { kind, distinct, args } => {
+            append_u32_le(mut out, 24)
+            append_u32_le(mut out, builtin_tag(kind))
+            out.push_byte(if distinct { 1 } else { 0 })
+            append_u32_le(mut out, args.len)
+            push_list_items(store, mut stack, args)
+        },
+        .StringAgg { spec_idx } => {
+            append_u32_le(mut out, 56)
+            if store.string_agg_at(spec_idx) is .Some(agg) {
+                out.push_byte(if agg.distinct { 1 } else { 0 })
+                append_u32_le(mut out, agg.order_by.len)
+                push_sort_key_items(store, mut stack, agg.order_by)
+                stack.push(.Expr { id: agg.separator })
+                stack.push(.Expr { id: agg.expr })
+            }
+        },
+        .ArrayAgg { spec_idx } => {
+            append_u32_le(mut out, 57)
+            if store.array_agg_at(spec_idx) is .Some(agg) {
+                out.push_byte(if agg.distinct { 1 } else { 0 })
+                out.push_byte(match agg.null_treatment { .Default => 0, .Ignore => 1, .Respect => 2 })
+                append_u32_le(mut out, agg.order_by.len)
+                push_sort_key_items(store, mut stack, agg.order_by)
+                stack.push(.Expr { id: agg.expr })
+            }
+        },
+        .Collate { expr, collation, quoted } => {
+            append_u32_le(mut out, 35)
+            append_symbol(mut out, store.interner, collation, quoted, folding, quoted_case_sensitive)
+            stack.push(.Expr { id: expr })
+        },
+        .DynamicCall { spec_idx } => {
+            if store.dynamic_call_at(spec_idx) is .Some(dc) {
+                append_u32_le(mut out, if dc.schema.is_none() { 25 } else { 36 })
+                if !dc.schema.is_none() {
+                    append_symbol(mut out, store.interner, dc.catalog, dc.catalog_quoted, folding, quoted_case_sensitive)
+                    append_symbol(mut out, store.interner, dc.schema, dc.schema_quoted, folding, quoted_case_sensitive)
+                }
+                append_symbol(mut out, store.interner, dc.callee, false, folding, quoted_case_sensitive)
+                out.push_byte(if dc.distinct { 1 } else { 0 })
+                append_u32_le(mut out, dc.args.len)
+                push_list_items(store, mut stack, dc.args)
+            }
+        },
+        .VendorCall { op_idx, args } => {
+            append_u32_le(mut out, 26)
+            if store.vendor_op_at(op_idx) is .Some(vop) {
+                serialize_vendor_op(store, vop, folding, quoted_case_sensitive, mut out)
+            }
+            append_u32_le(mut out, args.len)
+            push_list_items(store, mut stack, args)
+        },
+        .Lambda { items, .. } => { append_u32_le(mut out, 50); append_u32_le(mut out, items.len); push_list_items(store, mut stack, items) },
+        .NullTreatment { call, treatment, .. } => {
+            append_u32_le(mut out, 52)
+            out.push_byte(if treatment == .Ignore { 1 } else { 0 })
+            stack.push(.Expr { id: call })
+        },
+        .AggFilter { call, predicate } => {
+            append_u32_le(mut out, 37)
+            stack.push(.Expr { id: predicate })
+            stack.push(.Expr { id: call })
+        },
+        .Window { func, spec_idx } => {
+            append_u32_le(mut out, 27)
+            if store.window_spec_at(spec_idx) is .Some(spec) { push_window_spec_items(store, spec, mut stack) }
+            stack.push(.Expr { id: func })
+        },
+        .Subquery { rel, kind } => {
+            append_u32_le(mut out, 28)
+            append_u32_le(mut out, subquery_kind_tag(kind))
+            stack.push(.Rel { id: rel })
+        },
+        .Error { diag_idx } => { append_u32_le(mut out, 29); append_u32_le(mut out, diag_idx) },
+        _ => {},
+    }
+}
+
+/// Serializes a single relational worklist item, emitting its tag and pushing children.
+priv fn serialize_rel_item(
+    store: Store,
+    id: RelId,
+    mut stack: Vec<WorkItem>,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if id.is_none() {
+        append_u32_le(mut out, 100)
+        return
+    }
+    let .Some(node) = store.rel_at(id) else {
+        append_u32_le(mut out, 100)
+        return
+    }
+    match node {
+        .EmptyScan => { append_u32_le(mut out, 112) },
+        .TableScan { spec_idx } => {
+            append_u32_le(mut out, 101)
+            if store.table_scan_at(spec_idx) is .Some(ts) {
+                append_symbol(mut out, store.interner, ts.catalog, ts.catalog_quoted, folding, quoted_case_sensitive)
+                append_symbol(mut out, store.interner, ts.schema, ts.schema_quoted, folding, quoted_case_sensitive)
+                append_symbol(mut out, store.interner, ts.table, ts.table_quoted, folding, quoted_case_sensitive)
+                append_symbol(mut out, store.interner, ts.alias, ts.alias_quoted, folding, quoted_case_sensitive)
+            }
+        },
+        .TableFunction { spec_idx } => {
+            append_u32_le(mut out, 115)
+            if store.table_function_at(spec_idx) is .Some(spec) {
+                serialize_table_function_into(store, spec, folding, quoted_case_sensitive, mut out)
+                let values = store.table_function_values(spec)
+                while (try values.pop()).ok() is .Some(value) { stack.push(.Expr { id: value }) }
+            }
+        },
+        .SubqueryScan { rel, alias, alias_quoted, lateral } => {
+            append_u32_le(mut out, if lateral { 119 } else { 113 })
+            append_symbol(mut out, store.interner, alias, alias_quoted, folding, quoted_case_sensitive)
+            stack.push(.Rel { id: rel })
+        },
+        .RenameColumns { input, columns } => {
+            append_u32_le(mut out, 120)
+            append_u32_le(mut out, columns.len)
+            stack.push(.Rel { id: input })
+            push_list_items(store, mut stack, columns)
+        },
+        .Project { input, items, distinct } => {
+            append_u32_le(mut out, 102)
+            out.push_byte(if distinct { 1 } else { 0 })
+            append_u32_le(mut out, items.len)
+            stack.push(.Rel { id: input })
+            let start = items.start.to_u64()
+            loop (rem: u64 = items.len.to_u64()) {
+                if rem == 0 { break }
+                let proj = store.project_items[start + rem - 1]
+                stack.push(.Sym { id: proj.alias, quoted: proj.quoted })
+                stack.push(.Expr { id: proj.expr })
+                continue(rem - 1)
+            }
+        },
+        .Filter { input, predicate } => {
+            append_u32_le(mut out, 103)
+            stack.push(.Expr { id: predicate })
+            stack.push(.Rel { id: input })
+        },
+        _ => { serialize_rel_clause(store, node, mut stack, mut out) },
+    }
+}
+
+/// Serializes join, aggregate, window, qualify, sort, set operation, CTE, and values nodes.
+priv fn serialize_rel_clause(
+    store: Store,
+    node: RelNode,
+    mut stack: Vec<WorkItem>,
+    mut out: std.bytes.Bytes,
+) {
+    match node {
+        .Join { spec_idx } => {
+            append_u32_le(mut out, 104)
+            if store.join_spec_at(spec_idx) is .Some(js) {
+                append_u32_le(mut out, join_tag(js.kind) + (if js.natural { 100 } else { 0 }))
+                append_u32_le(mut out, js.using_cols.len)
+                push_list_items(store, mut stack, js.using_cols)
+                stack.push(.Expr { id: js.condition })
+                stack.push(.Rel { id: js.right })
+                stack.push(.Rel { id: js.left })
+            }
+        },
+        .Aggregate { input, group_by, having, by_all } => {
+            append_u32_le(mut out, if by_all { 118 } else { 105 })
+            append_u32_le(mut out, group_by.len)
+            stack.push(.Expr { id: having })
+            push_list_items(store, mut stack, group_by)
+            stack.push(.Rel { id: input })
+        },
+        .Windows { input, defs } => {
+            append_u32_le(mut out, 114)
+            append_u32_le(mut out, defs.len)
+            let start = defs.start.to_u64()
+            loop (rem: u64 = defs.len.to_u64()) {
+                if rem == 0 { break }
+                let def = store.window_defs[start + rem - 1]
+                if store.window_spec_at(def.spec_idx) is .Some(spec) {
+                    push_window_spec_items(store, spec, mut stack)
+                    stack.push(.Tag { value: spec.order_by.len })
+                    stack.push(.Tag { value: spec.partition_by.len })
+                }
+                stack.push(.Sym { id: def.name, quoted: def.quoted })
+                continue(rem - 1)
+            }
+            stack.push(.Rel { id: input })
+        },
+        .Qualify { input, predicate } => {
+            append_u32_le(mut out, 106)
+            stack.push(.Expr { id: predicate })
+            stack.push(.Rel { id: input })
+        },
+        .Sort { input, keys, limit, offset } => {
+            append_u32_le(mut out, 107)
+            append_u32_le(mut out, keys.len)
+            stack.push(.Expr { id: offset })
+            stack.push(.Expr { id: limit })
+            push_sort_key_items(store, mut stack, keys)
+            stack.push(.Rel { id: input })
+        },
+        .SetOp { op, left, right, all } => {
+            append_u32_le(mut out, 108)
+            append_u32_le(mut out, set_op_tag(op))
+            out.push_byte(if all { 1 } else { 0 })
+            stack.push(.Tag { value: 1083 })
+            stack.push(.Rel { id: right })
+            stack.push(.Tag { value: 1082 })
+            stack.push(.Rel { id: left })
+            stack.push(.Tag { value: 1081 })
+        },
+        .WithCte { ctes, body, recursive } => {
+            append_u32_le(mut out, 109)
+            out.push_byte(if recursive { 1 } else { 0 })
+            append_u32_le(mut out, ctes.len)
+            stack.push(.Rel { id: body })
+            let start = ctes.start.to_u64()
+            loop (rem: u64 = ctes.len.to_u64()) {
+                if rem == 0 { break }
+                let cte = store.cte_defs[start + rem - 1]
+                stack.push(.Rel { id: cte.rel })
+                stack.push(.Sym { id: cte.name, quoted: cte.name_quoted })
+                continue(rem - 1)
+            }
+        },
+        .Values { rows, width } => {
+            append_u32_le(mut out, 110)
+            append_u32_le(mut out, rows.len)
+            append_u32_le(mut out, width)
+            push_list_items(store, mut stack, rows)
+        },
+        .Error { diag_idx } => { append_u32_le(mut out, 111); append_u32_le(mut out, diag_idx) },
+        _ => {},
+    }
+}
+
+/// Serializes a top-level statement node into the fingerprint buffer.
+priv fn serialize_stmt_into(
+    store: Store,
+    stmt_id: StmtId,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let .Some(stmt) = store.stmt_at(stmt_id) else { return }
+    match stmt {
+        .Query { rel } => {
+            append_u32_le(mut out, 501)
+            let stack: Vec<WorkItem> = [.Rel { id: rel }]
+            serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+        },
+        .TableFragment { rel } => {
+            append_u32_le(mut out, 502)
+            let stack: Vec<WorkItem> = [.Rel { id: rel }]
+            serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+        },
+        .ExprFragment { expr } => {
+            append_u32_le(mut out, 503)
+            let stack: Vec<WorkItem> = [.Expr { id: expr }]
+            serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+        },
+        .TypeFragment { dtype } => {
+            append_u32_le(mut out, 504)
+            append_type_tree(mut out, store, dtype, folding, quoted_case_sensitive)
+        },
+        .Write { spec_idx, query } => {
+            append_u32_le(mut out, 506)
+            if store.write_spec_at(spec_idx) is .Some(spec) {
+                serialize_write_spec_into(store, spec, folding, quoted_case_sensitive, mut out)
+            }
+            let stack: Vec<WorkItem> = [.Rel { id: query }]
+            serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+        },
+        .CreateNamespace { spec_idx } => {
+            append_u32_le(mut out, 507)
+            if store.write_spec_at(spec_idx) is .Some(spec) {
+                serialize_write_spec_into(store, spec, folding, quoted_case_sensitive, mut out)
+            }
+        },
+        .CreateFunction { spec_idx } => {
+            append_u32_le(mut out, 508)
+            if store.function_spec_at(spec_idx) is .Some(spec) {
+                serialize_function_spec_into(store, spec, folding, quoted_case_sensitive, mut out)
+            }
+        },
+        .Unsupported { keyword, .. } => {
+            append_u32_le(mut out, 505)
+            append_symbol(mut out, store.interner, keyword, false, folding, quoted_case_sensitive)
+        },
+    }
+}

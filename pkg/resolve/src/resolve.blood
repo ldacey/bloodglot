@@ -1,0 +1,631 @@
+/// Identifier normalization, CTE visibility tracking, and relational scope resolution.
+namespace bloodglot.resolve
+
+/// Normalizes an unquoted identifier string according to dialect folding rules.
+pub fn normalize_ident(text: view str, folding: bloodglot.ir.IdentFolding) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if folding == .FoldLower && b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else if folding == .FoldUpper && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Normalizes an identifier according to dialect folding and quoted-identifier case sensitivity.
+pub fn normalize_ident_for_spec(text: view str, quoted: bool, spec: bloodglot.dialect.Spec) -> str {
+    if quoted && spec.quoted_ident_case_sensitive {
+        text.to_owned()
+    } else {
+        normalize_ident(text, spec.ident_folding)
+    }
+}
+
+/// Drains newly collected subquery relations into a recursion-check worklist.
+priv fn drain_rel_subqueries(mut subqueries: Vec<bloodglot.ir.RelId>, mut work: Vec<bloodglot.ir.RelId>) {
+    while (try subqueries.pop()).ok() is .Some(sub) {
+        work.push(sub)
+    }
+}
+
+/// Checks one relation node while scanning a CTE body for self-references.
+priv fn visit_self_recursive_node(
+    store: bloodglot.ir.Store,
+    node: bloodglot.ir.RelNode,
+    target_name: view str,
+    spec: bloodglot.dialect.Spec,
+    mut work: Vec<bloodglot.ir.RelId>,
+    mut subqueries: Vec<bloodglot.ir.RelId>,
+    mut dummy_cols: bloodglot.ir.UniqueStrs,
+    mut dummy_stars: bloodglot.ir.UniqueStrs,
+) -> bool {
+    match node {
+        .TableScan { spec_idx } => {
+            if store.table_scan_at(spec_idx) is .Some(ts) {
+                if ts.catalog.is_none() && ts.schema.is_none() {
+                    if store.interner.resolve(ts.table) is .Some(tbl) {
+                        return normalize_ident_for_spec(tbl, ts.table_quoted, spec) == target_name
+                    }
+                }
+            }
+        },
+        .SubqueryScan { rel, .. } | .RenameColumns { input: rel, .. } => { work.push(rel) },
+        .TableFunction { spec_idx } => {
+            if store.table_function_at(spec_idx) is .Some(called) {
+                for value in store.table_function_values(called) {
+                    collect_expr_columns_for_spec(store, value, spec, mut dummy_cols, mut dummy_stars, mut subqueries)
+                }
+                drain_rel_subqueries(mut subqueries, mut work)
+            }
+        },
+        .Project { input, items, .. } => {
+            let start = items.start.to_u64()
+            for offset in 0..items.len.to_u64() {
+                collect_expr_columns_for_spec(store, store.project_items[start + offset].expr, spec, mut dummy_cols, mut dummy_stars, mut subqueries)
+            }
+            drain_rel_subqueries(mut subqueries, mut work)
+            work.push(input)
+        },
+        .Filter { input, predicate } | .Qualify { input, predicate } => {
+            collect_expr_columns_for_spec(store, predicate, spec, mut dummy_cols, mut dummy_stars, mut subqueries)
+            drain_rel_subqueries(mut subqueries, mut work)
+            work.push(input)
+        },
+        .Join { spec_idx } => {
+            if store.join_spec_at(spec_idx) is .Some(js) {
+                work.push(js.right)
+                work.push(js.left)
+            }
+        },
+        .Windows { input, defs } => {
+            let window_exprs: Vec<bloodglot.ir.ExprId> = []
+            store.collect_window_def_exprs(defs, mut window_exprs)
+            for expr in window_exprs {
+                collect_expr_columns_for_spec(store, expr, spec, mut dummy_cols, mut dummy_stars, mut subqueries)
+            }
+            drain_rel_subqueries(mut subqueries, mut work)
+            work.push(input)
+        },
+        .Aggregate { input, .. } | .Sort { input, .. } => { work.push(input) },
+        .SetOp { left, right, .. } => {
+            work.push(right)
+            work.push(left)
+        },
+        .WithCte { ctes, body, .. } => {
+            let start = ctes.start.to_u64()
+            let shadowed = false
+            for offset in 0..ctes.len.to_u64() {
+                let inner_cte = store.cte_defs[start + offset]
+                if store.interner.resolve(inner_cte.name) is .Some(in_name) {
+                    if normalize_ident_for_spec(in_name, inner_cte.name_quoted, spec) == target_name {
+                        shadowed = true
+                    }
+                }
+                work.push(inner_cte.rel)
+            }
+            if !shadowed { work.push(body) }
+        },
+        _ => {},
+    }
+    false
+}
+
+/// Reports whether a CTE definition is implicitly self-recursive via a SetOp body (such as T-SQL recursive CTEs).
+pub fn cte_is_self_recursive(
+    store: bloodglot.ir.Store,
+    cte: bloodglot.ir.CteDef,
+    spec: bloodglot.dialect.Spec,
+) -> bool {
+    let .Some(cte_raw) = store.interner.resolve(cte.name) else { return false }
+    let target_name = normalize_ident_for_spec(cte_raw, cte.name_quoted, spec)
+    let root = if store.rel_at(cte.rel) is .Some(.RenameColumns { input, .. }) { input } else { cte.rel }
+    let unwrapped = match store.rel_at(root) {
+        .Some(.Sort { input, .. }) => input,
+        _ => root,
+    }
+    if !(store.rel_at(unwrapped) is .Some(.SetOp { .. })) {
+        return false
+    }
+    let work: Vec<bloodglot.ir.RelId> = [unwrapped]
+    let subqueries: Vec<bloodglot.ir.RelId> = []
+    let dummy_cols = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    let dummy_stars = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    while (try work.pop()).ok() is .Some(curr) {
+        if curr.is_none() { continue }
+        let .Some(node) = store.rel_at(curr) else { continue }
+        if visit_self_recursive_node(store, node, target_name, spec, mut work, mut subqueries, mut dummy_cols, mut dummy_stars) {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolved scope graph separating physical table scans from CTEs and derived subqueries.
+pub struct ScopeGraph {
+    pub physical_tables: Vec<str>
+    pub cte_names: Vec<str>
+    pub alias_to_table: std.SecureMap<str, str>
+    pub used_columns: Vec<str>
+    pub star_tables: Vec<str>
+}
+
+/// Formats the normalized dotted name of a table scan specification.
+priv fn format_table_name(
+    store: bloodglot.ir.Store,
+    ts: bloodglot.ir.TableScanSpec,
+    spec: bloodglot.dialect.Spec,
+) -> str {
+    let out = ""
+    if store.interner.resolve(ts.catalog) is .Some(cat) {
+        out.push(normalize_ident_for_spec(cat, ts.catalog_quoted, spec))
+        out.push(".")
+    }
+    if store.interner.resolve(ts.schema) is .Some(sch) {
+        out.push(normalize_ident_for_spec(sch, ts.schema_quoted, spec))
+        out.push(".")
+    }
+    if store.interner.resolve(ts.table) is .Some(tbl) {
+        out.push(normalize_ident_for_spec(tbl, ts.table_quoted, spec))
+    }
+    out
+}
+
+/// Returns the normalized text of a symbol, or an empty string when the symbol is absent.
+pub fn normalized_symbol(
+    store: bloodglot.ir.Store,
+    symbol: bloodglot.ir.SymId,
+    quoted: bool,
+    spec: bloodglot.dialect.Spec,
+) -> str {
+    if store.interner.resolve(symbol) is .Some(text) {
+        return normalize_ident_for_spec(text, quoted, spec)
+    }
+    ""
+}
+
+/// Returns the normalized dotted name of a table scan.
+pub fn scan_name(
+    store: bloodglot.ir.Store,
+    scan: bloodglot.ir.TableScanSpec,
+    spec: bloodglot.dialect.Spec,
+) -> str {
+    format_table_name(store, scan, spec)
+}
+
+/// Returns the name that identifies one table function relation in lineage.
+pub fn table_function_id(
+    store: bloodglot.ir.Store,
+    spec_idx: u32,
+    spec: bloodglot.dialect.Spec,
+) -> str {
+    let .Some(called) = store.table_function_at(spec_idx) else { return "" }
+    "${format_table_name(store, called.function, spec)}#${spec_idx + 1}"
+}
+
+/// Collects normalized output aliases from the nearest projection beneath a sort node.
+priv fn collect_project_aliases(
+    store: bloodglot.ir.Store,
+    rel: bloodglot.ir.RelId,
+    spec: bloodglot.dialect.Spec,
+) -> bloodglot.ir.UniqueStrs {
+    let aliases = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    let curr = rel
+    loop {
+        if curr.is_none() { break }
+        match store.rel_at(curr) {
+            .Some(.Project { items, .. }) => {
+                let start = items.start.to_u64()
+                for offset in 0..items.len.to_u64() {
+                    let item = store.project_items[start + offset]
+                    if store.interner.resolve(item.alias) is .Some(a) {
+                        let _ = aliases.push(normalize_ident_for_spec(a, item.quoted, spec))
+                    }
+                }
+                break
+            },
+            .Some(.Qualify { input, .. }) => { curr = input },
+            _ => { break },
+        }
+    }
+    aliases
+}
+
+/// Worklist item for iterative relational scope traversal.
+@derive(Copy)
+priv enum RelWork {
+    Visit { rel: bloodglot.ir.RelId, depth: u32 }
+    PushCte { name: bloodglot.ir.SymId, quoted: bool }
+    PopCte { count: u64 }
+}
+
+/// Mutable state accumulated while resolving a relational scope graph.
+priv struct ScopeState {
+    physical_tables: bloodglot.ir.UniqueStrs
+    cte_names: bloodglot.ir.UniqueStrs
+    active_ctes: Vec<str>
+    alias_to_table: std.SecureMap<str, str>
+    used_columns: bloodglot.ir.UniqueStrs
+    star_tables: bloodglot.ir.UniqueStrs
+    work: Vec<RelWork>
+    subqueries: Vec<bloodglot.ir.RelId>
+}
+
+/// Drains collected subqueries onto the scope worklist at incremented nesting depth.
+priv fn drain_scoped_subqueries(mut state: ScopeState, depth: u32) {
+    while (try state.subqueries.pop()).ok() is .Some(sub) {
+        state.work.push(.Visit { rel: sub, depth: depth + 1 })
+    }
+}
+
+/// Enqueues CTE definitions and body onto the scope worklist respecting visibility rules.
+priv fn push_cte_work(
+    store: bloodglot.ir.Store,
+    ctes: bloodglot.ir.ListRange,
+    body: bloodglot.ir.RelId,
+    recursive: bool,
+    depth: u32,
+    spec: bloodglot.dialect.Spec,
+    mut work: Vec<RelWork>,
+) {
+    let start = ctes.start.to_u64()
+    let count = ctes.len.to_u64()
+    work.push(.PopCte { count })
+    work.push(.Visit { rel: body, depth })
+    if recursive {
+        loop (rem: u64 = count) {
+            if rem == 0 { break }
+            let cte = store.cte_defs[start + rem - 1]
+            work.push(.Visit { rel: cte.rel, depth: depth + 1 })
+            continue(rem - 1)
+        }
+        loop (rem: u64 = count) {
+            if rem == 0 { break }
+            let cte = store.cte_defs[start + rem - 1]
+            work.push(.PushCte { name: cte.name, quoted: cte.name_quoted })
+            continue(rem - 1)
+        }
+    } else {
+        loop (rem: u64 = count) {
+            if rem == 0 { break }
+            let cte = store.cte_defs[start + rem - 1]
+            if cte_is_self_recursive(store, cte, spec) {
+                work.push(.Visit { rel: cte.rel, depth: depth + 1 })
+                work.push(.PushCte { name: cte.name, quoted: cte.name_quoted })
+            } else {
+                work.push(.PushCte { name: cte.name, quoted: cte.name_quoted })
+                work.push(.Visit { rel: cte.rel, depth: depth + 1 })
+            }
+            continue(rem - 1)
+        }
+    }
+}
+
+/// Records a table scan unless it references an active CTE in scope.
+priv fn visit_table_scan_scope(
+    store: bloodglot.ir.Store,
+    spec_idx: u32,
+    depth: u32,
+    spec: bloodglot.dialect.Spec,
+    mut state: ScopeState,
+) {
+    let .Some(ts) = store.table_scan_at(spec_idx) else { return }
+    let table_text = normalized_symbol(store, ts.table, ts.table_quoted, spec)
+    let is_unqualified = ts.catalog.is_none() && ts.schema.is_none()
+    if is_unqualified && state.active_ctes.contains(table_text) { return }
+
+    let full_name = format_table_name(store, ts, spec)
+    let _ = state.physical_tables.push(full_name)
+    if depth == 0 {
+        if store.interner.resolve(ts.alias) is .Some(a) {
+            let anorm = normalize_ident_for_spec(a, ts.alias_quoted, spec)
+            if !state.alias_to_table.contains_str(anorm) {
+                state.alias_to_table.insert(anorm, full_name.clone())
+            }
+        }
+        if !table_text.is_empty() && !state.alias_to_table.contains_str(table_text) {
+            state.alias_to_table.insert(table_text, full_name)
+        }
+    }
+}
+
+/// Collects column uses from a sort node while skipping bare references to output aliases.
+priv fn visit_sort_scope(
+    store: bloodglot.ir.Store,
+    input: bloodglot.ir.RelId,
+    keys: bloodglot.ir.ListRange,
+    limit: bloodglot.ir.ExprId,
+    offset: bloodglot.ir.ExprId,
+    depth: u32,
+    spec: bloodglot.dialect.Spec,
+    mut state: ScopeState,
+) {
+    let proj_aliases = collect_project_aliases(store, input, spec)
+    let start = keys.start.to_u64()
+    for idx in 0..keys.len.to_u64() {
+        let key_expr = store.sort_keys[start + idx].expr
+        let is_output_alias = match store.expr_at(key_expr) {
+            .Some(.Ident { name, quoted }) => {
+                if store.interner.resolve(name) is .Some(n) {
+                    proj_aliases.contains(normalize_ident_for_spec(n, quoted, spec))
+                } else {
+                    false
+                }
+            },
+            _ => false,
+        }
+        if !is_output_alias {
+            collect_expr_columns_for_spec(store, key_expr, spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+        }
+    }
+    collect_expr_columns_for_spec(store, limit, spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+    collect_expr_columns_for_spec(store, offset, spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+    drain_scoped_subqueries(mut state, depth)
+    state.work.push(.Visit { rel: input, depth })
+}
+
+/// Visits one relation node during scope graph construction.
+priv fn visit_rel_scope_node(
+    store: bloodglot.ir.Store,
+    node: bloodglot.ir.RelNode,
+    depth: u32,
+    spec: bloodglot.dialect.Spec,
+    mut state: ScopeState,
+) {
+    match node {
+        .EmptyScan | .Error { .. } => {},
+        .WithCte { ctes, body, recursive } => {
+            push_cte_work(store, ctes, body, recursive, depth, spec, mut state.work)
+        },
+        .TableScan { spec_idx } => {
+            visit_table_scan_scope(store, spec_idx, depth, spec, mut state)
+        },
+        .TableFunction { spec_idx } => {
+            if store.table_function_at(spec_idx) is .Some(called) {
+                for value in store.table_function_values(called) {
+                    collect_expr_columns_for_spec(store, value, spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+                }
+                drain_scoped_subqueries(mut state, depth)
+            }
+        },
+        .SubqueryScan { rel: inner_rel, .. } => {
+            state.work.push(.Visit { rel: inner_rel, depth: depth + 1 })
+        },
+        .RenameColumns { input, .. } => { state.work.push(.Visit { rel: input, depth }) },
+        .Project { input, items, .. } => {
+            let start = items.start.to_u64()
+            for offset in 0..items.len.to_u64() {
+                let proj = store.project_items[start + offset]
+                collect_expr_columns_for_spec(store, proj.expr, spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+            }
+            drain_scoped_subqueries(mut state, depth)
+            state.work.push(.Visit { rel: input, depth })
+        },
+        .Filter { input, predicate } | .Qualify { input, predicate } => {
+            collect_expr_columns_for_spec(store, predicate, spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+            drain_scoped_subqueries(mut state, depth)
+            state.work.push(.Visit { rel: input, depth })
+        },
+        .Join { spec_idx } => {
+            if store.join_spec_at(spec_idx) is .Some(js) {
+                collect_expr_columns_for_spec(store, js.condition, spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+                let u_start = js.using_cols.start.to_u64()
+                for offset in 0..js.using_cols.len.to_u64() {
+                    collect_expr_columns_for_spec(store, store.expr_lists[u_start + offset], spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+                }
+                drain_scoped_subqueries(mut state, depth)
+                state.work.push(.Visit { rel: js.right, depth })
+                state.work.push(.Visit { rel: js.left, depth })
+            }
+        },
+        .Aggregate { input, group_by, having, .. } => {
+            let start = group_by.start.to_u64()
+            for offset in 0..group_by.len.to_u64() {
+                collect_expr_columns_for_spec(store, store.expr_lists[start + offset], spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+            }
+            collect_expr_columns_for_spec(store, having, spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+            drain_scoped_subqueries(mut state, depth)
+            state.work.push(.Visit { rel: input, depth })
+        },
+        .Windows { input, defs } => {
+            let window_exprs: Vec<bloodglot.ir.ExprId> = []
+            store.collect_window_def_exprs(defs, mut window_exprs)
+            for expr in window_exprs {
+                collect_expr_columns_for_spec(store, expr, spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+            }
+            drain_scoped_subqueries(mut state, depth)
+            state.work.push(.Visit { rel: input, depth })
+        },
+        .Sort { input, keys, limit, offset } => {
+            visit_sort_scope(store, input, keys, limit, offset, depth, spec, mut state)
+        },
+        .SetOp { left, right, .. } => {
+            state.work.push(.Visit { rel: right, depth })
+            state.work.push(.Visit { rel: left, depth })
+        },
+        .Values { rows, .. } => {
+            let start = rows.start.to_u64()
+            for offset in 0..rows.len.to_u64() {
+                collect_expr_columns_for_spec(store, store.expr_lists[start + offset], spec, mut state.used_columns, mut state.star_tables, mut state.subqueries)
+            }
+            drain_scoped_subqueries(mut state, depth)
+        },
+    }
+}
+
+/// Builds a ScopeGraph from a relational root, respecting non-recursive CTE visibility and scoped aliases.
+pub fn resolve_rel(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.RelId,
+    spec: bloodglot.dialect.Spec,
+) -> ScopeGraph {
+    let key = store.sip_key()
+    let state = ScopeState {
+        physical_tables: bloodglot.ir.UniqueStrs.with_key(key)
+        cte_names: bloodglot.ir.UniqueStrs.with_key(key)
+        active_ctes: []
+        alias_to_table: std.SecureMap.with_key<str, str>(key)
+        used_columns: bloodglot.ir.UniqueStrs.with_key(key)
+        star_tables: bloodglot.ir.UniqueStrs.with_key(key)
+        work: [.Visit { rel: root, depth: 0 }]
+        subqueries: []
+    }
+
+    while (try state.work.pop()).ok() is .Some(item) {
+        match item {
+            .PushCte { name, quoted } => {
+                if store.interner.resolve(name) is .Some(n) {
+                    let norm = normalize_ident_for_spec(n, quoted, spec)
+                    let _ = state.cte_names.push(norm)
+                    state.active_ctes.push(norm)
+                }
+            },
+            .PopCte { count } => {
+                for _ in 0..count {
+                    if (try state.active_ctes.pop()).ok() is .None { break }
+                }
+            },
+            .Visit { rel, depth } => {
+                if rel.is_none() { continue }
+                let .Some(node) = store.rel_at(rel) else { continue }
+                visit_rel_scope_node(store, node, depth, spec, mut state)
+            },
+        }
+    }
+
+    let out_physical = state.physical_tables.into_vec()
+    let out_ctes = state.cte_names.into_vec()
+    let out_used = state.used_columns.into_vec()
+    let out_stars = state.star_tables.into_vec()
+    out_physical.sort()
+    out_ctes.sort()
+    out_used.sort()
+    out_stars.sort()
+
+    ScopeGraph {
+        physical_tables: out_physical
+        cte_names: out_ctes
+        alias_to_table: state.alias_to_table
+        used_columns: out_used
+        star_tables: out_stars
+    }
+}
+
+/// Collects normalized function parameter names and the unqualified function name for scoping.
+pub fn function_param_scope(
+    store: bloodglot.ir.Store,
+    spec: bloodglot.ir.FunctionSpec,
+    dialect_spec: bloodglot.dialect.Spec,
+) -> (std.SecureMap<str, bool>, str) {
+    let params = std.SecureMap.with_key<str, bool>(store.sip_key())
+    let start = spec.params.start.to_u64()
+    for offset in 0..spec.params.len.to_u64() {
+        let p = store.function_params[start + offset]
+        let name = normalized_symbol(store, p.name, p.quoted, dialect_spec)
+        if !name.is_empty() { params.insert(name, true) }
+    }
+    let func_name = normalized_symbol(store, spec.target.table, spec.target.table_quoted, dialect_spec)
+    (params, func_name)
+}
+
+/// Reports whether a dotted column name matches a bound function parameter (bare or func.param).
+pub fn is_function_param_name(name: view str, params: std.SecureMap<str, bool>, func_name: view str) -> bool {
+    if params.contains_str(name) { return true }
+    if func_name.is_empty() { return false }
+    if (try name.find(".")).ok() is .Some(dot_idx) {
+        let qual = name[0..dot_idx]
+        let col = name[(dot_idx + 1)..name.len()]
+        return qual == func_name && params.contains_str(col)
+    }
+    false
+}
+
+/// Returns an empty ScopeGraph seeded with the given SipKey.
+priv fn empty_scope(key: std.crypto.SipKey) -> ScopeGraph {
+    ScopeGraph {
+        physical_tables: []
+        cte_names: []
+        alias_to_table: std.SecureMap.with_key<str, str>(key)
+        used_columns: []
+        star_tables: []
+    }
+}
+
+/// Resolves scopes, physical tables, and column references from a standalone expression.
+priv fn resolve_expr_scope(
+    store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+) -> ScopeGraph {
+    let key = store.sip_key()
+    let physical_tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let cte_names = bloodglot.ir.UniqueStrs.with_key(key)
+    let alias_to_table = std.SecureMap.with_key<str, str>(key)
+    let used_columns = bloodglot.ir.UniqueStrs.with_key(key)
+    let star_tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let subqueries: Vec<bloodglot.ir.RelId> = []
+    collect_expr_columns_for_spec(store, expr, spec, mut used_columns, mut star_tables, mut subqueries)
+    for sub_rel in subqueries {
+        let sub_scope = resolve_rel(store, sub_rel, spec)
+        physical_tables.extend(sub_scope.physical_tables)
+        cte_names.extend(sub_scope.cte_names)
+        used_columns.extend(sub_scope.used_columns)
+        star_tables.extend(sub_scope.star_tables)
+    }
+    let out_physical = physical_tables.into_vec()
+    let out_ctes = cte_names.into_vec()
+    let out_used = used_columns.into_vec()
+    let out_stars = star_tables.into_vec()
+    out_physical.sort()
+    out_ctes.sort()
+    out_used.sort()
+    out_stars.sort()
+    ScopeGraph {
+        physical_tables: out_physical
+        cte_names: out_ctes
+        alias_to_table
+        used_columns: out_used
+        star_tables: out_stars
+    }
+}
+
+/// Resolves scopes, physical tables, and column references for any statement root.
+pub fn resolve_stmt(
+    store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    spec: bloodglot.dialect.Spec,
+) -> ScopeGraph {
+    let key = store.sip_key()
+    let .Some(stmt) = store.stmt_at(stmt_id) else { return empty_scope(key) }
+    match stmt {
+        .Query { rel } | .TableFragment { rel } | .Write { query: rel, .. } => resolve_rel(store, rel, spec),
+        .CreateFunction { spec_idx } => {
+            let .Some(fn_spec) = store.function_spec_at(spec_idx) else { return empty_scope(key) }
+            let (params, func_name) = function_param_scope(store, fn_spec, spec)
+            let raw_scope = if !fn_spec.body_query.is_none() {
+                resolve_rel(store, fn_spec.body_query, spec)
+            } else {
+                resolve_expr_scope(store, fn_spec.body_expr, spec)
+            }
+            let filtered_cols: Vec<str> = []
+            for col in raw_scope.used_columns {
+                if !is_function_param_name(col, params, func_name) {
+                    filtered_cols.push(col.clone())
+                }
+            }
+            ScopeGraph {
+                physical_tables: raw_scope.physical_tables
+                cte_names: raw_scope.cte_names
+                alias_to_table: raw_scope.alias_to_table
+                used_columns: filtered_cols
+                star_tables: raw_scope.star_tables
+            }
+        },
+        .ExprFragment { expr } => resolve_expr_scope(store, expr, spec),
+        _ => empty_scope(key),
+    }
+}

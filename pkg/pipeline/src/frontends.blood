@@ -1,0 +1,241 @@
+/// Frontend dispatch, shared binding construction, column schema parsing, and fallback column extraction.
+namespace bloodglot.pipeline
+
+/// Parsed result returned by SQL or Tier 3 expression frontend dispatch.
+priv struct ParsePhase {
+    pub stmt_ids: Vec<bloodglot.ir.StmtId>
+    pub source_kind: bloodglot.dialect.Kind
+    pub frontend_status: bloodglot.ir.FrontendStatus
+    pub extra_reason: bloodglot.ir.ReasonCode
+    pub raw_stages: Vec<bloodglot.ir.StageRequirement>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub is_sql: bool
+    pub is_atl: bool
+    pub all_parsed_cleanly: bool
+}
+
+/// Reports whether a column type name uses SSIS variable syntax.
+priv fn is_variable_name(name: view str) -> bool {
+    name.starts_with("@") || name.starts_with("$$") || name.contains("::")
+}
+
+/// Builds a fallback TypeUnsupported diagnostic for invalid column type declarations.
+priv fn invalid_column_types() -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic {
+        code: .TypeUnsupported
+        span: bloodglot.ir.Span.new(0, 0)
+        message: "invalid column type declarations"
+    }
+}
+
+/// Parses caller-supplied column type declarations once in the source SQL dialect.
+priv fn build_column_schema(
+    column_types: Vec<ColumnType>,
+    source_spec: bloodglot.dialect.Spec,
+    depth_limit: u32,
+    key: std.crypto.SipKey,
+) -> Result<std.SecureMap<str, bloodglot.ir.DataType>, bloodglot.ir.Diagnostic> {
+    let col_schema = std.SecureMap.with_key<str, bloodglot.ir.DataType>(key)
+    let type_store = bloodglot.ir.Store.with_key(key)
+    let type_opts = bloodglot.syntax.ParseOptions { target: .DataType, max_depth: depth_limit }
+    for ct in column_types {
+        let parsed_dt = bloodglot.syntax.parse(ct.type_sql, source_spec, type_opts, mut type_store)
+        if !parsed_dt.diagnostics.is_empty() || parsed_dt.stmts.is_empty() {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .TypeUnsupported
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "invalid column type declaration for ${ct.name}: ${ct.type_sql}"
+            })
+        }
+        let .Some(.TypeFragment { dtype }) = type_store.stmt_at(parsed_dt.stmts[0]) else {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .TypeUnsupported
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "expected SQL type for column ${ct.name}"
+            })
+        }
+        let declared = type_store.type_at(dtype) ?? .Unknown
+        let dt_val = if declared.needs_store() { bloodglot.ir.DataType.Unknown } else { declared }
+        col_schema.insert(ct.name.clone(), dt_val)
+        col_schema.insert(ascii_lower(ct.name), dt_val)
+    }
+    .Ok(col_schema)
+}
+
+/// Builds IR Binding records shared across all Tier 3 expression frontends.
+priv fn build_frontend_bindings(
+    mut store: bloodglot.ir.Store,
+    req: Request,
+    col_schema: std.SecureMap<str, bloodglot.ir.DataType>,
+    include_columns: bool,
+    classify_variables: bool,
+) -> Vec<bloodglot.ir.Binding> {
+    let bindings = Vec.with_capacity<bloodglot.ir.Binding>(req.param_names.len() + req.secret_param_names.len())
+    for pname in req.param_names {
+        bindings.push(bloodglot.ir.Binding {
+            name: store.interner.intern(pname)
+            kind: .JobParameter
+            data_type: .Unknown
+            secrecy: .Public
+        })
+    }
+    for sname in req.secret_param_names {
+        bindings.push(bloodglot.ir.Binding {
+            name: store.interner.intern(sname)
+            kind: .JobParameter
+            data_type: .Unknown
+            secrecy: .Secret
+        })
+    }
+    if include_columns {
+        for ct in req.column_types {
+            let kind = if classify_variables && is_variable_name(ct.name) {
+                bloodglot.ir.BindingKind.JobParameter
+            } else {
+                bloodglot.ir.BindingKind.LinkColumn
+            }
+            bindings.push(bloodglot.ir.Binding {
+                name: store.interner.intern(ct.name)
+                kind
+                data_type: col_schema.get_cloned_str(ct.name) ?? .Unknown
+                secrecy: .Public
+            })
+        }
+    }
+    bindings
+}
+
+/// Packages a Tier 3 expression frontend result into a uniform ParsePhase record.
+priv fn wrap_expr_frontend(
+    mut store: bloodglot.ir.Store,
+    text_len: u64,
+    status: bloodglot.ir.FrontendStatus,
+    expr: Option<bloodglot.ir.ExprId>,
+    move stages: Vec<bloodglot.ir.StageRequirement>,
+    move diagnostics: Vec<bloodglot.ir.Diagnostic>,
+    is_atl: bool,
+) -> ParsePhase {
+    let stmt_ids = Vec.with_capacity<bloodglot.ir.StmtId>(1)
+    if expr is .Some(expr_id) {
+        let span = store.expr_span_at(expr_id) ?? bloodglot.ir.Span.new(0, text_len.to_u32())
+        stmt_ids.push(store.push_stmt(.ExprFragment { expr: expr_id }, span))
+    }
+    let clean = status != .FailedClosed && expr.is_some()
+    let extra_reason = if status == .NeedsStage { bloodglot.ir.ReasonCode.NeedsLookup } else { bloodglot.ir.ReasonCode.None }
+    ParsePhase {
+        stmt_ids
+        source_kind: .DuckDb
+        frontend_status: status
+        extra_reason
+        raw_stages: stages
+        diagnostics
+        is_sql: false
+        is_atl
+        all_parsed_cleanly: clean
+    }
+}
+
+/// Dispatches parsing for one Tier 3 expression frontend.
+priv fn parse_expression_frontend(
+    mut store: bloodglot.ir.Store,
+    frontend: ExpressionFrontend,
+    req: Request,
+    col_schema: std.SecureMap<str, bloodglot.ir.DataType>,
+    depth_limit: u32,
+    input_limit: u64,
+) -> ParsePhase {
+    let text_len = req.text.len()
+    match frontend {
+        .DataStage => {
+            let bindings = build_frontend_bindings(mut store, req, col_schema, false, false)
+            let opts = bloodglot.frontend.datastage.Options { collapse_tabs: req.collapse_tabs, max_depth: depth_limit, bindings, max_input_bytes: input_limit }
+            let out = bloodglot.frontend.datastage.compile(req.text, opts, mut store)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
+        },
+        .MQuery => {
+            let opts = bloodglot.frontend.m_query.Options { max_depth: depth_limit, max_input_bytes: input_limit }
+            let out = bloodglot.frontend.m_query.compile(req.text, opts, mut store)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, [], move out.diagnostics, false)
+        },
+        .Atl => {
+            let bindings = build_frontend_bindings(mut store, req, col_schema, false, false)
+            let opts = bloodglot.frontend.atl.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
+            let out = bloodglot.frontend.atl.compile(req.text, opts, mut store)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, true)
+        },
+        .Informatica => {
+            let bindings = build_frontend_bindings(mut store, req, col_schema, false, false)
+            let opts = bloodglot.frontend.informatica.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
+            let out = bloodglot.frontend.informatica.compile(req.text, opts, mut store)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
+        },
+        .Ssis => {
+            let bindings = build_frontend_bindings(mut store, req, col_schema, true, true)
+            let opts = bloodglot.frontend.ssis.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
+            let out = bloodglot.frontend.ssis.compile(req.text, opts, mut store)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, [], move out.diagnostics, false)
+        },
+        .Dax => {
+            let bindings = build_frontend_bindings(mut store, req, col_schema, true, false)
+            let opts = bloodglot.frontend.dax.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
+            let out = bloodglot.frontend.dax.compile(req.text, opts, mut store)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
+        },
+        .Abap => {
+            let bindings = build_frontend_bindings(mut store, req, col_schema, true, false)
+            let opts = bloodglot.frontend.abap.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
+            let out = bloodglot.frontend.abap.compile(req.text, opts, mut store)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
+        },
+    }
+}
+
+/// Dispatches parsing for SQL dialects using statement or fragment parse mode.
+priv fn parse_sql_source(
+    mut store: bloodglot.ir.Store,
+    source_kind: bloodglot.dialect.Kind,
+    req: Request,
+    depth_limit: u32,
+    input_limit: u64,
+) -> ParsePhase {
+    let source_spec = bloodglot.dialect.spec_for(source_kind)
+    let parse_opts = bloodglot.syntax.ParseOptions {
+        target: parse_target_from_mode(req.mode)
+        max_depth: depth_limit
+        max_input_bytes: input_limit
+    }
+    let parsed = bloodglot.syntax.parse(req.text, source_spec, parse_opts, mut store)
+    let has_unsupported = for sid in parsed.stmts {
+        if store.stmt_at(sid) is .Some(.Unsupported { .. }) { break true }
+    } else {
+        false
+    }
+    let clean = parsed.diagnostics.is_empty() && !parsed.stmts.is_empty() && !has_unsupported
+    ParsePhase {
+        stmt_ids: parsed.stmts
+        source_kind
+        frontend_status: if clean { .Compiled } else { .FailedClosed }
+        extra_reason: .None
+        raw_stages: []
+        diagnostics: parsed.diagnostics
+        is_sql: true
+        is_atl: false
+        all_parsed_cleanly: clean
+    }
+}
+
+/// Collects column references from all arena expressions when a Tier 3 frontend failed before returning a root ExprId.
+priv fn collect_store_expr_columns(
+    store: bloodglot.ir.Store,
+    spec: bloodglot.dialect.Spec,
+    mut used_columns: bloodglot.ir.UniqueStrs,
+) {
+    let stars = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    let subs = Vec.with_capacity<bloodglot.ir.RelId>(0)
+    for idx in 0..store.exprs.len() {
+        if store.exprs[idx] is .Ident { .. } || store.exprs[idx] is .ColumnRef { .. } {
+            let eid = bloodglot.ir.ExprId { raw: idx.to_u32() }
+            bloodglot.resolve.collect_expr_columns_for_spec(store, eid, spec, mut used_columns, mut stars, mut subs)
+        }
+    }
+}

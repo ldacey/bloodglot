@@ -1,0 +1,155 @@
+namespace bloodglot.frontend.m_query
+
+test "m query emits MEq for equality, quotes special field names, and preserves distinct record qualifiers" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("row[Order Date] = other[B]", Options.default(), mut store)
+    assert out.status == .Compiled
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.VendorCall { op_idx, args }) = store.expr_at(root) else { assert false }
+    assert store.vendor_op_at(op_idx) == .Some(.MEq)
+    assert args.len == 2
+
+    let left_id: bloodglot.ir.ExprId = store.expr_lists[args.start.to_u64()]
+    let right_id: bloodglot.ir.ExprId = store.expr_lists[args.start.to_u64() + 1]
+    let .Some(.ColumnRef { ref_idx: r1 }) = store.expr_at(left_id) else { assert false }
+    let .Some(.ColumnRef { ref_idx: r2 }) = store.expr_at(right_id) else { assert false }
+    let .Some(cr1) = store.col_ref_at(r1) else { assert false }
+    let .Some(cr2) = store.col_ref_at(r2) else { assert false }
+    assert store.interner.resolve(cr1.qualifier) == .Some("row") && store.interner.resolve(cr1.column) == .Some("Order Date")
+    assert cr1.column_quoted
+    assert store.interner.resolve(cr2.qualifier) == .Some("other") && store.interner.resolve(cr2.column) == .Some("B")
+}
+
+test "m query handles each prefix, let bindings, and unary not precedence" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let each_out: Result = compile("each [Amount] > 5", Options.default(), mut store)
+    assert each_out.status == .Compiled
+    let .Some(er) = each_out.expr else { assert false }
+    let .Some(.Binary { op: .Gt, left, .. }) = store.expr_at(er) else { assert false }
+    assert store.expr_at(left) is .Some(.Ident { .. })
+
+    let not_out: Result = compile("not [a] = [b]", Options.default(), mut store)
+    assert not_out.status == .Compiled
+    let .Some(nr) = not_out.expr else { assert false }
+    let .Some(.VendorCall { op_idx, args }) = store.expr_at(nr) else { assert false }
+    assert store.vendor_op_at(op_idx) == .Some(.MEq)
+    let lhs_not: bloodglot.ir.ExprId = store.expr_lists[args.start.to_u64()]
+    assert store.expr_at(lhs_not) is .Some(.Unary { op: .Not, .. })
+
+    let let_out: Result = compile("let x = 2 + 3 in x * 4", Options.default(), mut store)
+    assert let_out.status == .Compiled
+}
+
+test "m query emits MRoundEven by default and supports AwayFromZero" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_even: Result = compile("Number.Round([Amount], 0)", Options.default(), mut store)
+    assert out_even.status == .Compiled
+    let .Some(r1) = out_even.expr else { assert false }
+    let .Some(.VendorCall { op_idx, .. }) = store.expr_at(r1) else { assert false }
+    assert store.vendor_op_at(op_idx) == .Some(.MRoundEven)
+
+    let out_away: Result = compile("Number.Round([Amount], 0, RoundingMode.AwayFromZero)", Options.default(), mut store)
+    assert out_away.status == .Compiled
+    let .Some(r2) = out_away.expr else { assert false }
+    assert store.expr_at(r2) is .Some(.BuiltinCall { kind: .Round, .. })
+}
+
+test "m query fails closed on unterminated comment in linear steps" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2060)
+    buf.push_str("/*")
+    for _ in 0..2048 {
+        buf.push_byte('a')
+    }
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(buf, Options.default(), mut store)
+    assert out.status == .FailedClosed
+    assert !out.diagnostics.is_empty() && out.diagnostics[0].code == .LexUnterminated
+    assert out.lex_steps <= buf.len() + 2
+}
+
+test "verify property m query arbitrary bytes terminate linearly" {
+    verify.property(seed: 515, trials: 150, name: "m_query_arbitrary_bytes") { mut tape =>
+        let raw: Vec<u8> = tape.bytes(96)
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(raw, Options.default(), mut store)
+        out.lex_steps <= raw.len() + 2
+    }
+}
+
+priv fn first_reason(text: str) -> Option<bloodglot.ir.ReasonCode> {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    if out.status != .FailedClosed || out.diagnostics.is_empty() { return .None }
+    .Some(out.diagnostics[0].code)
+}
+
+test "m query decodes quoted identifiers in names, bindings, and field brackets" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let bare: Result = compile("#\"Order \"\"x\"\" Date\"", Options.default(), mut store)
+    let .Some(bare_root) = bare.expr else { assert false }
+    let .Some(.Ident { name, quoted }) = store.expr_at(bare_root) else { assert false }
+    assert quoted && store.interner.resolve(name) == .Some("Order \"x\" Date")
+
+    let field: Result = compile("[#\"a ]b\"]", Options.default(), mut store)
+    let .Some(field_root) = field.expr else { assert false }
+    let .Some(.Ident { name: field_name, .. }) = store.expr_at(field_root) else { assert false }
+    assert store.interner.resolve(field_name) == .Some("a ]b")
+
+    let bound: Result = compile("let #\"null\" = 5 in #\"null\"", Options.default(), mut store)
+    let .Some(bound_root) = bound.expr else { assert false }
+    assert store.expr_at(bound_root) == .Some(.IntLit { value: 5 })
+
+    assert first_reason("#\"open") == .Some(.LexUnterminated)
+    assert first_reason("#\"a#(lf)b\"") == .Some(.UnsupportedConstruct)
+}
+
+test "m query resolves let bindings in their declaring scope" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("let x = 1, y = x in let x = 2 in y", Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    assert store.expr_at(root) == .Some(.IntLit { value: 1 })
+
+    assert first_reason("let a = b, b = a in 1") == .Some(.DependencyCycle)
+    assert first_reason("let s = Table.SelectRows([x], each [a]) in 1") == .Some(.FunctionUnsupported)
+}
+
+test "m query bounds exponential let expansion and accepts long linear chains" {
+    let doubling: str = "let a0 = [x]"
+    let linear: str = "let a0 = [x]"
+    for idx in 1..300 {
+        let prev: u64 = idx - 1
+        if idx < 40 { doubling.push(", a$idx = a$prev & a$prev") }
+        linear.push(", a$idx = a$prev + 1")
+    }
+    doubling.push(" in a39")
+    linear.push(" in a299")
+    assert first_reason(doubling) == .Some(.LimitOutputNodes)
+
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    assert compile(linear, Options.default(), mut store).status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query maps one-sided text trims" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let start: Result = compile("Text.TrimStart([a])", Options.default(), mut store)
+    let .Some(start_root) = start.expr else { assert false }
+    let .Some(.VendorCall { op_idx: start_op, .. }) = store.expr_at(start_root) else { assert false }
+    assert store.vendor_op_at(start_op) == .Some(.MTrim { mode: .Leading })
+
+    let end: Result = compile("Text.TrimEnd([a])", Options.default(), mut store)
+    let .Some(end_root) = end.expr else { assert false }
+    let .Some(.VendorCall { op_idx: end_op, .. }) = store.expr_at(end_root) else { assert false }
+    assert store.vendor_op_at(end_op) == .Some(.MTrim { mode: .Trailing })
+    assert first_reason("Text.TrimEnd()") == .Some(.ArityInvalid)
+}
+
+test "m query rounds ties to even before an integer conversion" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("Int64.From([Amount])", Options.default(), mut store)
+    assert out.status == .Compiled
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.Cast { expr, .. }) = store.expr_at(root) else { assert false }
+    let .Some(.VendorCall { op_idx, .. }) = store.expr_at(expr) else { assert false }
+    assert store.vendor_op_at(op_idx) == .Some(.MRoundEven)
+}

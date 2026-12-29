@@ -1,0 +1,11 @@
+-- Measure: Tooltip - Gap vs Benchmark %
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentValue = [Selected City Metric]
+VAR BenchmarkValue = [All Cities Benchmark]
+VAR GapPct = DIVIDE(CurrentValue - BenchmarkValue, BenchmarkValue, 0)
+
+RETURN
+GapPct

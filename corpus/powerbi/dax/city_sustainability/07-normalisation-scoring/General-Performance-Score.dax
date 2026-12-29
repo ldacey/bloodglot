@@ -1,0 +1,20 @@
+-- Measure: General Performance Score
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+
+VAR HousingScore = [_Norm Housing Score]
+VAR TransitScore = [_Norm Transit Score]
+VAR GreenScore = [_Norm Green Space Score]
+VAR EmissionsScore = [_Norm Emissions Score]
+VAR LivabilityScore = [_Norm Livability Score]
+
+VAR GeneralScore = 
+    DIVIDE(
+        HousingScore + TransitScore + GreenScore + EmissionsScore + LivabilityScore,
+        5,
+        BLANK()
+    )
+
+RETURN GeneralScore / 100

@@ -1,0 +1,380 @@
+/// Informatica conversion, math, temporal, and top-level function dispatch lowering.
+namespace bloodglot.frontend.informatica
+
+/// Lowers Informatica `TO_INTEGER(x[, truncate_flag])`.
+priv fn lower_to_integer(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.is_empty() || args.len() > 2 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica TO_INTEGER requires 1 or 2 arguments"))
+        return .None
+    }
+    let truncate_mode = false
+    if args.len() == 2 {
+        let flag_node = bloodglot.ir.unwrap_group_expr(store, args[1])
+        match store.expr_at(flag_node) {
+            .Some(.BoolLit { value }) => { truncate_mode = value },
+            _ => {
+                let .Some(v) = bloodglot.ir.signed_int_literal(store, flag_node) else {
+                    push_unsupported(mut parser, call_span, "Informatica TO_INTEGER flag must be a literal integer or boolean")
+                    return .None
+                }
+                truncate_mode = v != 0
+            },
+        }
+    }
+    let dbl_tid = store.push_type(.Float64)
+    let i64_tid = store.push_type(.Int64)
+    let as_double = store.push_expr(.Cast { expr: args[0], target_type: dbl_tid, try_cast: false }, call_span)
+    if truncate_mode {
+        let total_w = 9 + get_weight(parser, args[0]) * 3
+        if total_w > parser.max_output_nodes {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, call_span, "Informatica TO_INTEGER truncation expansion exceeded output node budget"))
+            return .None
+        }
+        let zero_lit = store.push_expr(.IntLit { value: 0 }, call_span)
+        let ge_zero = store.push_expr(.Binary { op: .Gte, left: as_double, right: zero_lit }, call_span)
+        let fl_expr = store.push_expr(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([as_double]) }, call_span)
+        let ce_expr = store.push_expr(.BuiltinCall { kind: .Ceil, distinct: false, args: store.push_expr_list([as_double]) }, call_span)
+        let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: ge_zero, then_expr: fl_expr }])
+        let trunced = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: ce_expr }, call_span)
+        let id = store.push_expr(.Cast { expr: trunced, target_type: i64_tid, try_cast: false }, call_span)
+        if !record_node(mut parser, id, total_w, .Numeric, call_span) { return .None }
+        return .Some(id)
+    }
+    let zero_scale = store.push_expr(.IntLit { value: 0 }, call_span)
+    let rounded = store.push_expr(.BuiltinCall { kind: .Round, distinct: false, args: store.push_expr_list([as_double, zero_scale]) }, call_span)
+    let rounded_dbl = store.push_expr(.Cast { expr: rounded, target_type: dbl_tid, try_cast: false }, call_span)
+    let id = store.push_expr(.Cast { expr: rounded_dbl, target_type: i64_tid, try_cast: false }, call_span)
+    if !record_node(mut parser, id, 5 + get_weight(parser, args[0]), .Numeric, call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers Informatica `TO_DECIMAL`, `TO_FLOAT`, `TO_CHAR`, and `TO_DATE`.
+priv fn lower_infa_cast(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match upper_name {
+        "TO_INTEGER" => lower_to_integer(mut parser, mut store, args, call_span),
+        "TO_DECIMAL" => {
+            if args.is_empty() || args.len() > 2 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica TO_DECIMAL requires 1 or 2 arguments"))
+                return .None
+            }
+            let scale_val: u8 = if args.len() == 1 {
+                0
+            } else {
+                let .Some(sv) = bloodglot.ir.signed_int_literal(store, args[1]) else {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, call_span, "Informatica TO_DECIMAL scale must be an integer literal"))
+                    return .None
+                }
+                if sv < 0 || sv > 28 {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, call_span, "Informatica TO_DECIMAL scale must be between 0 and 28"))
+                    return .None
+                }
+                sv.to_u8()
+            }
+            let tid = store.push_type(.Decimal { precision: 28, scale: scale_val })
+            let id = store.push_expr(.Cast { expr: args[0], target_type: tid, try_cast: false }, call_span)
+            if !record_node(mut parser, id, 1 + get_weight(parser, args[0]), .Numeric, call_span) { return .None }
+            .Some(id)
+        },
+        "TO_FLOAT" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "TO_FLOAT") { return .None }
+            let tid = store.push_type(.Float64)
+            let id = store.push_expr(.Cast { expr: args[0], target_type: tid, try_cast: false }, call_span)
+            if !record_node(mut parser, id, 1 + args_weight, .Numeric, call_span) { return .None }
+            .Some(id)
+        },
+        "TO_CHAR" => {
+            if args.len() == 2 {
+                push_unsupported(mut parser, call_span, "Informatica TO_CHAR with format mask is not supported")
+                return .None
+            }
+            if !require_arity(mut parser, args.len(), 1, call_span, "TO_CHAR") { return .None }
+            let tid = store.push_type(.Varchar { max_len: 0 })
+            let id = store.push_expr(.Cast { expr: args[0], target_type: tid, try_cast: false }, call_span)
+            if !record_node(mut parser, id, 1 + args_weight, .String, call_span) { return .None }
+            .Some(id)
+        },
+        _ => {
+            if args.is_empty() || args.len() > 2 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica TO_DATE requires 1 or 2 arguments"))
+                return .None
+            }
+            if args.len() == 1 {
+                push_unsupported(mut parser, call_span, "Informatica 1-argument TO_DATE depends on session date format")
+                return .None
+            }
+            let .Some(fmt_text) = string_literal_text(store, args[1]) else {
+                push_unsupported(mut parser, call_span, "Informatica TO_DATE format must be a string literal")
+                return .None
+            }
+            if bloodglot.ir.ascii_upper(fmt_text.trim()) != "YYYY-MM-DD" {
+                push_unsupported(mut parser, call_span, "unsupported Informatica TO_DATE format mask: $fmt_text")
+                return .None
+            }
+            let tid = store.push_type(.Date)
+            let id = store.push_expr(.Cast { expr: args[0], target_type: tid, try_cast: false }, call_span)
+            if !record_node(mut parser, id, 1 + get_weight(parser, args[0]), .Temporal, call_span) { return .None }
+            .Some(id)
+        },
+    }
+}
+
+/// Lowers Informatica `TRUNC` for both temporal and numeric operands.
+priv fn lower_trunc(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.is_empty() || args.len() > 2 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica TRUNC requires 1 or 2 arguments"))
+        return .None
+    }
+    if args.len() == 1 {
+        match get_kind(parser, args[0]) {
+            .Temporal => {
+                let day_lit = store.push_expr(.StringLit { text: store.interner.intern("day"), national: false }, call_span)
+                let id = store.push_expr(.BuiltinCall { kind: .DateTrunc, distinct: false, args: store.push_expr_list([day_lit, args[0]]) }, call_span)
+                if !record_node(mut parser, id, 2 + get_weight(parser, args[0]), .Temporal, call_span) { return .None }
+                return .Some(id)
+            },
+            .Numeric => { return build_numeric_trunc(mut parser, mut store, args[0], 0, call_span) },
+            _ => {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.OperatorAmbiguous, call_span, "1-argument Informatica TRUNC on untyped operand is ambiguous between date and numeric truncation"))
+                return .None
+            },
+        }
+    }
+    if string_literal_text(store, args[1]) is .Some(fmt_text) {
+        let .Some(part) = parse_infa_date_part(fmt_text) else {
+            push_unsupported(mut parser, call_span, "unsupported Informatica date TRUNC format: $fmt_text")
+            return .None
+        }
+        let unit_lit = store.push_expr(.StringLit { text: store.interner.intern(part.as_lower()), national: false }, call_span)
+        let id = store.push_expr(.BuiltinCall { kind: .DateTrunc, distinct: false, args: store.push_expr_list([unit_lit, args[0]]) }, call_span)
+        if !record_node(mut parser, id, 2 + get_weight(parser, args[0]), .Temporal, call_span) { return .None }
+        return .Some(id)
+    }
+    let .Some(scale_val) = bloodglot.ir.signed_int_literal(store, args[1]) else {
+        push_unsupported(mut parser, call_span, "Informatica TRUNC second argument must be a literal integer scale or date unit string")
+        return .None
+    }
+    build_numeric_trunc(mut parser, mut store, args[0], scale_val, call_span)
+}
+
+/// Lowers Informatica `SYSDATE`, `SYSTIMESTAMP`, `GET_DATE_PART`, `ADD_TO_DATE`, and `DATE_DIFF`.
+priv fn lower_date_func(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match upper_name {
+        "SYSDATE" | "SYSTIMESTAMP" => {
+            if !args.is_empty() {
+                push_unsupported(mut parser, call_span, "Informatica SYSDATE/SYSTIMESTAMP with format arguments is not supported")
+                return .None
+            }
+            let id = store.push_expr(.BuiltinCall { kind: .CurrentTimestamp, distinct: false, args: bloodglot.ir.LIST_EMPTY }, call_span)
+            if !record_node(mut parser, id, 1, .Temporal, call_span) { return .None }
+            .Some(id)
+        },
+        "GET_DATE_PART" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "GET_DATE_PART") { return .None }
+            let .Some(unit_str) = string_literal_text(store, args[1]) else {
+                push_unsupported(mut parser, call_span, "Informatica GET_DATE_PART unit must be a string literal")
+                return .None
+            }
+            let .Some(part) = parse_infa_date_part(unit_str) else {
+                push_unsupported(mut parser, call_span, "unsupported Informatica GET_DATE_PART unit: $unit_str")
+                return .None
+            }
+            let part_expr = store.push_expr(.DatePartLit { part }, call_span)
+            let id = store.push_expr(.BuiltinCall { kind: .Extract, distinct: false, args: store.push_expr_list([part_expr, args[0]]) }, call_span)
+            if !record_node(mut parser, id, 2 + get_weight(parser, args[0]), .Numeric, call_span) { return .None }
+            .Some(id)
+        },
+        "ADD_TO_DATE" => {
+            if !require_arity(mut parser, args.len(), 3, call_span, "ADD_TO_DATE") { return .None }
+            let .Some(unit_str) = string_literal_text(store, args[1]) else {
+                push_unsupported(mut parser, call_span, "Informatica ADD_TO_DATE unit must be a string literal")
+                return .None
+            }
+            let .Some(part) = parse_infa_date_part(unit_str) else {
+                push_unsupported(mut parser, call_span, "unsupported Informatica ADD_TO_DATE unit: $unit_str")
+                return .None
+            }
+            let part_expr = store.push_expr(.DatePartLit { part }, call_span)
+            let id = store.push_expr(.BuiltinCall { kind: .DateAdd, distinct: false, args: store.push_expr_list([part_expr, args[2], args[0]]) }, call_span)
+            if !record_node(mut parser, id, 2 + get_weight(parser, args[0]) + get_weight(parser, args[2]), .Temporal, call_span) { return .None }
+            .Some(id)
+        },
+        _ => {
+            push_unsupported(mut parser, call_span, "Informatica DATE_DIFF returns fractional double intervals and cannot lower safely to integer SQL DATEDIFF")
+            .None
+        },
+    }
+}
+
+/// Lowers a direct builtin Informatica function with exact arity checking.
+priv fn lower_simple_builtin(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    expected: u64,
+    name: view str,
+    kind: bloodglot.ir.BuiltinFunc,
+    out_kind: ExprKind,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), expected, call_span, name) { return .None }
+    let id = store.push_expr(.BuiltinCall { kind, distinct: false, args: store.push_expr_list(args) }, call_span)
+    if !record_node(mut parser, id, 1 + args_weight, out_kind, call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers `LTRIM`, `RTRIM`, `LPAD`, `RPAD`, `ROUND`, `NVL`, and `NVL2`.
+priv fn lower_trim_pad_or_null(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match upper_name {
+        "NVL" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "NVL") { return .None }
+            let out_kind = merge_kinds([get_kind(parser, args[0]), get_kind(parser, args[1])])
+            let id = store.push_expr(.Coalesce { args: store.push_expr_list(args) }, call_span)
+            if !record_node(mut parser, id, 1 + args_weight, out_kind, call_span) { return .None }
+            .Some(id)
+        },
+        "NVL2" => {
+            if !require_arity(mut parser, args.len(), 3, call_span, "NVL2") { return .None }
+            let out_kind = merge_kinds([get_kind(parser, args[1]), get_kind(parser, args[2])])
+            let not_null = store.push_expr(.IsNull { expr: args[0], negated: true }, call_span)
+            let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: not_null, then_expr: args[1] }])
+            let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: args[2] }, call_span)
+            if !record_node(mut parser, id, 2 + args_weight, out_kind, call_span) { return .None }
+            .Some(id)
+        },
+        "LTRIM" | "RTRIM" => {
+            if args.is_empty() || args.len() > 2 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica $upper_name requires 1 or 2 arguments"))
+                return .None
+            }
+            let mode: bloodglot.ir.TrimMode = if upper_name == "LTRIM" { .Leading } else { .Trailing }
+            let chars = if args.len() == 2 { args[1] } else { bloodglot.ir.EXPR_NONE }
+            let id = store.push_expr(.Trim { expr: args[0], chars, mode }, call_span)
+            if !record_node(mut parser, id, 1 + args_weight, .String, call_span) { return .None }
+            .Some(id)
+        },
+        "LPAD" | "RPAD" => {
+            if args.len() < 2 || args.len() > 3 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica LPAD/RPAD requires 2 or 3 arguments"))
+                return .None
+            }
+            let pad_args: Vec<bloodglot.ir.ExprId> = if args.len() == 2 {
+                let sp_lit = store.push_expr(.StringLit { text: store.interner.intern(" "), national: false }, call_span)
+                [args[0], args[1], sp_lit]
+            } else {
+                args
+            }
+            let id = store.push_expr(.Pad { args: store.push_expr_list(pad_args), is_left: upper_name == "LPAD" }, call_span)
+            if !record_node(mut parser, id, 2 + args_weight, .String, call_span) { return .None }
+            .Some(id)
+        },
+        _ => {
+            if args.is_empty() || args.len() > 2 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica ROUND requires 1 or 2 arguments"))
+                return .None
+            }
+            if args.len() == 2 && string_literal_text(store, args[1]).is_some() {
+                push_unsupported(mut parser, call_span, "Informatica date ROUND with format string is not supported")
+                return .None
+            }
+            let id = store.push_expr(.BuiltinCall { kind: .Round, distinct: false, args: store.push_expr_list(args) }, call_span)
+            if !record_node(mut parser, id, 1 + args_weight, .Numeric, call_span) { return .None }
+            .Some(id)
+        },
+    }
+}
+
+/// Dispatches a parsed Informatica PowerCenter function call to canonical IR expressions.
+priv fn lower_infa_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let args_weight: u64 = 0
+    for arg_id in args { args_weight += get_weight(parser, arg_id) }
+
+    match upper_name {
+        "IIF" => lower_iif(mut parser, mut store, args, call_span),
+        "DECODE" => lower_decode(mut parser, mut store, args, call_span),
+        "ISNULL" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "ISNULL") { return .None }
+            let id = store.push_expr(.IsNull { expr: args[0], negated: false }, call_span)
+            if !record_node(mut parser, id, 1 + args_weight, .Bool, call_span) { return .None }
+            .Some(id)
+        },
+        "IS_SPACES" => lower_is_spaces(mut parser, mut store, args, call_span),
+        "NVL" | "NVL2" | "LTRIM" | "RTRIM" | "LPAD" | "RPAD" | "ROUND" => {
+            lower_trim_pad_or_null(mut parser, mut store, upper_name, args, args_weight, call_span)
+        },
+        "UPPER" => lower_simple_builtin(mut parser, mut store, args, 1, "UPPER", .Upper, .String, args_weight, call_span),
+        "LOWER" => lower_simple_builtin(mut parser, mut store, args, 1, "LOWER", .Lower, .String, args_weight, call_span),
+        "LENGTH" => lower_simple_builtin(mut parser, mut store, args, 1, "LENGTH", .Length, .Numeric, args_weight, call_span),
+        "ABS" => lower_simple_builtin(mut parser, mut store, args, 1, "ABS", .Abs, .Numeric, args_weight, call_span),
+        "CEIL" => lower_simple_builtin(mut parser, mut store, args, 1, "CEIL", .Ceil, .Numeric, args_weight, call_span),
+        "FLOOR" => lower_simple_builtin(mut parser, mut store, args, 1, "FLOOR", .Floor, .Numeric, args_weight, call_span),
+        "CONCAT" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "CONCAT") { return .None }
+            build_infa_concat_many(mut parser, mut store, [args[0], args[1]], call_span)
+        },
+        "SUBSTR" => lower_substr(mut parser, mut store, args, args_weight, call_span),
+        "INSTR" | "REPLACESTR" => lower_instr_or_replace(mut parser, mut store, upper_name, args, args_weight, call_span),
+        "TO_INTEGER" | "TO_DECIMAL" | "TO_FLOAT" | "TO_CHAR" | "TO_DATE" => {
+            lower_infa_cast(mut parser, mut store, upper_name, args, args_weight, call_span)
+        },
+        "TRUNC" => lower_trunc(mut parser, mut store, args, call_span),
+        "SYSDATE" | "SYSTIMESTAMP" | "GET_DATE_PART" | "ADD_TO_DATE" | "DATE_DIFF" => {
+            lower_date_func(mut parser, mut store, upper_name, args, call_span)
+        },
+        _ => {
+            push_unsupported(mut parser, call_span, "unsupported Informatica function: $upper_name")
+            let callee = store.interner.intern(upper_name)
+            let id = store.push_dynamic_call(
+                bloodglot.ir.DynamicCallSpec {
+                    catalog: bloodglot.ir.SYM_NONE
+                    catalog_quoted: false
+                    schema: bloodglot.ir.SYM_NONE
+                    schema_quoted: false
+                    callee
+                    callee_quoted: false
+                    distinct: false
+                    args: store.push_expr_list(args)
+                },
+                call_span
+            )
+            if !record_node(mut parser, id, 1 + args_weight, .Unknown, call_span) { return .None }
+            .Some(id)
+        },
+    }
+}

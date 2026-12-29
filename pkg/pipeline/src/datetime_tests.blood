@@ -1,0 +1,84 @@
+namespace bloodglot.pipeline
+
+priv fn tsql_sql(target: bloodglot.dialect.Kind, text: str) -> str {
+    let request: Request = Request.sql("tsql", target, text)
+    request.allow_unverified_target = true
+    request.column_types = [
+        ColumnType { name: "dt", type_sql: "DATETIME" },
+        ColumnType { name: "sd", type_sql: "SMALLDATETIME" },
+        ColumnType { name: "d2", type_sql: "DATETIME2" },
+        ColumnType { name: "da", type_sql: "DATE" },
+        ColumnType { name: "tm", type_sql: "TIME" },
+    ]
+    let outcome: Outcome = compile(request)
+    if outcome.status == .Compiled { outcome.sql } else { "failed: ${outcome.reason_code.as_str()}" }
+}
+
+test "tsql keeps datetime types as written" {
+    for sql in [
+        "SELECT CAST(CAST(d AS DATETIME) AS VARCHAR(30)) AS y FROM t",
+        "SELECT CAST(d AS SMALLDATETIME) AS a, CAST(d AS DATETIME2) AS b, CAST(d AS DATETIME2(3)) AS c, CAST(d AS DATETIMEOFFSET) AS e, CAST(d AS TIME) AS f FROM t",
+        "SELECT TRY_CONVERT(SMALLDATETIME, s, 120) AS a, CONVERT(VARCHAR(30), CAST(d AS DATETIME), 121) AS b FROM t",
+    ] {
+        let req: Request = Request.sql("tsql", .TSql, sql)
+        req.allow_unverified_target = true
+        assert compile(req).sql == sql
+    }
+    let legacy_req: Request = Request.sql("tsql", .TSql, "SELECT CAST(d AS DATETIME) AS y FROM t")
+    legacy_req.allow_unverified_target = true
+    let legacy: Outcome = compile(legacy_req)
+    let small_req: Request = Request.sql("tsql", .TSql, "SELECT CAST(d AS SMALLDATETIME) AS y FROM t")
+    small_req.allow_unverified_target = true
+    let small: Outcome = compile(small_req)
+    let current_req: Request = Request.sql("tsql", .TSql, "SELECT CAST(d AS DATETIME2) AS y FROM t")
+    current_req.allow_unverified_target = true
+    let current: Outcome = compile(current_req)
+    assert legacy.fingerprint_sha256 != current.fingerprint_sha256 && legacy.fingerprint_sha256 != small.fingerprint_sha256
+}
+
+test "datetime casts cross dialects only without rounding" {
+    let kept: Vec<(bloodglot.dialect.Kind, str, str)> = [
+        (.DuckDb, "SELECT CAST(da AS DATETIME) AS y FROM t", "SELECT CAST(da AS TIMESTAMP) AS y FROM t"),
+        (.Databricks, "SELECT CAST(dt AS DATETIME) AS y FROM t", "SELECT CAST(dt AS TIMESTAMP) AS y FROM t"),
+        (.DuckDb, "SELECT CAST('2024-01-02 03:04:05.997' AS DATETIME) AS y FROM t", "SELECT CAST('2024-01-02 03:04:05.997' AS TIMESTAMP) AS y FROM t"),
+        (.DuckDb, "SELECT CAST('2024-01-02 03:04' AS SMALLDATETIME) AS y FROM t", "SELECT CAST('2024-01-02 03:04' AS TIMESTAMP) AS y FROM t"),
+        (.DuckDb, "SELECT CAST(dt AS DATE) AS y FROM t", "SELECT CAST(dt AS DATE) AS y FROM t"),
+        (.DuckDb, "SELECT CONVERT(VARCHAR(10), dt, 120) AS y FROM t", "SELECT CAST(CAST(dt AS DATE) AS VARCHAR) AS y FROM t"),
+        (.MySQL, "SELECT CAST(dt AS DATETIME) AS y FROM t", "SELECT CAST(dt AS DATETIME(6)) AS y FROM t"),
+    ]
+    for (target, sql, expected) in kept { assert tsql_sql(target, sql) == expected }
+    for sql in [
+        "SELECT CAST(d2 AS DATETIME) AS y FROM t",
+        "SELECT CAST(dt AS SMALLDATETIME) AS y FROM t",
+        "SELECT CAST('2024-01-02 03:04:05.999' AS DATETIME) AS y FROM t",
+        "SELECT CAST('2024-01-02 03:04:05' AS SMALLDATETIME) AS y FROM t",
+        "SELECT CAST(dt AS DATETIME2) AS y FROM t",
+        "SELECT CAST(dt AS TIME) AS y FROM t",
+        "SELECT CAST(dt AS INT) AS y FROM t",
+        "SELECT CAST(42 AS DATETIME) AS y FROM t",
+    ] {
+        assert tsql_sql(.DuckDb, sql) == "failed: unsupported_construct"
+    }
+    assert tsql_sql(.DuckDb, "SELECT CAST(other AS DATETIME) AS y FROM t") == "failed: operator_ambiguous"
+    assert tsql_sql(.ClickHouse, "SELECT CAST(da AS DATETIME) AS y FROM t") == "failed: type_unsupported"
+}
+
+test "default text and rounded comparisons of tsql times fail closed" {
+    for sql in [
+        "SELECT CAST(dt AS VARCHAR(30)) AS y FROM t",
+        "SELECT CAST(sd AS VARCHAR(10)) AS y FROM t",
+        "SELECT CAST(d2 AS VARCHAR(30)) AS y FROM t",
+        "SELECT CAST(tm AS VARCHAR(16)) AS y FROM t",
+        "SELECT LEFT(GETDATE(), 11) AS y FROM t",
+        "SELECT CONCAT('x', dt) AS y FROM t",
+        "SELECT CAST(COALESCE(dt, dt) AS VARCHAR(30)) AS y FROM t",
+        "SELECT da FROM t WHERE dt <= '2024-12-31 23:59:59.999'",
+        "SELECT da FROM t WHERE dt BETWEEN '2024-01-01' AND '2024-12-31 23:59:59.999'",
+        "SELECT da FROM t WHERE dt = d2",
+        "SELECT DATEADD(MILLISECOND, 1, dt) AS y FROM t",
+    ] {
+        assert tsql_sql(.DuckDb, sql) == "failed: unsupported_construct"
+    }
+    assert tsql_sql(.DuckDb, "SELECT CAST(d2 AS VARCHAR(19)) AS y FROM t") == "SELECT LEFT(CAST(d2 AS VARCHAR), CAST(19 AS BIGINT)) AS y FROM t"
+    assert tsql_sql(.DuckDb, "SELECT da FROM t WHERE dt <= '2024-12-31 23:59:59.997' AND d2 < GETDATE()") == "SELECT da FROM t WHERE dt <= '2024-12-31 23:59:59.997' AND d2 < CURRENT_TIMESTAMP"
+}

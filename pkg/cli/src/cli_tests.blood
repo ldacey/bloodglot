@@ -1,0 +1,96 @@
+namespace bloodglot.cli
+
+test "batch jsonl evaluator handles valid queries, numeric ids, invalid utf8, malformed json, and unknown dialects" {
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        0x62, 0x6c, 0x6f, 0x6f, 0x64, 0x67, 0x6c, 0x6f,
+        0x74, 0x5f, 0x74, 0x65, 0x73, 0x74, 0x5f, 0x31
+    ])
+    let line: str = "{\"id\":42,\"mode\":\"stmt\",\"source_lang\":\"tsql\",\"target_dialect\":\"duckdb\",\"text\":\"WITH c AS (SELECT id FROM raw.t) SELECT TOP (3) ISNULL(id, 0) FROM c\"}"
+    let resp: str = eval_batch_line(line, key)
+    assert resp.contains("\"id\":\"42\"")
+    assert resp.contains("\"status\":\"compiled\"")
+    assert resp.contains("\"physical_tables\":[\"raw.t\"]")
+    assert resp.contains("LIMIT 3")
+
+    let bad_utf8: Vec<u8> = [0xFF, 0xFE, 0x7B]
+    let resp_utf8: str = eval_batch_bytes(bad_utf8, key)
+    assert resp_utf8.contains("\"status\":\"failed_closed\"")
+    assert resp_utf8.contains("\"reason_code\":\"invalid_request\"")
+
+    let bad_json: str = eval_batch_line("{not valid json", key)
+    assert bad_json.contains("\"status\":\"failed_closed\"")
+    assert bad_json.contains("\"reason_code\":\"invalid_request\"")
+
+    let bad_dialect: str = eval_batch_line("{\"id\":\"d1\",\"source_lang\":\"duckdb\",\"target_dialect\":\"unknown_dialect\",\"text\":\"SELECT 1\"}", key)
+    assert bad_dialect.contains("\"status\":\"failed_closed\"")
+    assert bad_dialect.contains("\"reason_code\":\"unsupported_dialect\"")
+
+    let expr_target_batch: str = eval_batch_line("{\"id\":\"d2\",\"source_lang\":\"duckdb\",\"target_dialect\":\"datastage\",\"text\":\"SELECT 1\"}", key)
+    assert expr_target_batch.contains("\"status\":\"failed_closed\"")
+    assert expr_target_batch.contains("\"reason_code\":\"unsupported_dialect\"")
+
+    let unverified_default: str = eval_batch_line("{\"id\":\"u1\",\"source_lang\":\"tsql\",\"target_dialect\":\"bigquery\",\"text\":\"SELECT TOP 5 a FROM dbo.t\"}", key)
+    assert unverified_default.contains("\"status\":\"failed_closed\"")
+    assert unverified_default.contains("\"reason_code\":\"unsupported_dialect\"")
+    assert unverified_default.contains("\"sql\":\"\"")
+    assert unverified_default.contains("\"physical_tables\":[\"dbo.t\"]")
+    assert unverified_default.contains("--allow-unverified-target")
+
+    let unverified_opt_in: str = eval_batch_line("{\"id\":\"u2\",\"source_lang\":\"tsql\",\"target_dialect\":\"bigquery\",\"allow_unverified_target\":true,\"text\":\"SELECT TOP 5 a FROM dbo.t\"}", key)
+    assert unverified_opt_in.contains("\"status\":\"compiled\"")
+    assert unverified_opt_in.contains("SELECT a FROM dbo.t LIMIT 5")
+}
+
+test "cli help, languages, and source-only expression target error formatting" {
+    let .Some((help_code, help_text)) = eval_info_command(["--help"]) else { assert false; return }
+    assert help_code == 0
+    assert help_text.contains("transpile")
+    assert help_text.contains("lineage")
+    assert help_text.contains("fingerprint")
+    assert help_text.contains("batch")
+    assert help_text.contains("batch-eval")
+    assert help_text.contains("languages [--json]")
+    assert help_text.contains("--from")
+    assert help_text.contains("--to")
+    assert help_text.contains("--allow-unverified-target")
+    assert help_text.contains("--expr")
+    assert help_text.contains("--rtrim")
+    assert help_text.contains("--strict-collation")
+    assert help_text.contains("--column-types")
+    assert help_text.contains("--schemas")
+
+    let .Some((short_code, short_text)) = eval_info_command(["-h"]) else { assert false; return }
+    assert short_code == 0 && short_text == help_text
+
+    let .Some((word_code, word_text)) = eval_info_command(["help"]) else { assert false; return }
+    assert word_code == 0 && word_text == help_text
+
+    let .Some((ver_code, ver_text)) = eval_info_command(["--version"]) else { assert false; return }
+    assert ver_code == 0 && ver_text == "bloodglot 0.1.0"
+    let .Some((short_ver_code, short_ver_text)) = eval_info_command(["-V"]) else { assert false; return }
+    assert short_ver_code == 0 && short_ver_text == "bloodglot 0.1.0"
+    let .Some((word_ver_code, word_ver_text)) = eval_info_command(["version"]) else { assert false; return }
+    assert word_ver_code == 0 && word_ver_text == "bloodglot 0.1.0"
+
+    let .Some((lang_code, lang_text)) = eval_info_command(["languages"]) else { assert false; return }
+    assert lang_code == 0
+    assert lang_text.contains("Tier 1: Verified SQL Targets and Sources")
+    assert lang_text.contains("Tier 2: Source-Only SQL Dialects")
+    assert lang_text.contains("Tier 3: Source-Only Legacy Expression Frontends")
+    assert lang_text.contains("databricks")
+    assert lang_text.contains("tsql")
+    assert lang_text.contains("datastage")
+
+    let .Some((json_code, json_text)) = eval_info_command(["languages", "--json"]) else { assert false; return }
+    assert json_code == 0
+    assert json_text == bloodglot.pipeline.encode_languages_json()
+
+    let .Some((bad_flag_code, bad_flag_text)) = eval_info_command(["languages", "--bogus"]) else { assert false; return }
+    assert bad_flag_code == 1
+    assert bad_flag_text == "error: unknown flag for languages: --bogus"
+
+    assert format_target_dialect_error("datastage") == "error: source-only expression frontend cannot be a target dialect: datastage"
+    assert format_target_dialect_error("POWERQUERY") == "error: source-only expression frontend cannot be a target dialect: POWERQUERY"
+    assert format_target_dialect_error("abap") == "error: source-only expression frontend cannot be a target dialect: abap"
+    assert format_target_dialect_error("unknown_dialect") == "error: unsupported target dialect: unknown_dialect"
+}

@@ -1,0 +1,26 @@
+-- Measure: Analysis - Years Above Avg (Emissions)
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CitySelected = SELECTEDVALUE('City Lookup'[City])
+
+VAR YearsAbove = 
+    COUNTROWS(
+        FILTER(
+            VALUES('City Metrics'[Year]),
+            VAR CityScore = 
+                CALCULATE(
+                    [Avg Emissions],
+                    'City Lookup'[City] = CitySelected
+                )
+            VAR GlobalAvg = 
+                CALCULATE(
+                    [Avg Emissions],
+                    ALL('City Lookup'[City])
+                )
+            RETURN CityScore < GlobalAvg  
+        )
+    )
+
+RETURN YearsAbove

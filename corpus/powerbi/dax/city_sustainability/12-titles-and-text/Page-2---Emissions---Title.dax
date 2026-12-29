@@ -1,0 +1,17 @@
+-- Measure: Page 2 - Emissions - Title
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR TrendValue = [Analysis - Trend Direction (Emissions)]
+VAR TrendEmoji = 
+    SWITCH(
+        TrendValue,
+        "improving", "↗",
+        "declining", "↘",
+        "stable", "→",
+        ""
+    )
+
+RETURN
+"Emission Levels " & TrendValue & " " & TrendEmoji

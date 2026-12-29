@@ -1,0 +1,44 @@
+-- Measure: Page 1 - Bar Chart - Title
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MetricOrder = SELECTEDVALUE('Parameter'[Parameter Order])
+VAR MetricName = 
+    SWITCH(
+        MetricOrder,
+        0, "Livability Index",
+        1, "Housing Affordability",
+        2, "Transit Quality",
+        3, "Green Space",
+        4, "Emissions",
+        "Selected Metric"
+    )
+VAR CurrentYear = MAX('City Metrics'[Year])
+
+
+VAR TopCityTable = 
+    ADDCOLUMNS(
+        ALL('City Lookup'[City]),
+        "@Value", CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear)
+    )
+VAR TopCity = TOPN(1, TopCityTable, [@Value], DESC)
+VAR TopCityName = MAXX(TopCity, 'City Lookup'[City])
+VAR TopValue = MAXX(TopCity, [@Value])
+
+
+VAR BottomCity = TOPN(1, TopCityTable, [@Value], ASC)
+VAR BottomCityName = MAXX(BottomCity, 'City Lookup'[City])
+VAR BottomValue = MAXX(BottomCity, [@Value])
+
+
+VAR CityGap = TopValue - BottomValue
+VAR GapPct = DIVIDE(CityGap, BottomValue, 0)
+
+VAR TitleText = 
+    TopCityName & " leads in " & MetricName & 
+    " (" & FORMAT(TopValue, "0.0") & " pts) ⁕ " &
+    FORMAT(GapPct, "0.0%") & " ahead of " & BottomCityName
+
+RETURN
+TitleText

@@ -1,0 +1,12 @@
+/// Manifest for bloodglot.frontend.m_query Power Query M expression frontend.
+Package {
+    name: "bloodglot.frontend.m_query"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

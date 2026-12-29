@@ -1,0 +1,9 @@
+-- Measure: All Cities Benchmark
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+CALCULATE(
+    [Selected Metric],
+    ALL('City Lookup'[City])
+)

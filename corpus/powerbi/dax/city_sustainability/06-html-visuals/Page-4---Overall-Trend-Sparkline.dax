@@ -1,0 +1,121 @@
+-- Measure: Page 4 - Overall Trend Sparkline
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City])
+VAR CurrentYear = SELECTEDVALUE('City Metrics'[Year])
+
+VAR XMinYear = 2015
+VAR XMaxYear = CurrentYear 
+
+
+VAR SparklineTable = 
+    ADDCOLUMNS(
+        CALCULATETABLE(
+            FILTER(
+                ALL('City Metrics'[Year]),
+                'City Metrics'[Year] >= 2015 && 'City Metrics'[Year] <= CurrentYear
+            ),
+            'City Lookup'[City] = CurrentCity
+        ),
+        "@Year", 'City Metrics'[Year],
+        "@OverallScore", 
+            VAR L = CALCULATE([Avg Livability Score])
+            VAR A = CALCULATE([Avg Housing Affordability])
+            VAR T = CALCULATE([Avg Transit Score])
+            VAR E = 100 - CALCULATE([Avg Emissions])
+            VAR G = CALCULATE([Avg Green Space])
+            RETURN (L + A + T + E + G) / 5,
+        "@X", 5 + INT(74 * DIVIDE('City Metrics'[Year] - XMinYear, CurrentYear - XMinYear))
+    )
+
+VAR YMinValue = MINX(SparklineTable, [@OverallScore])
+VAR YMaxValue = MAXX(SparklineTable, [@OverallScore])
+VAR YRange = YMaxValue - YMinValue
+VAR SafeRange = IF(YRange = 0, 1, YRange)
+
+VAR SparklineTableWithY = 
+    ADDCOLUMNS(
+        SparklineTable,
+        "@Y", 4 + INT(16 * DIVIDE([@OverallScore] - YMinValue, SafeRange))
+    )
+
+VAR Points = 
+    CONCATENATEX(
+        SparklineTableWithY,
+        [@X] & "," & (24 - [@Y]),
+        " ",
+        [@Year],
+        ASC
+    )
+
+VAR LastX = MAXX(SparklineTableWithY, [@X])
+
+
+VAR LowYear = MINX(FILTER(SparklineTableWithY, [@OverallScore] = YMinValue), [@Year])
+VAR LowX = MINX(FILTER(SparklineTableWithY, [@Year] = LowYear), [@X])
+VAR LowY = 24 - MINX(FILTER(SparklineTableWithY, [@Year] = LowYear), [@Y])
+
+
+VAR PeakYear = MAXX(FILTER(SparklineTableWithY, [@OverallScore] = YMaxValue), [@Year])
+VAR PeakX = MAXX(FILTER(SparklineTableWithY, [@Year] = PeakYear), [@X])
+VAR PeakY = 24 - MAXX(FILTER(SparklineTableWithY, [@Year] = PeakYear), [@Y])
+
+VAR GradID = "gradBase" & SUBSTITUTE(SUBSTITUTE(CurrentCity, " ", ""), "-", "") & CurrentYear
+
+
+VAR BulletLow = 
+    IF(
+        CurrentYear > 2015,
+        "<circle cx='" & LowX & "' cy='" & LowY & "' r='3' fill='%23C75B5B' stroke='white' stroke-width='1.5'>" &
+        "<animate attributeName='opacity' from='0' to='1' dur='0.5s' begin='1s' fill='freeze' />" &
+        "</circle>",
+        ""
+    )
+
+VAR BulletPeak = 
+    IF(
+        CurrentYear > 2015,
+        "<circle cx='" & PeakX & "' cy='" & PeakY & "' r='3' fill='%230066CC' stroke='white' stroke-width='1.5'>" &
+        "<animate attributeName='opacity' from='0' to='1' dur='0.5s' begin='1s' fill='freeze' />" &
+        "</circle>",
+        ""
+    )
+
+VAR SVG_Raw =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 84 28'>" &
+    "<defs>" &
+    "<linearGradient id='" & GradID & "' x1='0' y1='0' x2='0' y2='24' gradientUnits='userSpaceOnUse'>" &
+    "<stop stop-color='%230066CC' offset='0' />" &
+    "<stop stop-color='transparent' offset='1' />" &
+    "</linearGradient>" &
+    "</defs>" &
+    
+  
+    "<polyline fill='url(%23" & GradID & ")' fill-opacity='0.18' " &
+    "stroke='none' " &
+    "points='0 24 " & Points & " " & LastX & " 24'>" &
+    "<animate attributeName='fill-opacity' from='0' to='0.18' dur='0.5s' begin='1s' fill='freeze' />" &
+    "</polyline>" &
+    
+    
+    "<polyline fill='none' " &
+    "stroke='%23B8B8B8' stroke-width='0.9' stroke-linecap='round' stroke-linejoin='round' " &
+    "points='" & Points & "' " &
+    "stroke-dasharray='500' stroke-dashoffset='500'>" &
+    "<animate attributeName='stroke-dashoffset' from='500' to='0' dur='1.2s' begin='0s' fill='freeze' />" &
+    "</polyline>" &
+    
+    BulletLow &
+    BulletPeak &
+    "</svg>"
+
+VAR SVGImageURL = 
+    IF(
+        NOT(ISBLANK(CurrentCity)) && CurrentYear >= 2015,
+        "data:image/svg+xml;utf8," & SVG_Raw,
+        BLANK()
+    )
+
+RETURN SVGImageURL

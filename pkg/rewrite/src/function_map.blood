@@ -1,0 +1,646 @@
+/// Cross-dialect function map lowerings for string predicates, JSON extraction, regex extract, dates, and arrays.
+namespace bloodglot.rewrite
+
+/// Reports whether a JSON path string belongs to the proven simple dotted-field subset ($.a.b).
+priv fn is_simple_json_path(path: view str) -> bool {
+    let raw: [u8] = path
+    if raw.len() < 3 || raw[0] != '$' || raw[1] != '.' { return false }
+    let segment_start = true
+    for idx in 2..raw.len() {
+        let b = raw[idx]
+        if b == '.' {
+            if segment_start || idx + 1 >= raw.len() { return false }
+            segment_start = true
+            continue
+        }
+        let is_alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let is_digit = b >= '0' && b <= '9'
+        if segment_start {
+            if !is_alpha { return false }
+            segment_start = false
+        } else if !is_alpha && !is_digit {
+            return false
+        }
+    }
+    !segment_start
+}
+
+/// Reports whether raw bytes at pos match pattern verbatim.
+priv fn match_bytes_at(raw: [u8], pos: u64, pattern: view str) -> bool {
+    let pat: [u8] = pattern
+    if pos + pat.len() > raw.len() { return false }
+    for offset in 0..pat.len() {
+        if raw[pos + offset] != pat[offset] { return false }
+    }
+    true
+}
+
+/// Translates Java SimpleDateFormat tokens into Snowflake TO_CHAR or DuckDB strftime/strptime format strings.
+priv fn translate_java_datetime_format(fmt: view str, to_snowflake: bool) -> Option<str> {
+    let raw: [u8] = fmt
+    if raw.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    let pos: u64 = 0
+    while pos < raw.len() {
+        if match_bytes_at(raw, pos, "yyyy") {
+            if pos + 4 < raw.len() && raw[pos + 4] == 'y' { return .None }
+            out.push_str(if to_snowflake { "YYYY" } else { "%Y" })
+            pos += 4
+            continue
+        }
+        if match_bytes_at(raw, pos, "MM") {
+            if pos + 2 < raw.len() && raw[pos + 2] == 'M' { return .None }
+            out.push_str(if to_snowflake { "MM" } else { "%m" })
+            pos += 2
+            continue
+        }
+        if match_bytes_at(raw, pos, "dd") {
+            if pos + 2 < raw.len() && raw[pos + 2] == 'd' { return .None }
+            out.push_str(if to_snowflake { "DD" } else { "%d" })
+            pos += 2
+            continue
+        }
+        if match_bytes_at(raw, pos, "HH") {
+            if pos + 2 < raw.len() && raw[pos + 2] == 'H' { return .None }
+            out.push_str(if to_snowflake { "HH24" } else { "%H" })
+            pos += 2
+            continue
+        }
+        if match_bytes_at(raw, pos, "mm") {
+            if pos + 2 < raw.len() && raw[pos + 2] == 'm' { return .None }
+            out.push_str(if to_snowflake { "MI" } else { "%M" })
+            pos += 2
+            continue
+        }
+        if match_bytes_at(raw, pos, "ss") {
+            if pos + 2 < raw.len() && raw[pos + 2] == 's' { return .None }
+            out.push_str(if to_snowflake { "SS" } else { "%S" })
+            pos += 2
+            continue
+        }
+        let b = raw[pos]
+        if b == '%' {
+            out.push_str(if to_snowflake { "%" } else { "%%" })
+            pos += 1
+            continue
+        }
+        let is_sep = b == '-' || b == '/' || b == ':' || b == ' ' || b == '.' || b == ',' || b == '_' || (b >= '0' && b <= '9')
+        if !is_sep { return .None }
+        out.push_byte(b)
+        pos += 1
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Pushes an unqualified target dialect function call by name as a DynamicCall node.
+priv fn push_target_call(
+    mut store: bloodglot.ir.Store,
+    callee_name: str,
+    args: [bloodglot.ir.ExprId],
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let range = store.push_expr_list(args)
+    store.push_dynamic_call_budgeted(
+        bloodglot.ir.DynamicCallSpec {
+            catalog: bloodglot.ir.SYM_NONE
+            catalog_quoted: false
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            callee: store.interner.intern(callee_name)
+            callee_quoted: false
+            distinct: false
+            args: range
+        },
+        span
+    )
+}
+
+/// Reports whether the target dialect supports STARTS_WITH, ENDS_WITH, or CONTAINS natively.
+priv fn supports_string_predicate_target(kind: bloodglot.ir.BuiltinFunc, target: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .StartsWith => match target {
+            .Databricks | .Spark | .Snowflake | .DuckDb | .Postgres | .BigQuery | .Trino | .ClickHouse => true,
+            _ => false,
+        },
+        .EndsWith => match target {
+            .Databricks | .Spark | .Snowflake | .DuckDb | .BigQuery | .Trino | .ClickHouse => true,
+            _ => false,
+        },
+        .Contains => match target {
+            .Databricks | .Spark | .Snowflake | .DuckDb => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Lowers STARTS_WITH, ENDS_WITH, and CONTAINS calls with DuckDB string coercions.
+priv fn lower_string_predicate(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    kind: bloodglot.ir.BuiltinFunc,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if ctx.opts.source_dialect != ctx.opts.target_dialect && !supports_string_predicate_target(kind, ctx.opts.target_dialect) {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "string predicate has no proven equivalent on target dialect" })
+    }
+    let crosses_to_duckdb = ctx.opts.target_dialect == .DuckDb && ctx.opts.source_dialect != .DuckDb
+    let left = if crosses_to_duckdb { ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[0] }
+    let right = if crosses_to_duckdb { ensure_cast(mut store, mapped[1], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[1] }
+    let w = 1 + get_weight(ctx.weights, left) + get_weight(ctx.weights, right)
+    charge_tree_weight(mut store, w, span)?
+    let id = store.push_expr_budgeted(.BuiltinCall { kind, distinct: false, args: store.push_expr_list([left, right]) }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Bool)
+    .Ok(id)
+}
+
+/// Reports whether a dialect clamps end-of-month dates in ADD_MONTHS like Spark/Databricks/Hive.
+priv fn is_clamping_add_months(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .Hive
+}
+
+/// Lowers ADD_MONTHS between Spark-family dialects and DuckDB.
+priv fn lower_add_months(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let base = mapped[0]
+    let months = mapped[1]
+    if ctx.opts.source_dialect == ctx.opts.target_dialect || (is_clamping_add_months(ctx.opts.source_dialect) && is_clamping_add_months(ctx.opts.target_dialect)) {
+        let w = 1 + get_weight(ctx.weights, base) + get_weight(ctx.weights, months)
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind: .AddMonths, distinct: false, args: store.push_expr_list([base, months]) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Date)
+        return .Ok(id)
+    }
+    if !is_clamping_add_months(ctx.opts.source_dialect) || ctx.opts.target_dialect != .DuckDb {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "ADD_MONTHS end-of-month rules differ or have no equivalent across these dialects" })
+    }
+    let date_base = match get_kind(ctx.kinds, base) {
+        .Date => base,
+        .Timestamp | .Null => ensure_cast(mut store, base, .Date, span, mut ctx.weights)?,
+        _ => { return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "ADD_MONTHS requires a proven DATE or TIMESTAMP first argument across dialects" }) },
+    }
+    let months_kind = get_kind(ctx.kinds, months)
+    if months_kind != .Int && months_kind != .Null {
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "ADD_MONTHS requires a proven integer month count across dialects" })
+    }
+    let shifted = push_date_add(mut store, false, date_base, months, .Month, span, mut ctx.weights)?
+    let result = ensure_cast(mut store, shifted, .Date, span, mut ctx.weights)?
+    set_kind(mut ctx.kinds, result, .Date)
+    .Ok(result)
+}
+
+/// Lowers DAYOFWEEK and WEEKOFYEAR across dialects via portable EXTRACT date parts.
+priv fn lower_day_or_week_fn(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    kind: bloodglot.ir.BuiltinFunc,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let same_family = ctx.opts.source_dialect == ctx.opts.target_dialect
+        || (is_spark_family(ctx.opts.source_dialect) && is_spark_family(ctx.opts.target_dialect))
+    if same_family {
+        let w = 1 + get_weight(ctx.weights, mapped[0])
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind, distinct: false, args: store.push_expr_list(mapped) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Int)
+        return .Ok(id)
+    }
+    let part: bloodglot.ir.DatePart = if kind == .DayOfWeek {
+        match ctx.opts.source_dialect {
+            .Databricks | .Spark | .Hive | .MySQL => .DayOfWeekFromOne,
+            .DuckDb => .DayOfWeekFromZero,
+            _ => .DayOfWeekSession,
+        }
+    } else {
+        match ctx.opts.source_dialect {
+            .Databricks | .Spark | .Hive | .MySQL | .DuckDb => .WeekIso,
+            _ => .Week,
+        }
+    }
+    if part == .Week {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "WEEKOFYEAR depends on session week settings on the source dialect" })
+    }
+    let dp = store.push_expr_budgeted(.DatePartLit { part }, span)?
+    lower_extract(mut store, [dp, mapped[0]], ctx.opts, ctx.source_spec, span, mut ctx.weights, mut ctx.kinds)
+}
+
+/// Reports whether a dialect supports SUBSTRING_INDEX natively.
+priv fn is_substring_index_dialect(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .MySQL || kind == .Hive
+}
+
+/// Lowers zero-count or empty-delimiter SUBSTRING_INDEX calls preserving NULL propagation.
+priv fn lower_empty_substring_index(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    subject: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let empty_lit = push_text_literal(mut store, "", span)?
+    if is_non_null_literal(store, subject) {
+        charge_tree_weight(mut store, 1, span)?
+        set_weight(mut ctx.weights, empty_lit, 1)
+        set_kind(mut ctx.kinds, empty_lit, .String)
+        return .Ok(empty_lit)
+    }
+    let w = 4 + get_weight(ctx.weights, subject)
+    charge_tree_weight(mut store, w, span)?
+    let cond_null = store.push_expr_budgeted(.IsNull { expr: subject, negated: false }, span)?
+    let null_str = ensure_cast(mut store, store.push_expr_budgeted(.NullLit, span)?, .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_null, then_expr: null_str }])
+    let guarded = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: empty_lit }, span)
+    set_weight(mut ctx.weights, guarded, w)
+    set_kind(mut ctx.kinds, guarded, .String)
+    .Ok(guarded)
+}
+
+/// Lowers SUBSTRING_INDEX from Spark/MySQL/Hive onto DuckDB STRING_SPLIT + slice + ARRAY_TO_STRING.
+priv fn lower_substring_index(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if ctx.opts.source_dialect == ctx.opts.target_dialect || (is_substring_index_dialect(ctx.opts.source_dialect) && is_substring_index_dialect(ctx.opts.target_dialect)) {
+        let w = 1 + get_weight(ctx.weights, mapped[0]) + get_weight(ctx.weights, mapped[1]) + get_weight(ctx.weights, mapped[2])
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind: .SubstringIndex, distinct: false, args: store.push_expr_list(mapped) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .String)
+        return .Ok(id)
+    }
+    if !is_substring_index_dialect(ctx.opts.source_dialect) || ctx.opts.target_dialect != .DuckDb {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "SUBSTRING_INDEX has no proven equivalent on target dialect" })
+    }
+    let .Some(delim_text) = literal_text(store, mapped[1]) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "SUBSTRING_INDEX requires a literal delimiter across dialects" })
+    }
+    let .Some(count_val) = signed_int_literal(store, mapped[2]) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "SUBSTRING_INDEX requires a literal integer count across dialects" })
+    }
+    if count_val == 0 || delim_text.is_empty() { return lower_empty_substring_index(mut store, mut ctx, mapped[0], span) }
+
+    let s_arg = ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    let w = 6 + get_weight(ctx.weights, s_arg) + get_weight(ctx.weights, mapped[1]) * 2
+    charge_tree_weight(mut store, w, span)?
+    let split_call = push_target_call(mut store, "STRING_SPLIT", [s_arg, mapped[1]], span)?
+    let access = if count_val > 0 {
+        bloodglot.ir.SubscriptSpec {
+            expr: split_call
+            lower: store.push_expr_budgeted(.IntLit { value: 1 }, span)?
+            upper: store.push_expr_budgeted(.IntLit { value: count_val }, span)?
+            step: bloodglot.ir.EXPR_NONE
+            is_slice: true
+        }
+    } else {
+        bloodglot.ir.SubscriptSpec {
+            expr: split_call
+            lower: store.push_expr_budgeted(.IntLit { value: count_val }, span)?
+            upper: bloodglot.ir.EXPR_NONE
+            step: bloodglot.ir.EXPR_NONE
+            is_slice: true
+        }
+    }
+    if !store.budget.charge(1) {
+        return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output expression node budget exceeded" })
+    }
+    let sliced = store.push_subscript(access, span)
+    let joined = push_target_call(mut store, "ARRAY_TO_STRING", [sliced, mapped[1]], span)?
+    set_weight(mut ctx.weights, joined, w)
+    set_kind(mut ctx.kinds, joined, .String)
+    .Ok(joined)
+}
+
+/// Reports whether a dialect supports GET_JSON_OBJECT natively.
+priv fn is_get_json_object_dialect(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .Hive
+}
+
+/// Lowers GET_JSON_OBJECT for simple dotted paths onto DuckDB JSON_EXTRACT_STRING.
+priv fn lower_get_json_object(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if ctx.opts.source_dialect == ctx.opts.target_dialect || (is_get_json_object_dialect(ctx.opts.source_dialect) && is_get_json_object_dialect(ctx.opts.target_dialect)) {
+        let w = 1 + get_weight(ctx.weights, mapped[0]) + get_weight(ctx.weights, mapped[1])
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind: .GetJsonObject, distinct: false, args: store.push_expr_list(mapped) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .String)
+        return .Ok(id)
+    }
+    if !is_get_json_object_dialect(ctx.opts.source_dialect) || ctx.opts.target_dialect != .DuckDb {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "GET_JSON_OBJECT has no proven equivalent on target dialect" })
+    }
+    let .Some(path_text) = literal_text(store, mapped[1]) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "GET_JSON_OBJECT requires a literal simple JSON path across dialects" })
+    }
+    if !is_simple_json_path(path_text) {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "GET_JSON_OBJECT path is outside the proven simple path subset ($.a.b)" })
+    }
+    let s_arg = ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    let w = 2 + get_weight(ctx.weights, s_arg) + get_weight(ctx.weights, mapped[1])
+    charge_tree_weight(mut store, w, span)?
+    let id = push_target_call(mut store, "JSON_EXTRACT_STRING", [s_arg, mapped[1]], span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .String)
+    .Ok(id)
+}
+
+/// Reports whether source and target form a supported REGEXP_EXTRACT(_ALL) lowering pair.
+priv fn is_regexp_extract_pair(kind: bloodglot.ir.BuiltinFunc, source: bloodglot.dialect.Kind, target: bloodglot.dialect.Kind) -> bool {
+    let source_spark = is_spark_family(source) || (kind == .RegexpExtract && source == .Hive)
+    let target_spark = is_spark_family(target) || (kind == .RegexpExtract && target == .Hive)
+    (source_spark && target == .DuckDb) || (source == .DuckDb && target_spark)
+}
+
+/// Lowers REGEXP_EXTRACT and REGEXP_EXTRACT_ALL with portable regex and group index translation.
+priv fn lower_regexp_extract(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    kind: bloodglot.ir.BuiltinFunc,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let result_kind = if kind == .RegexpExtract { ValueKind.String } else { ValueKind.Unknown }
+    let same_spark = (is_spark_family(ctx.opts.source_dialect) || (kind == .RegexpExtract && ctx.opts.source_dialect == .Hive))
+        && (is_spark_family(ctx.opts.target_dialect) || (kind == .RegexpExtract && ctx.opts.target_dialect == .Hive))
+    if ctx.opts.source_dialect == ctx.opts.target_dialect || same_spark {
+        let w = charge_items(mut store, mapped, span, ctx.weights)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind, distinct: false, args: store.push_expr_list(mapped) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, result_kind)
+        return .Ok(id)
+    }
+    if !is_regexp_extract_pair(kind, ctx.opts.source_dialect, ctx.opts.target_dialect) {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "REGEXP_EXTRACT/REGEXP_EXTRACT_ALL has no proven equivalent across these dialects" })
+    }
+    let .Some(pattern_text) = literal_text(store, mapped[1]) else { return .Err(regex_not_portable(span, "computed pattern")) }
+    let translated = translate_pattern(pattern_text, ctx.opts.source_dialect, ctx.opts.target_dialect, false)
+    let .Ok(portable) = translated else { return .Err(regex_not_portable(span, translated.err() ?? "pattern")) }
+
+    let group_idx: i64 = if mapped.len() == 2 {
+        if ctx.opts.source_dialect == .DuckDb { 0 } else { 1 }
+    } else {
+        let .Some(v) = signed_int_literal(store, mapped[2]) else {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "REGEXP_EXTRACT group index must be a literal non-negative integer across dialects" })
+        }
+        v
+    }
+    if group_idx < 0 || group_idx.to_u64() > portable.captures {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "REGEXP_EXTRACT group index is out of range for the pattern captures" })
+    }
+    let s_arg = if ctx.opts.target_dialect == .DuckDb { ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[0] }
+    let p_arg = push_text_literal(mut store, portable.text, span)?
+    let i_arg = store.push_expr_budgeted(.IntLit { value: group_idx }, span)?
+    let w = 4 + get_weight(ctx.weights, s_arg)
+    charge_tree_weight(mut store, w, span)?
+    let id = store.push_expr_budgeted(.BuiltinCall { kind, distinct: false, args: store.push_expr_list([s_arg, p_arg, i_arg]) }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, result_kind)
+    .Ok(id)
+}
+
+/// Lowers TO_DATE between Spark-family dialects and DuckDB CAST/STRPTIME.
+priv fn lower_to_date(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if ctx.opts.source_dialect == ctx.opts.target_dialect || (is_spark_family(ctx.opts.source_dialect) && is_spark_family(ctx.opts.target_dialect)) {
+        let w = charge_items(mut store, mapped, span, ctx.weights)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind: .ToDate, distinct: false, args: store.push_expr_list(mapped) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Date)
+        return .Ok(id)
+    }
+    let from_spark = is_spark_family(ctx.opts.source_dialect) || ctx.opts.source_dialect == .Hive
+    if !from_spark || ctx.opts.target_dialect != .DuckDb {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "TO_DATE has no proven equivalent across these dialects" })
+    }
+    if mapped.len() == 1 {
+        let arg_kind = get_kind(ctx.kinds, mapped[0])
+        if arg_kind != .String && arg_kind != .Date && arg_kind != .Timestamp && arg_kind != .Null {
+            return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "1-argument TO_DATE requires a proven string, date, timestamp, or NULL operand across dialects" })
+        }
+        let w = 2 + get_weight(ctx.weights, mapped[0])
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.Cast { expr: mapped[0], target_type: store.push_type(.Date), try_cast: false }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Date)
+        return .Ok(id)
+    }
+    let .Some(fmt_text) = literal_text(store, mapped[1]) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "2-argument TO_DATE requires a literal format string across dialects" })
+    }
+    let .Some(duck_fmt) = translate_java_datetime_format(fmt_text, false) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "TO_DATE format contains tokens without a proven equivalent: $fmt_text" })
+    }
+    let s_arg = ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    let f_arg = push_text_literal(mut store, duck_fmt, span)?
+    let w = 4 + get_weight(ctx.weights, s_arg)
+    charge_tree_weight(mut store, w, span)?
+    let parsed = push_target_call(mut store, "STRPTIME", [s_arg, f_arg], span)?
+    let id = store.push_expr_budgeted(.Cast { expr: parsed, target_type: store.push_type(.Date), try_cast: false }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Date)
+    .Ok(id)
+}
+
+/// Lowers 1-argument and 2-argument Spark/Hive TO_TIMESTAMP calls onto DuckDB.
+priv fn lower_spark_to_timestamp_duckdb(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if mapped.len() == 1 {
+        let arg_kind = get_kind(ctx.kinds, mapped[0])
+        if arg_kind == .Int {
+            let w = 1 + get_weight(ctx.weights, mapped[0])
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.BuiltinCall { kind: .ToTimestamp, distinct: false, args: store.push_expr_list(mapped) }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, .TimestampTz)
+            return .Ok(id)
+        }
+        if arg_kind == .String || arg_kind == .Date || arg_kind == .Timestamp || arg_kind == .Null {
+            let w = 2 + get_weight(ctx.weights, mapped[0])
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.Cast { expr: mapped[0], target_type: store.push_type(.Timestamp), try_cast: false }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, .Timestamp)
+            return .Ok(id)
+        }
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "1-argument TO_TIMESTAMP requires a proven integer epoch or string/temporal operand across dialects" })
+    }
+    let .Some(fmt_text) = literal_text(store, mapped[1]) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "2-argument TO_TIMESTAMP requires a literal format string across dialects" })
+    }
+    let .Some(duck_fmt) = translate_java_datetime_format(fmt_text, false) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "TO_TIMESTAMP format contains tokens without a proven equivalent: $fmt_text" })
+    }
+    let s_arg = ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    let f_arg = push_text_literal(mut store, duck_fmt, span)?
+    let w = 3 + get_weight(ctx.weights, s_arg)
+    charge_tree_weight(mut store, w, span)?
+    let id = push_target_call(mut store, "STRPTIME", [s_arg, f_arg], span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Timestamp)
+    .Ok(id)
+}
+
+/// Lowers TO_TIMESTAMP across Spark-family dialects and DuckDB.
+priv fn lower_to_timestamp(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if ctx.opts.source_dialect == ctx.opts.target_dialect || (is_spark_family(ctx.opts.source_dialect) && is_spark_family(ctx.opts.target_dialect)) {
+        let w = charge_items(mut store, mapped, span, ctx.weights)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind: .ToTimestamp, distinct: false, args: store.push_expr_list(mapped) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Timestamp)
+        return .Ok(id)
+    }
+    if ctx.opts.source_dialect == .DuckDb && is_spark_family(ctx.opts.target_dialect) && mapped.len() == 1 {
+        let arg_kind = get_kind(ctx.kinds, mapped[0])
+        if arg_kind != .Int && arg_kind != .Float && arg_kind != .Decimal && arg_kind != .Null {
+            return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "DuckDB TO_TIMESTAMP requires a proven numeric epoch operand across dialects" })
+        }
+        let w = 1 + get_weight(ctx.weights, mapped[0])
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind: .ToTimestamp, distinct: false, args: store.push_expr_list(mapped) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Timestamp)
+        return .Ok(id)
+    }
+    let from_spark = is_spark_family(ctx.opts.source_dialect) || ctx.opts.source_dialect == .Hive
+    if !from_spark || ctx.opts.target_dialect != .DuckDb {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "TO_TIMESTAMP has no proven equivalent across these dialects" })
+    }
+    lower_spark_to_timestamp_duckdb(mut store, mut ctx, mapped, span)
+}
+
+/// Lowers Spark/Hive DATE_FORMAT onto DuckDB STRFTIME or Snowflake TO_CHAR.
+priv fn lower_date_format(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let from_spark = is_spark_family(ctx.opts.source_dialect) || ctx.opts.source_dialect == .Hive
+    let to_spark = is_spark_family(ctx.opts.target_dialect) || ctx.opts.target_dialect == .Hive
+    if ctx.opts.source_dialect == ctx.opts.target_dialect || (from_spark && to_spark) {
+        let w = 1 + get_weight(ctx.weights, mapped[0]) + get_weight(ctx.weights, mapped[1])
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind: .DateFormat, distinct: false, args: store.push_expr_list(mapped) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .String)
+        return .Ok(id)
+    }
+    let to_snowflake = ctx.opts.target_dialect == .Snowflake
+    if !from_spark || (ctx.opts.target_dialect != .DuckDb && !to_snowflake) {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "DATE_FORMAT has no proven equivalent across these dialects" })
+    }
+    let arg_kind = get_kind(ctx.kinds, mapped[0])
+    if arg_kind == .TimestampTz {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "DATE_FORMAT over a zoned timestamp depends on session time zone" })
+    }
+    if arg_kind != .Date && arg_kind != .Timestamp && arg_kind != .Null {
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "DATE_FORMAT requires a proven DATE or TIMESTAMP first argument across dialects" })
+    }
+    let .Some(fmt_text) = literal_text(store, mapped[1]) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "DATE_FORMAT requires a literal format string across dialects" })
+    }
+    let .Some(target_fmt) = translate_java_datetime_format(fmt_text, to_snowflake) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "DATE_FORMAT pattern contains tokens without a proven equivalent: $fmt_text" })
+    }
+    let ts_arg = if to_snowflake || arg_kind == .Timestamp { mapped[0] } else { ensure_cast(mut store, mapped[0], .Timestamp, span, mut ctx.weights)? }
+    let f_arg = push_text_literal(mut store, target_fmt, span)?
+    let w = 3 + get_weight(ctx.weights, ts_arg)
+    charge_tree_weight(mut store, w, span)?
+    let id = push_target_call(mut store, if to_snowflake { "TO_CHAR" } else { "STRFTIME" }, [ts_arg, f_arg], span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .String)
+    .Ok(id)
+}
+
+/// Lowers ARRAY_COMPACT onto DuckDB LIST_FILTER(_x -> _x IS NOT NULL).
+priv fn lower_array_compact(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let native_target = ctx.opts.source_dialect == ctx.opts.target_dialect
+        || ctx.opts.target_dialect == .Databricks
+        || ctx.opts.target_dialect == .Spark
+        || ctx.opts.target_dialect == .Snowflake
+    if native_target {
+        let w = 1 + get_weight(ctx.weights, mapped[0])
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.BuiltinCall { kind: .ArrayCompact, distinct: false, args: store.push_expr_list(mapped) }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Unknown)
+        return .Ok(id)
+    }
+    if ctx.opts.target_dialect != .DuckDb {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "ARRAY_COMPACT has no proven equivalent on target dialect" })
+    }
+    let w = 5 + get_weight(ctx.weights, mapped[0])
+    charge_tree_weight(mut store, w, span)?
+    let param = store.push_lambda_ref(
+        bloodglot.ir.ColumnRefSpec {
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            qualifier: bloodglot.ir.SYM_NONE
+            qualifier_quoted: false
+            column: store.interner.intern("_x")
+            column_quoted: false
+        },
+        span
+    )
+    let body = store.push_expr_budgeted(.IsNull { expr: param, negated: true }, span)?
+    let lambda_expr = store.push_expr_budgeted(.Lambda { items: store.push_expr_list([param, body]), keyword: true }, span)?
+    let id = push_target_call(mut store, "LIST_FILTER", [mapped[0], lambda_expr], span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Unknown)
+    .Ok(id)
+}
+
+/// Dispatches cross-dialect builtin function map rewrites handled in this module.
+priv fn lower_function_map_builtin(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    kind: bloodglot.ir.BuiltinFunc,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    match kind {
+        .StartsWith | .EndsWith | .Contains => .Ok(.Some(lower_string_predicate(mut store, mut ctx, kind, mapped, span)?)),
+        .AddMonths => .Ok(.Some(lower_add_months(mut store, mut ctx, mapped, span)?)),
+        .DayOfWeek | .WeekOfYear => .Ok(.Some(lower_day_or_week_fn(mut store, mut ctx, kind, mapped, span)?)),
+        .SubstringIndex => .Ok(.Some(lower_substring_index(mut store, mut ctx, mapped, span)?)),
+        .GetJsonObject => .Ok(.Some(lower_get_json_object(mut store, mut ctx, mapped, span)?)),
+        .RegexpExtract | .RegexpExtractAll => .Ok(.Some(lower_regexp_extract(mut store, mut ctx, kind, mapped, span)?)),
+        .ToDate => .Ok(.Some(lower_to_date(mut store, mut ctx, mapped, span)?)),
+        .ToTimestamp => .Ok(.Some(lower_to_timestamp(mut store, mut ctx, mapped, span)?)),
+        .DateFormat => .Ok(.Some(lower_date_format(mut store, mut ctx, mapped, span)?)),
+        .ArrayCompact => .Ok(.Some(lower_array_compact(mut store, mut ctx, mapped, span)?)),
+        _ => .Ok(.None),
+    }
+}

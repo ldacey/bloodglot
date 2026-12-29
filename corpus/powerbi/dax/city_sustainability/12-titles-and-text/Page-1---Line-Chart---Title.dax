@@ -1,0 +1,32 @@
+-- Measure: Page 1 - Line Chart - Title
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CityName = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR MetricOrder = SELECTEDVALUE('Parameter'[Parameter Order])
+VAR MetricName = 
+    SWITCH(
+        MetricOrder,
+        0, "Livability Index",
+        1, "Housing Affordability",
+        2, "Transit Quality",
+        3, "Green Space",
+        4, "Emissions",
+        "Unknown Metric"
+    )
+VAR TrendValue = [Analysis - Trend Direction]
+VAR PctChange = [Analysis - Period Change %]
+
+VAR TitleText = 
+    CityName & " " & MetricName & " is " & 
+    SWITCH(
+        TrendValue,
+        "improving", "improving ↗",
+        "declining", "declining ↘",
+        "stable", "holding steady →"
+    ) & 
+    " (" & FORMAT(PctChange, "+0.0%;-0.0%") & " over 10 years)"
+
+RETURN
+TitleText

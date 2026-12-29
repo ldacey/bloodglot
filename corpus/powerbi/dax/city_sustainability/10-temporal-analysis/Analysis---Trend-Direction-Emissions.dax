@@ -1,0 +1,30 @@
+-- Measure: Analysis - Trend Direction (Emissions)
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR FirstYear = MIN('City Metrics'[Year])
+VAR LastYear = MAX('City Metrics'[Year])
+
+VAR FirstValue = 
+    CALCULATE(
+        [Avg Emissions],
+        'City Metrics'[Year] = FirstYear
+    )
+    
+VAR LastValue = 
+    CALCULATE(
+        [Avg Emissions],
+        'City Metrics'[Year] = LastYear
+    )
+
+VAR PctChange = DIVIDE(LastValue - FirstValue, FirstValue, 0)
+
+
+RETURN
+    SWITCH(
+        TRUE(),
+        PctChange <= -0.05, "improving",  
+        PctChange >= 0.05, "declining",   
+        "stable"
+    )

@@ -1,0 +1,18 @@
+-- Measure: Rank - Housing
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR CidadeSelecionada = SELECTEDVALUE('City Lookup'[City])
+VAR ValorCidade = CALCULATE([Avg Housing Affordability], 'City Lookup'[City] = CidadeSelecionada)
+RETURN
+IF(
+    NOT(ISBLANK(ValorCidade)),
+    RANKX(
+        ALL('City Lookup'[City]),
+        CALCULATE([Avg Housing Affordability]),
+        ,
+        ASC,
+        DENSE
+    ),
+    BLANK()
+)

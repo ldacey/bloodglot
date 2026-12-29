@@ -1,0 +1,26 @@
+-- Measure: Alt Text - Header
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MetricOrder = SELECTEDVALUE('Parameter'[Parameter Order])
+VAR MetricName = 
+    SWITCH(
+        MetricOrder,
+        0, "Livability Index",
+        1, "Housing Affordability",
+        2, "Transit Quality",
+        3, "Green Space",
+        4, "Emissions",
+        "No metric"
+    )
+
+VAR AltText = 
+    IF(
+        ISBLANK(MetricOrder),
+        "Dashboard header with title 'Select a Metric Below to Begin' and instructions to choose from five available city metrics for analysis.",
+        "Dashboard header displaying " & MetricName & " Analysis title with metric description explaining what this indicator measures and how to interpret the values."
+    )
+
+RETURN
+AltText

@@ -1,0 +1,527 @@
+/// Iterative relational worklist, FROM-clause binding, CTE scheduling, and fixed-point settlement.
+namespace bloodglot.lineage
+
+/// Top-level relational worklist step executed by Tracer.run.
+@derive(Copy)
+priv enum Work {
+    Visit { rel: bloodglot.ir.RelId, env: u64, outer: u64 }
+    VisitBeside { rel: bloodglot.ir.RelId, env: u64, outer: u64, beside: u64 }
+    Bind { frame: u64, input: bloodglot.ir.RelId }
+    Project { rel: bloodglot.ir.RelId, frame: u64 }
+    Rename { rel: bloodglot.ir.RelId }
+    Combine { rel: bloodglot.ir.RelId }
+    Settle { rel: bloodglot.ir.RelId, env: u64, outer: u64 }
+}
+
+/// Worklist step for collecting FROM-clause bindings and join-merged columns.
+@derive(Copy)
+priv enum FromWork {
+    Visit { rel: bloodglot.ir.RelId }
+    Split { slot: u64 }
+    Merge { spec_idx: u32, left_start: u64, slot: u64 }
+}
+
+/// Reports whether a binding explicitly exposes or merges the given column name.
+priv fn tracer_carries_column(tracer: Tracer, binding: Binding, column: str) -> bool {
+    if binding.merged_columns.contains(column) { return true }
+    let .Some(shape) = tracer.shapes.get_view(binding.key) else { return false }
+    shape.positions.contains_str(column)
+}
+
+/// Marks a join-merged column on whichever bindings on one side carry it, or marks it vague.
+priv fn tracer_merge_side(tracer: Tracer, mut frame: Frame, start: u64, end: u64, column: str) {
+    let carriers = Vec.with_capacity<u64>(0)
+    for position in start..end {
+        if tracer_carries_column(tracer, frame.bindings[position], column) { carriers.push(position) }
+    }
+    if carriers.is_empty() && start + 1 == end { carriers.push(start) }
+    if carriers.is_empty() { let _ = frame.vague_columns.push(column) }
+    for position in carriers {
+        let _ = frame.bindings[position].merged_columns.push(column)
+    }
+}
+
+/// Returns the explicit alias on a table scan or subquery scan, or empty if absent.
+priv fn scan_alias(store: bloodglot.ir.Store, rel: bloodglot.ir.RelId, spec: bloodglot.dialect.Spec) -> str {
+    match store.rel_at(rel) {
+        .Some(.SubqueryScan { alias, alias_quoted, .. }) => bloodglot.resolve.normalized_symbol(store, alias, alias_quoted, spec),
+        .Some(.TableScan { spec_idx }) => if store.table_scan_at(spec_idx) is .Some(scan) {
+            bloodglot.resolve.normalized_symbol(store, scan.alias, scan.alias_quoted, spec)
+        } else {
+            ""
+        },
+        _ => "",
+    }
+}
+
+/// Lists all named columns across a range of closed bindings, returning None if any binding is open.
+priv fn tracer_listed_names(tracer: Tracer, frame: Frame, start: u64, end: u64, mut fuel: Fuel) -> Option<Vec<str>> {
+    let names = Vec.with_capacity<str>(0)
+    let seen = std.SecureMap.with_key<str, bool>(tracer.sip_key)
+    for position in start..end {
+        let .Some(shape) = tracer.shapes.get_view(frame.bindings[position].key) else { return .None }
+        if shape.has_open { return .None }
+        fuel_burn(mut fuel, shape.slots.len())
+        for slot in shape.slots {
+            if !seen.contains_str(slot.name) {
+                seen.insert(slot.name.clone(), true)
+                names.push(slot.name.clone())
+            }
+        }
+    }
+    .Some(names)
+}
+
+/// Merges shared columns of a NATURAL join across two binding ranges when both sides are closed.
+priv fn tracer_merge_shared(tracer: Tracer, mut frame: Frame, start: u64, split: u64, mut fuel: Fuel) {
+    let end = frame.bindings.len()
+    let left = tracer_listed_names(tracer, frame, start, split, mut fuel)
+    let right = tracer_listed_names(tracer, frame, split, end, mut fuel)
+    if left is .Some(left_names) && right is .Some(right_names) {
+        let right_set = std.SecureMap.with_key<str, bool>(tracer.sip_key)
+        for name in right_names { right_set.insert(name.clone(), true) }
+        for name in left_names {
+            if !right_set.contains_str(name) { continue }
+            fuel_burn(mut fuel, end - start)
+            tracer_merge_side(tracer, mut frame, start, split, name)
+            tracer_merge_side(tracer, mut frame, split, end, name)
+        }
+        return
+    }
+    frame.hides_shared = true
+}
+
+/// Applies USING and NATURAL join column merging onto the bindings of a FROM frame.
+priv fn tracer_merge_from_join(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    spec_idx: u32,
+    left_start: u64,
+    split_pos: u64,
+    spec: bloodglot.dialect.Spec,
+    mut frame: Frame,
+    mut fuel: Fuel,
+) {
+    let .Some(join) = store.join_spec_at(spec_idx) else { return }
+    let first = join.using_cols.start.to_u64()
+    for offset in 0..join.using_cols.len.to_u64() {
+        let uses = Vec.with_capacity<bloodglot.resolve.ColumnUse>(0)
+        let stars = bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+        let subqueries = Vec.with_capacity<bloodglot.ir.RelId>(0)
+        bloodglot.resolve.collect_expr_uses(store, store.expr_lists[first + offset], spec, mut uses, mut stars, mut subqueries)
+        let end = frame.bindings.len()
+        for column_use in uses {
+            fuel_burn(mut fuel, end - left_start)
+            tracer_merge_side(tracer, mut frame, left_start, split_pos, column_use.column)
+            tracer_merge_side(tracer, mut frame, split_pos, end, column_use.column)
+        }
+    }
+    if join.natural { tracer_merge_shared(tracer, mut frame, left_start, split_pos, mut fuel) }
+}
+
+/// Binds one FROM-clause relation node into the frame or enqueues its children.
+priv fn tracer_visit_from_node(
+    mut tracer: Tracer,
+    store: bloodglot.ir.Store,
+    rel: bloodglot.ir.RelId,
+    node: bloodglot.ir.RelNode,
+    spec: bloodglot.dialect.Spec,
+    frame_index: u64,
+    parent: u64,
+    mut frame: Frame,
+    mut splits: Vec<u64>,
+    mut work: Vec<FromWork>,
+    mut fuel: Fuel,
+) {
+    match node {
+        .RenameColumns { input, .. } => {
+            frame.bindings.push(Binding {
+                alias: scan_alias(store, input, spec)
+                schema: ""
+                key: tracer_shape_key(tracer, store, rel, mut fuel)
+                merged_columns: bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+            })
+        },
+        .TableScan { spec_idx } => {
+            let .Some(scan) = store.table_scan_at(spec_idx) else { return }
+            let has_alias = !scan.alias.is_none()
+            frame.bindings.push(Binding {
+                alias: if has_alias {
+                    bloodglot.resolve.normalized_symbol(store, scan.alias, scan.alias_quoted, spec)
+                } else {
+                    bloodglot.resolve.normalized_symbol(store, scan.table, scan.table_quoted, spec)
+                }
+                schema: if has_alias { "" } else {
+                    bloodglot.resolve.normalized_symbol(store, scan.schema, scan.schema_quoted, spec)
+                }
+                key: tracer_shape_key(tracer, store, rel, mut fuel)
+                merged_columns: bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+            })
+        },
+        .TableFunction { spec_idx } => {
+            let .Some(called) = store.table_function_at(spec_idx) else { return }
+            fuel_burn(mut fuel, frame.bindings.len())
+            tracer.frames[frame_index] = Frame { bindings: frame.bindings.clone(), vague_columns: frame.vague_columns.clone(), hides_shared: frame.hides_shared, parent }
+            let shape = tracer_function_shape(tracer, store, spec_idx, spec, frame_index, mut fuel)
+            tracer_keep_shape(mut tracer, rel.raw, move shape)
+            frame.bindings.push(Binding {
+                alias: if called.function.alias.is_none() {
+                    bloodglot.resolve.normalized_symbol(store, called.function.table, called.function.table_quoted, spec)
+                } else {
+                    bloodglot.resolve.normalized_symbol(store, called.function.alias, called.function.alias_quoted, spec)
+                }
+                schema: ""
+                key: rel.raw
+                merged_columns: bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+            })
+        },
+        .SubqueryScan { alias, alias_quoted, .. } => {
+            frame.bindings.push(Binding {
+                alias: bloodglot.resolve.normalized_symbol(store, alias, alias_quoted, spec)
+                schema: ""
+                key: tracer_shape_key(tracer, store, rel, mut fuel)
+                merged_columns: bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+            })
+        },
+        .Join { spec_idx } => {
+            let .Some(join) = store.join_spec_at(spec_idx) else { return }
+            if join.kind == .LeftSemi || join.kind == .LeftAnti {
+                work.push(.Visit { rel: join.left })
+                return
+            }
+            let slot = splits.len()
+            splits.push(0)
+            work.push(.Merge { spec_idx, left_start: frame.bindings.len(), slot })
+            work.push(.Visit { rel: join.right })
+            work.push(.Split { slot })
+            work.push(.Visit { rel: join.left })
+        },
+        .Filter { input, .. } | .Aggregate { input, .. } | .Windows { input, .. } | .Sort { input, .. } | .Qualify { input, .. } => {
+            work.push(.Visit { rel: input })
+        },
+        .EmptyScan => {},
+        _ => {
+            frame.bindings.push(Binding {
+                alias: ""
+                schema: ""
+                key: tracer_shape_key(tracer, store, rel, mut fuel)
+                merged_columns: bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+            })
+        },
+    }
+}
+
+/// Collects all relation bindings and join-merged columns visible to a query block.
+priv fn tracer_bind_from(
+    mut tracer: Tracer,
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.RelId,
+    spec: bloodglot.dialect.Spec,
+    frame_index: u64,
+    mut fuel: Fuel,
+) -> Frame {
+    let parent = tracer.frames[frame_index].parent
+    let frame = Frame { bindings: [], vague_columns: bloodglot.ir.UniqueStrs.with_key(tracer.sip_key), hides_shared: false, parent }
+    let splits = Vec.with_capacity<u64>(0)
+    let work: Vec<FromWork> = [.Visit { rel: root }]
+
+    while (try work.pop()).ok() is .Some(item) {
+        fuel_burn(mut fuel, 1)
+        if fuel.left == 0 { break }
+        match item {
+            .Split { slot } => { splits[slot] = frame.bindings.len() },
+            .Merge { spec_idx, left_start, slot } => {
+                tracer_merge_from_join(tracer, store, spec_idx, left_start, splits[slot], spec, mut frame, mut fuel)
+            },
+            .Visit { rel } => {
+                let .Some(node) = store.rel_at(rel) else { continue }
+                tracer_visit_from_node(mut tracer, store, rel, node, spec, frame_index, parent, mut frame, mut splits, mut work, mut fuel)
+            },
+        }
+    }
+    frame
+}
+
+/// Returns the non-recursive anchor branch of a renamed recursive CTE when present.
+priv fn renamed_anchor(store: bloodglot.ir.Store, rel: bloodglot.ir.RelId) -> bloodglot.ir.RelId {
+    let .Some(.RenameColumns { input, .. }) = store.rel_at(rel) else { return bloodglot.ir.REL_NONE }
+    let body = if store.rel_at(input) is .Some(.Sort { input: sorted, .. }) { sorted } else { input }
+    let .Some(.SetOp { left, .. }) = store.rel_at(body) else { return bloodglot.ir.REL_NONE }
+    left
+}
+
+/// Registers CTE definitions in the environment chain and schedules their evaluation order.
+priv fn tracer_visit_ctes(
+    mut tracer: Tracer,
+    store: bloodglot.ir.Store,
+    ctes: bloodglot.ir.ListRange,
+    body: bloodglot.ir.RelId,
+    recursive: bool,
+    env: u64,
+    outer: u64,
+    spec: bloodglot.dialect.Spec,
+    mut work: Vec<Work>,
+) {
+    let steps = Vec.with_capacity<Work>(0)
+    let start = ctes.start.to_u64()
+    let count = ctes.len.to_u64()
+    let first = tracer.envs.len()
+    let visible = env
+    for offset in 0..count {
+        let cte = store.cte_defs[start + offset]
+        let name = bloodglot.resolve.normalized_symbol(store, cte.name, cte.name_quoted, spec)
+        let is_recursive = bloodglot.resolve.cte_is_self_recursive(store, cte, spec)
+        tracer.envs.push(EnvEntry { name, rel: cte.rel, parent: visible })
+        let scope = if recursive { first + count - 1 } else if is_recursive { first + offset } else { visible }
+        let anchor = if is_recursive { renamed_anchor(store, cte.rel) } else { bloodglot.ir.REL_NONE }
+        if !anchor.is_none() {
+            steps.push(.Visit { rel: anchor, env: visible, outer })
+            steps.push(.Rename { rel: cte.rel })
+        }
+        steps.push(.Visit { rel: cte.rel, env: scope, outer })
+        if is_recursive { steps.push(.Settle { rel: cte.rel, env: scope, outer }) }
+        visible = first + offset
+    }
+    steps.push(.Visit { rel: body, env: visible, outer })
+    while (try steps.pop()).ok() is .Some(step) { work.push(step) }
+}
+
+/// Schedules a join tree while propagating lateral visibility from left inputs to right inputs.
+priv fn tracer_visit_join(
+    mut tracer: Tracer,
+    store: bloodglot.ir.Store,
+    join: bloodglot.ir.JoinSpec,
+    env: u64,
+    outer: u64,
+    beside: u64,
+    mut work: Vec<Work>,
+) {
+    let right = if store.rel_at(join.right) is .Some(.RenameColumns { input, .. }) { input } else { join.right }
+    let right_sees_left = match store.rel_at(right) {
+        .Some(.SubqueryScan { lateral, .. }) => lateral,
+        .Some(.Join { .. }) => true,
+        _ => false,
+    }
+    if !right_sees_left {
+        work.push(.Visit { rel: join.right, env, outer })
+        work.push(.VisitBeside { rel: join.left, env, outer, beside })
+        return
+    }
+    let left_frame = tracer.frames.len()
+    tracer.frames.push(Frame { bindings: [], vague_columns: bloodglot.ir.UniqueStrs.with_key(tracer.sip_key), hides_shared: false, parent: beside })
+    work.push(.VisitBeside { rel: join.right, env, outer, beside: left_frame })
+    work.push(.Bind { frame: left_frame, input: join.left })
+    work.push(.VisitBeside { rel: join.left, env, outer, beside })
+}
+
+/// Visits a relation sitting inside a join with access to a sibling lateral scope frame.
+priv fn tracer_visit_beside(
+    mut tracer: Tracer,
+    store: bloodglot.ir.Store,
+    rel: bloodglot.ir.RelId,
+    env: u64,
+    outer: u64,
+    beside: u64,
+    mut work: Vec<Work>,
+) {
+    match store.rel_at(rel) {
+        .Some(.Join { spec_idx }) => {
+            if store.join_spec_at(spec_idx) is .Some(join) { tracer_visit_join(mut tracer, store, join, env, outer, beside, mut work) }
+        },
+        .Some(.SubqueryScan { rel: inner, lateral: true, .. }) => { work.push(.Visit { rel: inner, env, outer: beside }) },
+        .Some(.RenameColumns { input, .. }) => {
+            work.push(.Rename { rel })
+            work.push(.VisitBeside { rel: input, env, outer, beside })
+        },
+        _ => { work.push(.Visit { rel, env, outer }) },
+    }
+}
+
+/// Visits one relation node and pushes its dependent work items onto the tracer stack.
+priv fn tracer_visit(
+    mut tracer: Tracer,
+    store: bloodglot.ir.Store,
+    rel: bloodglot.ir.RelId,
+    env: u64,
+    outer: u64,
+    spec: bloodglot.dialect.Spec,
+    mut work: Vec<Work>,
+    mut fuel: Fuel,
+) {
+    let .Some(node) = store.rel_at(rel) else { return }
+    match node {
+        .TableScan { spec_idx } => {
+            let .Some(scan) = store.table_scan_at(spec_idx) else { return }
+            if scan.catalog.is_none() && scan.schema.is_none() {
+                let name = bloodglot.resolve.normalized_symbol(store, scan.table, scan.table_quoted, spec)
+                let target = tracer_find_cte(tracer, name, env, mut fuel)
+                if !target.is_none() {
+                    tracer.targets.insert(rel.raw, target)
+                    return
+                }
+            }
+            let shape = base_shape(tracer.described, rel.raw, bloodglot.resolve.scan_name(store, scan, spec), tracer.sip_key)
+            tracer_keep_shape(mut tracer, rel.raw, move shape)
+        },
+        .Project { input, items, .. } => {
+            let frame = tracer.frames.len()
+            tracer.frames.push(Frame { bindings: [], vague_columns: bloodglot.ir.UniqueStrs.with_key(tracer.sip_key), hides_shared: false, parent: outer })
+            work.push(.Project { rel, frame })
+            let uses = Vec.with_capacity<bloodglot.resolve.ColumnUse>(0)
+            let stars = bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+            let subqueries = Vec.with_capacity<bloodglot.ir.RelId>(0)
+            let start = items.start.to_u64()
+            for offset in 0..items.len.to_u64() {
+                bloodglot.resolve.collect_expr_uses(store, store.project_items[start + offset].expr, spec, mut uses, mut stars, mut subqueries)
+                uses.clear()
+                stars.clear()
+            }
+            for subquery in subqueries { work.push(.Visit { rel: subquery, env, outer: frame }) }
+            work.push(.Bind { frame, input })
+            work.push(.Visit { rel: input, env, outer })
+        },
+        .Values { rows, .. } => {
+            let frame = tracer.frames.len()
+            tracer.frames.push(Frame { bindings: [], vague_columns: bloodglot.ir.UniqueStrs.with_key(tracer.sip_key), hides_shared: false, parent: outer })
+            work.push(.Project { rel, frame })
+            let uses = Vec.with_capacity<bloodglot.resolve.ColumnUse>(0)
+            let stars = bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+            let subqueries = Vec.with_capacity<bloodglot.ir.RelId>(0)
+            let start = rows.start.to_u64()
+            for offset in 0..rows.len.to_u64() {
+                bloodglot.resolve.collect_expr_uses(store, store.expr_lists[start + offset], spec, mut uses, mut stars, mut subqueries)
+            }
+            for subquery in subqueries { work.push(.Visit { rel: subquery, env, outer: frame }) }
+        },
+        .SetOp { left, right, .. } => {
+            work.push(.Combine { rel })
+            work.push(.Visit { rel: right, env, outer })
+            work.push(.Visit { rel: left, env, outer })
+        },
+        .WithCte { ctes, body, recursive } => {
+            tracer_visit_ctes(mut tracer, store, ctes, body, recursive, env, outer, spec, mut work)
+        },
+        .Join { spec_idx } => {
+            let .Some(join) = store.join_spec_at(spec_idx) else { return }
+            tracer_visit_join(mut tracer, store, join, env, outer, outer, mut work)
+        },
+        .SubqueryScan { rel: inner, .. } => { work.push(.Visit { rel: inner, env, outer }) },
+        .TableFunction { spec_idx } => {
+            let .Some(called) = store.table_function_at(spec_idx) else { return }
+            let uses = Vec.with_capacity<bloodglot.resolve.ColumnUse>(0)
+            let stars = bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+            let subqueries = Vec.with_capacity<bloodglot.ir.RelId>(0)
+            for value in store.table_function_values(called) {
+                bloodglot.resolve.collect_expr_uses(store, value, spec, mut uses, mut stars, mut subqueries)
+            }
+            for subquery in subqueries { work.push(.Visit { rel: subquery, env, outer }) }
+        },
+        .RenameColumns { input, .. } => {
+            work.push(.Rename { rel })
+            work.push(.Visit { rel: input, env, outer })
+        },
+        .Filter { input, .. } | .Qualify { input, .. } | .Aggregate { input, .. } | .Windows { input, .. } | .Sort { input, .. } => {
+            work.push(.Visit { rel: input, env, outer })
+        },
+        _ => {},
+    }
+}
+
+/// Re-evaluates a recursive CTE until its shape reaches a fixed point or rounds are exhausted.
+priv fn tracer_settle(
+    mut tracer: Tracer,
+    store: bloodglot.ir.Store,
+    rel: bloodglot.ir.RelId,
+    env: u64,
+    outer: u64,
+    mut work: Vec<Work>,
+    mut fuel: Fuel,
+) {
+    let key = tracer_shape_key(tracer, store, rel, mut fuel)
+    if tracer.settled.contains(key) { return }
+    if fuel.rounds > 0 {
+        fuel.rounds -= 1
+        work.push(.Settle { rel, env, outer })
+        work.push(.Visit { rel, env, outer })
+        return
+    }
+    let tainted = new_shape(tracer.sip_key)
+    if tracer.shapes.get_view(key) is .Some(shape) {
+        for slot in shape.slots {
+            let copy = slot.clone()
+            trace_add_unresolved(mut copy.trace, "*")
+            copy.edits = doubted_edits(slot.edits, ["*"])
+            shape_push_slot(mut tainted, copy)
+        }
+    }
+    tracer.shapes.insert(key, move tainted)
+}
+
+/// Runs the iterative lineage worklist starting from the query root until completion or fuel exhaustion.
+priv fn tracer_run(
+    mut tracer: Tracer,
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.RelId,
+    spec: bloodglot.dialect.Spec,
+    mut fuel: Fuel,
+) {
+    let work: Vec<Work> = [.Visit { rel: root, env: 0, outer: 0 }]
+    while (try work.pop()).ok() is .Some(item) {
+        fuel_burn(mut fuel, 1)
+        if fuel.left == 0 { return }
+        match item {
+            .Visit { rel, env, outer } => { tracer_visit(mut tracer, store, rel, env, outer, spec, mut work, mut fuel) },
+            .VisitBeside { rel, env, outer, beside } => { tracer_visit_beside(mut tracer, store, rel, env, outer, beside, mut work) },
+            .Bind { frame, input } => {
+                let bound = tracer_bind_from(mut tracer, store, input, spec, frame, mut fuel)
+                tracer.frames[frame] = move bound
+            },
+            .Project { rel, frame } => {
+                if store.rel_at(rel) is .Some(.Values { rows, width }) {
+                    let cells = tracer_values_shape(tracer, store, rows, width, spec, frame, mut fuel)
+                    tracer_keep_shape(mut tracer, rel.raw, move cells)
+                    continue
+                }
+                let .Some(.Project { input, items, .. }) = store.rel_at(rel) else { continue }
+                let shape = tracer_project_shape(tracer, store, input, items, spec, frame, mut fuel)
+                tracer_keep_shape(mut tracer, rel.raw, move shape)
+            },
+            .Rename { rel } => {
+                let .Some(.RenameColumns { input, columns }) = store.rel_at(rel) else { continue }
+                let empty = new_shape(tracer.sip_key)
+                shape_push_open(mut empty, [])
+                let key = tracer_shape_key(tracer, store, input, mut fuel)
+                let shape = if tracer.shapes.get_view(key) is .Some(source) {
+                    fuel_burn(mut fuel, shape_size(source))
+                    rename_shape(store, source, columns, spec)
+                } else {
+                    rename_shape(store, empty, columns, spec)
+                }
+                tracer_keep_shape(mut tracer, rel.raw, move shape)
+            },
+            .Combine { rel } => {
+                let .Some(.SetOp { op, left, right, .. }) = store.rel_at(rel) else { continue }
+                let left_key = tracer_shape_key(tracer, store, left, mut fuel)
+                let right_key = tracer_shape_key(tracer, store, right, mut fuel)
+                let empty = new_shape(tracer.sip_key)
+                shape_push_open(mut empty, [])
+                let combined = new_shape(tracer.sip_key)
+                if tracer.shapes.get_view(left_key) is .Some(left_shape) {
+                    fuel_burn(mut fuel, shape_size(left_shape))
+                    if op != .Union {
+                        for slot in left_shape.slots { shape_push_slot(mut combined, slot) }
+                    } else if tracer.shapes.get_view(right_key) is .Some(right_shape) {
+                        fuel_burn(mut fuel, shape_size(right_shape))
+                        combined = combine_shapes(left_shape, right_shape, tracer.sip_key)
+                    } else {
+                        combined = combine_shapes(left_shape, empty, tracer.sip_key)
+                    }
+                } else {
+                    shape_push_open(mut combined, [])
+                }
+                tracer_keep_shape(mut tracer, rel.raw, move combined)
+            },
+            .Settle { rel, env, outer } => { tracer_settle(mut tracer, store, rel, env, outer, mut work, mut fuel) },
+        }
+    }
+}

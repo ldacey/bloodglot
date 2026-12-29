@@ -1,0 +1,587 @@
+/// Parser public types, budget state, keyword predicates, and top-level parse entry point.
+namespace bloodglot.syntax
+
+/// Target grammar entry point supporting full statements and fragment parsing.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ParseTarget {
+    Stmt
+    Expr
+    DataType
+    Table
+    Column
+}
+
+/// Configurable parsing limits and target mode.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    pub target: ParseTarget
+    pub max_depth: u32
+    pub max_input_bytes: u64 = bloodglot.ir.MAX_INPUT_BYTES
+}
+
+/// Returns default statement parsing options with depth budget 256.
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        target: .Stmt
+        max_depth: 256
+        max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES
+    }
+}
+
+/// Returns fragment parsing options for a specific target.
+pub fn ParseOptions.for_target(target: ParseTarget) -> ParseOptions {
+    ParseOptions {
+        target
+        max_depth: 256
+        max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES
+    }
+}
+
+/// Output produced by parsing a SQL input string.
+pub struct ParseOutput {
+    pub stmts: Vec<bloodglot.ir.StmtId>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub lex_steps: u64
+    pub parse_steps: u64
+}
+
+/// Mutable parser cursor, budget counters, diagnostics, and active lexical scopes.
+priv struct State {
+    pub cursor: u64
+    pub split_colon: u64
+    pub steps: u64
+    pub max_steps: u64
+    pub max_depth: u32
+    pub spec: bloodglot.dialect.Spec
+    pub insert_after_with: Option<bloodglot.ir.WriteSpec>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub window_uses: Vec<WindowUse>
+    pub window_costs: Map<u32, u64>
+    pub lambda_names: std.SecureMap<str, u64>
+}
+
+/// Deferred named-window reference resolved once the enclosing SELECT's WINDOW clause is parsed.
+@derive(Copy)
+priv struct WindowUse {
+    pub spec_idx: u32
+    pub span: bloodglot.ir.Span
+}
+
+/// Returns the token at the current parser cursor.
+priv fn peek(state: State, tokens: Token.SoA) -> Token {
+    split_param_token(state, state.cursor, token_at(tokens, state.cursor))
+}
+
+/// Returns the token at cursor + offset.
+priv fn peek_offset(state: State, tokens: Token.SoA, offset: u64) -> Token {
+    split_param_token(state, state.cursor + offset, token_at(tokens, state.cursor + offset))
+}
+
+/// Increments the parser step counter and records LimitSteps if the budget is exceeded.
+priv fn charge_step(mut state: State, tokens: Token.SoA) -> bool {
+    state.steps += 1
+    if state.steps > state.max_steps {
+        let tok = peek(state, tokens)
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .LimitSteps
+            span: bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+            message: "parser step limit exceeded"
+        })
+        return false
+    }
+    true
+}
+
+/// Verifies that nesting depth does not exceed state.max_depth.
+priv fn check_depth(mut state: State, tokens: Token.SoA, depth: u32) -> bool {
+    if depth > state.max_depth {
+        let tok = peek(state, tokens)
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .LimitDepth
+            span: bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+            message: "nesting depth limit exceeded"
+        })
+        return false
+    }
+    true
+}
+
+/// Reports whether an uppercase keyword is an unmodeled JOIN prefix modifier.
+priv fn is_unsupported_join_modifier(upper: view str) -> bool {
+    match upper {
+        "ASOF" | "POSITIONAL" | "NATURAL" | "GLOBAL" | "ANY" | "ALL" | "STRAIGHT"
+        | "STRAIGHT_JOIN" | "FINAL" | "PASTE" | "LATERAL" | "APPLY" | "ARRAY" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an uppercase keyword can begin a JOIN clause.
+priv fn is_join_start_keyword(upper: view str) -> bool {
+    match upper {
+        "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" | "SEMI" | "ANTI" | "OUTER" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an uppercase word is in the parser's core reserved keyword table.
+priv fn is_reserved_keyword(upper: view str) -> bool {
+    match upper {
+        "SELECT" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" | "LIMIT"
+        | "OFFSET" | "FETCH" | "UNION" | "INTERSECT" | "EXCEPT" | "JOIN" | "INNER" | "LEFT"
+        | "RIGHT" | "FULL" | "CROSS" | "OUTER" | "NATURAL" | "SEMI" | "ANTI" | "ON" | "USING"
+        | "WHEN" | "THEN" | "ELSE" | "END" | "AS" | "ALL" | "DISTINCT" | "WITH" | "INTO"
+        | "SET" | "VALUES" | "CASE" | "AND" | "OR" | "NOT" | "IS" | "IN" | "BETWEEN" | "LIKE"
+        | "ILIKE" | "LATERAL" | "PIVOT" | "UNPIVOT" | "PERCENT" | "TIES" | "OVER"
+        | "PARTITION" | "ROWS" | "RANGE" | "GROUPS" | "WINDOW" | "TRUE" | "FALSE" | "NULL"
+        | "ISNULL" | "NOTNULL" | "INTERVAL" | "FOR"
+        | "EXISTS" | "TABLESAMPLE" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether tok is a standalone T-SQL `GO` batch separator on its own line.
+priv fn is_batch_separator(source: [u8], tok: Token, spec: bloodglot.dialect.Spec) -> bool {
+    if spec.kind != .TSql || !token_is_keyword(source, tok, "GO") { return false }
+
+    let starts_line = loop (before: u64 = tok.start.to_u64()) {
+        if before == 0 { break true }
+        let b = source[before - 1]
+        if b == '\n' { break true }
+        if b != ' ' && b != '\t' && b != '\r' { break false }
+        continue(before - 1)
+    }
+    if !starts_line { return false }
+
+    loop (after: u64 = tok.start.to_u64() + tok.len.to_u64()) {
+        if after >= source.len() || source[after] == '\n' { break true }
+        let b = source[after]
+        if b != ' ' && b != '\t' && b != '\r' { break false }
+        continue(after + 1)
+    }
+}
+
+/// Reports whether tok can serve as an alias without a preceding AS keyword.
+priv fn can_be_implicit_alias(source: [u8], tok: Token, spec: bloodglot.dialect.Spec) -> bool {
+    if tok.kind == .QuotedIdent { return true }
+    if tok.kind != .Ident || is_batch_separator(source, tok, spec) { return false }
+    let upper = token_upper(source, tok)
+    !is_reserved_keyword(upper) || bloodglot.dialect.accepts_keyword_alias(spec.kind, upper)
+}
+
+/// Maps an uppercase date-part abbreviation to its canonical DatePart.
+priv fn parse_date_part(upper: view str, kind: bloodglot.dialect.Kind) -> Option<bloodglot.ir.DatePart> {
+    if upper == "M" || upper == "Y" || upper == "N" {
+        return match kind {
+            .TSql => .Some(if upper == "M" { .Month } else if upper == "Y" { .DayOfYear } else { .Minute }),
+            .Snowflake | .Redshift | .DuckDb => if upper == "N" { .None } else { .Some(if upper == "M" { .Minute } else { .Year }) },
+            _ => .None,
+        }
+    }
+    match upper {
+        "YEAR" | "YY" | "YYYY" => .Some(.Year),
+        "QUARTER" | "QQ" | "Q" => .Some(.Quarter),
+        "MONTH" | "MM" | "MON" => .Some(.Month),
+        "WEEK" | "WK" | "WW" => .Some(.Week),
+        "DAY" | "DD" | "D" => .Some(.Day),
+        "HOUR" | "HH" => .Some(.Hour),
+        "MINUTE" | "MI" => .Some(.Minute),
+        "SECOND" | "SS" | "S" => .Some(.Second),
+        "DAYOFYEAR" | "DY" => .Some(.DayOfYear),
+        _ => .None,
+    }
+}
+
+/// Wraps an expression in a `CAST(expr AS DATE)` node.
+priv fn push_date_cast(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId {
+    let date_tid = store.push_type(.Date)
+    store.push_expr(.Cast { expr, target_type: date_tid, try_cast: false }, span)
+}
+
+/// Builds a canonical Trim node, handling dialect argument ordering for 2-arg TRIM/LTRIM/RTRIM.
+priv fn push_trim_function(
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    mode: bloodglot.ir.TrimMode,
+    kind: bloodglot.dialect.Kind,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId {
+    if args.len() == 1 { return store.push_expr(.Trim { expr: args[0], chars: bloodglot.ir.EXPR_NONE, mode }, span) }
+    let takes_chars_first = kind == .Databricks || kind == .Spark
+    let expr = if takes_chars_first { args[1] } else { args[0] }
+    let chars = if takes_chars_first { args[0] } else { args[1] }
+    store.push_expr(.Trim { expr, chars, mode }, span)
+}
+
+/// Reports whether a TIMESTAMP literal string contains an explicit timezone offset or zone name.
+priv fn timestamp_text_has_zone(text: view str) -> bool {
+    let raw: [u8] = text.trim()
+    for idx in 10..raw.len() {
+        let b = raw[idx]
+        let is_letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let is_separator = idx == 10 && (b == 'T' || b == 't')
+        if b == '+' || b == '-' || (is_letter && !is_separator) { return true }
+    }
+    false
+}
+
+/// Counts fractional second digits following `.` in a timestamp literal string.
+priv fn fraction_digit_count(text: view str) -> u64 {
+    let raw: [u8] = text
+    let count: u64 = 0
+    let in_fraction = false
+    for b in raw {
+        let is_digit = b >= '0' && b <= '9'
+        if in_fraction && !is_digit { break }
+        if in_fraction { count += 1 }
+        if b == '.' { in_fraction = true }
+    }
+    count
+}
+
+/// Parses an unsigned decimal ASCII byte slice into a non-negative i64 with overflow checking.
+priv fn parse_int_bytes(bytes: [u8]) -> Option<i64> {
+    let acc: i64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_i64()
+        if acc > 922_337_203_685_477_580 { return .None }
+        let scaled = acc * 10
+        if scaled > 9_223_372_036_854_775_807 - digit { return .None }
+        acc = scaled + digit
+    }
+    .Some(acc)
+}
+
+/// Parses an unquoted or quoted identifier token and interns it into store.
+priv fn parse_ident_sym(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    allow_reserved: bool,
+) -> Option<(bloodglot.ir.SymId, bool, bloodglot.ir.Span)> {
+    let tok = peek(state, tokens)
+    match tok.kind {
+        .Ident => {
+            if !allow_reserved && is_reserved_keyword(token_upper(source, tok)) { return .None }
+            state.cursor += 1
+            let sym = store.interner.intern(token_text(source, tok))
+            .Some((sym, false, bloodglot.ir.Span.new(tok.start, tok.start + tok.len)))
+        },
+        .QuotedIdent => {
+            state.cursor += 1
+            let sym = store.interner.intern(decode_quoted_ident(source, tok))
+            .Some((sym, true, bloodglot.ir.Span.new(tok.start, tok.start + tok.len)))
+        },
+        _ => .None,
+    }
+}
+
+/// Parses a dialect-aware column or relation identifier, permitting non-reserved dialect keywords.
+priv fn parse_name(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    position: bloodglot.dialect.NamePosition,
+) -> Option<(bloodglot.ir.SymId, bool, bloodglot.ir.Span)> {
+    let accepts_keyword = bloodglot.dialect.accepts_keyword_name(state.spec.kind, token_upper(source, peek(state, tokens)), position)
+    parse_ident_sym(mut state, mut store, source, tokens, accepts_keyword)
+}
+
+/// Returns an ASCII-lowercased copy of a string slice.
+priv fn ascii_lower(text: view str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Reports whether a split BigQuery path segment must remain quoted.
+priv fn part_needs_quoting(part: view str) -> bool {
+    let raw: [u8] = part
+    if raw.is_empty() || !is_ident_start(raw[0]) { return true }
+    for idx in 1..raw.len() {
+        if !is_ident_continue(raw[idx]) { return true }
+    }
+    let up = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'a' && b <= 'z' { up.push_byte(b - 32) } else { up.push_byte(b) }
+    }
+    is_reserved_keyword(up.to_str() ?? "")
+}
+
+/// Advances the cursor to EOF or the next top-level semicolon or batch separator.
+priv fn sync_to_stmt_boundary(mut state: State, source: [u8], tokens: Token.SoA) -> u32 {
+    let paren_depth: u32 = 0
+    loop {
+        let tok = peek(state, tokens)
+        if tok.kind == .Eof { return tok.start }
+        if paren_depth == 0 && (tok.kind == .Semicolon || is_batch_separator(source, tok, state.spec)) {
+            return tok.start
+        }
+        if tok.kind == .LParen {
+            paren_depth += 1
+        } else if tok.kind == .RParen && paren_depth > 0 {
+            paren_depth -= 1
+        }
+        if !charge_step(mut state, tokens) { return tok.start + tok.len }
+        state.cursor += 1
+    }
+}
+
+/// Reports whether an uppercase keyword begins an unmodeled SQL command.
+priv fn is_unsupported_command(upper: view str) -> bool {
+    match upper {
+        "EXEC" | "EXECUTE" | "PRINT" | "GO" | "CREATE" | "DROP" | "ALTER" | "INSERT"
+        | "UPDATE" | "DELETE" | "MERGE" | "SET" | "USE" | "DECLARE" | "GRANT" | "REVOKE"
+        | "TRUNCATE" | "BEGIN" | "COMMIT" | "ROLLBACK" | "COMMENT" | "PRAGMA" | "CALL"
+        | "COPY" | "SHOW" | "DESCRIBE" | "EXPLAIN" | "VACUUM" | "ANALYZE" | "ATTACH"
+        | "DETACH" | "LOAD" | "INSTALL" | "OPTIMIZE" | "REFRESH" | "RENAME" | "RESET"
+        | "UNSET" | "PREPARE" | "DEALLOCATE" => true,
+        _ => false,
+    }
+}
+
+/// Parses one top-level SQL statement or fails closed on unsupported commands.
+priv fn parse_single_stmt(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.StmtId> {
+    let tok = peek(state, tokens)
+    if tok.kind == .Eof { return .None }
+
+    let is_values_query = bloodglot.dialect.has_values_query(state.spec.kind) && starts_values(state, source, tokens)
+    if token_is_keyword(source, tok, "SELECT") || token_is_keyword(source, tok, "WITH") || tok.kind == .LParen || is_values_query {
+        let .Some(rel) = parse_query(mut state, mut store, source, tokens, 0) else { return .None }
+        let end_pos = peek(state, tokens).start
+        if state.insert_after_with is .Some(target) {
+            state.insert_after_with = .None
+            return .Some(store.push_write(target, rel, bloodglot.ir.Span.new(tok.start, end_pos)))
+        }
+        return .Some(store.push_stmt(.Query { rel }, bloodglot.ir.Span.new(tok.start, end_pos)))
+    }
+
+    if namespace_header_at(state, source, tokens) is .Some(header) {
+        return parse_namespace(mut state, mut store, source, tokens, header)
+    }
+    if function_header_at(state, source, tokens) is .Some(header) {
+        return parse_create_function(mut state, mut store, source, tokens, header)
+    }
+    if create_header_at(state, source, tokens) is .Some(header) {
+        return parse_create_query(mut state, mut store, source, tokens, header)
+    }
+    if insert_header_at(state, source, tokens) is .Some(header) {
+        return parse_insert_query(mut state, mut store, source, tokens, header)
+    }
+
+    let upper = token_upper(source, tok)
+    if is_unsupported_command(upper) {
+        let end_pos = sync_to_stmt_boundary(mut state, source, tokens)
+        let span = bloodglot.ir.Span.new(tok.start, if end_pos >= tok.start { end_pos } else { tok.start + tok.len })
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedStatement
+            span
+            message: "unsupported SQL command: $upper"
+        })
+        return .None
+    }
+
+    state.diagnostics.push(bloodglot.ir.Diagnostic {
+        code: .ParseUnexpectedToken
+        span: bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+        message: "expected SELECT or WITH statement"
+    })
+    .None
+}
+
+/// Checks that no unexpected tokens follow a parsed fragment.
+priv fn check_trailing_eof(mut state: State, tokens: Token.SoA, message: str) -> bool {
+    let trailing = peek(state, tokens)
+    if trailing.kind != .Eof {
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .ParseIncomplete
+            span: bloodglot.ir.Span.new(trailing.start, trailing.start + trailing.len)
+            message: message.clone()
+        })
+        return false
+    }
+    true
+}
+
+/// Parses a non-statement SQL fragment (Expr, DataType, Table, or Column).
+priv fn parse_target_fragment(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    target: ParseTarget,
+    mut stmts: Vec<bloodglot.ir.StmtId>,
+) {
+    match target {
+        .Expr => {
+            if parse_expr_bp(mut state, mut store, source, tokens, 0, 0) is .Some(expr) {
+                if check_trailing_eof(mut state, tokens, "unexpected trailing tokens after expression") {
+                    let span = store.expr_span_at(expr) ?? bloodglot.ir.Span.new(0, 0)
+                    stmts.push(store.push_stmt(.ExprFragment { expr }, span))
+                }
+            }
+        },
+        .DataType => {
+            if parse_data_type(mut state, mut store, source, tokens, 0) is .Some(dtype) {
+                if check_trailing_eof(mut state, tokens, "unexpected trailing tokens after data type") {
+                    stmts.push(store.push_stmt(.TypeFragment { dtype }, bloodglot.ir.Span.new(0, source.len().to_u32())))
+                }
+            }
+        },
+        .Table => {
+            if parse_table_ref(mut state, mut store, source, tokens, 0) is .Some(rel) {
+                if check_trailing_eof(mut state, tokens, "unexpected trailing tokens after table reference") {
+                    let span = store.rel_span_at(rel) ?? bloodglot.ir.Span.new(0, 0)
+                    stmts.push(store.push_stmt(.TableFragment { rel }, span))
+                }
+            }
+        },
+        .Column => {
+            if parse_prefix(mut state, mut store, source, tokens, 0) is .Some(expr) {
+                if check_trailing_eof(mut state, tokens, "unexpected trailing tokens after column reference") {
+                    let span = store.expr_span_at(expr) ?? bloodglot.ir.Span.new(0, 0)
+                    stmts.push(store.push_stmt(.ExprFragment { expr }, span))
+                }
+            }
+        },
+        .Stmt => {},
+    }
+}
+
+/// Reports whether any diagnostic appended since start_idx is a budget limit error.
+priv fn hit_budget_limit(diagnostics: Vec<bloodglot.ir.Diagnostic>, start_idx: u64) -> bool {
+    for idx in start_idx..diagnostics.len() {
+        let code = diagnostics[idx].code
+        if code == .LimitSteps || code == .LimitDepth || code == .LimitInput { return true }
+    }
+    false
+}
+
+/// Parses a sequence of semicolon- or batch-separated SQL statements, recovering across failed statements.
+priv fn parse_stmt_sequence(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    spec: bloodglot.dialect.Spec,
+    mut stmts: Vec<bloodglot.ir.StmtId>,
+) {
+    loop {
+        while peek(state, tokens).kind == .Semicolon || is_batch_separator(source, peek(state, tokens), spec) {
+            state.cursor += 1
+        }
+        let start_tok = peek(state, tokens)
+        if start_tok.kind == .Eof { break }
+
+        let start_cursor = state.cursor
+        let diag_before = state.diagnostics.len()
+        let win_before = state.window_uses.len()
+        let kw_upper = token_upper(source, start_tok)
+
+        if parse_single_stmt(mut state, mut store, source, tokens) is .Some(stmt_id) {
+            let sep = peek(state, tokens)
+            if sep.kind == .Semicolon || is_batch_separator(source, sep, spec) {
+                stmts.push(stmt_id)
+                state.cursor += 1
+                continue
+            }
+            if sep.kind == .Eof {
+                stmts.push(stmt_id)
+                break
+            }
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .ParseIncomplete
+                span: bloodglot.ir.Span.new(sep.start, sep.start + sep.len)
+                message: "expected ';' or end of input after statement"
+            })
+        }
+
+        state.insert_after_with = .None
+        state.window_uses = state.window_uses.slice(0, win_before)
+        if hit_budget_limit(state.diagnostics, diag_before) { break }
+
+        if state.cursor == start_cursor && peek(state, tokens).kind != .Eof {
+            state.cursor += 1
+        }
+        let end_pos = sync_to_stmt_boundary(mut state, source, tokens)
+        let span_end = if end_pos >= start_tok.start { end_pos } else { start_tok.start + start_tok.len }
+        let stmt_span = bloodglot.ir.Span.new(start_tok.start, span_end)
+        let kw_sym = store.interner.intern(kw_upper)
+        stmts.push(store.push_stmt(.Unsupported { keyword: kw_sym, span: stmt_span }, stmt_span))
+
+        if hit_budget_limit(state.diagnostics, diag_before) { break }
+        let sep = peek(state, tokens)
+        if sep.kind == .Semicolon || is_batch_separator(source, sep, spec) {
+            state.cursor += 1
+        }
+    }
+}
+
+/// Parses SQL statements or fragments into Store under explicit depth and step budgets.
+pub fn parse(
+    source: [u8],
+    spec: bloodglot.dialect.Spec,
+    options: ParseOptions,
+    mut store: bloodglot.ir.Store,
+) -> ParseOutput {
+    let input_limit = bloodglot.ir.effective_max_input_bytes(options.max_input_bytes)
+    if source.len() > input_limit {
+        return ParseOutput {
+            stmts: []
+            diagnostics: [bloodglot.ir.Diagnostic {
+                code: .LimitInput
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "input size ${source.len()} bytes exceeds maximum limit of $input_limit bytes"
+            }]
+            lex_steps: 0
+            parse_steps: 0
+        }
+    }
+
+    let lex = tokenize(source, spec, mut store.trivia)
+    if !lex.diagnostics.is_empty() {
+        return ParseOutput { stmts: [], diagnostics: lex.diagnostics, lex_steps: lex.steps, parse_steps: 0 }
+    }
+
+    let state = State {
+        cursor: 0
+        split_colon: 0
+        steps: 0
+        max_steps: lex.tokens.len() * 16 + 256
+        max_depth: if options.max_depth == 0 || options.max_depth > 256 { 256 } else { options.max_depth }
+        spec
+        insert_after_with: .None
+        diagnostics: []
+        window_uses: []
+        window_costs: Map.new()
+        lambda_names: std.SecureMap.with_key(store.sip_key())
+    }
+
+    let stmts: Vec<bloodglot.ir.StmtId> = []
+    if options.target == .Stmt {
+        parse_stmt_sequence(mut state, mut store, source, lex.tokens, spec, mut stmts)
+    } else {
+        parse_target_fragment(mut state, mut store, source, lex.tokens, options.target, mut stmts)
+    }
+
+    let fragment_uses: Vec<WindowUse> = if options.target == .Stmt || state.diagnostics.is_empty() { state.window_uses.clone() } else { [] }
+    for window_use in fragment_uses {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .NameUnresolved, span: window_use.span, message: "window name is not defined in this SELECT" })
+    }
+
+    ParseOutput { stmts, diagnostics: state.diagnostics, lex_steps: lex.steps, parse_steps: state.steps }
+}

@@ -1,0 +1,34 @@
+-- Measure: Page 1 - Bar Chart Color
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+
+VAR CidadeNoEixo = SELECTEDVALUE('City Slicer'[City])
+
+
+VAR CidadeSelecionadaNoSlicer = SELECTEDVALUE('City Lookup'[City])
+
+
+VAR ValorDaBarra = [Bar Chart Value Display]
+
+
+VAR BenchmarkValue = [All Cities Benchmark]
+VAR Gap = ValorDaBarra - BenchmarkValue
+
+RETURN
+IF(
+  
+    CidadeNoEixo = CidadeSelecionadaNoSlicer && NOT(ISBLANK(CidadeSelecionadaNoSlicer)),
+    "#0066CC",
+    
+ 
+    SWITCH(
+        TRUE(),
+        ISBLANK(ValorDaBarra), "#F0F0F0", 
+        Gap > 2, "#4A5D66",  
+        Gap > 0, "#6A7E88",  
+        Gap > -2, "#A0B1BA", 
+        "#C5D1D8"             
+    )
+)

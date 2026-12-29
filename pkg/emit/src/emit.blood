@@ -1,0 +1,144 @@
+/// Worklist-driven SQL emitter entrypoint and core dispatch loop.
+namespace bloodglot.emit
+
+/// One pending work item in the explicit heap emitter stack.
+priv enum Work {
+    Expr { id: bloodglot.ir.ExprId, parent_prec: u8 }
+    Rel { id: bloodglot.ir.RelId }
+    Text { text: str }
+    Ident { symbol: bloodglot.ir.SymId, quoted: bool }
+    StringLit { symbol: bloodglot.ir.SymId, national: bool }
+    EscapeLit { symbol: bloodglot.ir.SymId }
+    RawIdent { symbol: bloodglot.ir.SymId }
+    DataType { id: bloodglot.ir.TypeId }
+}
+
+/// Drains the explicit worklist stack into out while enforcing the step budget.
+priv fn run_worklist(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    spec: bloodglot.dialect.Spec,
+    mut out: std.bytes.Bytes,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let steps: u64 = 0
+    let max_steps: u64 = 500_000
+
+    while (try work.pop()).ok() is .Some(item) {
+        steps += 1
+        if steps > max_steps {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .LimitSteps
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "SQL emitter step budget exceeded"
+            })
+        }
+        match item {
+            .Text { text } => { out.push_str(text) },
+            .Ident { symbol, quoted } => { emit_ident_into(store, mut out, symbol, quoted, spec) },
+            .StringLit { symbol, national } => {
+                if store.interner.resolve(symbol) is .Some(text) {
+                    emit_string_lit_into(mut out, text, national, spec)
+                }
+            },
+            .RawIdent { symbol } => {
+                if store.interner.resolve(symbol) is .Some(name) {
+                    out.push_bytes(name)
+                }
+            },
+            .EscapeLit { symbol } => {
+                if store.interner.resolve(symbol) is .Some(text) {
+                    emit_escape_lit_into(mut out, text, spec)
+                }
+            },
+            .DataType { id } => {
+                if store.type_at(id) is .Some(dt) && !push_nested_type(store, mut work, dt, spec) {
+                    emit_type_into(mut out, dt, spec)?
+                }
+            },
+            .Expr { id, parent_prec } => {
+                push_expr_item(store, mut work, id, parent_prec, spec, mut out)?
+            },
+            .Rel { id } => {
+                push_rel_item(store, mut work, id, spec)?
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Emits an expression into a reusable caller-provided Bytes buffer without mutating the store.
+pub fn emit_expr_into(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+    mut out: std.bytes.Bytes,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let work: Vec<Work> = [.Expr { id: root, parent_prec: 0 }]
+    run_worklist(store, mut work, spec, mut out)
+}
+
+/// Emits a statement or fragment into a reusable caller-provided Bytes buffer without mutating the store.
+pub fn emit_stmt_into(
+    store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    spec: bloodglot.dialect.Spec,
+    mut out: std.bytes.Bytes,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let .Some(stmt) = store.stmt_at(stmt_id) else { return .Ok(()) }
+    let work: Vec<Work> = []
+    match stmt {
+        .Query { rel } | .TableFragment { rel } => { work.push(.Rel { id: rel }) },
+        .ExprFragment { expr } => { work.push(.Expr { id: expr, parent_prec: 0 }) },
+        .TypeFragment { dtype } => { work.push(.DataType { id: dtype }) },
+        .Write { spec_idx, query } => {
+            let .Some(target) = store.write_spec_at(spec_idx) else {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .InternalInvariant
+                    span: bloodglot.ir.Span.new(0, 0)
+                    message: "write spec index out of bounds"
+                })
+            }
+            push_write_stmt(store, mut work, target, query, spec)
+        },
+        .CreateNamespace { spec_idx } => {
+            let .Some(target) = store.write_spec_at(spec_idx) else {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .InternalInvariant
+                    span: bloodglot.ir.Span.new(0, 0)
+                    message: "namespace spec index out of bounds"
+                })
+            }
+            let header = write_header(store, target, spec)
+            append_in_order(mut work, mut header)
+        },
+        .CreateFunction { spec_idx } => {
+            let .Some(fn_spec) = store.function_spec_at(spec_idx) else {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .InternalInvariant
+                    span: bloodglot.ir.Span.new(0, 0)
+                    message: "function spec index out of bounds"
+                })
+            }
+            push_function_stmt(store, mut work, fn_spec, spec)
+        },
+        .Unsupported { .. } => {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .UnsupportedStatement
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "cannot emit unsupported statement node"
+            })
+        },
+    }
+    run_worklist(store, mut work, spec, mut out)
+}
+
+/// Emits a statement or fragment to an owned UTF-8 SQL string, failing closed on emitter budget exhaustion.
+pub fn emit_stmt(
+    store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    spec: bloodglot.dialect.Spec,
+) -> Result<str, bloodglot.ir.Diagnostic> {
+    let buf = std.bytes.Bytes.with_capacity(128)
+    emit_stmt_into(store, stmt_id, spec, mut buf)?
+    .Ok(buf.to_str() ?? "")
+}

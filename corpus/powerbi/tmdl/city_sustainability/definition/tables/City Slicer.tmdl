@@ -1,0 +1,19 @@
+﻿table 'City Slicer'
+	isHidden
+
+	column City
+		isHidden
+		summarizeBy: none
+		isNameInferred
+		sourceColumn: City Lookup[City]
+
+		annotation SummarizationSetBy = Automatic
+
+	partition 'City Slicer' = calculated
+		mode: import
+		source =
+				
+				DISTINCT('City Lookup'[City])
+
+	annotation PBI_Id = c81bf8c26f2048aa983c819ef794167d
+

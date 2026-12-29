@@ -1,0 +1,223 @@
+/// Built-in SSIS function signature validation and lowering to canonical IR.
+namespace bloodglot.frontend.ssis
+
+/// Parses an SSIS datepart string literal into a canonical DatePart.
+priv fn parse_date_part(text: view str) -> Option<bloodglot.ir.DatePart> {
+    match bloodglot.ir.ascii_upper(text) {
+        "YEAR" | "YYYY" | "YY" => .Some(.Year),
+        "QUARTER" | "QQ" | "Q" => .Some(.Quarter),
+        "MONTH" | "MM" | "M" => .Some(.Month),
+        "DAY" | "DD" | "D" => .Some(.Day),
+        "HOUR" | "HH" => .Some(.Hour),
+        "MINUTE" | "MI" | "N" => .Some(.Minute),
+        "SECOND" | "SS" | "S" => .Some(.Second),
+        _ => .None,
+    }
+}
+
+/// Returns the expected parameter ValueKinds for a supported SSIS function.
+priv fn function_signature(name: view str) -> Option<Vec<ValueKind>> {
+    match name {
+        "GETDATE" => .Some([]),
+        "ISNULL" => .Some([.Unknown]),
+        "REPLACENULL" => .Some([.Unknown, .Unknown]),
+        "TRIM" | "LTRIM" | "RTRIM" | "UPPER" | "LOWER" | "LEN" => .Some([.Text]),
+        "LEFT" | "RIGHT" => .Some([.Text, .Numeric]),
+        "SUBSTRING" => .Some([.Text, .Numeric, .Numeric]),
+        "REPLACE" => .Some([.Text, .Text, .Text]),
+        "FINDSTRING" => .Some([.Text, .Text, .Numeric]),
+        "ABS" | "CEILING" | "FLOOR" | "SQUARE" => .Some([.Numeric]),
+        "ROUND" | "POWER" => .Some([.Numeric, .Numeric]),
+        "YEAR" | "MONTH" | "DAY" => .Some([.Temporal]),
+        "DATEPART" => .Some([.Text, .Temporal]),
+        "DATEADD" => .Some([.Text, .Numeric, .Temporal]),
+        "DATEDIFF" => .Some([.Text, .Temporal, .Temporal]),
+        _ => .None,
+    }
+}
+
+/// Reports whether an expression is a string literal containing no ASCII digits.
+priv fn is_digit_free_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let .Some(.StringLit { text, .. }) = store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) else { return false }
+    let .Some(content) = store.interner.resolve(text) else { return false }
+    let raw: [u8] = content
+    for b in raw {
+        if bloodglot.ir.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+/// Lowers SSIS `REPLACENULL(value, fallback)` with type compatibility checks.
+priv fn lower_replace_null(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    fallback: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if is_digit_free_literal(store, fallback) && !settle(mut parser, mut store, value, .Text) {
+        return fail_at(mut parser, .TypeUnsupported, span, "REPLACENULL replacement cannot convert to the type of its first argument")
+    }
+
+    let value_kind = kind_of(parser, value)
+    let fallback_kind = kind_of(parser, fallback)
+    let final_fallback = fallback
+    if !kind_accepts(value_kind, fallback_kind) {
+        if value_kind == .Temporal && fallback_kind == .Text {
+            final_fallback = push_cast(mut parser, mut store, fallback, .Timestamp, span)?
+        } else {
+            return fail_at(mut parser, .OperatorAmbiguous, span, "REPLACENULL arguments have incompatible types and need an explicit cast")
+        }
+    }
+
+    let kind: ValueKind = if value_kind == .Unknown && is_digit_free_literal(store, fallback) { .Text } else { value_kind }
+    if value_kind == .PendingAdd { kind = .Unknown }
+    let weight = 1 + weight_of(parser, value) + weight_of(parser, final_fallback)
+    let range = store.push_expr_list([value, final_fallback])
+    push_node(mut parser, mut store, .Coalesce { args: range }, span, weight, kind)
+}
+
+/// Lowers SSIS `POWER(base, exponent)` for small literal integer exponents in 1..=8.
+priv fn lower_power(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    base: bloodglot.ir.ExprId,
+    exponent: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let power: i64 = match store.expr_at(bloodglot.ir.unwrap_group_expr(store, exponent)) {
+        .Some(.IntLit { value }) => value,
+        _ => 0,
+    }
+    if power < 1 || power > 8 {
+        return fail_at(mut parser, .FunctionUnsupported, span, "SSIS POWER is only supported for literal exponents from 1 to 8")
+    }
+
+    let real_base = push_cast(mut parser, mut store, base, .Float64, span)?
+    let product = real_base
+    for _ in 1..power {
+        let weight = 1 + weight_of(parser, product) + weight_of(parser, real_base)
+        product = push_node(mut parser, mut store, .Binary { op: .Mul, left: product, right: real_base }, span, weight, .Real)?
+    }
+    .Some(product)
+}
+
+/// Lowers SSIS `DATEPART`, `DATEADD`, and `DATEDIFF` calls with literal datepart strings.
+priv fn lower_date_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let part: Option<bloodglot.ir.DatePart> = match store.expr_at(bloodglot.ir.unwrap_group_expr(store, args[0])) {
+        .Some(.StringLit { text, .. }) => parse_date_part(store.interner.resolve(text) ?? ""),
+        _ => .None,
+    }
+    let .Some(date_part) = part else {
+        return fail_at(mut parser, .UnsupportedConstruct, span, "unsupported or non-literal SSIS datepart in $name")
+    }
+    let part_lit = push_node(mut parser, mut store, .DatePartLit { part: date_part }, span, 1, .Unknown)?
+
+    if name == "DATEPART" {
+        let extracted = push_builtin(mut parser, mut store, .Extract, [part_lit, args[1]], span, .Integer)?
+        if date_part != .Second { return .Some(extracted) }
+        let whole = push_builtin(mut parser, mut store, .Floor, [extracted], span, .Integer)?
+        return push_cast(mut parser, mut store, whole, .Int32, span)
+    }
+    if name == "DATEADD" {
+        return push_builtin(mut parser, mut store, .DateAdd, [part_lit, args[1], args[2]], span, .Temporal)
+    }
+    let unit_start = push_string(mut parser, mut store, date_part.as_lower(), span)?
+    let unit_end = push_string(mut parser, mut store, date_part.as_lower(), span)?
+    let range_start = push_builtin(mut parser, mut store, .DateTrunc, [unit_start, args[1]], span, .Temporal)?
+    let range_end = push_builtin(mut parser, mut store, .DateTrunc, [unit_end, args[2]], span, .Temporal)?
+    push_builtin(mut parser, mut store, .DateDiff, [part_lit, range_start, range_end], span, .Integer)
+}
+
+/// Validates signature and lowers a parsed SSIS function call to canonical IR.
+priv fn lower_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    name: view str,
+    raw_args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let .Some(signature) = function_signature(name) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, span, "unsupported SSIS function: $name"))
+        let weight: u64 = 1
+        for arg in raw_args { weight += weight_of(parser, arg) }
+        let callee = store.interner.intern(name)
+        let id = store.push_dynamic_call(
+            bloodglot.ir.DynamicCallSpec {
+                catalog: bloodglot.ir.SYM_NONE
+                catalog_quoted: false
+                schema: bloodglot.ir.SYM_NONE
+                schema_quoted: false
+                callee
+                callee_quoted: false
+                distinct: false
+                args: store.push_expr_list(raw_args)
+            },
+            span
+        )
+        return record(mut parser, id, span, weight, .Unknown)
+    }
+    if raw_args.len() != signature.len() {
+        return fail_at(mut parser, .ArityInvalid, span, "invalid argument count for SSIS function $name")
+    }
+
+    let args: Vec<bloodglot.ir.ExprId> = []
+    for idx in 0..raw_args.len() {
+        let expected = signature[idx]
+        if expected == .Temporal && kind_of(parser, raw_args[idx]) == .Text {
+            args.push(push_cast(mut parser, mut store, raw_args[idx], .Timestamp, span)?)
+            continue
+        }
+        if !settle(mut parser, mut store, raw_args[idx], expected) {
+            return fail_at(mut parser, .TypeUnsupported, span, "argument type is invalid for SSIS function $name and needs an explicit cast")
+        }
+        args.push(raw_args[idx])
+    }
+
+    match name {
+        "GETDATE" => push_builtin(mut parser, mut store, .CurrentTimestamp, args, span, .Temporal),
+        "ISNULL" => push_node(mut parser, mut store, .IsNull { expr: args[0], negated: false }, span, 1 + weight_of(parser, args[0]), .Boolean),
+        "REPLACENULL" => lower_replace_null(mut parser, mut store, args[0], args[1], span),
+        "TRIM" | "LTRIM" | "RTRIM" => {
+            let mode: bloodglot.ir.TrimMode = match name { "LTRIM" => .Leading, "RTRIM" => .Trailing, _ => .Both }
+            push_node(mut parser, mut store, .Trim { expr: args[0], chars: bloodglot.ir.EXPR_NONE, mode }, span, 1 + weight_of(parser, args[0]), .Text)
+        },
+        "UPPER" => push_builtin(mut parser, mut store, .Upper, args, span, .Text),
+        "LOWER" => push_builtin(mut parser, mut store, .Lower, args, span, .Text),
+        "LEN" => push_builtin(mut parser, mut store, .Length, args, span, .Integer),
+        "LEFT" => push_builtin(mut parser, mut store, .Left, args, span, .Text),
+        "RIGHT" => push_builtin(mut parser, mut store, .Right, args, span, .Text),
+        "REPLACE" => push_builtin(mut parser, mut store, .Replace, args, span, .Text),
+        "SUBSTRING" => {
+            let weight = 1 + weight_of(parser, args[0]) + weight_of(parser, args[1]) + weight_of(parser, args[2])
+            let range = store.push_expr_list(args)
+            push_node(mut parser, mut store, .Substring { args: range }, span, weight, .Text)
+        },
+        "FINDSTRING" => {
+            if !(store.expr_at(bloodglot.ir.unwrap_group_expr(store, args[2])) is .Some(.IntLit { value: 1 })) {
+                return fail_at(mut parser, .FunctionUnsupported, span, "FINDSTRING is only supported for literal occurrence 1")
+            }
+            push_builtin(mut parser, mut store, .StrPosition, [args[0], args[1]], span, .Integer)
+        },
+        "ABS" | "CEILING" | "FLOOR" | "ROUND" => {
+            let builtin: bloodglot.ir.BuiltinFunc = match name { "ABS" => .Abs, "CEILING" => .Ceil, "FLOOR" => .Floor, _ => .Round }
+            let arg_kind = kind_of(parser, args[0])
+            push_builtin(mut parser, mut store, builtin, args, span, if arg_kind == .Unknown { .Numeric } else { arg_kind })
+        },
+        "SQUARE" => {
+            let factor = push_cast(mut parser, mut store, args[0], .Float64, span)?
+            push_node(mut parser, mut store, .Binary { op: .Mul, left: factor, right: factor }, span, 1 + weight_of(parser, factor) * 2, .Real)
+        },
+        "POWER" => lower_power(mut parser, mut store, args[0], args[1], span),
+        "YEAR" => push_builtin(mut parser, mut store, .Year, args, span, .Integer),
+        "MONTH" => push_builtin(mut parser, mut store, .Month, args, span, .Integer),
+        "DAY" => push_builtin(mut parser, mut store, .Day, args, span, .Integer),
+        _ => lower_date_function(mut parser, mut store, name, args, span),
+    }
+}

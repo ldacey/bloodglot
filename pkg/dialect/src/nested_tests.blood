@@ -1,0 +1,18 @@
+namespace bloodglot.dialect
+
+test "nested types follow the spelling of each dialect" {
+    assert nested_type_style(.DuckDb) == .Suffix && nested_type_style(.Databricks) == .Angle
+    assert nested_type_style(.Snowflake) == .Paren && nested_type_style(.TSql) == .Unsupported
+    assert struct_type_name(.Trino) == "ROW" && struct_type_name(.Postgres) == ""
+    assert struct_field_uses_colon(.Spark) && !struct_field_uses_colon(.BigQuery)
+    assert is_native_type_name(.DuckDb, "JSON") && !is_native_type_name(.Databricks, "JSON")
+}
+
+test "column lists and VALUES follow each dialect" {
+    assert has_cte_columns(.TSql) && !has_cte_columns(.BigQuery)
+    assert has_table_columns(.DuckDb) && !has_table_columns(.TSql)
+    assert allows_short_column_list(.DuckDb) && !allows_short_column_list(.Databricks)
+    assert has_values_table(.TSql) && !has_values_query(.TSql)
+    assert values_column_name(.DuckDb, 0) == "col0" && values_column_name(.Spark, 0) == "col1"
+    assert values_column_name(.Trino, 1) == "_col1" && values_column_name(.Postgres, 1) == "column2"
+}

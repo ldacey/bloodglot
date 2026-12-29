@@ -1,0 +1,14 @@
+-- Measure: YoY - Livability
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR AnoAtual = MAX('City Metrics'[Year])
+VAR AnoAnterior = AnoAtual - 1
+VAR ValorAtual = [Avg Livability Score]
+VAR ValorAnterior = CALCULATE([Avg Livability Score], 'City Metrics'[Year] = AnoAnterior)
+RETURN
+IF(
+    NOT(ISBLANK(ValorAtual)) && NOT(ISBLANK(ValorAnterior)),
+    ValorAtual - ValorAnterior,
+    BLANK()
+)

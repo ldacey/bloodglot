@@ -1,0 +1,14 @@
+-- Measure: Analysis - YoY Change
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MaxYear = MAX('City Metrics'[Year])
+VAR PrevYear = MaxYear - 1
+
+VAR ValueCurrent = CALCULATE([Selected City Metric], 'City Metrics'[Year] = MaxYear)
+VAR ValuePrevious = CALCULATE([Selected City Metric], 'City Metrics'[Year] = PrevYear)
+VAR YoYChange = ValueCurrent - ValuePrevious
+
+RETURN
+YoYChange

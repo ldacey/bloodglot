@@ -1,0 +1,195 @@
+/// Tests for preserved failed facts, multi-statement recovery, multi-error collection, and Arrow IPC.
+namespace bloodglot.pipeline
+
+test "failed_closed preserves source lineage, fingerprints, table functions, and line-col spans" {
+    let sql = "SELECT\n  o.id,\n  dbo.custom_udf(o.amt) AS score,\n  o.a + o.b AS total\nFROM raw.orders AS o\nWHERE o.status = 'OPEN'"
+    let out = compile(Request.sql("tsql", .DuckDb, sql))
+    assert out.status == .FailedClosed
+    assert out.sql.is_empty()
+    assert !out.fingerprint_sha256.is_empty() && out.fingerprint_sha256.len() == 64
+    assert !out.fingerprint_blake3.is_empty() && out.fingerprint_blake3.len() == 64
+    assert out.physical_tables == ["raw.orders"]
+    assert out.used_columns.contains("o.id") && out.used_columns.contains("o.amt") && out.used_columns.contains("o.status")
+    assert out.row_columns == ["o.status"]
+    assert out.row_tables == ["raw.orders"]
+    assert out.outputs.len() == 3
+    assert out.statements.len() == 1
+    assert out.statements[0].status == "failed_closed"
+    assert out.statements[0].fingerprint_sha256 == out.fingerprint_sha256
+    assert out.diagnostics.len() >= 2
+    let saw_udf = false
+    let saw_add = false
+    for diag in out.diagnostics {
+        if diag.code == .FunctionUnsupported && diag.message.contains("dbo.custom_udf") { saw_udf = true }
+        if diag.code == .OperatorAmbiguous && diag.message.contains("o.a") { saw_add = true }
+    }
+    assert saw_udf && saw_add
+
+    let json = encode_outcome_json("f1", out)
+    assert json.contains("\"fingerprint_blake3\":\"")
+    assert json.contains("\"row_tables\":[\"raw.orders\"]")
+    assert json.contains("\"line\":3")
+    assert json.contains("\"line\":4")
+}
+
+test "multi-statement scripts recover past unsupported commands while keeping top-level sql empty" {
+    let script = "SET NOCOUNT ON;\nSELECT id FROM dbo.orders;\nEXEC dbo.audit;\nSELECT c.name FROM dbo.customers AS c"
+    let out = compile(Request.sql("tsql", .DuckDb, script))
+    assert out.status == .FailedClosed
+    assert out.sql.is_empty()
+    assert out.fingerprint_sha256.is_empty()
+    assert out.statements.len() == 4
+    assert out.statements[0].kind == "unsupported" && out.statements[0].status == "failed_closed" && out.statements[0].reason_code == "unsupported_statement"
+    assert out.statements[1].kind == "query" && out.statements[1].status == "compiled" && out.statements[1].sql == "SELECT id FROM dbo.orders"
+    assert out.statements[1].line == 2 && out.statements[1].col == 1
+    assert out.statements[1].fingerprint_sha256.len() == 64
+    assert out.statements[1].physical_tables == ["dbo.orders"]
+    assert out.statements[2].kind == "unsupported" && out.statements[2].status == "failed_closed" && out.statements[2].line == 3
+    assert out.statements[3].kind == "query" && out.statements[3].status == "compiled" && out.statements[3].sql == "SELECT c.name FROM dbo.customers AS c"
+    assert out.statements[3].line == 4 && out.statements[3].physical_tables == ["dbo.customers"]
+    assert out.physical_tables == ["dbo.customers", "dbo.orders"]
+}
+
+test "tier 3 frontends preserve lookup physical tables, return_sql, spans, and failed used_columns" {
+    let req_atl = Request.sql("atl", .DuckDb, "lookup_ext([DS.OWNER.DIM_CUST], [CUST_NAME], ['UNKNOWN'], [CUST_ID, '=', Query.CUST_ID])")
+    req_atl.mode = "expr"
+    let out_atl = compile(req_atl)
+    assert out_atl.status == .NeedsStage
+    assert out_atl.physical_tables == ["ds.owner.dim_cust"]
+    assert out_atl.stages.len() == 1
+    assert out_atl.stages[0].return_sql == "CUST_NAME"
+    assert out_atl.stages[0].span_end > out_atl.stages[0].span_start
+
+    let req_ds = Request.sql("datastage", .DuckDb, "CustomStageFn(InLink.Code, Lookup(dim_sku, InLink.SkuId))")
+    req_ds.mode = "expr"
+    let out_ds = compile(req_ds)
+    assert out_ds.status == .FailedClosed
+    assert out_ds.sql.is_empty()
+    assert out_ds.diagnostics[0].code == .FunctionUnsupported
+    assert out_ds.diagnostics[0].message.contains("CUSTOMSTAGEFN")
+    assert out_ds.used_columns.contains("inlink.code") && out_ds.used_columns.contains("inlink.skuid")
+    assert out_ds.physical_tables == ["dim_sku"]
+    assert out_ds.stages.len() == 1
+}
+
+test "arrow ipc batch evaluation supports bloodpbi expressions schema and all five output tables" {
+    let fields: Vec<arrow.Field> = [
+        arrow.Field.new("artifact_name", .Utf8, false),
+        arrow.Field.new("id", .Utf8, false),
+        arrow.Field.new("source_lang", .Utf8, false),
+        arrow.Field.new("mode", .Utf8, false),
+        arrow.Field.new("expression", .Utf8, false),
+    ]
+    let schema = arrow.Schema.new(fields)
+    let arrays: Vec<arrow.Array> = [
+        arrow.Array.from_strs(["sales.pbix", "sales.pbix", "sales.pbix"])?,
+        arrow.Array.from_strs(["m1", "m2", "m3"])?,
+        arrow.Array.from_strs(["dax", "m_query", "tsql"])?,
+        arrow.Array.from_strs(["expr", "expr", "stmt"])?,
+        arrow.Array.from_strs([
+            "RELATED(DimProduct[Category])",
+            "Number.Round([Price], 2)",
+            "SELECT TOP 5 a FROM dbo.orders; SET NOCOUNT ON",
+        ])?,
+    ]
+    let batch = arrow.RecordBatch.with_row_count(schema.clone(), arrays, 3)?
+    let input_ipc = arrow.write_stream(schema, [batch])?.into_vec()
+
+    let .Ok(outcomes_ipc) = eval_ipc_stream(input_ipc, "databricks", "outcomes") else { assert false; return }
+    let (out_schema, out_batches) = arrow.read_stream(outcomes_ipc)?
+    assert out_schema.index_of("fingerprint_blake3").is_some()
+    assert out_schema.index_of("row_tables_json").is_some()
+    assert out_batches.len() == 1 && out_batches[0].num_rows() == 3
+
+    for table_name in ["outputs", "statements", "stages", "diagnostics"] {
+        let .Ok(table_ipc) = eval_ipc_stream(input_ipc, "databricks", table_name) else { assert false; return }
+        let (tbl_schema, tbl_batches) = arrow.read_stream(table_ipc)?
+        assert tbl_schema.index_of("id").is_some()
+        assert tbl_batches.len() == 1 && tbl_batches[0].num_rows() >= 1
+    }
+
+    assert eval_ipc_stream(input_ipc, "not_a_dialect", "outcomes") is .Err(.InvalidDialect { .. })
+    assert eval_ipc_stream(input_ipc, "bigquery", "outcomes") is .Err(.UnverifiedTarget { .. })
+    assert eval_ipc_stream(input_ipc, "duckdb", "bogus_table") is .Err(.UnknownTable { .. })
+    assert eval_ipc_stream([1, 2, 3], "duckdb", "outcomes") is .Err(.MalformedIpc { .. })
+}
+
+test "arrow ipc batch evaluation supports schemas, column_types, secret_params, and row-level invalid_request" {
+    let fields: Vec<arrow.Field> = [
+        arrow.Field.new("id", .Utf8, false),
+        arrow.Field.new("source_lang", .Utf8, false),
+        arrow.Field.new("mode", .Utf8, false),
+        arrow.Field.new("target_dialect", .Utf8, false),
+        arrow.Field.new("text", .Utf8, false),
+        arrow.Field.new("column_types", .Utf8, false),
+        arrow.Field.new("schemas", .Utf8, false),
+        arrow.Field.new("secret_params", .Utf8, false),
+    ]
+    let schema = arrow.Schema.new(fields)
+    let shared_schema = "{\"raw.orders\":[\"order_id\",\"customer_id\"],\"raw.customers\":[\"customer_id\",\"region\"]}"
+    let arrays: Vec<arrow.Array> = [
+        arrow.Array.from_strs(["r1", "r2", "r3", "r4"])?,
+        arrow.Array.from_strs(["tsql", "duckdb", "datastage", "duckdb"])?,
+        arrow.Array.from_strs(["stmt", "stmt", "expr", "stmt"])?,
+        arrow.Array.from_strs(["databricks", "duckdb", "snowflake", "duckdb"])?,
+        arrow.Array.from_strs([
+            "SELECT TOP 5 [amt] / [qty] AS unit_price FROM [dbo].[sales]",
+            "SELECT region, c.* FROM raw.orders AS o JOIN raw.customers AS c ON o.customer_id = c.customer_id",
+            "Trim(in_link.Code) : #API_TOKEN#",
+            "SELECT 1",
+        ])?,
+        arrow.Array.from_strs(["{\"amt\":\"INT\",\"qty\":\"INT\"}", "", "", "{bad_json"])?,
+        arrow.Array.from_strs(["", shared_schema, "", ""])?,
+        arrow.Array.from_strs(["", "", "[\"API_TOKEN\"]", ""])?,
+    ]
+    let batch = arrow.RecordBatch.with_row_count(schema.clone(), arrays, 4)?
+    let input_ipc = arrow.write_stream(schema, [batch])?.into_vec()
+
+    let .Ok(outcomes_ipc) = eval_ipc_stream(input_ipc, "duckdb", "outcomes") else { assert false; return }
+    let (_, out_batches) = arrow.read_stream(outcomes_ipc)?
+    let ob = out_batches[0]
+    assert ob.num_rows() == 4
+    assert read_cell_text(ob, .Some(1), 0, "")? == "compiled"
+    assert read_cell_text(ob, .Some(3), 0, "")?.contains("DIV")
+    assert read_cell_text(ob, .Some(1), 2, "")? == "compiled"
+    assert read_cell_text(ob, .Some(3), 2, "")?.contains("SECRET('API_TOKEN')")
+    assert read_cell_text(ob, .Some(1), 3, "")? == "failed_closed"
+    assert read_cell_text(ob, .Some(2), 3, "")? == "invalid_request"
+
+    let .Ok(outputs_ipc) = eval_ipc_stream(input_ipc, "duckdb", "outputs") else { assert false; return }
+    let (_, outputs_batches) = arrow.read_stream(outputs_ipc)?
+    let out_tbl = outputs_batches[0]
+    assert out_tbl.num_rows() == 5
+    assert read_cell_text(out_tbl, .Some(0), 1, "")? == "r2"
+    assert read_cell_text(out_tbl, .Some(2), 1, "")? == "region"
+    assert read_cell_text(out_tbl, .Some(3), 1, "")? == "exact"
+}
+
+test "unverified target dialects fail closed by default while preserving source facts and compile with opt-in" {
+    let sql = "SELECT TOP 5 o.a FROM dbo.orders AS o WHERE o.status = 'OPEN'"
+    let blocked = compile(Request.sql("tsql", .BigQuery, sql))
+    assert blocked.status == .FailedClosed
+    assert blocked.reason_code == .UnsupportedDialect
+    assert blocked.sql.is_empty()
+    assert blocked.fingerprint_sha256.len() == 64
+    assert blocked.fingerprint_blake3.len() == 64
+    assert blocked.physical_tables == ["dbo.orders"]
+    assert blocked.used_columns == ["o.a", "o.status"]
+    assert blocked.row_columns == ["o.status"]
+    assert blocked.row_tables == ["dbo.orders"]
+    assert blocked.outputs.len() == 1 && blocked.outputs[0].inputs == ["dbo.orders.a"]
+    assert blocked.statements.len() == 1
+    assert blocked.statements[0].status == "failed_closed"
+    assert blocked.statements[0].reason_code == "unsupported_dialect"
+    assert blocked.statements[0].fingerprint_sha256 == blocked.fingerprint_sha256
+    assert blocked.diagnostics.len() == 1
+    assert blocked.diagnostics[0].message == "target dialect 'bigquery' is source-only and not verified against a live engine; verified targets are databricks, duckdb, spark, and snowflake (pass --allow-unverified-target or allow_unverified_target to emit unverified SQL)"
+
+    let opt_in = Request.sql("tsql", .BigQuery, sql)
+    opt_in.allow_unverified_target = true
+    let compiled = compile(opt_in)
+    assert compiled.status == .Compiled
+    assert compiled.sql == "SELECT o.a FROM dbo.orders AS o WHERE o.status = 'OPEN' LIMIT 5"
+    assert compiled.fingerprint_sha256 == blocked.fingerprint_sha256
+    assert compiled.fingerprint_blake3 == blocked.fingerprint_blake3
+}

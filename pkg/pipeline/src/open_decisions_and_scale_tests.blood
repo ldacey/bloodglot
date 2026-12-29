@@ -1,0 +1,210 @@
+namespace bloodglot.pipeline
+
+priv fn compile_expr(source: str, target: bloodglot.dialect.Kind, text: str) -> Outcome {
+    let req: Request = Request.sql(source, target, text)
+    req.mode = "expr"
+    req.allow_unverified_target = true
+    compile(req)
+}
+
+test "pipeline coerces mysql and sqlite numeric conditions for boolean targets" {
+    let or_out: Outcome = compile_expr("mysql", .Databricks, "1 OR 0")
+    assert or_out.status == .Compiled && or_out.sql == "1 <> 0 OR 0 <> 0"
+
+    let not_out: Outcome = compile_expr("mysql", .Databricks, "NOT 1")
+    assert not_out.status == .Compiled && not_out.sql == "NOT 1 <> 0"
+
+    let case_out: Outcome = compile_expr("mysql", .Databricks, "CASE WHEN 1 THEN 1 ELSE 0 END")
+    assert case_out.status == .Compiled && case_out.sql == "CASE WHEN 1 <> 0 THEN 1 ELSE 0 END"
+
+    let pipes_out: Outcome = compile_expr("mysql", .Databricks, "IF(q || r, 'p', 'n')")
+    assert pipes_out.status == .Compiled && pipes_out.sql == "CASE WHEN CAST(q AS BOOLEAN) OR CAST(r AS BOOLEAN) THEN 'p' ELSE 'n' END"
+
+    let sqlite_where: Outcome = compile(Request.sql("sqlite", .Databricks, "SELECT a FROM t WHERE 1"))
+    assert sqlite_where.status == .Compiled && sqlite_where.sql == "SELECT a FROM t WHERE 1 <> 0"
+
+    let sqlite_having: Outcome = compile(Request.sql("sqlite", .DuckDb, "SELECT a FROM t GROUP BY a HAVING COUNT(*)"))
+    assert sqlite_having.status == .Compiled && sqlite_having.sql == "SELECT a FROM t GROUP BY a HAVING COUNT(*) <> 0"
+}
+
+test "pipeline normalizes atl dotted date literals and dynamic date strings" {
+    let lit_dbx: Outcome = compile_expr("atl", .Databricks, "cast('2024.01.01', 'datetime')")
+    assert lit_dbx.status == .Compiled && lit_dbx.sql == "CAST('2024-01-01' AS TIMESTAMP)"
+
+    let lit_ts: Outcome = compile_expr("atl", .DuckDb, "cast('2024.01.01 13:45:00', 'timestamp')")
+    assert lit_ts.status == .Compiled && lit_ts.sql == "CAST('2024-01-01 13:45:00' AS TIMESTAMP)"
+
+    let to_date_lit: Outcome = compile_expr("atl", .Databricks, "to_date('2024.01.01', 'YYYY.MM.DD')")
+    assert to_date_lit.status == .Compiled && to_date_lit.sql == "CAST('2024-01-01' AS DATE)"
+
+    let dyn_dbx: Outcome = compile_expr("atl", .Databricks, "cast(Query.DT, 'date')")
+    assert dyn_dbx.status == .Compiled && dyn_dbx.sql.contains("REGEXP_REPLACE") && dyn_dbx.sql.contains("$1-$2-$3")
+
+    let dyn_duck: Outcome = compile_expr("atl", .DuckDb, "cast(Query.DT, 'date')")
+    assert dyn_duck.status == .Compiled && dyn_duck.sql.contains("REGEXP_REPLACE") && dyn_duck.sql.contains("\\1-\\2-\\3")
+}
+
+test "pipeline preserves ties to even for postgres and duckdb double casts to int" {
+    let pg_dbx: Outcome = compile_expr("postgres", .Databricks, "CAST(CAST(2.5 AS DOUBLE PRECISION) AS INT)")
+    assert pg_dbx.status == .Compiled && pg_dbx.sql == "CAST(BROUND(CAST(2.5 AS DOUBLE), 0) AS INT)"
+
+    let duck_spark: Outcome = compile_expr("duckdb", .Spark, "CAST(CAST(2.5 AS DOUBLE) AS INT)")
+    assert duck_spark.status == .Compiled && duck_spark.sql == "CAST(BROUND(CAST(2.5 AS DOUBLE), 0) AS INT)"
+
+    let duck_dec: Outcome = compile_expr("duckdb", .Databricks, "CAST(2.5 AS INT)")
+    assert duck_dec.status == .Compiled && duck_dec.sql == "CAST(ROUND(2.5, 0) AS INT)"
+
+    let unsupported_targets: Vec<bloodglot.dialect.Kind> = [
+        .TSql, .MySQL, .Hive, .ClickHouse, .SQLite, .Netezza, .SapOpenSql, .Teradata, .Db2, .Redshift,
+    ]
+    for unsupported_target in unsupported_targets {
+        let failed: Outcome = compile_expr("postgres", unsupported_target, "CAST(CAST(2.5 AS DOUBLE PRECISION) AS INT)")
+        assert failed.status == .FailedClosed && failed.reason_code == .UnsupportedConstruct
+    }
+}
+
+test "pipeline parses infix div on databricks spark mysql and hive" {
+    assert compile_expr("databricks", .DuckDb, "7 DIV 2").sql == "7 // 2"
+    assert compile_expr("spark", .Databricks, "7 DIV 2").sql == "7 DIV 2"
+    assert compile_expr("mysql", .DuckDb, "a DIV b").sql == "a // NULLIF(b, 0)"
+    assert compile_expr("hive", .DuckDb, "a DIV b").sql == "a // NULLIF(b, 0)"
+}
+
+test "pipeline preserves decimal scale for avg and division across dialects" {
+    let req_mysql: Request = Request.sql("mysql", .DuckDb, "SELECT AVG(q) FROM t")
+    req_mysql.column_types = [ColumnType { name: "q", type_sql: "INTEGER" }]
+    let mysql_avg: Outcome = compile(req_mysql)
+    assert mysql_avg.status == .Compiled && mysql_avg.sql == "SELECT CAST(ROUND(AVG(q), 4) AS DECIMAL(38, 4)) FROM t"
+
+    let req_sf: Request = Request.sql("snowflake", .DuckDb, "q / r")
+    req_sf.mode = "expr"
+    req_sf.column_types = [ColumnType { name: "q", type_sql: "INTEGER" }, ColumnType { name: "r", type_sql: "INTEGER" }]
+    let sf_div: Outcome = compile(req_sf)
+    assert sf_div.status == .Compiled && sf_div.sql == "CAST(ROUND(q / r, 6) AS DECIMAL(38, 6))"
+
+    let dbx_div: Outcome = compile_expr("databricks", .DuckDb, "CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))")
+    assert dbx_div.status == .Compiled && dbx_div.sql == "CAST(ROUND(CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2)), 13) AS DECIMAL(23, 13))"
+
+    let dbx_avg: Outcome = compile(Request.sql(
+        "databricks",
+        .DuckDb,
+        "WITH t AS (SELECT CAST(1 AS DECIMAL(10, 2)) AS v) SELECT AVG(v) AS m FROM t"
+    ))
+    assert dbx_avg.status == .Compiled && dbx_avg.sql.contains("CAST(ROUND(AVG(v), 6) AS DECIMAL(14, 6))")
+}
+
+test "pipeline emits collation warnings by default and fails closed with strict_collation" {
+    let default_req: Request = Request.sql("tsql", .DuckDb, "SELECT id FROM t WHERE name = 'Alice'")
+    let default_out: Outcome = compile(default_req)
+    assert default_out.status == .Compiled
+    assert default_out.reason_code == .None
+    assert default_out.sql == "SELECT id FROM t WHERE name = 'Alice'"
+    assert default_out.diagnostics.len() == 1
+    assert default_out.diagnostics[0].severity == .Warning
+
+    let strict_req: Request = Request.sql("tsql", .DuckDb, "SELECT id FROM t WHERE name = 'Alice'")
+    strict_req.strict_collation = true
+    let strict_out: Outcome = compile(strict_req)
+    assert strict_out.status == .FailedClosed
+    assert strict_out.reason_code == .UnsupportedConstruct
+    assert strict_out.diagnostics[0].severity == .Error
+
+    let mysql_strict: Request = Request.sql("mysql", .Databricks, "SELECT id FROM t WHERE code IN ('A', 'B')")
+    mysql_strict.strict_collation = true
+    assert compile(mysql_strict).status == .FailedClosed
+
+    let same_family: Request = Request.sql("tsql", .MySQL, "SELECT id FROM t WHERE name = 'Alice'")
+    same_family.strict_collation = true
+    same_family.allow_unverified_target = true
+    let same_out: Outcome = compile(same_family)
+    assert same_out.status == .Compiled && same_out.diagnostics.is_empty()
+}
+
+test "pipeline rejects tsql datetimeoffset local clock extraction outside tsql and snowflake" {
+    let cast_duck: Outcome = compile_expr("tsql", .DuckDb, "CAST('2024-06-15 09:30:00 +05:30' AS DATETIMEOFFSET)")
+    assert cast_duck.status == .Compiled && cast_duck.sql == "CAST('2024-06-15 09:30:00+05:30' AS TIMESTAMPTZ)"
+
+    let cast_sf: Outcome = compile_expr("tsql", .Snowflake, "CAST('2024-06-15 09:30:00 +05:30' AS DATETIMEOFFSET)")
+    assert cast_sf.status == .Compiled && cast_sf.sql == "CAST('2024-06-15 09:30:00 +05:30' AS TIMESTAMP_TZ)"
+
+    let sf_cast_duck: Outcome = compile_expr("snowflake", .DuckDb, "CAST('2024-06-15 09:30:00 +05:00' AS TIMESTAMP_TZ)")
+    assert sf_cast_duck.status == .Compiled && sf_cast_duck.sql == "CAST('2024-06-15 09:30:00+05:00' AS TIMESTAMPTZ)"
+
+    let sf_extract_duck: Outcome = compile_expr("snowflake", .DuckDb, "EXTRACT(HOUR FROM CAST('2024-06-15 09:30:00 +05:00' AS TIMESTAMP_TZ))")
+    assert sf_extract_duck.status == .FailedClosed && sf_extract_duck.reason_code == .UnsupportedConstruct
+
+    let sf_extract_tsql: Outcome = compile_expr("snowflake", .TSql, "EXTRACT(HOUR FROM CAST('2024-06-15 09:30:00 +05:00' AS TIMESTAMP_TZ))")
+    assert sf_extract_tsql.status == .Compiled
+
+    let sf_year_duck: Outcome = compile_expr("snowflake", .DuckDb, "YEAR(CAST('2024-06-15 09:30:00+05:00' AS TIMESTAMP_TZ))")
+    assert sf_year_duck.status == .FailedClosed && sf_year_duck.reason_code == .UnsupportedConstruct
+
+    let cast_dbx: Outcome = compile_expr("tsql", .Databricks, "CAST('2024-06-15 09:30:00 +05:30' AS DATETIMEOFFSET)")
+    assert cast_dbx.status == .Compiled && cast_dbx.sql == "CAST('2024-06-15 09:30:00 +05:30' AS TIMESTAMP)"
+
+    let bad_targets: Vec<bloodglot.dialect.Kind> = [.DuckDb, .Databricks, .Spark, .Postgres, .BigQuery]
+    for bad_target in bad_targets {
+        let req_dp: Request = Request.sql("tsql", bad_target, "SELECT DATEPART(hour, ts) FROM t")
+        req_dp.allow_unverified_target = true
+        req_dp.column_types = [ColumnType { name: "ts", type_sql: "DATETIMEOFFSET" }]
+        let out_dp: Outcome = compile(req_dp)
+        assert out_dp.status == .FailedClosed && out_dp.reason_code == .UnsupportedConstruct
+
+        let req_yr: Request = Request.sql("tsql", bad_target, "SELECT YEAR(ts) FROM t")
+        req_yr.allow_unverified_target = true
+        req_yr.column_types = [ColumnType { name: "ts", type_sql: "DATETIMEOFFSET" }]
+        let out_yr: Outcome = compile(req_yr)
+        assert out_yr.status == .FailedClosed && out_yr.reason_code == .UnsupportedConstruct
+
+        let req_dn: Request = Request.sql("tsql", bad_target, "SELECT DATENAME(hour, ts) FROM t")
+        req_dn.allow_unverified_target = true
+        req_dn.column_types = [ColumnType { name: "ts", type_sql: "DATETIMEOFFSET" }]
+        let out_dn: Outcome = compile(req_dn)
+        assert out_dn.status == .FailedClosed && out_dn.reason_code == .UnsupportedConstruct
+    }
+
+    let req_sf_dp: Request = Request.sql("tsql", .Snowflake, "SELECT DATEPART(hour, ts), YEAR(ts) FROM t")
+    req_sf_dp.column_types = [ColumnType { name: "ts", type_sql: "DATETIMEOFFSET" }]
+    let out_sf_dp: Outcome = compile(req_sf_dp)
+    assert out_sf_dp.status == .Compiled
+}
+
+test "pipeline fixes live snowflake number, dateadd, float tie, and listagg semantics" {
+    let num_div: Outcome = compile_expr("snowflake", .DuckDb, "CAST(1 AS NUMBER(10, 2)) / CAST(3 AS NUMBER(10, 2))")
+    assert num_div.status == .Compiled
+    assert num_div.sql == "CAST(ROUND(CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2)), 8) AS DECIMAL(38, 8))"
+
+    let wide_div: Outcome = compile_expr("snowflake", .DuckDb, "CAST(1 AS NUMBER(20, 4)) / CAST(3 AS NUMBER(10, 2))")
+    assert wide_div.status == .Compiled
+    assert wide_div.sql == "CAST(ROUND(CAST(1 AS DECIMAL(20, 4)) / CAST(3 AS DECIMAL(10, 2)), 10) AS DECIMAL(38, 10))"
+
+    let num_avg: Outcome = compile(Request.sql(
+        "snowflake",
+        .DuckDb,
+        "WITH t AS (SELECT CAST(1 AS NUMBER(10, 2)) AS v) SELECT AVG(v) AS m FROM t"
+    ))
+    assert num_avg.status == .Compiled && num_avg.sql.contains("CAST(ROUND(AVG(v), 8) AS DECIMAL(38, 8))")
+
+    let bare_num_sf: Outcome = compile_expr("snowflake", .DuckDb, "CAST(x AS NUMBER)")
+    assert bare_num_sf.status == .Compiled && bare_num_sf.sql == "CAST(x AS DECIMAL(38, 0))"
+
+    let bare_num_ora: Outcome = compile_expr("oracle", .DuckDb, "CAST(x AS NUMBER)")
+    assert bare_num_ora.status == .FailedClosed && bare_num_ora.reason_code == .TypeUnsupported
+
+    let dateadd_sf: Outcome = compile_expr("snowflake", .DuckDb, "DATEADD(MONTH, 1, DATE '2024-02-29')")
+    assert dateadd_sf.status == .Compiled
+    assert dateadd_sf.sql == "CAST((CAST('2024-02-29' AS DATE) + CAST(1 AS BIGINT) * INTERVAL 1 MONTH) AS DATE)"
+
+    let pos_float_tie: Outcome = compile_expr("snowflake", .DuckDb, "CAST(2.5E0 AS INT)")
+    assert pos_float_tie.status == .Compiled && pos_float_tie.sql == "CAST(ROUND(2.5E0, 0) AS INT)"
+
+    let neg_float_tie: Outcome = compile_expr("snowflake", .DuckDb, "CAST(-2.5E0 AS INT)")
+    assert neg_float_tie.status == .Compiled && neg_float_tie.sql == "CAST(ROUND(-2.5E0, 0) AS INT)"
+
+    let win_listagg: Outcome = compile(Request.sql(
+        "snowflake",
+        .DuckDb,
+        "SELECT LISTAGG(v, ',') OVER (PARTITION BY g) FROM t"
+    ))
+    assert win_listagg.status == .FailedClosed && win_listagg.reason_code == .UnsupportedConstruct
+}

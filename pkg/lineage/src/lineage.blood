@@ -1,0 +1,348 @@
+/// Statement-level lineage extraction for projection provenance and row-affecting clauses.
+namespace bloodglot.lineage
+
+/// Partial-schema column provenance lattice that keeps proven inputs apart from unresolved names.
+@derive(Eq, Show)
+pub enum Provenance {
+    Exact { table: str, column: str }
+    Ambiguous { candidates: Vec<str> }
+    UnexpandedStar { relation: str }
+    ExternalParam { name: str }
+    Derived { inputs: Vec<str> }
+    Partial { inputs: Vec<str>, unresolved: Vec<str> }
+    Missing { inputs: Vec<str>, unresolved: Vec<str>, missing: Vec<str> }
+    NoColumns
+    Unknown
+}
+
+/// Output projection column with its resolved provenance lattice element and the names that an unexpanded star does not cover.
+@derive(Eq, Show)
+pub struct OutputColumn {
+    pub name: str
+    pub provenance: Provenance
+    pub excluded: Vec<str>
+}
+
+/// Extracted query lineage covering projections, row-affecting clauses, and physical tables.
+pub struct Report {
+    pub outputs: Vec<OutputColumn>
+    pub row_columns: Vec<str>
+    pub row_tables: Vec<str>
+    pub physical_tables: Vec<str>
+    pub used_columns: Vec<str>
+}
+
+/// Reports whether an expression is a plain identifier, column reference, or field path over one.
+priv fn is_name_path(store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId) -> bool {
+    let current = expr
+    while store.expr_at(current) is .Some(.FieldAccess { expr: parent, .. }) { current = parent }
+    match store.expr_at(current) {
+        .Some(.Ident { .. }) | .Some(.ColumnRef { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Unwraps transparent parentheses and casts that preserve inferred column names in a dialect.
+priv fn naming_expr(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId, kind: bloodglot.dialect.Kind) -> bloodglot.ir.ExprId {
+    let current = root
+    loop {
+        match store.expr_at(current) {
+            .Some(.Group { inner }) if bloodglot.dialect.names_through_parentheses(kind) => { current = inner },
+            .Some(.Cast { expr, try_cast: false, .. }) if bloodglot.dialect.names_through_cast(kind) => { current = expr },
+            _ => { return if is_name_path(store, current) { current } else { root } },
+        }
+    }
+}
+
+/// Computes the normalized output column name for one projection item.
+priv fn output_name_for_project(
+    store: bloodglot.ir.Store,
+    item: bloodglot.ir.ProjectItem,
+    index: u64,
+    spec: bloodglot.dialect.Spec,
+) -> str {
+    if store.interner.resolve(item.alias) is .Some(a) {
+        return bloodglot.resolve.normalize_ident_for_spec(a, item.quoted, spec)
+    }
+    let named = naming_expr(store, item.expr, spec.kind)
+    match store.expr_at(named) {
+        .Some(.FieldAccess { field, quoted, .. }) if is_name_path(store, named) => {
+            return bloodglot.resolve.normalized_symbol(store, field, quoted, spec)
+        },
+        .Some(.Ident { name, quoted }) => {
+            if store.interner.resolve(name) is .Some(n) {
+                return bloodglot.resolve.normalize_ident_for_spec(n, quoted, spec)
+            }
+        },
+        .Some(.ColumnRef { ref_idx }) => {
+            if store.col_ref_at(ref_idx) is .Some(cr) {
+                if store.interner.resolve(cr.column) is .Some(c) {
+                    return bloodglot.resolve.normalize_ident_for_spec(c, cr.column_quoted, spec)
+                }
+            }
+        },
+        .Some(.Star { .. }) => { return "*" },
+        _ => {},
+    }
+    "col_$index"
+}
+
+/// Applies explicit view or write target column names onto traced output columns.
+priv fn rename_view_outputs(
+    store: bloodglot.ir.Store,
+    columns: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+    mut outputs: Vec<OutputColumn>,
+) {
+    if columns.len.to_u64() != outputs.len() { return }
+    for output in outputs {
+        if output.name == "*" { return }
+    }
+    let start = columns.start.to_u64()
+    for offset in 0..outputs.len() {
+        if store.expr_at(store.expr_lists[start + offset]) is .Some(.Ident { name, quoted }) {
+            outputs[offset].name = bloodglot.resolve.normalized_symbol(store, name, quoted, spec)
+        }
+    }
+}
+
+/// Applies declared table-function return column names onto traced output columns.
+priv fn rename_function_outputs(
+    store: bloodglot.ir.Store,
+    columns: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+    mut outputs: Vec<OutputColumn>,
+) {
+    if columns.len.to_u64() != outputs.len() { return }
+    for output in outputs {
+        if output.name == "*" { return }
+    }
+    let start = columns.start.to_u64()
+    for offset in 0..outputs.len() {
+        let col = store.function_params[start + offset]
+        outputs[offset].name = bloodglot.resolve.normalized_symbol(store, col.name, col.quoted, spec)
+    }
+}
+
+/// Collects row-affecting column references from one relation node onto the traversal worklist.
+priv fn visit_row_lineage_node(
+    store: bloodglot.ir.Store,
+    node: bloodglot.ir.RelNode,
+    spec: bloodglot.dialect.Spec,
+    mut raw_row_cols: bloodglot.ir.UniqueStrs,
+    mut stars: bloodglot.ir.UniqueStrs,
+    mut subs: Vec<bloodglot.ir.RelId>,
+    mut work: Vec<bloodglot.ir.RelId>,
+) {
+    match node {
+        .Filter { input, predicate } | .Qualify { input, predicate } => {
+            bloodglot.resolve.collect_expr_columns_for_spec(store, predicate, spec, mut raw_row_cols, mut stars, mut subs)
+            work.push(input)
+        },
+        .Join { spec_idx } => {
+            if store.join_spec_at(spec_idx) is .Some(js) {
+                bloodglot.resolve.collect_expr_columns_for_spec(store, js.condition, spec, mut raw_row_cols, mut stars, mut subs)
+                let u_start = js.using_cols.start.to_u64()
+                for offset in 0..js.using_cols.len.to_u64() {
+                    bloodglot.resolve.collect_expr_columns_for_spec(store, store.expr_lists[u_start + offset], spec, mut raw_row_cols, mut stars, mut subs)
+                }
+                work.push(js.right)
+                work.push(js.left)
+            }
+        },
+        .Aggregate { input, group_by, having, .. } => {
+            let start = group_by.start.to_u64()
+            for offset in 0..group_by.len.to_u64() {
+                bloodglot.resolve.collect_expr_columns_for_spec(store, store.expr_lists[start + offset], spec, mut raw_row_cols, mut stars, mut subs)
+            }
+            bloodglot.resolve.collect_expr_columns_for_spec(store, having, spec, mut raw_row_cols, mut stars, mut subs)
+            work.push(input)
+        },
+        .Sort { input, keys, limit, offset } => {
+            if !limit.is_none() || !offset.is_none() {
+                let start = keys.start.to_u64()
+                for idx in 0..keys.len.to_u64() {
+                    bloodglot.resolve.collect_expr_columns_for_spec(store, store.sort_keys[start + idx].expr, spec, mut raw_row_cols, mut stars, mut subs)
+                }
+            }
+            work.push(input)
+        },
+        .Project { input, items, .. } => {
+            let start = items.start.to_u64()
+            let grouped_count = if store.groups_by_all(input) { items.len.to_u64() } else { 0 }
+            for offset in 0..grouped_count {
+                for column in store.scan_grouping_item(store.project_items[start + offset].expr).outside_columns {
+                    bloodglot.resolve.collect_expr_columns_for_spec(store, column, spec, mut raw_row_cols, mut stars, mut subs)
+                }
+            }
+            work.push(input)
+        },
+        .Windows { input, .. } => { work.push(input) },
+        .SubqueryScan { rel: inner_rel, .. } | .RenameColumns { input: inner_rel, .. } => { work.push(inner_rel) },
+        .TableFunction { spec_idx } => {
+            if store.table_function_at(spec_idx) is .Some(called) {
+                for value in store.table_function_values(called) {
+                    bloodglot.resolve.collect_expr_columns_for_spec(store, value, spec, mut raw_row_cols, mut stars, mut subs)
+                }
+            }
+        },
+        .SetOp { left, right, .. } => {
+            work.push(right)
+            work.push(left)
+        },
+        .WithCte { ctes, body, .. } => {
+            let start = ctes.start.to_u64()
+            for offset in 0..ctes.len.to_u64() {
+                work.push(store.cte_defs[start + offset].rel)
+            }
+            work.push(body)
+        },
+        _ => {},
+    }
+}
+
+/// Filters bound function parameters and resolves row-affecting columns to their base tables.
+priv fn collect_row_lineage(
+    store: bloodglot.ir.Store,
+    mut work: Vec<bloodglot.ir.RelId>,
+    spec: bloodglot.dialect.Spec,
+    scope: bloodglot.resolve.ScopeGraph,
+    bound_params: std.SecureMap<str, bool>,
+    bound_func: view str,
+) -> (Vec<str>, Vec<str>) {
+    let key = store.sip_key()
+    let raw_row_cols = bloodglot.ir.UniqueStrs.with_key(key)
+    let stars = bloodglot.ir.UniqueStrs.with_key(key)
+    let subs: Vec<bloodglot.ir.RelId> = []
+
+    while (try work.pop()).ok() is .Some(curr) {
+        if curr.is_none() { continue }
+        let .Some(node) = store.rel_at(curr) else { continue }
+        visit_row_lineage_node(store, node, spec, mut raw_row_cols, mut stars, mut subs, mut work)
+        while (try subs.pop()).ok() is .Some(sub) {
+            work.push(sub)
+        }
+    }
+
+    let row_columns = bloodglot.ir.UniqueStrs.with_key(key)
+    let row_tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let single_table = if scope.physical_tables.len() == 1 {
+        scope.physical_tables[0].clone()
+    } else {
+        ""
+    }
+    for col in raw_row_cols.items_view() {
+        if bloodglot.resolve.is_function_param_name(col, bound_params, bound_func) { continue }
+        let _ = row_columns.push(col)
+        if (try col.find(".")).ok() is .Some(dot_idx) {
+            let qual = col[0..dot_idx]
+            if scope.alias_to_table.get_cloned_str(qual) is .Some(tbl) {
+                let _ = row_tables.push(tbl)
+            }
+        } else if !single_table.is_empty() {
+            let _ = row_tables.push(single_table)
+        }
+    }
+
+    let out_row_columns = row_columns.into_vec()
+    let out_row_tables = row_tables.into_vec()
+    out_row_columns.sort()
+    out_row_tables.sort()
+    (out_row_columns, out_row_tables)
+}
+
+/// Enqueues any nested subqueries found inside a standalone expression onto the worklist.
+priv fn enqueue_expr_subqueries(
+    store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+    mut work: Vec<bloodglot.ir.RelId>,
+) {
+    let key = store.sip_key()
+    let dummy_cols = bloodglot.ir.UniqueStrs.with_key(key)
+    let stars = bloodglot.ir.UniqueStrs.with_key(key)
+    let subs: Vec<bloodglot.ir.RelId> = []
+    bloodglot.resolve.collect_expr_columns_for_spec(store, expr, spec, mut dummy_cols, mut stars, mut subs)
+    while (try subs.pop()).ok() is .Some(sub) {
+        work.push(sub)
+    }
+}
+
+/// Extracts projection provenance and row-affecting clause lineage from a statement without table schemas.
+pub fn extract_stmt(
+    store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    spec: bloodglot.dialect.Spec,
+) -> Report {
+    extract_stmt_with_catalog(store, stmt_id, spec, Catalog.with_key(store.sip_key()))
+}
+
+/// Extracts projection provenance and row-affecting clause lineage iteratively from a statement.
+pub fn extract_stmt_with_catalog(
+    store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    spec: bloodglot.dialect.Spec,
+    catalog: Catalog,
+) -> Report {
+    let key = store.sip_key()
+    let scope = bloodglot.resolve.resolve_stmt(store, stmt_id, spec)
+    let outputs: Vec<OutputColumn> = []
+
+    let .Some(stmt) = store.stmt_at(stmt_id) else {
+        return Report {
+            outputs
+            row_columns: []
+            row_tables: []
+            physical_tables: scope.physical_tables
+            used_columns: scope.used_columns
+        }
+    }
+
+    let work: Vec<bloodglot.ir.RelId> = []
+    let bound_params = std.SecureMap.with_key<str, bool>(key)
+    let bound_func = ""
+
+    match stmt {
+        .ExprFragment { expr } => {
+            outputs.push(OutputColumn { name: "expr", provenance: trace_fragment(store, expr, spec, catalog), excluded: [] })
+            enqueue_expr_subqueries(store, expr, spec, mut work)
+        },
+        .Query { rel } => {
+            outputs = trace_query_with_catalog(store, rel, spec, catalog)
+            work.push(rel)
+        },
+        .Write { spec_idx, query } => {
+            outputs = trace_query_with_catalog(store, query, spec, catalog)
+            if store.write_spec_at(spec_idx) is .Some(target) {
+                rename_view_outputs(store, target.columns, spec, mut outputs)
+            }
+            work.push(query)
+        },
+        .CreateFunction { spec_idx } => {
+            if store.function_spec_at(spec_idx) is .Some(fn_spec) {
+                let (params, func_name) = bloodglot.resolve.function_param_scope(store, fn_spec, spec)
+                bound_params = params
+                bound_func = func_name
+                if !fn_spec.body_query.is_none() {
+                    outputs = trace_query_with_params(store, fn_spec.body_query, spec, catalog, bound_params, bound_func)
+                    rename_function_outputs(store, fn_spec.return_columns, spec, mut outputs)
+                    work.push(fn_spec.body_query)
+                } else {
+                    let prov = trace_fragment_with_params(store, fn_spec.body_expr, spec, catalog, bound_params, bound_func)
+                    outputs.push(OutputColumn { name: bound_func.clone(), provenance: prov, excluded: [] })
+                    enqueue_expr_subqueries(store, fn_spec.body_expr, spec, mut work)
+                }
+            }
+        },
+        _ => {},
+    }
+
+    let (row_columns, row_tables) = collect_row_lineage(store, mut work, spec, scope, bound_params, bound_func)
+    Report {
+        outputs
+        row_columns
+        row_tables
+        physical_tables: scope.physical_tables
+        used_columns: scope.used_columns
+    }
+}

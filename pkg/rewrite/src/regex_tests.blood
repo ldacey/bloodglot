@@ -1,0 +1,75 @@
+namespace bloodglot.rewrite
+
+priv fn pattern_text(raw: str, source: bloodglot.dialect.Kind, target: bloodglot.dialect.Kind, replaces: bool) -> str {
+    let result: Result<PortableRegex, str> = translate_pattern(raw, source, target, replaces)
+    if result is .Ok(portable) { portable.text } else { "failed" }
+}
+
+test "patterns keep portable parts and rewrite parts that engines read differently" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, bloodglot.dialect.Kind, str)> = [
+        (r"^[a-z]+-\d{2,4}", .Databricks, .DuckDb, r"^[a-z]+-\d{2,4}"),
+        (r"\s+[\s,]", .Databricks, .DuckDb, r"[[:space:]]+[[:space:],]"),
+        (r"\s", .DuckDb, .Databricks, r"[ \t\n\f\r]"),
+        (r"a.b", .DuckDb, .Databricks, r"a[^\n]b"),
+        (r"a.b", .Databricks, .DuckDb, r"a[^\n\r\x{85}\x{2028}\x{2029}]b"),
+        (r"^(a|b)$", .DuckDb, .Databricks, r"^(a|b)\z"),
+        (r"^(a|b)$", .Databricks, .DuckDb, r"^(a|b)(?:\r\n|[\n\r\x{85}\x{2028}\x{2029}])?\z"),
+        (r"[\w.\-]+", .Databricks, .Snowflake, r"[a-zA-Z0-9_.-]+"),
+        (r"[0-9]+|x", .Snowflake, .Databricks, r"^(?:[0-9]+|x)\z"),
+        (r"é{2}", .Databricks, .DuckDb, r"é{2}"),
+    ]
+    for (raw, source, target, expected) in cases { assert pattern_text(raw, source, target, false) == expected }
+}
+
+test "patterns outside the portable subset fail closed" {
+    let everywhere: Vec<str> = [
+        "", "()", "(a|)", "a**", "a+?", "a++", "(?i)a", "(?=a)", r"\bword", r"(a)\1", r"\p{L}", "[a&&b]", "[[a]]",
+        "[]", "[z-a]", "a{2,1}", "a{0}", "a{256}", "a{,3}", "{", "a]", "(a", "a)", "a^b", r"a$b", "(a*)*", r"[^\S]", "[a-c-e]",
+    ]
+    for raw in everywhere { assert pattern_text(raw, .Databricks, .DuckDb, false) == "failed" }
+    assert pattern_text(r"\r$", .Databricks, .DuckDb, false) == "failed"
+    assert pattern_text(r"\s", .Snowflake, .Databricks, false) == "failed" && pattern_text(r"a$", .Databricks, .Snowflake, false) == "failed"
+    assert pattern_text("a", .MySQL, .DuckDb, false) == "failed" && pattern_text(r"\d", .Postgres, .DuckDb, false) == "failed"
+}
+
+test "a closing parenthesis without its group fails closed" {
+    for raw in [")", "a)", "(a))", "(a)b)", "a)|(b", "((a)"] {
+        assert pattern_text(raw, .Databricks, .DuckDb, false) == "failed" && pattern_text(raw, .Databricks, .DuckDb, true) == "failed"
+        assert pattern_text(raw, .Snowflake, .Databricks, false) == "failed"
+    }
+    assert pattern_text("((a))", .Snowflake, .Databricks, false) == r"^(?:((a)))\z"
+}
+
+test "engines with collated ranges accept digit ranges only" {
+    assert pattern_text("[0-9]", .Oracle, .DuckDb, true) == "[0-9]" && pattern_text("[a-c]", .Oracle, .DuckDb, true) == "failed"
+    assert pattern_text("[a-c]", .DuckDb, .Postgres, true) == "failed" && pattern_text(r"\d", .Redshift, .DuckDb, true) == "failed"
+    assert translate_replacement("#", .Redshift, .DuckDb, 0) == .Ok("#") && translate_replacement(r"$1", .Redshift, .DuckDb, 1).is_err()
+}
+
+test "replacements need one way to split the text and a match that is never empty" {
+    for raw in ["[0-9]+", "(a+)-(b*)c", "a+b+a", "[^0-9]", "x{2}x"] { assert pattern_text(raw, .Databricks, .DuckDb, true) == raw }
+    for raw in ["a*", "a?b?", "a|ab", "a+a", "a*b*a", "(ab)+", r"a$", "[a-z]+[a-c]"] { assert pattern_text(raw, .Databricks, .DuckDb, true) == "failed" }
+}
+
+test "replacement text translates group references and escapes" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, bloodglot.dialect.Kind, str)> = [
+        (r"$2-$1", .Databricks, .DuckDb, r"\2-\1"),
+        (r"\$1", .Databricks, .DuckDb, r"$1"),
+        (r"\\", .Databricks, .DuckDb, r"\\"),
+        (r"$0!", .Databricks, .DuckDb, r"\0!"),
+        (r"\2$", .DuckDb, .Databricks, r"$2\$"),
+        (r"\1", .Snowflake, .Spark, r"$1"),
+    ]
+    for (raw, source, target, expected) in cases { assert translate_replacement(raw, source, target, 2) == .Ok(expected.clone()) }
+    for raw in [r"$3", r"$12", r"$", "a\\"] { assert translate_replacement(raw, .Databricks, .DuckDb, 2).is_err() }
+    assert translate_replacement(r"\10", .DuckDb, .Databricks, 2).is_err() && translate_replacement(r"$0", .Databricks, .Snowflake, 2).is_err()
+}
+
+test "long patterns stay linear and nesting has a limit" {
+    let flat: str = ""
+    for _ in 0..4096 { flat.push("ab") }
+    assert pattern_text(flat, .Databricks, .DuckDb, true) == flat
+    let nested: str = ""
+    for _ in 0..64 { nested.push("(") }
+    assert pattern_text(nested, .Databricks, .DuckDb, false) == "failed"
+}

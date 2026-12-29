@@ -1,0 +1,288 @@
+namespace bloodglot.frontend.ssis
+
+priv fn reason_for(text: str) -> bloodglot.ir.ReasonCode {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    if out.diagnostics.is_empty() { return .None }
+    assert out.status == .FailedClosed
+    out.diagnostics[0].code
+}
+
+priv fn compiles(text: str) -> bool {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    out.status == .Compiled && bloodglot.ir.verify_ir(store).is_ok()
+}
+
+priv fn root_op(text: str, bindings: Vec<(str, bloodglot.ir.DataType)>) -> Option<bloodglot.ir.BinaryOp> {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let opts: Options = Options.default()
+    for (name, data_type) in bindings {
+        opts.bindings.push(bloodglot.ir.Binding {
+            name: store.interner.intern(name)
+            kind: .LinkColumn
+            data_type
+            secrecy: .Public
+        })
+    }
+    let out: Result = compile(text, opts, mut store)
+    let .Some(root) = out.expr else { return .None }
+    match store.expr_at(root) {
+        .Some(.Binary { op, .. }) => .Some(op),
+        _ => .None,
+    }
+}
+
+test "ssis resolves secret and public variables against bindings" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let opts: Options = Options {
+        max_depth: 256
+        bindings: [
+            bloodglot.ir.Binding {
+                name: store.interner.intern("SecretKey")
+                kind: .JobParameter
+                data_type: .Unknown
+                secrecy: .Secret
+            }
+        ]
+    }
+    let out: Result = compile("@[$$Project::SecretKey] + \"/\" + @[User::MyVar] + $$Package::Env", opts, mut store)
+    assert out.status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    let secrets: Vec<str> = []
+    let params: Vec<str> = []
+    for node in store.exprs {
+        if node is .Param { name, style } {
+            let text: str = (store.interner.resolve(name) ?? "").to_owned()
+            if style == .SecretRef { secrets.push(text) } else { params.push(text) }
+        }
+    }
+    assert secrets == ["SecretKey"]
+    assert params == ["User_MyVar", "Package_Env"]
+}
+
+test "ssis fails closed when two variables or lineage columns share one emitted name" {
+    assert reason_for("@[User::A_B] == @[User_A::B]") == .NameAmbiguous
+    assert reason_for("@[User::count] > @[User::Count]") == .NameAmbiguous
+    assert reason_for("#{Package\\A.Columns[x]} == #{Package\\B.Columns[x]}") == .NameAmbiguous
+    assert reason_for("#123") == .NameUnresolved
+    assert compiles("#{Package\\A.Columns[Customer ID]} == #{Package\\A.Columns[Customer ID]}")
+}
+
+test "ssis conditional keeps null conditions null through an explicit negated branch" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("[Qty] > 0 ? \"in\" : \"out\"", Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.Case { spec_idx }) = store.expr_at(root) else { assert false }
+    let .Some(spec) = store.case_spec_at(spec_idx) else { assert false }
+    assert spec.operand.is_none() && spec.branches.len == 2
+    assert store.expr_at(spec.else_expr) == .Some(.NullLit)
+
+    let first: bloodglot.ir.CaseBranch = store.case_branches[spec.branches.start.to_u64()]
+    let second: bloodglot.ir.CaseBranch = store.case_branches[spec.branches.start.to_u64() + 1]
+    assert store.expr_at(second.when_expr) == .Some(.Unary { op: .Not, operand: first.when_expr })
+    assert reason_for("1 ? \"a\" : \"b\"") == .TypeUnsupported
+    assert reason_for("[a] == 1 ? \"a\" : 2") == .OperatorAmbiguous
+}
+
+test "ssis plus infers concatenation or addition and rejects ambiguous operands" {
+    assert root_op("[A] + \"x\"", []) == .Some(.Concat)
+    assert root_op("[A] + [B] + \".csv\"", []) == .Some(.Concat)
+    assert root_op("(DT_WSTR, 10)[A] + [B]", []) == .Some(.Concat)
+    assert root_op("REPLACENULL([A], \"\") + REPLACENULL([B], \"\")", []) == .Some(.Concat)
+    assert root_op("[A] + 1", []) == .Some(.Add)
+    assert root_op("LEN([A]) + [B]", []) == .Some(.Add)
+    assert root_op("[A] + [B]", [("A", .Varchar { max_len: 0 })]) == .Some(.Concat)
+    assert root_op("[A] + [B]", [("b", .Int32)]) == .Some(.Add)
+    assert reason_for("[A] + [B]") == .OperatorAmbiguous
+    assert reason_for("@[User::A] + @[User::B]") == .OperatorAmbiguous
+    assert reason_for("\"abc\" + 1") == .OperatorAmbiguous
+    assert reason_for("\"abc\" - 1") == .OperatorAmbiguous
+    assert reason_for("GETDATE() + 1") == .OperatorAmbiguous
+}
+
+test "ssis resolves every node of an open plus chain once its operand class is known" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("([Flag] ? [A] + [B] : [C]) + ([D] + [E]) + \"z\"", Options.default(), mut store)
+    assert out.status == .Compiled
+    for node in store.exprs {
+        if node is .Binary { op, .. } { assert op == .Concat }
+    }
+    assert reason_for("LEN([A] + [B]) + ([C] + [D] == [E] ? 1 : 0)") == .OperatorAmbiguous
+}
+
+test "ssis division separates integer truncation from fractional division" {
+    assert root_op("7 / 2", []) == .Some(.IntDiv)
+    assert root_op("[A] / 2.0", []) == .Some(.Div)
+    assert root_op("(DT_R8)[A] / [B]", []) == .Some(.Div)
+    assert root_op("[A] / 2", [("A", .Int64)]) == .Some(.IntDiv)
+    assert reason_for("[A] / 2") == .OperatorAmbiguous
+    assert reason_for("7.5 % 2") == .TypeUnsupported
+}
+
+test "ssis casts map data types, truncate strings, and type null literals" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("(DT_WSTR, 5) \"abcdefgh\"", Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.BuiltinCall { kind: .Left, args, .. }) = store.expr_at(root) else { assert false }
+    assert store.expr_at(store.expr_lists[args.start.to_u64() + 1]) == .Some(.IntLit { value: 5 })
+
+    let cases: Vec<(str, bloodglot.ir.DataType)> = [
+        ("(DT_BOOL)[x]", .Bool),
+        ("(DT_I1)[x]", .Int8),
+        ("(DT_I2)[x]", .Int16),
+        ("(DT_I4)[x]", .Int32),
+        ("(DT_I8)[x]", .Int64),
+        ("(DT_UI1)[x]", .TinyIntUnsigned),
+        ("(DT_UI2)[x]", .Int32),
+        ("(DT_UI4)[x]", .Int64),
+        ("(DT_R4)[x]", .Float32),
+        ("(DT_R8)[x]", .Float64),
+        ("(DT_CY)[x]", .Money),
+        ("(DT_DECIMAL, 4)[x]", .Decimal { precision: 29, scale: 4 }),
+        ("(DT_NUMERIC, 18, 2)[x]", .Decimal { precision: 18, scale: 2 }),
+        ("(DT_DATE)[x]", .Timestamp),
+        ("(dt_dbtimestamp)[x]", .Timestamp),
+        ("(DT_DBTIMESTAMP2, 3)[x]", .Timestamp),
+        ("(DT_DBDATE)[x]", .Date),
+        ("(DT_GUID)[x]", .Uuid),
+        ("NULL(DT_WSTR, 50)", .Varchar { max_len: 0 }),
+        ("NULL(DT_I4)", .Int32),
+        ("NULL(DT_DBTIMESTAMP)", .Timestamp),
+        ("NULL(DT_NUMERIC, 18, 2)", .Decimal { precision: 18, scale: 2 }),
+        ("100L", .Int64),
+        ("4.5F", .Float32),
+        ("1.E3L", .Float64),
+    ]
+    for (text, expected) in cases {
+        let case_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let case_out: Result = compile(text, Options.default(), mut case_store)
+        let .Some(case_root) = case_out.expr else { assert false }
+        let .Some(.Cast { target_type, .. }) = case_store.expr_at(case_root) else { assert false }
+        assert case_store.type_at(target_type) == .Some(expected)
+    }
+}
+
+test "ssis rejects unsupported types and malformed type parameters" {
+    for name in ["DT_UI8", "DT_BYTES, 5", "DT_IMAGE", "DT_NTEXT", "DT_TEXT, 1252", "DT_DBTIME2, 3", "DT_DBTIMESTAMPOFFSET, 3", "DT_FOO", "DT_NUMERIC, 39, 2", "DT_DECIMAL, 29", "DT_WSTR, 4001"] {
+        assert reason_for("($name)[x]") == .TypeUnsupported
+        assert reason_for("NULL($name)") == .TypeUnsupported
+    }
+    assert reason_for("(DT_STR, 10)[x]") == .ArityInvalid
+    assert reason_for("(DT_I4, 2)[x]") == .ArityInvalid
+    assert reason_for("(DT_WSTR, [n])[x]") == .ParseUnexpectedToken
+    assert reason_for("(DT_I4)([a] == 1)") == .TypeUnsupported
+    assert reason_for("(DT_WSTR, 5)TRUE") == .TypeUnsupported
+    assert reason_for("5UL") == .TypeUnsupported
+    assert reason_for("3000000000") == .TypeUnsupported
+    assert reason_for("NULL") == .ParseUnexpectedToken
+    assert compiles("(DT_LOAD) * 2")
+}
+
+test "ssis lexer rejects foreign syntax and decodes c-style escapes" {
+    assert reason_for("'x'") == .LexInvalidChar
+    assert reason_for("[a] = 1") == .LexInvalidChar
+    assert reason_for("\"bad\\x41\"") == .LexInvalidChar
+    assert reason_for("12abc") == .LexInvalidChar
+    for text in ["[a] & 1", "[a] | 1", "[a] ^ 1", "~[a]", "[a] << 1", "[a] >> 1"] {
+        assert reason_for(text) == .UnsupportedConstruct
+    }
+
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("/* note */ \"a\\\"b\\\\c\\n\\t\\r\\b\\f\" // tail", Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.StringLit { text, .. }) = store.expr_at(root) else { assert false }
+    let decoded: str = (store.interner.resolve(text) ?? "").to_owned()
+    assert std.bytes.of_str(decoded) == ['a', '"', 'b', '\\', 'c', '\n', '\t', '\r', 0x08, 0x0C]
+}
+
+test "ssis validates function names, arities, argument types, and dateparts" {
+    assert reason_for("SUBSTRING([s], 2)") == .ArityInvalid
+    assert reason_for("ROUND([x])") == .ArityInvalid
+    assert reason_for("ISNULL()") == .ArityInvalid
+    assert reason_for("FINDSTRING([s], \"x\", 2)") == .FunctionUnsupported
+    assert reason_for("REVERSE([s])") == .FunctionUnsupported
+    assert reason_for("LEN(5)") == .TypeUnsupported
+    assert reason_for("ABS(\"x\")") == .TypeUnsupported
+    for part in ["wk", "ww", "dw", "dy", "ms", "bogus"] {
+        assert reason_for("DATEPART(\"$part\", [d])") == .UnsupportedConstruct
+    }
+    assert reason_for("DATEPART([p], [d])") == .UnsupportedConstruct
+    for part in ["yyyy", "yy", "qq", "q", "mm", "m", "dd", "d", "HH", "mi", "n", "ss", "s", "Month"] {
+        assert compiles("DATEPART(\"$part\", [d]) + DATEDIFF(\"$part\", [d], DATEADD(\"$part\", 1, GETDATE()))")
+    }
+    assert compiles("RIGHT(LEFT(REPLACE(LOWER(UPPER(LTRIM(RTRIM(TRIM([s]))))), \"a\", \"b\"), 5), 2)")
+    assert compiles("POWER([x], 3) + SQUARE([y]) + ROUND(CEILING(FLOOR(ABS([z]))), 2)")
+    for exponent in ["0.5", "0", "-1", "9", "[n]", "3L"] {
+        assert reason_for("POWER([x], $exponent)") == .FunctionUnsupported
+    }
+    assert compiles("YEAR([d]) * 10000 + MONTH([d]) * 100 + DAY([d]) + FINDSTRING([s], \"x\", 1)")
+}
+
+test "ssis fails closed on unterminated tokens, deep nesting, and doubled conditions" {
+    for opener in ["\"", "[", "@[", "#{", "/*"] {
+        let text: str = opener.clone()
+        for _ in 0..2048 { text.push("x") }
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(text, Options.default(), mut store)
+        assert out.status == .FailedClosed && out.diagnostics.len() == 1
+        assert out.diagnostics[0].code == .LexUnterminated
+        assert out.diagnostics[0].span.end.to_u64() == text.len()
+        assert out.lex_steps <= text.len() + 2
+    }
+
+    let parens: str = ""
+    let casts: str = ""
+    let chain: str = ""
+    for idx in 0..300 {
+        parens.push("(")
+        casts.push("(DT_I4)")
+        chain.push("[a] == $idx ? $idx : ")
+    }
+    assert reason_for("${parens}1") == .LimitDepth
+    assert reason_for("${casts}1") == .LimitDepth
+    assert reason_for("${chain}0") == .LimitDepth
+
+    let nested: str = "[a] == 1"
+    for _ in 0..40 { nested = "($nested ? [b] : [c])" }
+    assert reason_for(nested) == .LimitOutputNodes
+}
+
+test "ssis clamps caller depth limits to 256 nested levels" {
+    let nested: str = "1"
+    for _ in 0..256 { nested = "($nested)" }
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let deepest: Result = compile(nested, Options { max_depth: 4_000_000_000, bindings: [] }, mut store)
+    assert deepest.status == .Compiled
+
+    let over_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let over: Result = compile("($nested)", Options { max_depth: 4_000_000_000, bindings: [] }, mut over_store)
+    assert over.status == .FailedClosed && over.diagnostics[0].code == .LimitDepth
+}
+
+test "ssis truncates fractional operands toward zero before integer casts" {
+    for name in ["DT_I1", "DT_I2", "DT_I4", "DT_I8", "DT_UI1", "DT_UI2", "DT_UI4"] {
+        for operand in ["3.7", "-3.7", "(DT_R8)[x]", "([x] * 2)", "ROUND([x], 1)"] {
+            let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+            let out: Result = compile("($name)$operand", Options.default(), mut store)
+            let .Some(root) = out.expr else { assert false }
+            let .Some(.Cast { expr, .. }) = store.expr_at(root) else { assert false }
+            assert store.expr_at(expr) is .Some(.Case { .. })
+        }
+    }
+    for text in ["(DT_I8)LEN([x])", "(DT_I4)\"3\"", "(DT_R8)3.7", "(DT_NUMERIC, 9, 1)3.75"] {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(text, Options.default(), mut store)
+        assert out.status == .Compiled && store.case_specs.is_empty()
+    }
+}
+
+test "verify property ssis arbitrary bytes terminate linearly" {
+    verify.property(seed: 919, trials: 240, name: "ssis_arbitrary_bytes") { mut tape =>
+        let raw: Vec<u8> = tape.bytes(96)
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(raw, Options.default(), mut store)
+        out.lex_steps <= raw.len() + 2 && out.parse_steps <= raw.len() * 16 + 273
+    }
+}

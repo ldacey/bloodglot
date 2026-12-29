@@ -1,0 +1,121 @@
+namespace bloodglot.pipeline
+
+test "pipeline lowers raw strings to literals with the same text" {
+    let sql: str = "SELECT r'\\d+\\' AS p"
+    assert sql_text("databricks", .Databricks, sql) == "SELECT '\\\\d+\\\\' AS p"
+    assert sql_text("databricks", .DuckDb, sql) == "SELECT '\\d+\\' AS p"
+    assert sql_text("bigquery", .Spark, "SELECT r'it\\'s' AS p") == "SELECT 'it\\\\\\'s' AS p"
+    let raw: Outcome = sql_outcome("databricks", .Databricks, "SELECT a RLIKE r'\\d' FROM t")
+    let plain: Outcome = sql_outcome("databricks", .Databricks, "SELECT a REGEXP '\\\\d' FROM t")
+    assert raw.status == .Compiled && raw.fingerprint_sha256 == plain.fingerprint_sha256 && raw.sql == plain.sql
+}
+
+test "pipeline reports the keys of GROUP BY ALL as row columns" {
+    let explicit: Outcome = sql_outcome("databricks", .Databricks, "SELECT a, b + 1 AS n, SUM(c) AS s FROM t GROUP BY a, b + 1")
+    let implicit: Outcome = sql_outcome("databricks", .Databricks, "SELECT a, b + 1 AS n, SUM(c) AS s FROM t GROUP BY ALL")
+    assert implicit.sql == "SELECT a, b + 1 AS n, SUM(c) AS s FROM t GROUP BY ALL"
+    assert implicit.row_columns == ["a", "b"] && implicit.row_columns == explicit.row_columns
+    assert implicit.row_tables == explicit.row_tables && implicit.used_columns == explicit.used_columns
+    assert sql_text("databricks", .DuckDb, "SELECT COUNT(a) AS n, n FROM t GROUP BY ALL") == "failed: unsupported_construct"
+    assert sql_text("databricks", .Spark, "SELECT a, COUNT(*) AS n FROM t GROUP BY ALL QUALIFY ROW_NUMBER() OVER (ORDER BY a) = 1") == "failed: unsupported_construct"
+}
+
+test "pipeline keeps the first part of a qualified star and of struct fields" {
+    for sql in ["SELECT e.m.*, t.* FROM t", "SELECT s.t.* EXCEPT (a) FROM s.t", "SELECT STRUCT(x AS name, y) FROM t"] { assert sql_text("databricks", .Databricks, sql) == sql }
+    assert sql_outcome("databricks", .Databricks, "SELECT STRUCT(x AS name) AS s FROM t").outputs[0].inputs == ["t.x"]
+}
+
+test "pipeline quotes keyword names for targets that reserve them" {
+    let sql: str = "WITH groups AS (SELECT a AS window FROM t) SELECT g.window FROM groups AS g"
+    assert sql_text("databricks", .Databricks, sql) == sql
+    assert sql_text("databricks", .DuckDb, sql) == "WITH groups AS (SELECT a AS \"window\" FROM t) SELECT g.\"window\" FROM groups AS g"
+    assert sql_text("databricks", .Snowflake, "SELECT a AS offset FROM t") == "SELECT a AS \"OFFSET\" FROM t"
+    assert sql_outcome("databricks", .Databricks, sql).physical_tables == ["t"]
+}
+
+test "pipeline reports schema statements without reads" {
+    let sql: str = "CREATE SCHEMA IF NOT EXISTS Main.Sales COMMENT 'it\\'s'"
+    let out: Outcome = sql_outcome("databricks", .Databricks, sql)
+    assert out.sql == sql && out.statements.len() == 1 && out.statements[0].kind == "create_schema" && out.statements[0].target == "main.sales"
+    assert out.physical_tables.is_empty() && out.outputs.is_empty() && out.used_columns.is_empty()
+
+    assert sql_text("databricks", .Snowflake, "CREATE SCHEMA s COMMENT 'x'") == "CREATE SCHEMA s COMMENT = 'x'"
+    assert sql_text("databricks", .DuckDb, "CREATE DATABASE IF NOT EXISTS s") == "CREATE SCHEMA IF NOT EXISTS s"
+    assert sql_text("databricks", .Spark, "CREATE DATABASE s LOCATION '/d'") == "CREATE DATABASE s LOCATION '/d'"
+    assert sql_text("duckdb", .ClickHouse, "CREATE SCHEMA s") == "CREATE DATABASE s"
+    let rejected: Vec<(str, bloodglot.dialect.Kind, str)> = [
+        ("databricks", .DuckDb, "CREATE SCHEMA s COMMENT 'x'"),
+        ("databricks", .Snowflake, "CREATE SCHEMA s LOCATION '/d'"),
+        ("databricks", .TSql, "CREATE SCHEMA IF NOT EXISTS s"),
+        ("databricks", .Postgres, "CREATE SCHEMA c.s"),
+        ("databricks", .Oracle, "CREATE SCHEMA s"),
+        ("snowflake", .Databricks, "CREATE DATABASE d"),
+        ("snowflake", .Databricks, "CREATE OR REPLACE SCHEMA s"),
+    ]
+    for (source, target, text) in rejected { assert sql_text(source, target, text) == "failed: unsupported_construct" }
+}
+
+test "pipeline lowers constant value rows of one type and rejects the rest" {
+    let sql: str = "INSERT INTO s.t (a, b) VALUES (1, 'x'), (-2, NULL)"
+    let out: Outcome = sql_outcome("databricks", .DuckDb, sql)
+    assert out.sql == sql && out.statements.len() == 1 && out.statements[0].kind == "insert_into" && out.statements[0].target == "s.t"
+    assert out.physical_tables.is_empty() && out.outputs.len() == 2 && out.outputs[0].name == "a" && out.outputs[0].kind == "no_columns"
+    assert sql_outcome("databricks", .Databricks, "INSERT INTO t VALUES ((SELECT MAX(a) FROM u))").physical_tables == ["u"]
+    assert sql_text("databricks", .Snowflake, "INSERT OVERWRITE t VALUES (CAST('2020-01-01' AS DATE))") == "INSERT OVERWRITE INTO t VALUES (CAST('2020-01-01' AS DATE))"
+    assert sql_text("databricks", .Spark, "INSERT INTO t VALUES (1.5), (upper('a'))") == "INSERT INTO t VALUES (1.5), (UPPER('a'))"
+
+    let rejected: Vec<(bloodglot.dialect.Kind, str, str)> = [
+        (.DuckDb, "INSERT INTO t VALUES (1), ('x')", "operator_ambiguous"),
+        (.DuckDb, "INSERT INTO t VALUES (1.5)", "operator_ambiguous"),
+        (.DuckDb, "INSERT INTO t VALUES (a)", "unsupported_construct"),
+        (.Snowflake, "INSERT INTO t VALUES (UPPER('a'))", "unsupported_construct"),
+        (.Oracle, "INSERT INTO t VALUES (1), (2)", "unsupported_construct"),
+        (.TSql, "INSERT INTO t VALUES (1), (2.5)", "operator_ambiguous"),
+    ]
+    for (target, text, code) in rejected { assert sql_text("databricks", target, text) == "failed: $code" }
+}
+
+test "pipeline lowers unbounded bounded-char casts to unbounded target text" {
+    assert sql_text("duckdb", .Databricks, "SELECT CAST('abcdef' AS VARCHAR(3)), CAST('ab' AS CHAR(4))") == "SELECT CAST('abcdef' AS STRING), CAST('ab' AS STRING)"
+    assert sql_text("duckdb", .Spark, "SELECT TRY_CAST(s AS VARCHAR(10)), CAST(s AS CHAR(2)) FROM t") == "SELECT TRY_CAST(s AS STRING), CAST(s AS STRING) FROM t"
+    assert sql_text("tsql", .Databricks, "SELECT CAST(s AS VARCHAR(3)) FROM t") == "SELECT LEFT(CAST(s AS STRING), 3) FROM t"
+    assert sql_text("databricks", .Databricks, "SELECT CAST(x AS VARCHAR(3)), CAST(x AS CHAR(4)) FROM t") == "SELECT CAST(x AS VARCHAR(3)), CAST(x AS CHAR(4)) FROM t"
+    assert sql_text("spark", .Spark, "SELECT CAST(123456 AS VARCHAR(3))") == "SELECT CAST(123456 AS VARCHAR(3))"
+    assert sql_text("databricks", .DuckDb, "SELECT CAST('abcdef' AS VARCHAR(3)), CAST('ab' AS CHAR(4))") == "SELECT CAST('abcdef' AS VARCHAR), CAST('ab' AS VARCHAR)"
+    assert sql_text("spark", .Postgres, "SELECT CAST(x AS VARCHAR(3)), CAST(x AS CHAR(4)) FROM t") == "SELECT CAST(x AS VARCHAR), CAST(x AS VARCHAR) FROM t"
+    assert sql_text("databricks", .Snowflake, "SELECT CAST(x AS VARCHAR(3)), CAST(x AS CHAR(4)) FROM t") == "SELECT CAST(x AS VARCHAR), CAST(x AS VARCHAR) FROM t"
+    assert sql_text("databricks", .TSql, "SELECT CAST(x AS VARCHAR(3)), CAST(x AS CHAR(4)) FROM t") == "SELECT CAST(x AS VARCHAR(MAX)), CAST(x AS VARCHAR(MAX)) FROM t"
+}
+
+test "pipeline lowers 2-arg DATE_ADD and DATE_SUB safely" {
+    assert sql_text("databricks", .Databricks, "SELECT DATE_ADD('2020-01-01', 1), DATEADD(e, 24), DATE_SUB(e, 7) FROM t") == "SELECT DATE_ADD('2020-01-01', 1), DATE_ADD(e, 24), DATE_SUB(e, 7) FROM t"
+    assert sql_text("spark", .Spark, "SELECT DATE_ADD(d, 1), DATE_SUB(d, 7) FROM t") == "SELECT DATE_ADD(d, 1), DATE_SUB(d, 7) FROM t"
+    assert sql_text("databricks", .DuckDb, "SELECT DATE_ADD(DATE '2024-01-10', 5)") == "SELECT CAST((CAST('2024-01-10' AS DATE) + CAST(5 AS BIGINT) * INTERVAL 1 DAY) AS DATE)"
+    assert sql_text("databricks", .DuckDb, "SELECT DATE_SUB(DATE '2024-01-10', 5)") == "SELECT CAST((CAST('2024-01-10' AS DATE) + CAST(-5 AS BIGINT) * INTERVAL 1 DAY) AS DATE)"
+    assert sql_text("databricks", .DuckDb, "SELECT DATE_ADD(TIMESTAMP '2024-01-10 18:30:00', 2)") == "SELECT CAST((CAST(CAST('2024-01-10 18:30:00' AS TIMESTAMP) AS DATE) + CAST(2 AS BIGINT) * INTERVAL 1 DAY) AS DATE)"
+    assert sql_text("databricks", .Snowflake, "SELECT DATE_ADD(DATE '2024-01-10', 5)") == "SELECT DATEADD(DAY, 5, CAST('2024-01-10' AS DATE))"
+    assert sql_text("databricks", .DuckDb, "SELECT DATE_ADD(d, 5) FROM t") == "failed: operator_ambiguous"
+    assert sql_text("spark", .DuckDb, "SELECT DATE_SUB(d, 5) FROM t") == "failed: operator_ambiguous"
+    assert sql_text("databricks", .Oracle, "SELECT DATE_ADD(DATE '2024-01-10', 5)") == "failed: function_unsupported"
+}
+
+test "pipeline lowers grouping sets, GROUPING, and STDDEV_SAMP with lineage" {
+    let sql: str = "SELECT a, b, GROUPING(a) AS ga, STDDEV_SAMP(c) AS sd FROM t GROUP BY ROLLUP(a, b)"
+    let out: Outcome = sql_outcome("duckdb", .Databricks, sql)
+    assert out.status == .Compiled && out.sql == sql
+    assert out.row_columns == ["a", "b"]
+    assert out.outputs[2].inputs == ["t.a"]
+    assert out.outputs[3].inputs == ["t.c"]
+
+    assert sql_text("duckdb", .TSql, "SELECT STDDEV_SAMP(c) FROM t") == "SELECT STDEV(c) FROM t"
+    assert sql_text("tsql", .DuckDb, "SELECT STDEV(c) FROM t") == "SELECT STDDEV_SAMP(c) FROM t"
+    assert sql_text("duckdb", .SQLite, "SELECT STDDEV_SAMP(c) FROM t") == "failed: function_unsupported"
+    assert sql_text("duckdb", .Databricks, "SELECT a, b, SUM(c) FROM t GROUP BY GROUPING SETS ((a, b), (a), ())") == "SELECT a, b, SUM(c) FROM t GROUP BY GROUPING SETS ((a, b), (a), ())"
+    assert sql_text("duckdb", .Snowflake, "SELECT a, b, c, SUM(d) FROM t GROUP BY a, ROLLUP(b, (c, d))") == "SELECT a, b, c, SUM(d) FROM t GROUP BY a, ROLLUP(b, (c, d))"
+    assert sql_text("duckdb", .Databricks, "SELECT GROUPING(a, b) FROM t GROUP BY ROLLUP(a, b)") == "failed: arity_invalid"
+    assert sql_text("duckdb", .SQLite, "SELECT a, SUM(b) FROM t GROUP BY ROLLUP(a)") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .SQLite, "SELECT GROUPING(a) FROM t GROUP BY a") == "failed: function_unsupported"
+
+    let mixed: Outcome = sql_outcome("duckdb", .DuckDb, "SELECT a, b, SUM(c) FROM t GROUP BY a, GROUPING SETS ((b, d), ())")
+    assert mixed.row_columns == ["a", "b", "d"]
+}

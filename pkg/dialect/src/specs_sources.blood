@@ -1,0 +1,288 @@
+/// Declarative specifications for source-only SQL dialects.
+namespace bloodglot.dialect
+
+/// Returns the declarative specification for T-SQL.
+priv fn spec_tsql() -> Spec {
+    Spec {
+        kind: .TSql
+        ident_open: '['
+        ident_close: ']'
+        bracket_idents: true
+        regexp_replace_global_by_default: false
+        nested_block_comments: true
+        quoted_ident_case_sensitive: false
+        nulls_low_by_default: true
+        supports_null_ordering: false
+        char_cast_pads: true
+        concat_null_yields_null: false
+        week_start_iso_monday: false
+        integer_average: .Truncated
+        string_pad_mode: .IgnoreTrailingSpaces
+        supports_at_params: true
+        limit_style: .Top
+    }
+}
+
+/// Returns the declarative specification for Oracle SQL.
+priv fn spec_oracle() -> Spec {
+    Spec {
+        kind: .Oracle
+        ident_folding: .FoldUpper
+        nulls_last_in_desc: false
+        intersect_binds_tighter: false
+        cast_to_int_rounds: true
+        char_cast_pads: true
+        concat_null_yields_null: false
+        greatest_least_null_propagates: true
+        substr_zero_is_one: true
+        week_start_iso_monday: false
+        bare_decimal_fixed: false
+        default_decimal_precision: 38
+        int_div_mode: .PromoteToDecimal
+        supports_select_unique: true
+        allow_dollar_hash_ident: true
+        limit_style: .Fetch
+    }
+}
+
+/// Returns the declarative specification for Teradata SQL.
+priv fn spec_teradata() -> Spec {
+    Spec {
+        kind: .Teradata
+        nulls_low_by_default: true
+        char_cast_pads: true
+        concat_null_yields_null: false
+        week_start_iso_monday: false
+        bare_decimal_fixed: false
+        default_decimal_precision: 5
+        string_pad_mode: .IgnoreTrailingSpaces
+        supports_qualify: true
+        window_frames: .Rows
+        limit_style: .Top
+    }
+}
+
+/// Returns the declarative specification for SAP Open SQL.
+priv fn spec_sap_open_sql() -> Spec {
+    Spec {
+        kind: .SapOpenSql
+        regexp_replace_global_by_default: false
+        ident_folding: .FoldUpper
+        nulls_last_in_desc: false
+        char_cast_pads: true
+        concat_null_yields_null: false
+        week_start_iso_monday: false
+        bare_decimal_fixed: false
+        tilde_column_sep: true
+        string_pad_mode: .IgnoreTrailingSpaces
+        window_frames: .Unsupported
+        supports_at_params: true
+    }
+}
+
+/// Returns the declarative specification for PostgreSQL.
+priv fn spec_postgres() -> Spec {
+    Spec {
+        kind: .Postgres
+        default_like_escape_backslash: true
+        regexp_replace_global_by_default: false
+        nested_block_comments: true
+        nulls_last_in_desc: false
+        cast_to_int_rounds: true
+        char_cast_pads: true
+        concat_null_yields_null: false
+        bare_decimal_fixed: false
+        aggregate_filter: .Full
+        named_windows: .Extensible
+        window_frames: .RowsRangeGroups
+        supports_ilike: true
+    }
+}
+
+/// Returns the declarative specification for Trino.
+priv fn spec_trino() -> Spec {
+    Spec {
+        kind: .Trino
+        cast_to_int_rounds: true
+        regexp_dollar_backrefs: true
+        greatest_least_null_propagates: true
+        bare_decimal_fixed: false
+        aggregate_filter: .Grouped
+        named_windows: .Extensible
+        window_frames: .RowsRangeGroups
+    }
+}
+
+/// Returns the declarative specification for BigQuery SQL.
+priv fn spec_bigquery() -> Spec {
+    Spec {
+        kind: .BigQuery
+        ident_open: '`'
+        ident_close: '`'
+        alt_ident_open: '`'
+        alt_ident_close: '`'
+        double_quote_strings: true
+        backslash_escapes: true
+        doubled_quote_escapes: false
+        default_like_escape_backslash: true
+        hash_line_comments: true
+        quoted_ident_case_sensitive: false
+        nulls_low_by_default: true
+        cast_to_int_rounds: true
+        varchar_cast_truncates: false
+        greatest_least_null_propagates: true
+        substr_zero_is_one: true
+        week_start_iso_monday: false
+        default_decimal_precision: 38
+        default_decimal_scale: 9
+        int_div_mode: .PromoteToFloat
+        supports_qualify: true
+        named_windows: .Extensible
+        supports_safe_div: true
+    }
+}
+
+/// Returns the declarative specification for Amazon Redshift.
+priv fn spec_redshift() -> Spec {
+    Spec {
+        kind: .Redshift
+        backslash_escapes: true
+        default_like_escape_backslash: true
+        nested_block_comments: true
+        quoted_ident_case_sensitive: false
+        nulls_last_in_desc: false
+        cast_to_int_rounds: true
+        char_cast_pads: true
+        integer_average: .Truncated
+        window_frames: .Rows
+        supports_ilike: true
+    }
+}
+
+/// Returns the declarative specification for IBM Db2.
+priv fn spec_db2() -> Spec {
+    Spec {
+        kind: .Db2
+        ident_folding: .FoldUpper
+        nulls_last_in_desc: false
+        char_cast_pads: true
+        greatest_least_null_propagates: true
+        week_start_iso_monday: false
+        default_decimal_precision: 5
+        integer_average: .Unconfirmed
+        limit_style: .Fetch
+    }
+}
+
+/// Returns the declarative specification for MySQL.
+priv fn spec_mysql() -> Spec {
+    Spec {
+        kind: .MySQL
+        ident_open: '`'
+        ident_close: '`'
+        alt_ident_open: '`'
+        alt_ident_close: '`'
+        double_quote_strings: true
+        backslash_escapes: true
+        keep_like_backslash_escapes: true
+        default_like_escape_backslash: true
+        hash_line_comments: true
+        quoted_ident_case_sensitive: false
+        nulls_low_by_default: true
+        supports_null_ordering: false
+        cast_to_int_rounds: true
+        regexp_dollar_backrefs: true
+        greatest_least_null_propagates: true
+        week_start_iso_monday: false
+        default_decimal_precision: 10
+        int_div_mode: .PromoteToDecimal
+        string_pad_mode: .IgnoreTrailingSpaces
+        named_windows: .Extensible
+        supports_spaceship_eq: true
+        supports_at_params: true
+    }
+}
+
+/// Returns the declarative specification for Apache Hive.
+priv fn spec_hive() -> Spec {
+    Spec {
+        kind: .Hive
+        ident_open: '`'
+        ident_close: '`'
+        alt_ident_open: '`'
+        alt_ident_close: '`'
+        double_quote_strings: true
+        backslash_escapes: true
+        keep_like_backslash_escapes: true
+        default_like_escape_backslash: true
+        quoted_ident_case_sensitive: false
+        nulls_low_by_default: true
+        char_cast_pads: true
+        regexp_dollar_backrefs: true
+        greatest_least_null_propagates: true
+        substr_zero_is_one: true
+        default_decimal_precision: 10
+        int_div_mode: .PromoteToFloat
+        named_windows: .NameOnly
+        supports_spaceship_eq: true
+    }
+}
+
+/// Returns the declarative specification for ClickHouse.
+priv fn spec_clickhouse() -> Spec {
+    Spec {
+        kind: .ClickHouse
+        ident_open: '`'
+        ident_close: '`'
+        backslash_escapes: true
+        default_like_escape_backslash: true
+        ident_folding: .PreserveCase
+        sort_limit_binds_to_set_arm: true
+        bare_intersect_except_keeps_duplicates: true
+        varchar_cast_truncates: false
+        bare_decimal_fixed: false
+        int_div_mode: .PromoteToFloat
+        supports_qualify: true
+        aggregate_filter: .Full
+        named_windows: .NameOnly
+        supports_ilike: true
+        supports_spaceship_eq: true
+    }
+}
+
+/// Returns the declarative specification for SQLite.
+priv fn spec_sqlite() -> Spec {
+    Spec {
+        kind: .SQLite
+        alt_ident_open: '`'
+        alt_ident_close: '`'
+        bracket_idents: true
+        regexp_replace_global_by_default: false
+        quoted_ident_case_sensitive: false
+        nulls_low_by_default: true
+        intersect_binds_tighter: false
+        varchar_cast_truncates: false
+        concat_null_yields_null: false
+        greatest_least_null_propagates: true
+        week_start_iso_monday: false
+        bare_decimal_fixed: false
+        aggregate_filter: .Full
+        named_windows: .Extensible
+        window_frames: .RowsRangeGroups
+        supports_at_params: true
+    }
+}
+
+/// Returns the declarative specification for Netezza SQL.
+priv fn spec_netezza() -> Spec {
+    Spec {
+        kind: .Netezza
+        regexp_replace_global_by_default: false
+        ident_folding: .FoldUpper
+        nulls_low_by_default: true
+        cast_to_int_rounds: true
+        char_cast_pads: true
+        bare_decimal_fixed: false
+        window_frames: .Rows
+    }
+}

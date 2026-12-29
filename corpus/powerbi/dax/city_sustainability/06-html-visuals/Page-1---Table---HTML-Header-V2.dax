@@ -1,0 +1,80 @@
+-- Measure: Page 1 - Table - HTML Header V2
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MetricOrder = SELECTEDVALUE('Parameter'[Parameter Order])
+VAR MetricName =
+    SWITCH(
+        MetricOrder,
+        0, "Livability Index",
+        1, "Housing Affordability",
+        2, "Transit Quality",
+        3, "Green Space",
+        4, "Emissions",
+        "Selected Metric"
+    )
+VAR CurrentYear = MAX('City Metrics'[Year])
+
+
+VAR SelectedCityName = SELECTEDVALUE('City Lookup'[City])
+VAR SelectedValue = CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear)
+
+
+VAR CityRank = 
+    RANKX(
+        ALL('City Lookup'[City]),
+        CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear),
+        ,
+        DESC,
+        DENSE
+    )
+
+
+VAR PrevYear = CurrentYear - 1
+VAR CitiesWithGrowth =
+    ADDCOLUMNS(
+        ALL('City Lookup'[City]),
+        "@Growth",
+        CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear) -
+        CALCULATE([Selected Metric], 'City Metrics'[Year] = PrevYear)
+    )
+VAR TopImprover = TOPN(1, CitiesWithGrowth, [@Growth], DESC)
+VAR TopImproverName = MAXX(TopImprover, 'City Lookup'[City])
+VAR TopImprovementValue = MAXX(TopImprover, [@Growth])
+
+RETURN
+"<style>
+    @keyframes fadeInUp {
+        from { opacity: 0; transform: translateY(8px); }
+        to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-header { 
+        animation: fadeInUp 0.8s ease-out forwards; 
+    }
+</style>
+
+<div class='animate-header' style='font-family:system-ui,sans-serif;padding:8px 0;background:transparent;position:relative;line-height:1.2'>" &
+ 
+  "<div style='display:inline-block;background:linear-gradient(135deg,#0066CC,#004C99);color:white;padding:3px 12px;border-radius:14px;font-size:11px;font-weight:600;margin-bottom:8px;box-shadow:0 1px 4px rgba(0,102,204,0.2)'>" &
+    SelectedCityName &
+  "</div>" &
+ 
+  "<div style='font-size:17px;font-weight:700;color:#1a1a1a;margin-bottom:6px;padding-right:250px;line-height:1.3'>" &
+    MetricName & " Rank: <span style='color:#0066CC;font-weight:700'>#" & CityRank & "</span>" &
+  "</div>" &
+ 
+  "<div style='font-size:17px;font-weight:700;color:#1a1a1a;margin-bottom:10px;padding-right:250px;line-height:1.3'>" &
+    "<span style='font-weight:500;color:#666666'>Current Value:</span> <span style='color:#0066CC'>" & FORMAT(SelectedValue, "0.0") & "</span>" &
+    "<span style='font-weight:500;color:#666666;font-size:14px'> pts</span>" &
+  "</div>" &
+ 
+  "<div style='font-size:11px;color:#666666;font-weight:400;line-height:1.4'>" &
+    IF(
+        NOT(ISBLANK(TopImprovementValue)) && TopImprovementValue > 0,
+        "Biggest YoY gain: <span style='font-weight:600;color:#1a1a1a'>" & TopImproverName & " (+" & FORMAT(TopImprovementValue, "0.0") & " pts)</span>",
+        "Stable performance across cities"
+    ) & " • Year: " & CurrentYear &
+  "</div>" &
+ 
+"</div>"

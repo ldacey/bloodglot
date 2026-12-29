@@ -1,0 +1,14 @@
+/// Manifest for bloodglot.rewrite bounded cross-dialect lowering passes.
+Package {
+    name: "bloodglot.rewrite"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+        Dep { name: "bloodglot.dialect", caps: [] }
+        Dep { name: "bloodglot.resolve", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

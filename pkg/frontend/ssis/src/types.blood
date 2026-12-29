@@ -1,0 +1,378 @@
+/// SSIS operand value kinds, DT_* type specifications, variable resolution, and cast lowering.
+namespace bloodglot.frontend.ssis
+
+/// Operand type class tracked during parsing, where PendingAdd marks a '+' whose operand class is not known yet.
+@derive(Copy, Eq, Show)
+priv enum ValueKind {
+    Unknown
+    PendingAdd
+    Boolean
+    Text
+    Integer
+    Real
+    Numeric
+    Temporal
+}
+
+/// Resolved DT_* type specification with an optional character limit for string casts.
+@derive(Copy)
+priv struct TypeSpec {
+    pub dtype: bloodglot.ir.DataType
+    pub kind: ValueKind
+    pub char_limit: Option<i64>
+}
+
+/// Namespace and name of a variable, parameter, or lineage reference.
+priv struct VariableName {
+    pub namespace_name: str
+    pub base_name: str
+}
+
+/// Emitted parameter name, inferred type class, and secrecy of a resolved variable.
+priv struct VariableMatch {
+    pub emitted: str
+    pub kind: ValueKind
+    pub is_secret: bool
+    pub is_ambiguous: bool
+}
+
+/// Sanitizes an SSIS variable or namespace name into a valid SQL parameter identifier.
+priv fn sanitize_name(text: view str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    if !raw.is_empty() && bloodglot.ir.is_ascii_digit(raw[0]) { out.push_byte('_') }
+    for b in raw {
+        out.push_byte(if bloodglot.ir.is_ascii_ident_continue(b) { b } else { '_' })
+    }
+    out.to_str() ?? ""
+}
+
+/// Splits an SSIS `@[Scope::Name]` or `$Project::Name` token into namespace and base name.
+priv fn split_variable(text: view str) -> VariableName {
+    let raw: [u8] = text
+    let start: u64 = 0
+    let end = raw.len()
+    if start < end && raw[start] == '@' { start += 1 }
+    if end >= start + 2 && raw[start] == '[' && raw[end - 1] == ']' {
+        start += 1
+        end -= 1
+    }
+    if start < end && raw[start] == '$' { start += 1 }
+
+    loop (c: u64 = start) {
+        if c + 1 >= end {
+            break VariableName { namespace_name: "", base_name: bloodglot.ir.slice_utf8(raw, start, end) }
+        }
+        if raw[c] == ':' && raw[c + 1] == ':' {
+            break VariableName {
+                namespace_name: bloodglot.ir.slice_utf8(raw, start, c)
+                base_name: bloodglot.ir.slice_utf8(raw, c + 2, end)
+            }
+        }
+        continue(c + 1)
+    }
+}
+
+/// Formats a variable name into its sanitized emitted parameter identifier.
+priv fn VariableName.emitted(name: VariableName) -> str {
+    if name.namespace_name.is_empty() { return sanitize_name(name.base_name) }
+    sanitize_name("${name.namespace_name}_${name.base_name}")
+}
+
+/// Ranks how closely a variable reference matches a declared binding (0 exact, 1 flattened, 2 unscoped, 255 none).
+priv fn VariableName.match_rank(name: VariableName, bound: VariableName, fold_case: bool) -> u8 {
+    let base_a = if fold_case { bloodglot.ir.ascii_upper(name.base_name) } else { name.base_name.clone() }
+    let base_b = if fold_case { bloodglot.ir.ascii_upper(bound.base_name) } else { bound.base_name.clone() }
+    let scope_a = if fold_case { bloodglot.ir.ascii_upper(name.namespace_name) } else { name.namespace_name.clone() }
+    let scope_b = if fold_case { bloodglot.ir.ascii_upper(bound.namespace_name) } else { bound.namespace_name.clone() }
+
+    if base_a == base_b && scope_a == scope_b { return 0 }
+    if scope_b.is_empty() && !scope_a.is_empty() {
+        let full = if fold_case { bloodglot.ir.ascii_upper(name.emitted()) } else { name.emitted() }
+        if full == base_b { return 1 }
+    }
+    if base_a == base_b && (scope_a.is_empty() || scope_b.is_empty()) { return 2 }
+    255
+}
+
+/// Maps a canonical IR DataType to an SSIS ValueKind class.
+priv fn kind_from_data_type(dtype: bloodglot.ir.DataType) -> ValueKind {
+    match dtype {
+        .Bool => .Boolean,
+        .Int8 | .TinyIntUnsigned | .Int16 | .Int32 | .Int64 => .Integer,
+        .Float32 | .Float64 | .DecimalBare | .Decimal { .. } | .Money | .SmallMoney => .Real,
+        .Varchar { .. } | .Char { .. } | .NationalVarchar { .. } | .NationalChar { .. } => .Text,
+        .Date | .Timestamp | .TimestampTz | .TimestampNs => .Temporal,
+        _ => .Unknown,
+    }
+}
+
+/// Reports whether a value kind is numeric (integer, real, or generic numeric).
+priv fn kind_is_numeric(kind: ValueKind) -> bool {
+    kind == .Integer || kind == .Real || kind == .Numeric
+}
+
+/// Reports whether a value kind is unresolved (`Unknown` or `PendingAdd`).
+priv fn kind_is_open(kind: ValueKind) -> bool {
+    kind == .Unknown || kind == .PendingAdd
+}
+
+/// Reports whether two value kinds are compatible without an explicit cast.
+priv fn kind_accepts(kind: ValueKind, other: ValueKind) -> bool {
+    kind_is_open(kind) || kind_is_open(other) || kind == other || (kind_is_numeric(kind) && kind_is_numeric(other))
+}
+
+/// Widens an Integer kind to generic Numeric for pending `+` disambiguation.
+priv fn kind_widen(kind: ValueKind) -> ValueKind {
+    if kind == .Integer { .Numeric } else { kind }
+}
+
+/// Merges two compatible value kinds into their common supertype.
+priv fn kind_merge(kind: ValueKind, other: ValueKind) -> ValueKind {
+    if kind == other { return kind }
+    if kind_is_open(kind) { return kind_widen(other) }
+    if kind_is_open(other) { return kind_widen(kind) }
+    if kind == .Real || other == .Real { .Real } else { .Numeric }
+}
+
+/// Resolves an SSIS variable reference against declared bindings, tracking secrecy and ambiguity.
+priv fn resolve_variable(
+    store: bloodglot.ir.Store,
+    bindings: [bloodglot.ir.Binding],
+    name: VariableName,
+) -> VariableMatch {
+    let best_rank: u8 = 255
+    let found = VariableMatch { emitted: name.emitted(), kind: .Unknown, is_secret: false, is_ambiguous: false }
+
+    for binding in bindings {
+        if binding.kind == .LinkColumn { continue }
+        let .Some(bound_text) = store.interner.resolve(binding.name) else { continue }
+        let bound = split_variable(bound_text)
+        let is_secret = binding.secrecy == .Secret
+        let rank = name.match_rank(bound, is_secret)
+        if rank == 255 { continue }
+
+        if is_secret { found.is_secret = true }
+        if found.kind == .Unknown { found.kind = kind_from_data_type(binding.data_type) }
+
+        let emitted = bound.emitted()
+        if rank < best_rank {
+            best_rank = rank
+            found.emitted = emitted
+            found.is_ambiguous = false
+        } else if rank == best_rank && rank == 2 && emitted != found.emitted {
+            found.is_ambiguous = true
+        }
+    }
+    found
+}
+
+/// Looks up the inferred ValueKind for a qualified or unqualified column binding.
+priv fn resolve_column_kind(
+    store: bloodglot.ir.Store,
+    bindings: [bloodglot.ir.Binding],
+    qualifier: view str,
+    column: view str,
+) -> ValueKind {
+    let column_upper = bloodglot.ir.ascii_upper(column)
+    let full_upper = if qualifier.is_empty() { column_upper.clone() } else { bloodglot.ir.ascii_upper("$qualifier.$column") }
+    let found: ValueKind = .Unknown
+    for binding in bindings {
+        if binding.kind != .LinkColumn { continue }
+        let .Some(bound_text) = store.interner.resolve(binding.name) else { continue }
+        let bound_upper = bloodglot.ir.ascii_upper(bound_text)
+        if bound_upper == full_upper { return kind_from_data_type(binding.data_type) }
+        if bound_upper == column_upper { found = kind_from_data_type(binding.data_type) }
+    }
+    found
+}
+
+/// Claims an emitted variable or lineage name to detect cross-namespace collisions.
+priv fn claim_name(
+    mut store: bloodglot.ir.Store,
+    mut uses: Map<u32, VariableName>,
+    emitted: view str,
+    name: VariableName,
+) -> bool {
+    let emitted_key = store.interner.intern(bloodglot.ir.ascii_upper(emitted)).raw
+    if uses.get_view(emitted_key) is .Some(used) {
+        let same_scope = used.namespace_name == name.namespace_name || used.namespace_name.is_empty() || name.namespace_name.is_empty()
+        if used.base_name != name.base_name || !same_scope { return false }
+        if name.namespace_name.is_empty() || used.namespace_name == name.namespace_name { return true }
+    }
+    uses.insert(emitted_key, VariableName { namespace_name: name.namespace_name.clone(), base_name: name.base_name.clone() })
+    true
+}
+
+/// Back-patches PendingAdd `+` nodes iteratively once surrounding context determines Text vs Numeric.
+priv fn resolve_pending(mut parser: Parser, mut store: bloodglot.ir.Store, root: bloodglot.ir.ExprId, kind: ValueKind) {
+    let work: Vec<bloodglot.ir.ExprId> = [root]
+    while (try work.pop()).ok() is .Some(id) {
+        if kind_of(parser, id) != .PendingAdd { continue }
+        parser.kinds[id.index()] = kind
+        match store.expr_at(id) {
+            .Some(.Binary { left, right, .. }) => {
+                let op: bloodglot.ir.BinaryOp = if kind == .Text { .Concat } else { .Add }
+                store.exprs[id.index()] = .Binary { op, left, right }
+                work.push(left)
+                work.push(right)
+            },
+            .Some(.Group { inner }) => { work.push(inner) },
+            .Some(.Case { spec_idx }) => {
+                if store.case_spec_at(spec_idx) is .Some(spec) {
+                    let start = spec.branches.start.to_u64()
+                    for offset in 0..spec.branches.len.to_u64() {
+                        work.push(store.case_branches[start + offset].then_expr)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Checks compatibility of an expression against expected ValueKind and settles PendingAdd nodes.
+priv fn settle(mut parser: Parser, mut store: bloodglot.ir.Store, id: bloodglot.ir.ExprId, expected: ValueKind) -> bool {
+    let actual = kind_of(parser, id)
+    if actual == .PendingAdd {
+        if expected == .Text || kind_is_numeric(expected) {
+            resolve_pending(mut parser, mut store, id, kind_widen(expected))
+            return true
+        }
+        return kind_is_open(expected)
+    }
+    kind_accepts(expected, actual)
+}
+
+/// Mutually settles a pair of operand expressions against each other's ValueKind.
+priv fn settle_pair(mut parser: Parser, mut store: bloodglot.ir.Store, left: bloodglot.ir.ExprId, right: bloodglot.ir.ExprId) -> bool {
+    settle(mut parser, mut store, left, kind_of(parser, right)) && settle(mut parser, mut store, right, kind_of(parser, left))
+}
+
+/// Records a type diagnostic and returns None.
+priv fn fail_type(mut parser: Parser, code: bloodglot.ir.ReasonCode, span: bloodglot.ir.Span, message: str) -> Option<TypeSpec> {
+    let _ = fail_at(mut parser, code, span, message)
+    .None
+}
+
+/// Resolves an SSIS `DT_*` type name and integer parameter list into a canonical TypeSpec.
+priv fn resolve_type_spec(mut parser: Parser, name: view str, args: Vec<i64>, span: bloodglot.ir.Span) -> Option<TypeSpec> {
+    let expected_args: Option<u64> = match name {
+        "DT_BOOL" | "DT_I1" | "DT_I2" | "DT_I4" | "DT_I8" | "DT_UI1" | "DT_UI2" | "DT_UI4" | "DT_R4" | "DT_R8"
+            | "DT_CY" | "DT_DATE" | "DT_DBDATE" | "DT_DBTIMESTAMP" | "DT_GUID" => .Some(0),
+        "DT_WSTR" | "DT_DECIMAL" | "DT_DBTIMESTAMP2" => .Some(1),
+        "DT_STR" | "DT_NUMERIC" => .Some(2),
+        _ => .None,
+    }
+    let .Some(arg_count) = expected_args else {
+        return fail_type(mut parser, .TypeUnsupported, span, "unsupported SSIS data type $name")
+    }
+    if args.len() != arg_count {
+        return fail_type(mut parser, .ArityInvalid, span, "invalid type parameter count for SSIS data type $name")
+    }
+
+    let dtype: bloodglot.ir.DataType = match name {
+        "DT_BOOL" => .Bool,
+        "DT_I1" => .Int8,
+        "DT_I2" => .Int16,
+        "DT_I4" => .Int32,
+        "DT_I8" => .Int64,
+        "DT_UI1" => .TinyIntUnsigned,
+        "DT_UI2" => .Int32,
+        "DT_UI4" => .Int64,
+        "DT_R4" => .Float32,
+        "DT_R8" => .Float64,
+        "DT_CY" => .Money,
+        "DT_DBDATE" => .Date,
+        "DT_GUID" => .Uuid,
+        "DT_WSTR" | "DT_STR" => {
+            let max_limit: i64 = if name == "DT_WSTR" { 4000 } else { 8000 }
+            if args[0] > max_limit {
+                return fail_type(mut parser, .TypeUnsupported, span, "length exceeds the SSIS limit of $max_limit for $name")
+            }
+            return .Some(TypeSpec { dtype: .Varchar { max_len: 0 }, kind: .Text, char_limit: .Some(args[0]) })
+        },
+        "DT_DECIMAL" => {
+            if args[0] > 28 { return fail_type(mut parser, .TypeUnsupported, span, "DT_DECIMAL scale must be between 0 and 28") }
+            .Decimal { precision: 29, scale: args[0].to_u8() }
+        },
+        "DT_NUMERIC" => {
+            if args[0] < 1 || args[0] > 38 || args[1] > args[0] {
+                return fail_type(mut parser, .TypeUnsupported, span, "DT_NUMERIC precision or scale is out of range")
+            }
+            .Decimal { precision: args[0].to_u8(), scale: args[1].to_u8() }
+        },
+        "DT_DBTIMESTAMP2" => {
+            if args[0] > 7 { return fail_type(mut parser, .TypeUnsupported, span, "DT_DBTIMESTAMP2 scale must be between 0 and 7") }
+            .Timestamp
+        },
+        _ => .Timestamp,
+    }
+    .Some(TypeSpec { dtype, kind: kind_from_data_type(dtype), char_limit: .None })
+}
+
+/// Parses an SSIS `(DT_TYPE[, params...])` cast or NULL type specification after `(`.
+priv fn parse_type_spec(mut parser: Parser, source: [u8], tokens: Vec<Tok>) -> Option<TypeSpec> {
+    let name_tok = peek(parser, tokens)
+    if name_tok.kind != .Ident {
+        return fail_type(mut parser, .ParseUnexpectedToken, tok_span(name_tok), "expected SSIS DT_ data type")
+    }
+    parser.cursor += 1
+
+    let args: Vec<i64> = []
+    while peek(parser, tokens).kind == .Comma {
+        parser.cursor += 1
+        let arg_tok = peek(parser, tokens)
+        let value: Option<i64> = if arg_tok.kind == .Int { parse_integer(tok_text(source, arg_tok), 10) } else { .None }
+        let .Some(parsed) = value else {
+            return fail_type(mut parser, .ParseUnexpectedToken, tok_span(arg_tok), "SSIS type parameters must be integer literals")
+        }
+        args.push(parsed)
+        parser.cursor += 1
+    }
+
+    let close = peek(parser, tokens)
+    if close.kind != .RParen {
+        return fail_type(mut parser, .ParseUnexpectedToken, tok_span(close), "expected ')' closing SSIS data type")
+    }
+    parser.cursor += 1
+
+    let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+    resolve_type_spec(mut parser, bloodglot.ir.ascii_upper(tok_text(source, name_tok)), args, span)
+}
+
+/// Truncates a floating-point or decimal expression toward zero prior to integer casting.
+priv fn truncate_toward_zero(mut parser: Parser, mut store: bloodglot.ir.Store, operand: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let operand_weight = weight_of(parser, operand)
+    let zero = push_node(mut parser, mut store, .IntLit { value: 0 }, span, 1, .Integer)?
+    let is_positive = push_node(mut parser, mut store, .Binary { op: .Gte, left: operand, right: zero }, span, 2 + operand_weight, .Boolean)?
+    let lowered = push_builtin(mut parser, mut store, .Floor, [operand], span, .Real)?
+    let raised = push_builtin(mut parser, mut store, .Ceil, [operand], span, .Real)?
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: is_positive, then_expr: lowered }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: raised }, span)
+    record(mut parser, id, span, 5 + operand_weight * 3, .Real)
+}
+
+/// Lowers an SSIS `(DT_TYPE) expr` cast with truncation-toward-zero and string length clamping.
+priv fn build_cast(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    spec: TypeSpec,
+    operand: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if kind_of(parser, operand) == .Boolean && (spec.kind == .Text || kind_is_numeric(spec.kind)) {
+        return fail_at(mut parser, .TypeUnsupported, span, "SSIS Boolean casts to numbers and strings differ from SQL, use a conditional expression")
+    }
+    let operand_kind = kind_of(parser, operand)
+    let may_have_fraction = operand_kind == .Real || operand_kind == .Numeric
+    let source = if spec.kind == .Integer && may_have_fraction {
+        truncate_toward_zero(mut parser, mut store, operand, span)?
+    } else {
+        operand
+    }
+    let casted = push_cast(mut parser, mut store, source, spec.dtype, span)?
+    let .Some(char_limit) = spec.char_limit else { return .Some(casted) }
+    let limit_lit = push_node(mut parser, mut store, .IntLit { value: char_limit }, span, 1, .Integer)?
+    push_builtin(mut parser, mut store, .Left, [casted, limit_lit], span, .Text)
+}

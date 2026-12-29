@@ -1,0 +1,50 @@
+/// Capability-free SipHash-keyed string interner for dense symbol handles.
+namespace bloodglot.ir
+
+/// Capability-free SipHash-keyed string interner backed by a dense vector.
+pub struct Interner {
+    priv key: std.crypto.SipKey
+    priv index: std.SecureMap<str, SymId>
+    priv values: Vec<str>
+}
+
+/// Constructs an interner using a caller-supplied SipHash key.
+pub fn Interner.with_key(key: std.crypto.SipKey) -> Interner {
+    Interner {
+        key
+        index: std.SecureMap.with_key<str, SymId>(key)
+        values: []
+    }
+}
+
+/// Returns the SipHash key used by this interner.
+pub fn Interner.sip_key(interner: Interner) -> std.crypto.SipKey {
+    interner.key
+}
+
+/// Interns a borrowed UTF-8 string and returns its dense symbol handle.
+pub fn Interner.intern(mut interner: Interner, text: view str) -> SymId {
+    if interner.index.get_cloned_str(text) is .Some(existing) {
+        return existing
+    }
+
+    let next_raw = interner.values.len().to_u32()
+    let symbol = SymId { raw: next_raw }
+    let owned = text.to_owned()
+    interner.values.push(owned.clone())
+    interner.index.insert(move owned, symbol)
+    symbol
+}
+
+/// Resolves a symbol handle back to a borrowed string view.
+pub fn Interner.resolve(interner: Interner, symbol: SymId) -> Option<view str> {
+    if symbol.is_none() {
+        return .None
+    }
+    interner.values.get_view(symbol.index())
+}
+
+/// Returns the number of distinct interned symbols.
+pub fn Interner.len(interner: Interner) -> u64 {
+    interner.values.len()
+}

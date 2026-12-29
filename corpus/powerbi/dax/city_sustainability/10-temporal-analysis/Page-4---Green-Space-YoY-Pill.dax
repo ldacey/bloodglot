@@ -1,0 +1,57 @@
+-- Measure: Page 4 - Green Space YoY Pill
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentYear = SELECTEDVALUE('City Metrics'[Year])
+VAR PrevYear = CurrentYear - 1
+VAR CurrentValue = [Avg Green Space]
+VAR PrevValue = 
+    CALCULATE(
+        [Avg Green Space],
+        'City Metrics'[Year] = PrevYear
+    )
+VAR Change = CurrentValue - PrevValue
+VAR HasPrevious = NOT(ISBLANK(PrevValue))
+
+VAR AllYearsYoY = 
+    CALCULATETABLE(
+        ADDCOLUMNS(
+            VALUES('City Metrics'[Year]),
+            "@YoYChange", 
+                VAR Curr = CALCULATE([Avg Green Space], 'City Metrics'[Year] = 'City Metrics'[Year])
+                VAR Prev = CALCULATE([Avg Green Space], 'City Metrics'[Year] = 'City Metrics'[Year] - 1)
+                RETURN Curr - Prev
+        ),
+        ALLSELECTED('City Lookup'[City])
+    )
+
+VAR Top3Positive = TOPN(3, FILTER(AllYearsYoY, [@YoYChange] > 0), [@YoYChange], DESC)
+VAR Top3Negative = TOPN(3, FILTER(AllYearsYoY, [@YoYChange] < 0), [@YoYChange], ASC)
+
+VAR IsTop3Positive = COUNTROWS(FILTER(Top3Positive, [Year] = CurrentYear)) > 0
+VAR IsTop3Negative = COUNTROWS(FILTER(Top3Negative, [Year] = CurrentYear)) > 0
+
+VAR _BgColor = 
+    IF(NOT(HasPrevious), "transparent",
+    IF(IsTop3Positive, "#E3F2FD",     
+    IF(IsTop3Negative, "#FFEBEE",     
+    "transparent")))
+
+VAR _TextColor = 
+    IF(NOT(HasPrevious), "#9E9E9E",
+    IF(IsTop3Positive, "#1565C0",     
+    IF(IsTop3Negative, "#C62828",     
+    "#424242")))
+
+VAR FormattedValue = 
+    IF(NOT(HasPrevious), "—",
+    FORMAT(Change, "+0.0;-0.0"))
+
+VAR SVGOutput = 
+    "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='90' height='28'>
+    <rect x='0' y='0' width='90' height='28' rx='14' fill='" & _BgColor & "'/>
+    <text x='45' y='19' text-anchor='middle' font-family='Segoe UI,system-ui,sans-serif' font-size='14' font-weight='600' letter-spacing='-0.01em' fill='" & _TextColor & "'>" & FormattedValue & "</text>
+    </svg>"
+
+RETURN SVGOutput

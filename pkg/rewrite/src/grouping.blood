@@ -1,0 +1,99 @@
+/// Portability checks and lowering for GROUP BY ALL, ROLLUP, CUBE, and GROUPING SETS.
+namespace bloodglot.rewrite
+
+/// Returns an UnsupportedConstruct error for non-portable grouping constructs.
+priv fn unproven_grouping(span: bloodglot.ir.Span, message: str) -> Result<(), bloodglot.ir.Diagnostic> {
+    .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: message.clone() })
+}
+
+/// Reports whether a bare column identifier matches any uppercased aggregate output alias.
+priv fn names_aggregate_alias(
+    store: bloodglot.ir.Store,
+    column: bloodglot.ir.ExprId,
+    aggregate_aliases: Vec<str>,
+) -> bool {
+    let .Some(.Ident { name, .. }) = store.expr_at(column) else { return false }
+    let .Some(text) = store.interner.resolve(name) else { return true }
+    aggregate_aliases.contains(ascii_upper_str(text))
+}
+
+/// Validates cross-dialect portability of GROUP BY ALL against projected expressions.
+priv fn check_group_by_all(
+    store: bloodglot.ir.Store,
+    items: bloodglot.ir.ListRange,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let source = opts.source_dialect
+    let target = opts.target_dialect
+    if source == target { return .Ok(()) }
+    if !bloodglot.dialect.supports_group_by_all(target) {
+        return unproven_grouping(span, "target dialect has no GROUP BY ALL")
+    }
+    if is_spark_family(source) && is_spark_family(target) { return .Ok(()) }
+
+    let keys: Vec<bloodglot.ir.ExprId> = []
+    let aggregate_aliases: Vec<str> = []
+    let every_output_aggregates = true
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        let projected = store.project_items[start + offset]
+        let item = store.scan_grouping_item(projected.expr)
+        if !item.is_proven {
+            return unproven_grouping(span, "GROUP BY ALL needs outputs whose aggregates are all known")
+        }
+        if item.has_aggregate {
+            if !item.outside_columns.is_empty() {
+                return unproven_grouping(span, "GROUP BY ALL over an output that mixes aggregates and columns is not portable")
+            }
+            if store.interner.resolve(projected.alias) is .Some(alias) { aggregate_aliases.push(ascii_upper_str(alias)) }
+        } else {
+            every_output_aggregates = false
+        }
+        for column in item.outside_columns { keys.push(column) }
+    }
+
+    for key in keys {
+        if names_aggregate_alias(store, key, aggregate_aliases) {
+            return unproven_grouping(span, "GROUP BY ALL over an output that reuses an aggregate alias is not portable")
+        }
+    }
+    let needs_key = !bloodglot.dialect.group_by_all_allows_no_key(source) || !bloodglot.dialect.group_by_all_allows_no_key(target)
+    if keys.is_empty() && (needs_key || !every_output_aggregates) {
+        return unproven_grouping(span, "GROUP BY ALL without a grouping column is not portable")
+    }
+    .Ok(())
+}
+
+/// Lowers ROLLUP, CUBE, and GROUPING SETS expressions after verifying target support.
+priv fn lower_grouping_set(
+    mut store: bloodglot.ir.Store,
+    kind: bloodglot.ir.GroupingKind,
+    items: bloodglot.ir.ListRange,
+    opts: Options,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let source = opts.source_dialect
+    let target = opts.target_dialect
+    if target == .SQLite || target == .SapOpenSql {
+        unproven_grouping(span, "target dialect does not support GROUP BY ROLLUP, CUBE, or GROUPING SETS")?
+    }
+    if source != target && (!bloodglot.dialect.supports_grouping_sets(source) || !bloodglot.dialect.supports_grouping_sets(target)) {
+        unproven_grouping(span, "GROUP BY ROLLUP, CUBE, or GROUPING SETS has no standard equivalent across these dialects")?
+    }
+
+    let mapped: Vec<bloodglot.ir.ExprId> = []
+    let weight: u64 = 1
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        let item = map_expr(expr_map, store.expr_lists[start + offset])
+        weight += get_weight(weights, item)
+        mapped.push(item)
+    }
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.GroupingSet { kind, items: store.push_expr_list(mapped) }, span)?
+    set_weight(mut weights, id, weight)
+    .Ok(id)
+}

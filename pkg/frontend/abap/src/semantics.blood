@@ -1,0 +1,555 @@
+/// ABAP value coercions, initial-value semantics, comparisons, logical ops, and arithmetic.
+namespace bloodglot.frontend.abap
+
+/// Handles ABAP is number kind.
+priv fn is_number_kind(kind: ValueKind) -> bool {
+    kind == .Int || kind == .Numeric
+}
+
+/// Handles ABAP literal text.
+priv fn literal_text(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<str> {
+    let .Some(.StringLit { text, .. }) = store.expr_at(id) else { return .None }
+    .Some(symbol_text(store, text))
+}
+
+/// Handles ABAP to text.
+priv fn to_text(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    match facts_of(parser, value).kind {
+        .String => value,
+        .Null => add_text(mut parser, mut store, "", span)?,
+        .Bool => { fail fault(.ParseUnexpectedToken, span, "ABAP condition used where a value is required") },
+        .Temporal => {
+            let iso = add_cast(mut parser, mut store, value, .Varchar { max_len: 0 }, .String, span)?
+            let dash = add_text(mut parser, mut store, "-", span)?
+            let empty = add_text(mut parser, mut store, "", span)?
+            let compact = add_builtin(mut parser, mut store, .Replace, [iso, dash, empty], .String, span)?
+            let facts = facts_of(parser, compact)
+            facts.width = 8
+            facts.fixed = 8
+            parser.facts[compact.index()] = facts
+            compact
+        },
+        _ => add_cast(mut parser, mut store, value, .Varchar { max_len: 0 }, .String, span)?,
+    }
+}
+
+/// Handles ABAP to characters.
+priv fn to_characters(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if facts_of(parser, value).kind == .Unknown { return value }
+    to_text(mut parser, mut store, value, span)?
+}
+
+/// Handles ABAP to present text.
+priv fn to_present_text(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let kind = facts_of(parser, value).kind
+    let text = to_text(mut parser, mut store, value, span)?
+    if facts_of(parser, text).non_null { return text }
+    let fallback = add_text(mut parser, mut store, if is_number_kind(kind) { "0" } else { "" }, span)?
+    add_coalesce(mut parser, mut store, text, fallback, span)?
+}
+
+/// Handles ABAP join text.
+priv fn join_text(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    parts: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let joined = bloodglot.ir.EXPR_NONE
+    let width: u32 = 0
+    for part in parts {
+        if literal_text(store, part) == .Some("") { continue }
+        let part_width = facts_of(parser, part).width
+        width = if width > 65_535 || part_width > 65_535 { WIDTH_UNKNOWN } else { width + part_width }
+        joined = if joined.is_none() {
+            part
+        } else {
+            add_binary(mut parser, mut store, .Concat, joined, part, .String, span)?
+        }
+        let facts = facts_of(parser, joined)
+        facts.width = width
+        parser.facts[joined.index()] = facts
+    }
+    if joined.is_none() { return add_text(mut parser, mut store, "", span)? }
+    joined
+}
+
+/// Handles ABAP concat operand.
+priv fn concat_operand(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if is_number_kind(facts_of(parser, value).kind) {
+        fail fault(.OperatorAmbiguous, span, "ABAP concatenation writes the sign of a number after its digits; use a string template")
+    }
+    to_present_text(mut parser, mut store, value, span)?
+}
+
+/// Handles ABAP decimal text.
+priv fn decimal_text(raw: view str) -> Option<(bool, str)> {
+    let text = raw.trim()
+    let bytes: [u8] = text
+    let negative = false
+    let digits = std.bytes.Bytes.with_capacity(bytes.len())
+    let digit_count: u64 = 0
+    let dot_count: u64 = 0
+    for idx in 0..bytes.len() {
+        let b = bytes[idx]
+        if bloodglot.ir.is_ascii_digit(b) {
+            digit_count += 1
+            digits.push_byte(b)
+        } else if b == '.' {
+            dot_count += 1
+            digits.push_byte(b)
+        } else if (b == '-' || b == '+') && (idx == 0 || idx + 1 == bytes.len()) {
+            if b == '-' { negative = true }
+        } else {
+            return .None
+        }
+    }
+    if digit_count == 0 || dot_count > 1 { return .None }
+    let body = digits.to_str() ?? ""
+    if body.starts_with(".") { body = "0$body" }
+    if body.ends_with(".") { body = "${body}0" }
+    .Some((negative, body))
+}
+
+/// Handles ABAP parse int text.
+priv fn parse_int_text(text: view str) -> Option<i64> {
+    let raw: [u8] = text
+    if raw.is_empty() || raw.len() > 18 { return .None }
+    let value: i64 = 0
+    for b in raw {
+        if !bloodglot.ir.is_ascii_digit(b) { return .None }
+        value = value * 10 + (b - '0').to_i64()
+    }
+    .Some(value)
+}
+
+/// Handles ABAP add number.
+priv fn add_number(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    text: str,
+    negative: bool,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let magnitude: bloodglot.ir.ExprId = if parse_int_text(text) is .Some(value) {
+        add_int(mut parser, mut store, value, span)?
+    } else {
+        let symbol = store.interner.intern(text)
+        let facts = plain_facts(1, .Numeric)
+        facts.non_null = true
+        add_node(mut parser, mut store, .DecimalLit { text: symbol }, facts, span)?
+    }
+    if negative { add_negation(mut parser, mut store, magnitude, span)? } else { magnitude }
+}
+
+/// Handles ABAP add negation.
+priv fn add_negation(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    operand: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = facts_of(parser, operand)
+    facts.weight += 1
+    facts.width = WIDTH_UNKNOWN
+    facts.fixed = 0
+    if facts.kind != .Int { facts.kind = .Numeric }
+    add_node(mut parser, mut store, .Unary { op: .Neg, operand }, facts, span)?
+}
+
+/// Handles ABAP to number.
+priv fn to_number(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let kind = facts_of(parser, value).kind
+    if kind == .Null { return add_int(mut parser, mut store, 0, span)? }
+    if kind == .Bool || kind == .Temporal {
+        fail fault(.OperatorAmbiguous, span, "ABAP arithmetic operand is not a number")
+    }
+    let .Some(text) = literal_text(store, value) else { return value }
+    let .Some((negative, digits)) = decimal_text(text) else {
+        fail fault(.TypeUnsupported, span, "ABAP arithmetic on a character literal that is not a number")
+    }
+    add_number(mut parser, mut store, digits, negative, span)?
+}
+
+/// Handles ABAP literal sign.
+priv fn literal_sign(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<i64> {
+    match store.expr_at(id) {
+        .Some(.IntLit { value }) => .Some(if value > 0 { 1 } else if value < 0 { -1 } else { 0 }),
+        .Some(.DecimalLit { text }) => {
+            let digits = symbol_text(store, text)
+            let raw: [u8] = digits
+            for b in raw {
+                if b >= '1' && b <= '9' { return .Some(1) }
+            }
+            .Some(0)
+        },
+        .Some(.StringLit { text, .. }) => .Some(if symbol_text(store, text).is_empty() { 0 } else { 1 }),
+        .Some(.Unary { op: .Neg, operand }) => {
+            match store.expr_at(operand) {
+                .Some(.IntLit { value }) => .Some(if value > 0 { -1 } else { 0 }),
+                .Some(.DecimalLit { .. }) => .Some(-1),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Handles ABAP initial satisfies.
+priv fn initial_satisfies(op: bloodglot.ir.BinaryOp, sign: i64) -> bool {
+    match op {
+        .Eq => sign == 0,
+        .Neq => sign != 0,
+        .Lt => sign > 0,
+        .Lte => sign >= 0,
+        .Gt => sign < 0,
+        .Gte => sign <= 0,
+        _ => false,
+    }
+}
+
+/// Handles ABAP mirror comparison.
+priv fn mirror_comparison(op: bloodglot.ir.BinaryOp) -> bloodglot.ir.BinaryOp {
+    match op {
+        .Lt => .Gt,
+        .Lte => .Gte,
+        .Gt => .Lt,
+        .Gte => .Lte,
+        _ => op,
+    }
+}
+
+/// Handles ABAP mark non null.
+priv fn mark_non_null(mut parser: Parser, id: bloodglot.ir.ExprId) {
+    let facts = facts_of(parser, id)
+    facts.non_null = true
+    parser.facts[id.index()] = facts
+}
+
+/// Handles ABAP add initial test.
+priv fn add_initial_test(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    negated: bool,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = facts_of(parser, subject)
+    if facts.kind == .Null {
+        let known = plain_facts(1, .Bool)
+        known.non_null = true
+        return add_node(mut parser, mut store, .BoolLit { value: !negated }, known, span)?
+    }
+    if facts.kind == .Bool {
+        fail fault(.ParseUnexpectedToken, span, "ABAP condition used where a value is required")
+    }
+    if facts.kind == .Temporal {
+        return add_null_test(mut parser, mut store, subject, negated, span)?
+    }
+
+    let op: bloodglot.ir.BinaryOp = if negated { .Neq } else { .Eq }
+    let value_test = if is_number_kind(facts.kind) {
+        let zero = add_int(mut parser, mut store, 0, span)?
+        add_binary(mut parser, mut store, op, subject, zero, .Bool, span)?
+    } else {
+        let text = to_text(mut parser, mut store, subject, span)?
+        let trimmed = add_trim(mut parser, mut store, text, bloodglot.ir.EXPR_NONE, .Trailing, span)?
+        let empty = add_text(mut parser, mut store, "", span)?
+        add_binary(mut parser, mut store, op, trimmed, empty, .Bool, span)?
+    }
+    if facts.non_null { return value_test }
+
+    let null_test = add_null_test(mut parser, mut store, subject, negated, span)?
+    let combined = add_binary(mut parser, mut store, if negated { .And } else { .Or }, null_test, value_test, .Bool, span)?
+    mark_non_null(mut parser, combined)
+    combined
+}
+
+/// Handles ABAP add comparison.
+priv fn add_comparison(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let left_kind = facts_of(parser, left).kind
+    let right_kind = facts_of(parser, right).kind
+    if left_kind == .Bool || right_kind == .Bool {
+        fail fault(.ParseUnexpectedToken, span, "ABAP condition used as a comparison operand")
+    }
+    if literal_sign(store, left).is_some() && literal_sign(store, right).is_none() {
+        return add_comparison(mut parser, mut store, mirror_comparison(op), right, left, span)?
+    }
+
+    let l = align_operand(mut parser, mut store, left, right_kind, span)?
+    let r = align_operand(mut parser, mut store, right, left_kind, span)?
+    let l_known = facts_of(parser, l).non_null
+    let r_known = facts_of(parser, r).non_null
+
+    if literal_sign(store, r) is .Some(sign) {
+        if literal_text(store, r) == .Some("") && (op == .Eq || op == .Neq) {
+            return add_initial_test(mut parser, mut store, l, op == .Neq, span)?
+        }
+        let plain = add_binary(mut parser, mut store, op, l, r, .Bool, span)?
+        if l_known || !initial_satisfies(op, sign) { return plain }
+        let missing = add_null_test(mut parser, mut store, l, false, span)?
+        let guarded = add_binary(mut parser, mut store, .Or, missing, plain, .Bool, span)?
+        mark_non_null(mut parser, guarded)
+        return guarded
+    }
+
+    let l_kind = facts_of(parser, l).kind
+    let r_kind = facts_of(parser, r).kind
+    let l_typed = l_kind == .String || is_number_kind(l_kind)
+    let r_typed = r_kind == .String || is_number_kind(r_kind)
+    if l_typed && r_typed && is_number_kind(l_kind) == is_number_kind(r_kind) {
+        let l_present = add_initial_fallback(mut parser, mut store, l, span)?
+        let r_present = add_initial_fallback(mut parser, mut store, r, span)?
+        return add_binary(mut parser, mut store, op, l_present, r_present, .Bool, span)?
+    }
+    if l_typed && r_kind == .Unknown && !r_known {
+        return add_typed_comparison(mut parser, mut store, mirror_comparison(op), r, l, span)?
+    }
+    if r_typed && l_kind == .Unknown && !l_known {
+        return add_typed_comparison(mut parser, mut store, op, l, r, span)?
+    }
+
+    let is_equality = op == .Eq || op == .Neq
+    let compared = add_binary(mut parser, mut store, if op == .Neq { .Eq } else { op }, l, r, .Bool, span)?
+    if !is_equality { return compared }
+
+    let has_known_date = (l_kind == .Temporal || r_kind == .Temporal) && (l_known || r_known)
+    let equal = if has_known_date {
+        compared
+    } else {
+        let l_initial = add_initial_test(mut parser, mut store, l, false, span)?
+        let r_initial = add_initial_test(mut parser, mut store, r, false, span)?
+        let both_initial = add_binary(mut parser, mut store, .And, l_initial, r_initial, .Bool, span)?
+        add_binary(mut parser, mut store, .Or, compared, both_initial, .Bool, span)?
+    }
+    if op == .Eq { equal } else { add_not(mut parser, mut store, equal, span)? }
+}
+
+/// Handles ABAP add initial fallback.
+priv fn add_initial_fallback(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = facts_of(parser, value)
+    if facts.non_null { return value }
+    let initial = if is_number_kind(facts.kind) {
+        add_int(mut parser, mut store, 0, span)?
+    } else {
+        add_text(mut parser, mut store, "", span)?
+    }
+    add_coalesce(mut parser, mut store, value, initial, span)?
+}
+
+/// Handles ABAP add typed comparison.
+priv fn add_typed_comparison(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    untyped: bloodglot.ir.ExprId,
+    typed: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let is_number = is_number_kind(facts_of(parser, typed).kind)
+    let present = add_initial_fallback(mut parser, mut store, typed, span)?
+    let initial = if is_number {
+        add_int(mut parser, mut store, 0, span)?
+    } else {
+        add_text(mut parser, mut store, "", span)?
+    }
+    let plain = add_binary(mut parser, mut store, op, untyped, present, .Bool, span)?
+    let missing = add_null_test(mut parser, mut store, untyped, false, span)?
+    let initial_matches = add_binary(mut parser, mut store, mirror_comparison(op), present, initial, .Bool, span)?
+    let guard = add_binary(mut parser, mut store, .And, missing, initial_matches, .Bool, span)?
+    add_binary(mut parser, mut store, .Or, plain, guard, .Bool, span)?
+}
+
+/// Handles ABAP align operand.
+priv fn align_operand(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    other_kind: ValueKind,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let kind = facts_of(parser, value).kind
+    if kind == .Null {
+        if is_number_kind(other_kind) { return add_int(mut parser, mut store, 0, span)? }
+        return add_text(mut parser, mut store, "", span)?
+    }
+    if kind == .Temporal && other_kind == .String {
+        return to_text(mut parser, mut store, value, span)?
+    }
+    if is_number_kind(other_kind) && literal_text(store, value) is .Some(text) {
+        if text.is_empty() { return add_int(mut parser, mut store, 0, span)? }
+        return to_number(mut parser, mut store, value, span)?
+    }
+    value
+}
+
+/// Handles ABAP add between.
+priv fn add_between(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    low: bloodglot.ir.ExprId,
+    high: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let subject_facts = facts_of(parser, subject)
+    let lower = align_operand(mut parser, mut store, low, subject_facts.kind, span)?
+    let upper = align_operand(mut parser, mut store, high, subject_facts.kind, span)?
+    let value = align_operand(mut parser, mut store, subject, facts_of(parser, lower).kind, span)?
+    let includes_initial = match (literal_sign(store, lower), literal_sign(store, upper)) {
+        (.Some(low_sign), .Some(high_sign)) => low_sign <= 0 && high_sign >= 0,
+        _ => false,
+    }
+
+    let lower_facts = facts_of(parser, lower)
+    let upper_facts = facts_of(parser, upper)
+    if subject_facts.kind == .Bool || lower_facts.kind == .Bool || upper_facts.kind == .Bool {
+        fail fault(.ParseUnexpectedToken, span, "ABAP condition used as a BETWEEN operand")
+    }
+    let facts = plain_facts(1 + facts_of(parser, value).weight + lower_facts.weight + upper_facts.weight, .Bool)
+    facts.non_null = subject_facts.non_null && lower_facts.non_null && upper_facts.non_null
+    check_weight(parser, facts.weight, span)?
+    let items = store.push_expr_list([value, lower, upper])
+    let plain = add_node(mut parser, mut store, .Between { items, negated: false }, facts, span)?
+    if subject_facts.non_null || !includes_initial { return plain }
+
+    let missing = add_null_test(mut parser, mut store, value, false, span)?
+    let guarded = add_binary(mut parser, mut store, .Or, missing, plain, .Bool, span)?
+    mark_non_null(mut parser, guarded)
+    guarded
+}
+
+/// Handles ABAP add not.
+priv fn add_not(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    condition: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = facts_of(parser, condition)
+    if facts.kind != .Bool {
+        fail fault(.ParseUnexpectedToken, span, "ABAP NOT requires a condition")
+    }
+    let node: bloodglot.ir.ExprNode = if facts.non_null {
+        .Unary { op: .Not, operand: condition }
+    } else {
+        .IsBool { expr: condition, expected: true, negated: true }
+    }
+    facts.weight += 1
+    facts.non_null = true
+    add_node(mut parser, mut store, node, facts, span)?
+}
+
+/// Handles ABAP add logical.
+priv fn add_logical(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if facts_of(parser, left).kind != .Bool || facts_of(parser, right).kind != .Bool {
+        fail fault(.ParseUnexpectedToken, span, "ABAP AND and OR require conditions")
+    }
+    add_binary(mut parser, mut store, op, left, right, .Bool, span)?
+}
+
+/// Handles ABAP add day offset.
+priv fn add_day_offset(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    date: bloodglot.ir.ExprId,
+    days: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let part = add_node(mut parser, mut store, .DatePartLit { part: .Day }, plain_facts(1, .Unknown), span)?
+    let moved = add_builtin(mut parser, mut store, .DateAdd, [part, days, date], .Temporal, span)?
+    add_cast(mut parser, mut store, moved, .Date, .Temporal, span)?
+}
+
+/// Handles ABAP add arithmetic.
+priv fn add_arithmetic(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let left_kind = facts_of(parser, left).kind
+    let right_kind = facts_of(parser, right).kind
+    if left_kind == .Temporal && right_kind == .Temporal && op == .Sub {
+        let part = add_node(mut parser, mut store, .DatePartLit { part: .Day }, plain_facts(1, .Unknown), span)?
+        return add_builtin(mut parser, mut store, .DateDiff, [part, right, left], .Int, span)?
+    }
+    if left_kind == .Temporal && is_number_kind(right_kind) && (op == .Add || op == .Sub) {
+        let days: bloodglot.ir.ExprId = if op == .Sub { add_negation(mut parser, mut store, right, span)? } else { right }
+        return add_day_offset(mut parser, mut store, left, days, span)?
+    }
+    if right_kind == .Temporal && is_number_kind(left_kind) && op == .Add {
+        return add_day_offset(mut parser, mut store, right, left, span)?
+    }
+
+    let l = to_number(mut parser, mut store, left, span)?
+    let r = to_number(mut parser, mut store, right, span)?
+    let both_int = facts_of(parser, l).kind == .Int && facts_of(parser, r).kind == .Int
+    if op == .Div && both_int {
+        fail fault(.OperatorAmbiguous, span, "ABAP division of two integers rounds or keeps decimals depending on the result type")
+    }
+    if op == .Mod || op == .IntDiv {
+        let is_positive = literal_sign(store, r) == .Some(1) && facts_of(parser, r).kind == .Int
+        if !is_positive {
+            fail fault(.UnsupportedConstruct, span, "ABAP MOD and DIV require a positive integer literal divisor")
+        }
+    }
+
+    let kind: ValueKind = if both_int { .Int } else { .Numeric }
+    if op != .Mod && op != .IntDiv {
+        return add_binary(mut parser, mut store, op, l, r, kind, span)?
+    }
+    let signed = add_binary(mut parser, mut store, .Mod, l, r, kind, span)?
+    let shifted = add_binary(mut parser, mut store, .Add, signed, r, kind, span)?
+    let remainder = add_binary(mut parser, mut store, .Mod, shifted, r, kind, span)?
+    if op == .Mod { return remainder }
+    let multiple = add_binary(mut parser, mut store, .Sub, l, remainder, kind, span)?
+    add_binary(mut parser, mut store, .IntDiv, multiple, r, kind, span)?
+}
+

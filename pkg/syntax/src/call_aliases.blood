@@ -1,0 +1,449 @@
+/// Ordered aggregate parsers and dialect function-alias lowering helpers.
+namespace bloodglot.syntax
+
+/// Parses a `WITHIN GROUP (ORDER BY ...)` clause and appends its sort keys.
+priv fn parse_within_group_order(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    mut order_items: Vec<bloodglot.ir.SortKey>,
+    depth: u32,
+) -> Option<u32> {
+    state.cursor += 1
+    if !token_is_keyword(source, peek(state, tokens), "GROUP") {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected GROUP after WITHIN")
+        return .None
+    }
+    state.cursor += 1
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected '(' after WITHIN GROUP")
+        return .None
+    }
+    state.cursor += 1
+    if !token_is_keyword(source, peek(state, tokens), "ORDER") {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ORDER BY inside WITHIN GROUP")
+        return .None
+    }
+    state.cursor += 1
+    if !token_is_keyword(source, peek(state, tokens), "BY") {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected BY after ORDER inside WITHIN GROUP")
+        return .None
+    }
+    state.cursor += 1
+    let .Some(parsed_keys) = parse_sort_key_list(mut state, mut store, source, tokens, depth + 1) else { return .None }
+    for k in parsed_keys { order_items.push(k) }
+    let wg_close = peek(state, tokens)
+    if wg_close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing WITHIN GROUP")
+        return .None
+    }
+    state.cursor += 1
+    .Some(wg_close.start + wg_close.len)
+}
+
+/// Parses a STRING_AGG or LISTAGG ordered string aggregation call.
+priv fn parse_string_agg_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    is_listagg: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let distinct = false
+    if token_is_keyword(source, peek(state, tokens), "DISTINCT") {
+        state.cursor += 1
+        distinct = true
+    }
+    if peek(state, tokens).kind == .RParen {
+        fail_at_cursor(mut state, tokens, .ArityInvalid, "STRING_AGG/LISTAGG requires at least one argument")
+        return .None
+    }
+    let .Some(value_expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    let sep_expr = bloodglot.ir.EXPR_NONE
+    if peek(state, tokens).kind == .Comma {
+        state.cursor += 1
+        let .Some(sep) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        sep_expr = sep
+    }
+    if peek(state, tokens).kind == .Comma {
+        fail_at_cursor(mut state, tokens, .ArityInvalid, "STRING_AGG/LISTAGG accepts at most two arguments")
+        return .None
+    }
+
+    let order_items: Vec<bloodglot.ir.SortKey> = []
+    let within_group = false
+    if token_is_keyword(source, peek(state, tokens), "ORDER") {
+        if state.spec.kind == .TSql {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "T-SQL STRING_AGG requires WITHIN GROUP (ORDER BY ...)")
+            return .None
+        }
+        state.cursor += 1
+        if !token_is_keyword(source, peek(state, tokens), "BY") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected BY after ORDER in STRING_AGG")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(parsed_keys) = parse_sort_key_list(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        for k in parsed_keys { order_items.push(k) }
+    }
+
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing STRING_AGG/LISTAGG")
+        return .None
+    }
+    state.cursor += 1
+    let end_pos = close.start + close.len
+
+    if token_is_keyword(source, peek(state, tokens), "WITHIN") {
+        if !order_items.is_empty() {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate ORDER BY clause in string aggregation")
+            return .None
+        }
+        let .Some(wg_end) = parse_within_group_order(mut state, mut store, source, tokens, mut order_items, depth) else { return .None }
+        end_pos = wg_end
+        within_group = true
+    }
+
+    let order_by = store.push_sort_keys(order_items)
+    let span = bloodglot.ir.Span.new(name_tok.start, end_pos)
+    .Some(store.push_string_agg(
+        bloodglot.ir.StringAggSpec { expr: value_expr, separator: sep_expr, order_by, distinct, within_group, is_listagg },
+        span
+    ))
+}
+
+/// Converts an optional IGNORE/RESPECT NULLS modifier into ArrayAggNulls.
+priv fn take_array_agg_nulls(mut state: State, source: [u8], tokens: Token.SoA) -> Option<bloodglot.ir.ArrayAggNulls> {
+    match take_null_treatment(mut state, source, tokens) {
+        .Some(.Ignore) => .Some(.Ignore),
+        .Some(.Respect) => .Some(.Respect),
+        .None => .None,
+    }
+}
+
+/// Parses an ARRAY_AGG or COLLECT_LIST call with optional ORDER BY and NULLS treatment.
+priv fn parse_array_agg_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    is_collect_list: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let distinct = false
+    if token_is_keyword(source, peek(state, tokens), "DISTINCT") {
+        state.cursor += 1
+        distinct = true
+    }
+    if peek(state, tokens).kind == .RParen {
+        fail_at_cursor(mut state, tokens, .ArityInvalid, "ARRAY_AGG/COLLECT_LIST requires exactly one argument")
+        return .None
+    }
+    let .Some(value_expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    if peek(state, tokens).kind == .Comma {
+        fail_at_cursor(mut state, tokens, .ArityInvalid, "ARRAY_AGG/COLLECT_LIST accepts exactly one argument")
+        return .None
+    }
+
+    let null_treatment: bloodglot.ir.ArrayAggNulls = take_array_agg_nulls(mut state, source, tokens) ?? .Default
+    let style = bloodglot.dialect.array_agg_style(state.spec.kind)
+    let order_items: Vec<bloodglot.ir.SortKey> = []
+    let within_group = false
+    if token_is_keyword(source, peek(state, tokens), "ORDER") {
+        if style != .InlineOrder {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support inline ORDER BY in ARRAY_AGG")
+            return .None
+        }
+        state.cursor += 1
+        if !token_is_keyword(source, peek(state, tokens), "BY") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected BY after ORDER in ARRAY_AGG")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(parsed_keys) = parse_sort_key_list(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        for k in parsed_keys { order_items.push(k) }
+    }
+
+    if take_array_agg_nulls(mut state, source, tokens) is .Some(nt) {
+        if null_treatment != .Default {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate IGNORE/RESPECT NULLS clause in ARRAY_AGG")
+            return .None
+        }
+        null_treatment = nt
+    }
+
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing ARRAY_AGG/COLLECT_LIST")
+        return .None
+    }
+    state.cursor += 1
+    let end_pos = close.start + close.len
+
+    if !leaves_null_treatment(state, source, tokens) && take_array_agg_nulls(mut state, source, tokens) is .Some(nt) {
+        if null_treatment != .Default {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate IGNORE/RESPECT NULLS clause on ARRAY_AGG")
+            return .None
+        }
+        null_treatment = nt
+        end_pos = peek(state, tokens).start
+    }
+
+    if token_is_keyword(source, peek(state, tokens), "WITHIN") {
+        if style != .WithinGroup {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support WITHIN GROUP on ARRAY_AGG")
+            return .None
+        }
+        if !order_items.is_empty() {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate ORDER BY clause in ARRAY_AGG")
+            return .None
+        }
+        let .Some(wg_end) = parse_within_group_order(mut state, mut store, source, tokens, mut order_items, depth) else { return .None }
+        end_pos = wg_end
+        within_group = true
+    }
+
+    if null_treatment != .Default && style == .UnorderedOnly {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support IGNORE/RESPECT NULLS on ARRAY_AGG/COLLECT_LIST")
+        return .None
+    }
+
+    let order_by = store.push_sort_keys(order_items)
+    let span = bloodglot.ir.Span.new(name_tok.start, end_pos)
+    .Some(store.push_array_agg(
+        bloodglot.ir.ArrayAggSpec { expr: value_expr, order_by, distinct, null_treatment, within_group, is_collect_list },
+        span
+    ))
+}
+
+/// Lowers COALESCE, ISNULL, NVL2, NULLIF, IIF/IF, multiIf, and DECODE into IR expressions.
+priv fn lower_conditional_alias(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    alias: bloodglot.dialect.FunctionAlias,
+    upper_name: view str,
+    distinct: bool,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match alias {
+        .Coalesce => {
+            if distinct || args.is_empty() {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "COALESCE requires arguments without DISTINCT" })
+                return .None
+            }
+            .Some(store.push_expr(.Coalesce { args: store.push_expr_list(args) }, span))
+        },
+        .IsNullOrCoalesce => {
+            if distinct {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "ISNULL does not accept DISTINCT" })
+                return .None
+            }
+            if args.len() == 1 { return .Some(store.push_expr(.IsNull { expr: args[0], negated: false }, span)) }
+            if args.len() == 2 { return .Some(store.push_expr(.Coalesce { args: store.push_expr_list(args) }, span)) }
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "ISNULL requires 1 or 2 arguments" })
+            .None
+        },
+        .Nvl2 => {
+            if distinct || args.len() != 3 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "NVL2 requires exactly three arguments" })
+                return .None
+            }
+            let not_null = store.push_expr(.IsNull { expr: args[0], negated: true }, span)
+            let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: not_null, then_expr: args[1] }])
+            .Some(store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: args[2] }, span))
+        },
+        .NullIf => {
+            if distinct || args.len() != 2 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "NULLIF requires exactly two arguments" })
+                return .None
+            }
+            .Some(store.push_expr(.NullIf { left: args[0], right: args[1] }, span))
+        },
+        .IfCase => {
+            let allow_two_args = state.spec.kind == .SQLite && upper_name == "IIF"
+            if distinct || (args.len() != 3 && !(allow_two_args && args.len() == 2)) {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "IIF/IF requires 3 arguments (or 2 for SQLite IIF)" })
+                return .None
+            }
+            let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: args[0], then_expr: args[1] }])
+            let else_expr = if args.len() == 3 { args[2] } else { bloodglot.ir.EXPR_NONE }
+            .Some(store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr }, span))
+        },
+        .MultiIf => {
+            if distinct || args.len() < 3 || args.len() % 2 == 0 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "multiIf requires an odd number of arguments >= 3" })
+                return .None
+            }
+            let branches: Vec<bloodglot.ir.CaseBranch> = []
+            for idx in 0..((args.len() - 1) / 2) {
+                branches.push(bloodglot.ir.CaseBranch { when_expr: args[idx * 2], then_expr: args[idx * 2 + 1] })
+            }
+            let br_range = store.push_case_branches(branches)
+            .Some(store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: br_range, else_expr: args[args.len() - 1] }, span))
+        },
+        .Decode => {
+            if distinct || args.len() < 3 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "DECODE requires at least 3 arguments without DISTINCT" })
+                return .None
+            }
+            let rem = args.len() - 1
+            let else_expr = if rem % 2 == 1 { args[args.len() - 1] } else { bloodglot.ir.EXPR_NONE }
+            let branches: Vec<bloodglot.ir.CaseBranch> = []
+            for idx in 0..(rem / 2) {
+                let cond = store.push_expr(.IsDistinctFrom { left: args[0], right: args[1 + idx * 2], negated: true }, span)
+                branches.push(bloodglot.ir.CaseBranch { when_expr: cond, then_expr: args[2 + idx * 2] })
+            }
+            let br_range = store.push_case_branches(branches)
+            .Some(store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: br_range, else_expr }, span))
+        },
+        _ => .None,
+    }
+}
+
+/// Lowers string, division, cast-function, and vendor aliases into IR expressions.
+priv fn lower_operator_or_string_alias(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    alias: bloodglot.dialect.FunctionAlias,
+    distinct: bool,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match alias {
+        .IntDiv => {
+            if distinct || args.len() != 2 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "intDiv requires exactly two arguments" })
+                return .None
+            }
+            .Some(store.push_expr(.Binary { op: .IntDiv, left: args[0], right: args[1] }, span))
+        },
+        .CastFn { target_type, try_cast } => {
+            if distinct || args.len() != 1 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "typed conversion function requires exactly one argument" })
+                return .None
+            }
+            .Some(store.push_expr(.Cast { expr: args[0], target_type: store.push_type(target_type), try_cast }, span))
+        },
+        .TrimBoth | .TrimLeading | .TrimTrailing => {
+            let mode: bloodglot.ir.TrimMode = if alias == .TrimLeading { .Leading } else if alias == .TrimTrailing { .Trailing } else { .Both }
+            if distinct || args.is_empty() || args.len() > 2 {
+                let name = if alias == .TrimLeading { "LTRIM" } else if alias == .TrimTrailing { "RTRIM" } else { "TRIM" }
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "$name requires 1 or 2 arguments" })
+                return .None
+            }
+            .Some(push_trim_function(mut store, args, mode, state.spec.kind, span))
+        },
+        .Substring => {
+            if distinct || args.len() < 2 || args.len() > 3 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "SUBSTRING requires 2 or 3 arguments" })
+                return .None
+            }
+            .Some(store.push_expr(.Substring { args: store.push_expr_list(args) }, span))
+        },
+        .LeftPad | .RightPad => {
+            let is_left = alias == .LeftPad
+            if distinct || args.len() < 2 || args.len() > 3 {
+                let name = if is_left { "LPAD" } else { "RPAD" }
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "$name requires 2 or 3 arguments" })
+                return .None
+            }
+            .Some(store.push_expr(.Pad { args: store.push_expr_list(args), is_left }, span))
+        },
+        .TryDivide => {
+            if distinct || args.len() != 2 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "TRY_DIVIDE requires exactly two arguments" })
+                return .None
+            }
+            .Some(store.push_expr(.Binary { op: .SafeDiv, left: args[0], right: args[1] }, span))
+        },
+        .CharIndex | .Locate => {
+            if distinct || args.len() != 2 {
+                let name = if alias == .CharIndex { "CHARINDEX" } else { "LOCATE" }
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "$name currently supports 2-argument form only" })
+                return .None
+            }
+            .Some(store.push_expr(.BuiltinCall { kind: .StrPosition, distinct: false, args: store.push_expr_list([args[1], args[0]]) }, span))
+        },
+        .EoMonth => {
+            if distinct || args.len() != 1 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "EOMONTH currently supports 1-argument form only" })
+                return .None
+            }
+            .Some(store.push_expr(.BuiltinCall { kind: .LastDay, distinct: false, args: store.push_expr_list(args) }, span))
+        },
+        .Replicate => {
+            if distinct || args.len() != 2 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "REPLICATE requires exactly two arguments" })
+                return .None
+            }
+            .Some(store.push_expr(.BuiltinCall { kind: .Repeat, distinct: false, args: store.push_expr_list(args) }, span))
+        },
+        .TSqlLen => {
+            if distinct || args.len() != 1 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "T-SQL LEN requires exactly one argument" })
+                return .None
+            }
+            .Some(store.push_vendor(.TSqlLen, store.push_expr_list(args), span))
+        },
+        _ => .None,
+    }
+}
+
+/// Lowers a resolved FunctionAlias into its canonical IR expression node.
+priv fn lower_function_alias(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    name_tok: Token,
+    alias: bloodglot.dialect.FunctionAlias,
+    upper_name: view str,
+    distinct: bool,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match alias {
+        .Coalesce | .IsNullOrCoalesce | .Nvl2 | .NullIf | .IfCase | .MultiIf | .Decode => {
+            lower_conditional_alias(mut state, mut store, alias, upper_name, distinct, args, span)
+        },
+        .IntDiv | .CastFn { .. } | .TrimBoth | .TrimLeading | .TrimTrailing | .Substring
+        | .LeftPad | .RightPad | .TryDivide | .CharIndex | .Locate | .EoMonth | .Replicate | .TSqlLen => {
+            lower_operator_or_string_alias(mut state, mut store, alias, distinct, args, span)
+        },
+        .ArrayCtor => {
+            if distinct {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "ARRAY constructor does not accept DISTINCT" })
+                return .None
+            }
+            .Some(store.push_expr(.ListLit { items: store.push_expr_list(args) }, span))
+        },
+        .Builtin { func } => {
+            let final_func = func
+            if state.spec.kind == .SQLite && !distinct && args.len() >= 2 {
+                final_func = match func {
+                    .Max => .Greatest,
+                    .Min => .Least,
+                    _ => func,
+                }
+            }
+            .Some(store.push_expr(.BuiltinCall { kind: final_func, distinct, args: store.push_expr_list(args) }, span))
+        },
+        .Dynamic => {
+            let callee = store.interner.intern(token_text(source, name_tok))
+            .Some(store.push_dynamic_call(
+                bloodglot.ir.DynamicCallSpec {
+                    catalog: bloodglot.ir.SYM_NONE, catalog_quoted: false
+                    schema: bloodglot.ir.SYM_NONE, schema_quoted: false
+                    callee, callee_quoted: false, distinct, args: store.push_expr_list(args)
+                },
+                span
+            ))
+        },
+        .Convert | .TryConvert | .DatePart | .Extract | .DateAdd | .DateSub | .DateDiff | .StringAgg { .. } | .ArrayAgg { .. } => .None,
+    }
+}

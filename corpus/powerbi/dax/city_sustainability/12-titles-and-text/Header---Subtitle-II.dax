@@ -1,0 +1,20 @@
+-- Measure: Header - Subtitle II
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MetricOrder = SELECTEDVALUE('Parameter'[Parameter Order])
+
+VAR Subtitle = 
+    SWITCH(
+        MetricOrder,
+        0, "Metric Selected: Livability Index - Composite score measuring overall city quality across housing, transit, environment, and emissions. Higher scores indicate better livability.",
+        1, "Metric Selected: Housing Affordability - Index measuring housing costs relative to income. Higher values indicate more affordable housing options for residents.",
+        2, "Metric Selected: Transit Quality - Score evaluating public transportation accessibility and quality. Higher scores reflect better transit infrastructure and connectivity.",
+        3, "Metric Selected: Green Space - Percentage of city area dedicated to parks and natural spaces. Higher values indicate more green space available per capita.",
+        4, "Metric Selected: Emissions - Index measuring air pollution and carbon emissions. Lower values indicate cleaner air and better environmental quality.",
+        "Choose from the metrics below to explore city performance trends and insights"
+    )
+
+RETURN
+Subtitle

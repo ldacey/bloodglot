@@ -1,0 +1,45 @@
+-- Measure: Field Parameter - Icon URL
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+
+// Free to use, no attribution required in most cases
+
+VAR _livability_photo = "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/modern-city-skyline-silhouette-at-blue-h_Z23tigWaTPO7I6PBrwkYbQ_we3aANIpQ8a28C-QnABc7w%20(1).png"
+
+
+VAR _housing_photo = "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/residential-neighborhood-rooftops-at-blu_eXM-ycaRT4KKaD2IDK-7Dw_h8H49YvORbuobMkqHV41zw%20(1).png"
+
+
+VAR _transit_photo = "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/modern-transit-bus-or-train-in-twilight-_YMQ8Ij3lQmumNxU5nE_xrg_NpO_hW1sQ96OBRMxGFGvHw%20(1).png"
+
+
+VAR _greenspace_photo = "https://images.unsplash.com/photo-1441974231531-c6227db76b6e?w=400&q=80"
+
+
+VAR _emissions_photo = "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/industrial-smokestacks-with-soft-steam-a_t1wezITGQySc6L6vXGhRQg_yuwFaQ5zQoOmLVd9OYNw_g%20(1).png"
+
+
+RETURN
+SWITCH(
+    SELECTEDVALUE('Parameter'[Parameter Order]),
+    0, _livability_photo,
+    1, _housing_photo,
+    2, _transit_photo,
+    3, _greenspace_photo,
+    4, _emissions_photo,
+    BLANK()
+)
+
+/* ICONIFY CDN VERSION - COMMENTED FOR FUTURE USE
+VAR _livability_img = "https://api.iconify.design/mdi/star-circle.svg?color=%23FFB338&width=64&height=64"
+VAR _housing_img = "https://api.iconify.design/mdi/home-circle.svg?color=%232196F3&width=64&height=64"
+VAR _transit_img = "https://api.iconify.design/mdi/train.svg?color=%234CAF50&width=64&height=64"
+VAR _greenspace_img = "https://api.iconify.design/mdi/tree.svg?color=%2366BB6A&width=64&height=64"
+VAR _emissions_img = "https://api.iconify.design/mdi/factory.svg?color=%23FF5722&width=64&height=64"
+*/
+
+/* INLINE SVG VERSION - ALSO AVAILABLE
+VAR _livability = "data:image/svg+xml;utf8,<svg width='100' height='100' xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 2 L15.09 8.26 L22 9.27 L17 14.14 L18.18 21 L12 17.77 L5.82 21 L7 14.14 L2 9.27 L8.91 8.26 Z' fill='%23FFB338' stroke='%23FF9800' stroke-width='0.5' stroke-linejoin='round'/></svg>"
+*/

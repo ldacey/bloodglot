@@ -1,0 +1,59 @@
+-- Measure: Page 1 - Bar Chart - Subtitle
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentYear = MAX('City Metrics'[Year])
+VAR BenchmarkValue = 
+    CALCULATE(
+        [All Cities Benchmark],
+        'City Metrics'[Year] = CurrentYear
+    )
+
+VAR CitiesAbove = 
+    COUNTROWS(
+        FILTER(
+            ALL('City Lookup'[City]),
+            CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear) > BenchmarkValue
+        )
+    )
+VAR CitiesBelow = 
+    COUNTROWS(
+        FILTER(
+            ALL('City Lookup'[City]),
+            CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear) < BenchmarkValue
+        )
+    )
+
+VAR PrevYear = CurrentYear - 1
+VAR CitiesWithGrowth = 
+    ADDCOLUMNS(
+        ALL('City Lookup'[City]),
+        "@CurrentValue", CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear),
+        "@PrevValue", CALCULATE([Selected Metric], 'City Metrics'[Year] = PrevYear),
+        "@Growth", 
+            CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear) - 
+            CALCULATE([Selected Metric], 'City Metrics'[Year] = PrevYear)
+    )
+VAR TopGrower = TOPN(1, CitiesWithGrowth, [@Growth], DESC)
+VAR TopGrowerName = MAXX(TopGrower, 'City Lookup'[City])
+VAR TopGrowth = MAXX(TopGrower, [@Growth])
+
+
+VAR DistributionText = 
+    CitiesAbove & " cities above average (" & FORMAT(BenchmarkValue, "0.0") & "), " &
+    CitiesBelow & " below"
+
+
+VAR GrowthText = 
+    IF(
+        NOT(ISBLANK(TopGrowth)) && TopGrowth > 0,
+        " • Best YoY: " & TopGrowerName & " (" & FORMAT(TopGrowth, "+0.0") & " pts)",
+        ""
+    )
+
+VAR SubtitleText = 
+    DistributionText & GrowthText & " • Year: " & CurrentYear
+
+RETURN
+SubtitleText

@@ -1,0 +1,18 @@
+-- Measure: Subtitle - Emissions
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR CidadeSelecionada = SELECTEDVALUE('City Lookup'[City])
+VAR ValorCidade = [Avg Emissions]
+VAR MediaGeral = CALCULATE([Avg Emissions], ALL('City Lookup'[City]))
+VAR DiferencaMedia = ValorCidade - MediaGeral
+VAR AcimaMedia = DiferencaMedia <= 0
+
+RETURN
+IF(
+    NOT(ISBLANK(CidadeSelecionada)),
+    CidadeSelecionada & " is " & 
+    FORMAT(ABS(DiferencaMedia), "0.0") & " points " &
+    IF(AcimaMedia, "cleaner", "more polluting") & " than average",
+    "Select a city to compare"
+)

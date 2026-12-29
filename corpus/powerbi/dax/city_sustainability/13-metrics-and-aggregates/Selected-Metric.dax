@@ -1,0 +1,14 @@
+-- Measure: Selected Metric
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+SWITCH(
+    SELECTEDVALUE('Parameter'[Parameter Order]),
+    0, [Avg Livability Score],
+    1, [Avg Housing Affordability],
+    2, [Avg Transit Score],
+    3, [Avg Green Space],
+    4, [Avg Emissions],
+    BLANK()
+)

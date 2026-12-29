@@ -1,0 +1,687 @@
+/// Iterative post-order statement lowering driver, dependency traversal, and expression dispatch.
+namespace bloodglot.rewrite
+
+/// Worklist vertex for iterative topological post-order AST lowering.
+@derive(Copy)
+priv enum WalkVertex {
+    Expr { id: bloodglot.ir.ExprId, post: bool }
+    Rel { id: bloodglot.ir.RelId, post: bool }
+    BindCte { name: bloodglot.ir.SymId, rel: bloodglot.ir.RelId }
+}
+
+/// Marks an expression index as sitting inside a numeric operator context.
+priv fn mark_num(mut numeric_ctx: Vec<bool>, id: bloodglot.ir.ExprId) {
+    if !id.is_none() && id.index() < numeric_ctx.len() { numeric_ctx[id.index()] = true }
+}
+
+/// Pushes every expression in a list range onto the lowering worklist, optionally propagating numeric context.
+priv fn push_expr_range_deps(
+    store: bloodglot.ir.Store,
+    range: bloodglot.ir.ListRange,
+    mark_numeric: bool,
+    mut stack: Vec<WalkVertex>,
+    mut numeric_ctx: Vec<bool>,
+) {
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        let child = store.expr_lists[start + offset]
+        if mark_numeric { mark_num(mut numeric_ctx, child) }
+        stack.push(.Expr { id: child, post: false })
+    }
+}
+
+/// Pushes child expression dependencies for call, aggregate, window, and case nodes.
+priv fn push_compound_expr_deps(
+    store: bloodglot.ir.Store,
+    id: bloodglot.ir.ExprId,
+    node: bloodglot.ir.ExprNode,
+    parent_num: bool,
+    mut stack: Vec<WalkVertex>,
+    mut numeric_ctx: Vec<bool>,
+    mut window_fn: Vec<bool>,
+) {
+    match node {
+        .Case { spec_idx } => {
+            if store.case_spec_at(spec_idx) is .Some(spec) {
+                if !spec.else_expr.is_none() {
+                    if parent_num { mark_num(mut numeric_ctx, spec.else_expr) }
+                    stack.push(.Expr { id: spec.else_expr, post: false })
+                }
+                let start = spec.branches.start.to_u64()
+                for offset in 0..spec.branches.len.to_u64() {
+                    let b = store.case_branches[start + offset]
+                    if parent_num { mark_num(mut numeric_ctx, b.then_expr) }
+                    stack.push(.Expr { id: b.then_expr, post: false })
+                    stack.push(.Expr { id: b.when_expr, post: false })
+                }
+                if !spec.operand.is_none() { stack.push(.Expr { id: spec.operand, post: false }) }
+            }
+        },
+        .Coalesce { args } => { push_expr_range_deps(store, args, parent_num, mut stack, mut numeric_ctx) },
+        .BuiltinCall { kind, args, .. } => {
+            let args_num = match kind {
+                .Sum | .Avg | .Abs | .Ceil | .Floor | .Trunc | .Round | .RoundEven | .Bround => true,
+                _ => false,
+            }
+            push_expr_range_deps(store, args, args_num, mut stack, mut numeric_ctx)
+        },
+        .Substring { args } | .Pad { args, .. } | .VendorCall { args, .. } => {
+            push_expr_range_deps(store, args, false, mut stack, mut numeric_ctx)
+        },
+        .DynamicCall { spec_idx } => {
+            if store.dynamic_call_at(spec_idx) is .Some(dc) {
+                push_expr_range_deps(store, dc.args, false, mut stack, mut numeric_ctx)
+            }
+        },
+        .StringAgg { spec_idx } => {
+            let agg_exprs: Vec<bloodglot.ir.ExprId> = []
+            store.collect_string_agg_exprs(spec_idx, mut agg_exprs)
+            for child in agg_exprs { stack.push(.Expr { id: child, post: false }) }
+        },
+        .ArrayAgg { spec_idx } => {
+            let agg_exprs: Vec<bloodglot.ir.ExprId> = []
+            store.collect_array_agg_exprs(spec_idx, mut agg_exprs)
+            for child in agg_exprs { stack.push(.Expr { id: child, post: false }) }
+        },
+        .Window { func, spec_idx } => {
+            if !func.is_none() && func.index() < window_fn.len() { window_fn[func.index()] = true }
+            let window_exprs: Vec<bloodglot.ir.ExprId> = []
+            store.collect_window_exprs(spec_idx, mut window_exprs)
+            for child in window_exprs { stack.push(.Expr { id: child, post: false }) }
+            stack.push(.Expr { id: func, post: false })
+        },
+        .AggFilter { call, predicate } => {
+            if !call.is_none() && call.index() < window_fn.len() { window_fn[call.index()] = true }
+            stack.push(.Expr { id: predicate, post: false })
+            stack.push(.Expr { id: call, post: false })
+        },
+        .NullTreatment { call, .. } => {
+            if !call.is_none() && call.index() < window_fn.len() && (window_fn.get_cloned(id.index()) ?? false) {
+                window_fn[call.index()] = true
+            }
+            stack.push(.Expr { id: call, post: false })
+        },
+        _ => {},
+    }
+}
+
+/// Pushes all direct dependencies of an expression node onto the post-order worklist.
+priv fn push_expr_deps(
+    store: bloodglot.ir.Store,
+    id: bloodglot.ir.ExprId,
+    mut stack: Vec<WalkVertex>,
+    mut numeric_ctx: Vec<bool>,
+    mut window_fn: Vec<bool>,
+) {
+    let .Some(node) = store.expr_at(id) else { return }
+    let parent_num = numeric_ctx.get_cloned(id.index()) ?? false
+    match node {
+        .Unary { op, operand } => {
+            if op == .Neg || op == .Pos || parent_num { mark_num(mut numeric_ctx, operand) }
+            stack.push(.Expr { id: operand, post: false })
+        },
+        .Binary { op, left, right } => {
+            let child_num = match op {
+                .Sub | .Mul | .Div | .IntDiv | .SafeDiv | .Mod => true,
+                .Add => parent_num,
+                _ => false,
+            }
+            if child_num {
+                mark_num(mut numeric_ctx, left)
+                mark_num(mut numeric_ctx, right)
+            }
+            stack.push(.Expr { id: right, post: false })
+            stack.push(.Expr { id: left, post: false })
+        },
+        .Like { spec_idx } => {
+            if store.like_spec_at(spec_idx) is .Some(ls) {
+                if !ls.escape.is_none() { stack.push(.Expr { id: ls.escape, post: false }) }
+                stack.push(.Expr { id: ls.pattern, post: false })
+                stack.push(.Expr { id: ls.expr, post: false })
+            }
+        },
+        .IsDistinctFrom { left, right, .. } | .NullIf { left, right } | .AtTimeZone { expr: left, zone: right } => {
+            stack.push(.Expr { id: right, post: false })
+            stack.push(.Expr { id: left, post: false })
+        },
+        .Subscript { spec_idx } => {
+            let children: Vec<bloodglot.ir.ExprId> = []
+            store.collect_subscript_exprs(spec_idx, mut children)
+            for child in children { stack.push(.Expr { id: child, post: false }) }
+        },
+        .IsNull { expr, .. } | .IsBool { expr, .. } | .Cast { expr, .. } | .Collate { expr, .. } | .FieldAccess { expr, .. } | .Interval { amount: expr, .. } => {
+            stack.push(.Expr { id: expr, post: false })
+        },
+        .Group { inner: expr } => {
+            if parent_num { mark_num(mut numeric_ctx, expr) }
+            stack.push(.Expr { id: expr, post: false })
+        },
+        .Trim { expr, chars, .. } => {
+            if !chars.is_none() { stack.push(.Expr { id: chars, post: false }) }
+            stack.push(.Expr { id: expr, post: false })
+        },
+        .Star { edits, .. } => {
+            for value in store.star_values(edits) { stack.push(.Expr { id: value, post: false }) }
+        },
+        .StyledCast { spec_idx } => {
+            if store.styled_cast_at(spec_idx) is .Some(styled) {
+                stack.push(.Expr { id: styled.style, post: false })
+                stack.push(.Expr { id: styled.expr, post: false })
+            }
+        },
+        .InList { items, .. } | .Between { items, .. } | .Lambda { items, .. } | .ListLit { items } | .StructLit { entries: items, .. } | .Tuple { items } | .GroupingSet { items, .. } => {
+            push_expr_range_deps(store, items, false, mut stack, mut numeric_ctx)
+        },
+        .InSubquery { expr, rel, .. } => {
+            stack.push(.Rel { id: rel, post: false })
+            stack.push(.Expr { id: expr, post: false })
+        },
+        .Subquery { rel, .. } => { stack.push(.Rel { id: rel, post: false }) },
+        _ => { push_compound_expr_deps(store, id, node, parent_num, mut stack, mut numeric_ctx, mut window_fn) },
+    }
+}
+
+/// Pushes all child expressions and relations of a relational node onto the post-order worklist.
+priv fn push_rel_deps(store: bloodglot.ir.Store, id: bloodglot.ir.RelId, mut stack: Vec<WalkVertex>) {
+    let .Some(node) = store.rel_at(id) else { return }
+    match node {
+        .SubqueryScan { rel, .. } | .RenameColumns { input: rel, .. } => { stack.push(.Rel { id: rel, post: false }) },
+        .TableFunction { spec_idx } => {
+            if store.table_function_at(spec_idx) is .Some(called) {
+                for value in store.table_function_values(called) { stack.push(.Expr { id: value, post: false }) }
+            }
+        },
+        .Project { input, items, .. } => {
+            let start = items.start.to_u64()
+            for offset in 0..items.len.to_u64() { stack.push(.Expr { id: store.project_items[start + offset].expr, post: false }) }
+            if !input.is_none() { stack.push(.Rel { id: input, post: false }) }
+        },
+        .Filter { input, predicate } | .Qualify { input, predicate } => {
+            stack.push(.Expr { id: predicate, post: false })
+            stack.push(.Rel { id: input, post: false })
+        },
+        .Join { spec_idx } => {
+            if store.join_spec_at(spec_idx) is .Some(js) {
+                if !js.condition.is_none() { stack.push(.Expr { id: js.condition, post: false }) }
+                let u_start = js.using_cols.start.to_u64()
+                for offset in 0..js.using_cols.len.to_u64() { stack.push(.Expr { id: store.expr_lists[u_start + offset], post: false }) }
+                stack.push(.Rel { id: js.right, post: false })
+                stack.push(.Rel { id: js.left, post: false })
+            }
+        },
+        .Aggregate { input, group_by, having, .. } => {
+            if !having.is_none() { stack.push(.Expr { id: having, post: false }) }
+            let start = group_by.start.to_u64()
+            for offset in 0..group_by.len.to_u64() { stack.push(.Expr { id: store.expr_lists[start + offset], post: false }) }
+            stack.push(.Rel { id: input, post: false })
+        },
+        .Windows { input, defs } => {
+            let window_exprs: Vec<bloodglot.ir.ExprId> = []
+            store.collect_window_def_exprs(defs, mut window_exprs)
+            for child in window_exprs { stack.push(.Expr { id: child, post: false }) }
+            stack.push(.Rel { id: input, post: false })
+        },
+        .Sort { input, keys, limit, offset } => {
+            if !offset.is_none() { stack.push(.Expr { id: offset, post: false }) }
+            if !limit.is_none() { stack.push(.Expr { id: limit, post: false }) }
+            let start = keys.start.to_u64()
+            for idx in 0..keys.len.to_u64() { stack.push(.Expr { id: store.sort_keys[start + idx].expr, post: false }) }
+            stack.push(.Rel { id: input, post: false })
+        },
+        .SetOp { left, right, .. } => {
+            stack.push(.Rel { id: right, post: false })
+            stack.push(.Rel { id: left, post: false })
+        },
+        .WithCte { ctes, body, .. } => {
+            stack.push(.Rel { id: body, post: false })
+            let start = ctes.start.to_u64()
+            loop (rem: u64 = ctes.len.to_u64()) {
+                if rem == 0 { break }
+                let cte = store.cte_defs[start + rem - 1]
+                stack.push(.BindCte { name: cte.name, rel: cte.rel })
+                stack.push(.Rel { id: cte.rel, post: false })
+                continue(rem - 1)
+            }
+        },
+        .Values { rows, .. } => {
+            let start = rows.start.to_u64()
+            for offset in 0..rows.len.to_u64() { stack.push(.Expr { id: store.expr_lists[start + offset], post: false }) }
+        },
+        _ => {},
+    }
+}
+
+/// Lowers collation, boolean test, distinct-from, NULLIF, and TRIM expression nodes.
+priv fn lower_predicate_and_trim_node(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    node: bloodglot.ir.ExprNode,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    match node {
+        .Collate { expr, collation, quoted } => {
+            let spark_pair = is_spark_family(ctx.opts.source_dialect) && is_spark_family(ctx.opts.target_dialect)
+            if ctx.opts.source_dialect != ctx.opts.target_dialect && !spark_pair {
+                return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "collation names cannot be transpiled across dialects" })
+            }
+            let e_new = map_expr(ctx.expr_map, expr)
+            let w = 1 + get_weight(ctx.weights, e_new)
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.Collate { expr: e_new, collation, quoted }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, .String)
+            .Ok(.Some(id))
+        },
+        .IsBool { expr, expected, negated } => {
+            let e_new = map_expr(ctx.expr_map, expr)
+            let w = 1 + get_weight(ctx.weights, e_new)
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.IsBool { expr: e_new, expected, negated }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, .Bool)
+            .Ok(.Some(id))
+        },
+        .IsDistinctFrom { left, right, negated } => {
+            let l_new = map_expr(ctx.expr_map, left)
+            let r_new = map_expr(ctx.expr_map, right)
+            check_text_collation_drift([l_new, r_new], ctx.opts, ctx.kinds, span, mut ctx.warnings)?
+            let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.IsDistinctFrom { left: l_new, right: r_new, negated }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, .Bool)
+            .Ok(.Some(id))
+        },
+        .NullIf { left, right } => {
+            let l_new = map_expr(ctx.expr_map, left)
+            let r_new = map_expr(ctx.expr_map, right)
+            let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.NullIf { left: l_new, right: r_new }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, get_kind(ctx.kinds, l_new))
+            set_scale(mut ctx.scales, id, get_scale(ctx.scales, l_new))
+            .Ok(.Some(id))
+        },
+        .Trim { expr, chars, mode } => {
+            let e_new = map_expr(ctx.expr_map, expr)
+            let c_new = map_expr(ctx.expr_map, chars)
+            let final_e = if ctx.is_duckdb { ensure_cast(mut store, e_new, .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { e_new }
+            let w = 1 + get_weight(ctx.weights, final_e) + get_weight(ctx.weights, c_new)
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.Trim { expr: final_e, chars: c_new, mode }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, .String)
+            .Ok(.Some(id))
+        },
+        _ => .Ok(.None),
+    }
+}
+
+/// Lowers simple single-child and leaf expression nodes directly.
+priv fn lower_simple_expr_node(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    orig_id: bloodglot.ir.ExprId,
+    node: bloodglot.ir.ExprNode,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    match node {
+        .HexLit { text } => {
+            if ctx.opts.source_dialect == ctx.opts.target_dialect { return .Ok(.Some(orig_id)) }
+            let id = lower_hex_literal(mut store, text, ctx.opts.source_dialect, span)?
+            set_kind(mut ctx.kinds, id, .Int)
+            .Ok(.Some(id))
+        },
+        .Group { inner } => {
+            let inner_new = map_expr(ctx.expr_map, inner)
+            let w = 1 + get_weight(ctx.weights, inner_new)
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.Group { inner: inner_new }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, get_kind(ctx.kinds, inner_new))
+            set_scale(mut ctx.scales, id, get_scale(ctx.scales, inner_new))
+            .Ok(.Some(id))
+        },
+        .IsNull { expr, negated } => {
+            let e_new = map_expr(ctx.expr_map, expr)
+            let w = 1 + get_weight(ctx.weights, e_new)
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.IsNull { expr: e_new, negated }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, .Bool)
+            .Ok(.Some(id))
+        },
+        .Ident { name, quoted } => {
+            if !quoted && ctx.opts.reads_sql && ctx.opts.source_dialect != ctx.opts.target_dialect && is_session_function_name(store, name) {
+                let raw = if store.interner.resolve(name) is .Some(s) { s.to_owned() } else { "" }
+                return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "session function without parentheses cannot be transpiled across dialects: $raw" })
+            }
+            if get_kind(ctx.kinds, orig_id) == .Unknown {
+                if lookup_derived_col(store, orig_id, node, ctx.derived_aliases, ctx.ident_from_derived, ctx.derived_col_types) is .Some((dk, ds)) {
+                    set_kind(mut ctx.kinds, orig_id, dk)
+                    set_scale(mut ctx.scales, orig_id, ds)
+                }
+            }
+            .Ok(.Some(orig_id))
+        },
+        .ColumnRef { .. } => {
+            if get_kind(ctx.kinds, orig_id) == .Unknown {
+                if lookup_derived_col(store, orig_id, node, ctx.derived_aliases, ctx.ident_from_derived, ctx.derived_col_types) is .Some((dk, ds)) {
+                    set_kind(mut ctx.kinds, orig_id, dk)
+                    set_scale(mut ctx.scales, orig_id, ds)
+                }
+            }
+            .Ok(.Some(orig_id))
+        },
+        _ => lower_predicate_and_trim_node(mut store, mut ctx, node, span),
+    }
+}
+
+/// Dispatches lowering of one expression node to its category-specific helper.
+priv fn lower_expr_node(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    orig_id: bloodglot.ir.ExprId,
+    node: bloodglot.ir.ExprNode,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let in_num_ctx = ctx.numeric_ctx.get_cloned(orig_id.index()) ?? false
+    let in_window_fn = ctx.window_fn.get_cloned(orig_id.index()) ?? false
+    check_tsql_datetime_use(store, node, ctx.opts, ctx.expr_map, ctx.kinds, span)?
+    if lower_simple_expr_node(mut store, mut ctx, orig_id, node, span)? is .Some(id) { return .Ok(id) }
+
+    match node {
+        .Unary { op, operand } => lower_unary_expr(mut store, mut ctx, op, operand, span),
+        .Binary { op, left, right } => lower_binary_expr(mut store, mut ctx, op, left, right, in_num_ctx, span),
+        .ListLit { .. } | .StructLit { .. } | .Tuple { .. } => lower_collection(mut store, node, ctx.opts, ctx.expr_map, span, mut ctx.weights, mut ctx.kinds),
+        .GroupingSet { kind, items } => lower_grouping_set(mut store, kind, items, ctx.opts, ctx.expr_map, span, mut ctx.weights),
+        .Subscript { spec_idx } => lower_subscript(mut store, spec_idx, ctx.opts, ctx.expr_map, span, mut ctx.weights, mut ctx.kinds),
+        .FieldAccess { expr, field, quoted } => lower_field_access(mut store, map_expr(ctx.expr_map, expr), field, quoted, ctx.opts, span, mut ctx.weights, mut ctx.kinds),
+        .Interval { amount, unit, unit_in_text } => lower_interval(mut store, map_expr(ctx.expr_map, amount), unit, unit_in_text, span, mut ctx.weights, mut ctx.kinds),
+        .AtTimeZone { expr, zone } => lower_at_time_zone(mut store, map_expr(ctx.expr_map, expr), map_expr(ctx.expr_map, zone), ctx.opts, span, mut ctx.weights, mut ctx.kinds),
+        .StyledCast { spec_idx } => {
+            let .Some(styled) = store.styled_cast_at(spec_idx) else { return .Ok(orig_id) }
+            styled.expr = map_expr(ctx.expr_map, styled.expr)
+            styled.style = map_expr(ctx.expr_map, styled.style)
+            lower_styled_cast(mut store, styled, ctx.opts, span, mut ctx.weights, mut ctx.kinds)
+        },
+        .Like { spec_idx } => lower_like_expr(mut store, mut ctx, orig_id, spec_idx, span),
+        .Star { qualifier, quoted, edits } => {
+            if !store.changes_star_columns(edits) { return .Ok(orig_id) }
+            lower_edited_star(mut store, qualifier, quoted, edits, ctx.opts, ctx.expr_map, span, mut ctx.weights)
+        },
+        .Lambda { items, keyword } => lower_lambda(mut store, items, keyword, ctx.opts, ctx.expr_map, span, mut ctx.weights),
+        .NullTreatment { call, treatment, inside } => lower_null_treatment(mut store, map_expr(ctx.expr_map, call), treatment, inside, ctx.opts, span, mut ctx.weights),
+        .InList { items, negated } => lower_in_list_expr(mut store, mut ctx, items, negated, span),
+        .InSubquery { expr, rel, negated } => {
+            let e_new = map_expr(ctx.expr_map, expr)
+            let rel_new = map_rel(ctx.rel_map, rel)
+            let w = 4 + get_weight(ctx.weights, e_new)
+            charge_tree_weight(mut store, w, span)?
+            let id = store.push_expr_budgeted(.InSubquery { expr: e_new, rel: rel_new, negated }, span)?
+            set_weight(mut ctx.weights, id, w)
+            set_kind(mut ctx.kinds, id, .Bool)
+            .Ok(id)
+        },
+        .Between { items, negated } => lower_between_expr(mut store, mut ctx, items, negated, span),
+        .Case { spec_idx } => lower_case_expr(mut store, mut ctx, orig_id, spec_idx, span),
+        .Cast { expr, target_type, try_cast } => lower_cast_expr(mut store, mut ctx, expr, target_type, try_cast, span),
+        .Coalesce { args } => lower_coalesce_expr(mut store, mut ctx, args, span),
+        .Substring { args } => lower_substring_expr(mut store, mut ctx, args, span),
+        .Pad { args, is_left } => lower_pad_expr(mut store, mut ctx, args, is_left, span),
+        .BuiltinCall { kind, distinct, args } => lower_builtin_call(mut store, mut ctx, kind, distinct, args, in_window_fn, span),
+        .StringAgg { spec_idx } => lower_string_agg(mut store, mut ctx, spec_idx, in_window_fn, span),
+        .ArrayAgg { spec_idx } => lower_array_agg(mut store, mut ctx, spec_idx, span),
+        .DynamicCall { spec_idx } => lower_dynamic_call(mut store, mut ctx, orig_id, spec_idx, span),
+        .VendorCall { op_idx, args } => lower_vendor_call(mut store, mut ctx, orig_id, op_idx, args, span),
+        .AggFilter { call, predicate } => {
+            let pred_coerced = coerce_numeric_condition(mut store, map_expr(ctx.expr_map, predicate), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+            let filtered = lower_aggregate_filter(mut store, mut ctx, map_expr(ctx.expr_map, call), pred_coerced, in_window_fn, span)?
+            if in_window_fn { return .Ok(filtered) }
+            let int_restored = restore_integer_average(mut store, mut ctx, filtered, filtered, span)?
+            restore_decimal_average(mut store, int_restored, filtered, ctx.opts, span, mut ctx.weights, mut ctx.kinds, mut ctx.scales)
+        },
+        .Window { func, spec_idx } => lower_window_expr(mut store, mut ctx, orig_id, func, spec_idx, span),
+        .Subquery { rel, kind } => {
+            let id = store.push_expr_budgeted(.Subquery { rel: map_rel(ctx.rel_map, rel), kind }, span)?
+            set_weight(mut ctx.weights, id, 4)
+            set_kind(mut ctx.kinds, id, if kind == .Exists { .Bool } else { .Unknown })
+            .Ok(id)
+        },
+        _ => .Ok(orig_id),
+    }
+}
+
+/// Initializes a LowerCtx and extracts any CREATE FUNCTION parameter column types and unqualify scope.
+priv fn init_lower_ctx(
+    store: bloodglot.ir.Store,
+    stmt: bloodglot.ir.StmtNode,
+    options: Options,
+    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
+) -> (LowerCtx, std.SecureMap<str, bool>, str) {
+    let orig_expr_count = store.exprs.len()
+    let orig_rel_count = store.rels.len()
+    let source_spec = bloodglot.dialect.spec_for(options.source_dialect)
+    let target_spec = bloodglot.dialect.spec_for(options.target_dialect)
+    let sip_key = store.sip_key()
+
+    let expr_map = Vec.with_capacity<bloodglot.ir.ExprId>(orig_expr_count)
+    let numeric_ctx = Vec.with_capacity<bool>(orig_expr_count)
+    let window_fn = Vec.with_capacity<bool>(orig_expr_count)
+    for i in 0..orig_expr_count {
+        expr_map.push(bloodglot.ir.ExprId { raw: i.to_u32() })
+        numeric_ctx.push(false)
+        window_fn.push(false)
+    }
+    let rel_map = Vec.with_capacity<bloodglot.ir.RelId>(orig_rel_count)
+    let rel_outputs = Vec.with_capacity<Vec<ColTypeEntry>>(orig_rel_count)
+    for i in 0..orig_rel_count {
+        rel_map.push(bloodglot.ir.RelId { raw: i.to_u32() })
+        rel_outputs.push([])
+    }
+    let (derived_aliases, ident_from_derived): (Vec<str>, Vec<bool>) = if orig_rel_count == 0 {
+        ([], [])
+    } else {
+        analyze_derived_scopes(store, orig_rel_count, orig_expr_count)
+    }
+
+    let effective_col_types = column_types.clone()
+    let unqualify_params = std.SecureMap.with_key<str, bool>(sip_key)
+    let unqualify_func = ""
+    if stmt is .CreateFunction { spec_idx } && store.function_spec_at(spec_idx) is .Some(fn_spec) {
+        let (fn_params, fn_name) = bloodglot.resolve.function_param_scope(store, fn_spec, source_spec)
+        let p_start = fn_spec.params.start.to_u64()
+        for offset in 0..fn_spec.params.len.to_u64() {
+            let param = store.function_params[p_start + offset]
+            if !param.dtype.is_none() {
+                let declared_dt = store.type_at(param.dtype) ?? .Unknown
+                if !declared_dt.needs_store() && store.interner.resolve(param.name) is .Some(raw_name) {
+                    let low_name = bloodglot.resolve.normalize_ident(raw_name, .FoldLower)
+                    effective_col_types.insert(raw_name.to_owned(), declared_dt)
+                    effective_col_types.insert(low_name.clone(), declared_dt)
+                    if !fn_name.is_empty() { effective_col_types.insert("$fn_name.$low_name", declared_dt) }
+                }
+            }
+        }
+        if options.source_dialect != options.target_dialect && !is_spark_family(options.target_dialect) {
+            unqualify_params = fn_params
+            unqualify_func = fn_name
+        }
+    }
+
+    let weights = Vec.with_capacity<u64>(orig_expr_count + 32)
+    let kinds = Vec.with_capacity<ValueKind>(orig_expr_count + 32)
+    let scales = Vec.with_capacity<Option<DecimalScale>>(orig_expr_count + 32)
+    for i in 0..orig_expr_count {
+        weights.push(1)
+        let eid = bloodglot.ir.ExprId { raw: i.to_u32() }
+        kinds.push(infer_leaf_kind(store, eid, store.exprs[i], effective_col_types, derived_aliases, ident_from_derived, source_spec))
+        scales.push(infer_leaf_scale(store, eid, store.exprs[i], effective_col_types, derived_aliases, ident_from_derived, source_spec))
+    }
+
+    let ctx = LowerCtx {
+        opts: options
+        source_spec
+        target_spec
+        is_duckdb: options.target_dialect == .DuckDb && !options.native_passthrough
+        types_temporal_text: options.target_dialect == .DuckDb
+        named_windows: window_clause_support(store, source_spec, target_spec)
+        expr_map
+        rel_map
+        weights
+        kinds
+        scales
+        numeric_ctx
+        window_fn
+        derived_aliases
+        ident_from_derived
+        derived_col_types: std.SecureMap.with_key<str, (ValueKind, Option<DecimalScale>)>(sip_key)
+        rel_outputs
+        warnings: []
+        errors: []
+    }
+    (ctx, unqualify_params, unqualify_func)
+}
+
+/// Replaces a function-qualified parameter ColumnRef with a bare Ident when lowering UDFs across dialects.
+priv fn try_unqualify_param(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    id: bloodglot.ir.ExprId,
+    ref_idx: u32,
+    unqualify_params: std.SecureMap<str, bool>,
+    unqualify_func: view str,
+    esp: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let .Some(cr) = store.col_ref_at(ref_idx) else { return .Ok(.None) }
+    if !cr.schema.is_none() { return .Ok(.None) }
+    let qual = bloodglot.resolve.normalized_symbol(store, cr.qualifier, cr.qualifier_quoted, ctx.source_spec)
+    let col = bloodglot.resolve.normalized_symbol(store, cr.column, cr.column_quoted, ctx.source_spec)
+    if qual != unqualify_func || !unqualify_params.contains_str(col) { return .Ok(.None) }
+    let bare = store.push_expr_budgeted(.Ident { name: cr.column, quoted: cr.column_quoted }, esp)?
+    set_weight(mut ctx.weights, bare, 1)
+    set_kind(mut ctx.kinds, bare, get_kind(ctx.kinds, id))
+    set_scale(mut ctx.scales, bare, get_scale(ctx.scales, id))
+    .Ok(.Some(bare))
+}
+
+/// Executes the iterative topological post-order lowering worklist over expressions and relations.
+priv fn run_lowering_worklist(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mut stack: Vec<WalkVertex>,
+    orig_expr_count: u64,
+    orig_rel_count: u64,
+    unqualify_params: std.SecureMap<str, bool>,
+    unqualify_func: view str,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let expr_done = Vec.with_capacity<bool>(orig_expr_count)
+    for _ in 0..orig_expr_count { expr_done.push(false) }
+    let rel_done = Vec.with_capacity<bool>(orig_rel_count)
+    for _ in 0..orig_rel_count { rel_done.push(false) }
+    let values_uses = classify_values(store, orig_rel_count, orig_expr_count)
+    let crosses_dialects = ctx.opts.source_dialect != ctx.opts.target_dialect
+    if crosses_dialects {
+        if reject_loose_intervals(store, bloodglot.ir.EXPR_NONE, stack, 0) is .Err(d) { ctx.errors.push(d) }
+    }
+
+    while (try stack.pop()).ok() is .Some(vertex) {
+        match vertex {
+            .BindCte { name, rel } => { bind_cte_outputs(store, name, rel, ctx.rel_outputs, mut ctx.derived_col_types) },
+            .Expr { id, post } => {
+                if id.is_none() || id.index() >= orig_expr_count || expr_done[id.index()] { continue }
+                if !post {
+                    stack.push(.Expr { id, post: true })
+                    let first_child = stack.len()
+                    push_expr_deps(store, id, mut stack, mut ctx.numeric_ctx, mut ctx.window_fn)
+                    if crosses_dialects {
+                        if reject_loose_intervals(store, id, stack, first_child) is .Err(d) { ctx.errors.push(d) }
+                        if reject_loose_lists(store, id, stack, first_child) is .Err(d) { ctx.errors.push(d) }
+                    }
+                } else {
+                    let node = store.exprs[id.index()]
+                    let esp = store.expr_spans[id.index()]
+                    let lowered_res: Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> = if !unqualify_func.is_empty() && node is .ColumnRef { ref_idx } {
+                        match try_unqualify_param(mut store, mut ctx, id, ref_idx, unqualify_params, unqualify_func, esp) {
+                            .Ok(.Some(bare)) => .Ok(bare),
+                            .Ok(.None) => lower_expr_node(mut store, mut ctx, id, node, esp),
+                            .Err(d) => .Err(d.clone()),
+                        }
+                    } else {
+                        lower_expr_node(mut store, mut ctx, id, node, esp)
+                    }
+                    match lowered_res {
+                        .Ok(lowered) => { ctx.expr_map[id.index()] = lowered },
+                        .Err(d) => {
+                            if is_budget_error(d.code) { return .Err(d) }
+                            ctx.errors.push(d)
+                            ctx.expr_map[id.index()] = id
+                        },
+                    }
+                    expr_done[id.index()] = true
+                }
+            },
+            .Rel { id, post } => {
+                if id.is_none() || id.index() >= orig_rel_count || rel_done[id.index()] { continue }
+                if !post {
+                    stack.push(.Rel { id, post: true })
+                    let first_child = stack.len()
+                    push_rel_deps(store, id, mut stack)
+                    if crosses_dialects {
+                        if reject_loose_intervals(store, bloodglot.ir.EXPR_NONE, stack, first_child) is .Err(d) { ctx.errors.push(d) }
+                    }
+                } else {
+                    let node = store.rels[id.index()]
+                    let rsp = store.rel_spans[id.index()]
+                    let lowered_res = if node is .Values { rows, width } {
+                        lower_values(mut store, rows, width, values_uses[id.index()], ctx.opts, ctx.expr_map, rsp, ctx.kinds)
+                    } else {
+                        lower_rel_node(mut store, mut ctx, id, node, rsp)
+                    }
+                    match lowered_res {
+                        .Ok(lowered) => { ctx.rel_map[id.index()] = lowered },
+                        .Err(d) => {
+                            if is_budget_error(d.code) { return .Err(d) }
+                            ctx.errors.push(d)
+                            ctx.rel_map[id.index()] = id
+                        },
+                    }
+                    record_rel_outputs(store, id, node, ctx.expr_map, ctx.kinds, ctx.scales, mut ctx.rel_outputs)
+                    rel_done[id.index()] = true
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Rebuilds the top-level statement node from the lowered expression and relation maps.
+priv fn finalize_lowered_stmt(
+    mut store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    stmt_id: bloodglot.ir.StmtId,
+    stmt: bloodglot.ir.StmtNode,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> {
+    match stmt {
+        .Query { rel } => .Ok(store.push_stmt(.Query { rel: ctx.rel_map.get_cloned(rel.index()) ?? rel }, span)),
+        .TableFragment { rel } => .Ok(store.push_stmt(.TableFragment { rel: ctx.rel_map.get_cloned(rel.index()) ?? rel }, span)),
+        .Write { spec_idx, query } => {
+            let .Some(declared) = store.write_spec_at(spec_idx) else { return .Ok(stmt_id) }
+            let new_query = ctx.rel_map.get_cloned(query.index()) ?? query
+            let lowered = lower_write_target(mut store, declared, query, ctx.kinds, ctx.opts, ctx.source_spec, ctx.target_spec, span)?
+            if store.rel_at(new_query) is .Some(.Values { rows, width }) {
+                check_value_rows(store, rows, width, ctx.kinds, ctx.opts, ctx.source_spec, ctx.target_spec, span)?
+            }
+            .Ok(store.push_write(lowered, new_query, span))
+        },
+        .ExprFragment { expr } => .Ok(store.push_stmt(.ExprFragment { expr: ctx.expr_map.get_cloned(expr.index()) ?? expr }, span)),
+        .CreateFunction { spec_idx } => {
+            let .Some(declared) = store.function_spec_at(spec_idx) else { return .Ok(stmt_id) }
+            let lowered = lower_function_spec(mut store, declared, ctx.expr_map, ctx.rel_map, ctx.opts, ctx.source_spec, ctx.target_spec, span)?
+            .Ok(store.push_function(lowered, span))
+        },
+        _ => .Ok(stmt_id),
+    }
+}

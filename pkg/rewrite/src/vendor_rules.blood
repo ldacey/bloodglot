@@ -1,0 +1,480 @@
+/// Vendor-specific numeric, rounding, date-diff, and predicate coercion lowering rules.
+namespace bloodglot.rewrite
+
+/// Constructs a Diagnostic error with the given reason code, span, and message.
+priv fn rejection(code: bloodglot.ir.ReasonCode, span: bloodglot.ir.Span, message: str) -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic { code, span, message: message.clone() }
+}
+
+/// Pushes a budgeted IntLit expression node.
+priv fn push_int(mut store: bloodglot.ir.Store, value: i64, span: bloodglot.ir.Span) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    store.push_expr_budgeted(.IntLit { value }, span)
+}
+
+/// Pushes a budgeted BuiltinCall node while charging tree weight and recording its ValueKind.
+priv fn push_builtin(
+    mut store: bloodglot.ir.Store,
+    kind: bloodglot.ir.BuiltinFunc,
+    args: Vec<bloodglot.ir.ExprId>,
+    result_kind: ValueKind,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight: u64 = 1
+    for arg in args { weight += get_weight(weights, arg) }
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.BuiltinCall { kind, distinct: false, args: store.push_expr_list(args) }, span)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, result_kind)
+    .Ok(id)
+}
+
+/// Pushes a single-branch searched CASE expression while charging its tree weight.
+priv fn push_when(
+    mut store: bloodglot.ir.Store,
+    condition: bloodglot.ir.ExprId,
+    result: bloodglot.ir.ExprId,
+    fallback: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 1 + get_weight(weights, condition) + get_weight(weights, result) + get_weight(weights, fallback)
+    charge_tree_weight(mut store, weight, span)?
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: condition, then_expr: result }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: fallback }, span)
+    set_weight(mut weights, id, weight)
+    .Ok(id)
+}
+
+/// Pushes a budgeted Binary expression node while charging its tree weight.
+priv fn push_binary(
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 1 + get_weight(weights, left) + get_weight(weights, right)
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.Binary { op, left, right }, span)?
+    set_weight(mut weights, id, weight)
+    .Ok(id)
+}
+
+/// Reports whether a dialect returns NULL instead of raising an error on division by zero.
+priv fn divides_by_zero_to_null(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .MySQL || kind == .Hive || kind == .SQLite
+}
+
+/// Wraps a divisor in NULLIF(d, 0) when lowering from divide-by-zero-to-NULL dialects to throwing targets.
+priv fn guard_zero_divisor(
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    divisor: bloodglot.ir.ExprId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let divides = op == .Div || op == .IntDiv || op == .Mod
+    let needs_guard = divides_by_zero_to_null(opts.source_dialect) && !divides_by_zero_to_null(opts.target_dialect)
+    if !divides || !needs_guard { return .Ok(divisor) }
+    if signed_int_literal(store, divisor) is .Some(value) && value != 0 { return .Ok(divisor) }
+
+    let zero = push_int(mut store, 0, span)?
+    let weight = 2 + get_weight(weights, divisor)
+    charge_tree_weight(mut store, weight, span)?
+    let guarded = store.push_expr_budgeted(.NullIf { left: divisor, right: zero }, span)?
+    set_weight(mut weights, guarded, weight)
+    set_kind(mut kinds, guarded, get_kind(kinds, divisor))
+    .Ok(guarded)
+}
+
+/// Parses a 0x-prefixed hexadecimal integer literal into a signed 64-bit integer when within bounds.
+priv fn hex_integer(text: view str) -> Option<i64> {
+    let raw: [u8] = text
+    if raw.len() < 3 || raw.len() > 18 { return .None }
+    let value: i64 = 0
+    for index in 2..raw.len() {
+        let b = raw[index]
+        let digit = if b <= '9' { b - '0' } else if b >= 'a' { b - 'a' + 10 } else { b - 'A' + 10 }
+        if value > 576_460_752_303_423_487 { return .None }
+        value = value * 16 + digit.to_i64()
+    }
+    .Some(value)
+}
+
+/// Lowers integer hexadecimal literals from BigQuery, SQLite, or ClickHouse to IntLit nodes.
+priv fn lower_hex_literal(
+    mut store: bloodglot.ir.Store,
+    text: bloodglot.ir.SymId,
+    source: bloodglot.dialect.Kind,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let is_integer = source == .BigQuery || source == .SQLite || source == .ClickHouse
+    if is_integer && store.interner.resolve(text) is .Some(raw) && hex_integer(raw) is .Some(value) {
+        return push_int(mut store, value, span)
+    }
+    .Err(rejection(.UnsupportedConstruct, span, "hexadecimal literal has no proven integer value across dialects"))
+}
+
+/// Reports whether a dialect rounds floating-point half-way ties away from zero on integer CAST.
+priv fn rounds_float_ties_away(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .BigQuery || kind == .Snowflake || kind == .Oracle || kind == .Trino
+}
+
+/// Reports whether an expression is already an integer-producing rounding or truncation call.
+priv fn is_integral_call(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(peel_groups(store, id)) {
+        .Some(.BuiltinCall { kind: .Trunc | .Round | .RoundEven | .Bround, args, .. }) => {
+            args.len == 1 || signed_int_literal(store, store.expr_lists[args.start.to_u64() + 1]) == .Some(0)
+        },
+        .Some(.BuiltinCall { kind: .Floor | .Ceil, args, .. }) => args.len == 1,
+        _ => false,
+    }
+}
+
+/// Inserts explicit ROUND or BROUND before integer casts when source and target disagree on half-way ties.
+priv fn align_float_ties(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    dtype: bloodglot.ir.DataType,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if !is_integer_data_type(dtype) || opts.source_dialect == opts.target_dialect || is_integral_call(store, expr) { return .Ok(expr) }
+    let kind = get_kind(kinds, expr)
+    let target_ties_even = opts.target_dialect == .DuckDb || opts.target_dialect == .Postgres
+    let source_ties_even = opts.source_dialect == .Postgres || (opts.source_dialect == .DuckDb && opts.reads_sql)
+
+    if rounds_float_ties_away(opts.source_dialect) && target_ties_even {
+        if kind != .Float && kind != .Numeric && kind != .Unknown { return .Ok(expr) }
+        if opts.target_dialect == .Postgres {
+            return .Err(rejection(.UnsupportedConstruct, span, "cast to integer rounds floating-point ties to the even integer on target dialect"))
+        }
+        let zero = push_int(mut store, 0, span)?
+        return push_builtin(mut store, .Round, [expr, zero], kind, span, mut weights, mut kinds)
+    }
+    if source_ties_even && kind == .Float && !target_ties_even {
+        if is_spark_family(opts.target_dialect) {
+            let zero = push_int(mut store, 0, span)?
+            return push_builtin(mut store, .Bround, [expr, zero], kind, span, mut weights, mut kinds)
+        }
+        return .Err(rejection(.UnsupportedConstruct, span, "cast of floating-point value to integer rounds ties to the even integer on source dialect"))
+    }
+    .Ok(expr)
+}
+
+/// Reports whether an untyped operand cast to integer on DuckDB needs tie-away-from-zero handling.
+priv fn rounds_untyped_ties(kind: ValueKind, dtype: bloodglot.ir.DataType, opts: Options) -> bool {
+    kind == .Unknown && is_integer_data_type(dtype) && rounds_float_ties_away(opts.source_dialect) && opts.target_dialect == .DuckDb
+}
+
+/// Casts an untyped value to integer on DuckDB preserving round-half-away-from-zero on .5 ties.
+priv fn cast_untyped_to_integer(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    dtype: bloodglot.ir.DataType,
+    try_cast: bool,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 8 + get_weight(weights, expr) * 3
+    charge_tree_weight(mut store, weight, span)?
+    let as_text = ensure_cast(mut store, expr, .Varchar { max_len: 0 }, span, mut weights)?
+    let tie_suffix = push_text_literal(mut store, "%.5", span)?
+    let is_tie = store.push_like_budgeted(
+        bloodglot.ir.LikeSpec { expr: as_text, pattern: tie_suffix, escape: bloodglot.ir.EXPR_NONE, ilike: false, negated: false },
+        span
+    )?
+    let tid = store.push_type(dtype)
+    let from_text = store.push_expr_budgeted(.Cast { expr: as_text, target_type: tid, try_cast }, span)?
+    let direct = store.push_expr_budgeted(.Cast { expr, target_type: tid, try_cast }, span)?
+    let id = push_when(mut store, is_tie, from_text, direct, span, mut weights)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, .Int)
+    .Ok(id)
+}
+
+/// Reports whether a timestamp literal contains an explicit timezone offset or zone letters.
+priv fn has_zone_offset(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let .Some(.StringLit { text, .. }) = store.expr_at(peel_groups(store, id)) else { return false }
+    let .Some(resolved) = store.interner.resolve(text) else { return false }
+    let raw: [u8] = resolved
+    for index in 10..raw.len() {
+        let b = raw[index]
+        let is_letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if b == '+' || b == '-' || (is_letter && index > 10) { return true }
+    }
+    false
+}
+
+/// Widens a fractional-second timestamp cast type when a literal has fewer digits than the target default.
+priv fn widen_literal_precision(
+    store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    dtype: bloodglot.ir.DataType,
+    opts: Options,
+) -> bloodglot.ir.DataType {
+    if opts.source_dialect == opts.target_dialect { return dtype }
+    let .Some(.StringLit { text, .. }) = store.expr_at(expr) else { return dtype }
+    let .Some(resolved) = store.interner.resolve(text) else { return dtype }
+    let raw: [u8] = resolved
+    let written: u8 = 0
+    let in_fraction = false
+    for b in raw {
+        let is_digit = b >= '0' && b <= '9'
+        if in_fraction && !is_digit { break }
+        if in_fraction { written += 1 }
+        if b == '.' { in_fraction = true }
+    }
+    let fits_target = written <= bloodglot.dialect.default_fraction_digits(opts.target_dialect)
+    match dtype {
+        .TimestampDigits { digits } => if written > digits { dtype } else if fits_target { .Timestamp } else { .TimestampNs },
+        .TimestampTzDigits { digits } => if written <= digits && fits_target { .TimestampTz } else { dtype },
+        _ => dtype,
+    }
+}
+
+/// Casts timestamp text to TIMESTAMP while failing closed if a timezone offset is present across dialects.
+priv fn cast_timestamp_text(
+    mut store: bloodglot.ir.Store,
+    text: bloodglot.ir.ExprId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if opts.source_dialect != opts.target_dialect && has_zone_offset(store, text) {
+        return .Err(rejection(.UnsupportedConstruct, span, "timestamp text with a zone offset has no proven reading across dialects"))
+    }
+    ensure_cast(mut store, text, .Timestamp, span, mut weights)
+}
+
+/// Normalizes DayOfYear date arithmetic units to Day.
+priv fn use_day_unit(
+    mut store: bloodglot.ir.Store,
+    mut args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if store.expr_at(args[0]) is .Some(.DatePartLit { part: .DayOfYear }) {
+        args[0] = store.push_expr_budgeted(.DatePartLit { part: .Day }, span)?
+    }
+    .Ok(())
+}
+
+/// Reports whether an expression is a pure DATE value or a 10-character ISO date string literal.
+priv fn is_date_value(store: bloodglot.ir.Store, kinds: Vec<ValueKind>, id: bloodglot.ir.ExprId) -> bool {
+    if store.expr_at(peel_groups(store, id)) is .Some(.StringLit { text, .. }) {
+        return if store.interner.resolve(text) is .Some(raw) { raw.len() == 10 } else { false }
+    }
+    get_kind(kinds, id) == .Date
+}
+
+/// Wraps a temporal operand in DATE_TRUNC(part, expr) unless already truncated to that unit.
+priv fn truncate_to_unit(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    part: bloodglot.ir.DatePart,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if store.expr_at(expr) is .Some(.BuiltinCall { kind: .DateTrunc, args, .. }) {
+        let unit = store.expr_lists[args.start.to_u64()]
+        if store.expr_at(unit) is .Some(.StringLit { text, .. }) && store.interner.resolve(text) is .Some(raw) && raw == part.as_lower() {
+            return .Ok(expr)
+        }
+    }
+    let unit_lit = push_text_literal(mut store, part.as_lower(), span)?
+    push_builtin(mut store, .DateTrunc, [unit_lit, expr], .Timestamp, span, mut weights, mut kinds)
+}
+
+/// Rewrites elapsed whole-month DATEDIFF over dates using boundary DATEDIFF plus day-of-month adjustment.
+priv fn count_elapsed_months(
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let earlier = ensure_cast(mut store, args[1], .Date, span, mut weights)?
+    let later = ensure_cast(mut store, args[2], .Date, span, mut weights)?
+    let months = push_builtin(mut store, .DateDiff, [args[0], earlier, later], .Int, span, mut weights, mut kinds)?
+    let earlier_day = push_builtin(mut store, .Day, [earlier], .Int, span, mut weights, mut kinds)?
+    let later_day = push_builtin(mut store, .Day, [later], .Int, span, mut weights, mut kinds)?
+
+    let runs_forward = push_binary(mut store, .Gte, later, earlier, span, mut weights)?
+    let misses_day = push_binary(mut store, .Lt, later_day, earlier_day, span, mut weights)?
+    let is_short = push_binary(mut store, .And, runs_forward, misses_day, span, mut weights)?
+    let runs_backward = push_binary(mut store, .Lt, later, earlier, span, mut weights)?
+    let passes_day = push_binary(mut store, .Gt, later_day, earlier_day, span, mut weights)?
+    let is_long = push_binary(mut store, .And, runs_backward, passes_day, span, mut weights)?
+
+    let one = push_int(mut store, 1, span)?
+    let fewer = push_binary(mut store, .Sub, months, one, span, mut weights)?
+    let more = push_binary(mut store, .Add, months, one, span, mut weights)?
+    let adjusted = push_when(mut store, is_long, more, months, span, mut weights)?
+    let id = push_when(mut store, is_short, fewer, adjusted, span, mut weights)?
+    set_kind(mut kinds, id, .Int)
+    .Ok(id)
+}
+
+/// Reconciles unit-boundary vs elapsed-interval DATEDIFF semantics across dialects.
+priv fn lower_date_diff(
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    part: bloodglot.ir.DatePart,
+    opts: Options,
+    source_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if args.len() != 3 { return .Ok(.None) }
+    if has_zone_offset(store, args[1]) || has_zone_offset(store, args[2]) {
+        return .Err(rejection(.UnsupportedConstruct, span, "timestamp text with a zone offset has no proven reading across dialects"))
+    }
+
+    let source_counts = counts_unit_boundaries(opts.source_dialect)
+    let target_counts = counts_unit_boundaries(opts.target_dialect)
+    let is_calendar = part == .Year || part == .Quarter || part == .Month
+    let same_family = is_spark_family(opts.source_dialect) && is_spark_family(opts.target_dialect)
+    if source_counts && target_counts { return .Ok(.None) }
+    if !source_counts && !target_counts {
+        if !is_calendar || same_family { return .Ok(.None) }
+        return .Err(rejection(.UnsupportedConstruct, span, "elapsed calendar units follow different month-end rules on target dialect"))
+    }
+
+    if source_counts {
+        if part == .Week && !source_spec.week_start_iso_monday { return .Ok(.None) }
+        let compares_dates = part == .Day && is_spark_family(opts.target_dialect)
+        let aligned: Vec<bloodglot.ir.ExprId> = [args[0]]
+        for index in 1..3 {
+            aligned.push(if compares_dates {
+                ensure_cast(mut store, args[index], .Date, span, mut weights)?
+            } else {
+                truncate_to_unit(mut store, args[index], part, span, mut weights, mut kinds)?
+            })
+        }
+        return .Ok(.Some(push_builtin(mut store, .DateDiff, aligned, .Int, span, mut weights, mut kinds)?))
+    }
+
+    let both_dates = is_date_value(store, kinds, args[1]) && is_date_value(store, kinds, args[2])
+    if both_dates && part == .Day { return .Ok(.None) }
+    if both_dates && part == .Month && is_spark_family(opts.source_dialect) {
+        return .Ok(.Some(count_elapsed_months(mut store, args, span, mut weights, mut kinds)?))
+    }
+    if opts.target_dialect != .DuckDb || is_calendar {
+        return .Err(rejection(.OperatorAmbiguous, span, "DATEDIFF counts whole elapsed units, and target dialect counts unit boundaries"))
+    }
+    let typed: Vec<bloodglot.ir.ExprId> = [args[0]]
+    for index in 1..3 {
+        let is_text = get_kind(kinds, args[index]) == .String
+        typed.push(if is_text { ensure_cast(mut store, args[index], .Timestamp, span, mut weights)? } else { args[index] })
+    }
+    .Ok(.Some(push_builtin(mut store, .DateDiffElapsed, typed, .Int, span, mut weights, mut kinds)?))
+}
+
+/// Validates and coerces ROUND/TRUNC scale arguments to integer when zero-scale decimal casts are given.
+priv fn align_round_scale(
+    mut store: bloodglot.ir.Store,
+    scale: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let kind = get_kind(kinds, scale)
+    if kind != .Decimal && kind != .Float { return .Ok(scale) }
+    if store.expr_at(peel_groups(store, scale)) is .Some(.Cast { target_type, .. }) && store.type_at(target_type) is .Some(.Decimal { scale: 0, .. }) {
+        return ensure_cast(mut store, scale, .Int32, span, mut weights)
+    }
+    .Err(rejection(.OperatorAmbiguous, span, "ROUND/TRUNC scale with a fraction is not portable across dialects"))
+}
+
+/// Reports whether a dialect supports 1-argument TRUNC(timestamp) to truncate to DATE.
+priv fn truncates_to_date(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Oracle || kind == .Teradata || kind == .Redshift
+}
+
+/// Lowers 1-argument TRUNC(timestamp) to CAST(... AS DATE) for dialects without date TRUNC.
+priv fn lower_date_truncation(
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if !is_temporal_kind(get_kind(kinds, subject)) || truncates_to_date(opts.target_dialect) { return .Ok(.None) }
+    if !truncates_to_date(opts.source_dialect) {
+        return .Err(rejection(.FunctionUnsupported, span, "TRUNC over a date or timestamp is not portable across dialects"))
+    }
+    let date = ensure_cast(mut store, subject, .Date, span, mut weights)?
+    set_kind(mut kinds, date, .Date)
+    .Ok(.Some(date))
+}
+
+/// Reports whether the target dialect supports native ties-to-even rounding (RoundEven/BROUND).
+priv fn supports_round_even(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .DuckDb || kind == .Hive || is_spark_family(kind)
+}
+
+/// Reports whether a dialect treats numeric expressions as boolean conditions in WHERE/IF clauses.
+priv fn is_mysql_or_sqlite(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .MySQL || kind == .SQLite
+}
+
+/// Reports whether a target dialect accepts CAST(expr AS BOOLEAN) for untyped boolean coercion.
+priv fn target_accepts_bool_cast(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .DuckDb || kind == .Databricks || kind == .Spark || kind == .Snowflake
+}
+
+/// Reports whether an expression is already statically a boolean predicate.
+priv fn is_boolean_predicate_expr(store: bloodglot.ir.Store, kinds: Vec<ValueKind>, id: bloodglot.ir.ExprId) -> bool {
+    if id.is_none() { return true }
+    let kind = get_kind(kinds, id)
+    if kind == .Bool || kind == .Null { return true }
+    match store.expr_at(peel_groups(store, id)) {
+        .Some(.BoolLit { .. } | .NullLit | .IsNull { .. } | .IsBool { .. } | .IsDistinctFrom { .. } | .InList { .. } | .InSubquery { .. } | .Between { .. } | .Like { .. }) => true,
+        .Some(.Unary { op: .Not, .. }) | .Some(.Subquery { kind: .Exists, .. }) => true,
+        .Some(.Binary { op, .. }) => match op {
+            .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .And | .Or | .Like | .ILike | .NotLike | .NotILike | .RegexMatch | .NotRegexMatch | .InList => true,
+            _ => false,
+        },
+        .Some(.Cast { target_type, .. }) => store.type_at(target_type) == .Some(.Bool),
+        _ => false,
+    }
+}
+
+/// Coerces numeric MySQL/SQLite boolean conditions into explicit != 0 or CAST(... AS BOOLEAN) predicates.
+priv fn coerce_numeric_condition(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if !opts.reads_sql || !is_mysql_or_sqlite(opts.source_dialect) || is_mysql_or_sqlite(opts.target_dialect) {
+        return .Ok(expr)
+    }
+    if expr.is_none() || is_boolean_predicate_expr(store, kinds, expr) { return .Ok(expr) }
+    let kind = get_kind(kinds, expr)
+    if is_numeric_kind(kind) {
+        let zero = push_int(mut store, 0, span)?
+        let cmp = push_binary(mut store, .Neq, expr, zero, span, mut weights)?
+        set_kind(mut kinds, cmp, .Bool)
+        return .Ok(cmp)
+    }
+    if kind == .Unknown && target_accepts_bool_cast(opts.target_dialect) {
+        let casted = ensure_cast(mut store, expr, .Bool, span, mut weights)?
+        set_kind(mut kinds, casted, .Bool)
+        return .Ok(casted)
+    }
+    .Ok(expr)
+}

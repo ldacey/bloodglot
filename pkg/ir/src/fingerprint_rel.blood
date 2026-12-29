@@ -1,0 +1,401 @@
+/// Public AST fingerprinting API, drift classification, and DDL/stage serialization helpers.
+namespace bloodglot.ir
+
+/// Identifier case folding rule used during canonical structural fingerprinting.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IdentFolding {
+    FoldLower
+    FoldUpper
+    PreserveCase
+}
+
+/// Seven-category compiled operation drift classification.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DriftCategory {
+    Added
+    Removed
+    ClientFormattingOnly
+    ClientSemanticChange
+    CompilerDrift
+    StatusImproved
+    StatusRegressed
+}
+
+/// Ordered compilation status rank used to detect improvements and regressions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OperationStatus {
+    Error
+    Skipped
+    Unsupported
+    Partial
+    Exact
+}
+
+/// Maps an operation status to its monotonic quality rank.
+priv fn status_rank(status: OperationStatus) -> u8 {
+    match status {
+        .Error => 0,
+        .Skipped => 1,
+        .Unsupported => 2,
+        .Partial => 3,
+        .Exact => 4,
+    }
+}
+
+/// Inputs describing an operation before and after a compiler or client update.
+pub struct DriftInput {
+    pub existed_before: bool
+    pub exists_now: bool
+    pub old_status: OperationStatus
+    pub new_status: OperationStatus
+    pub old_raw_hash: str
+    pub new_raw_hash: str
+    pub old_ast_hash: str
+    pub new_ast_hash: str
+}
+
+/// Classifies the drift between an old and new compiled operation record.
+pub fn classify_drift(input: DriftInput) -> Option<DriftCategory> {
+    if !input.existed_before && input.exists_now { return .Some(.Added) }
+    if input.existed_before && !input.exists_now { return .Some(.Removed) }
+    if !input.existed_before && !input.exists_now { return .None }
+
+    let old_r = status_rank(input.old_status)
+    let new_r = status_rank(input.new_status)
+    if new_r > old_r { return .Some(.StatusImproved) }
+    if new_r < old_r { return .Some(.StatusRegressed) }
+
+    if input.old_raw_hash == input.new_raw_hash {
+        if input.old_ast_hash != input.new_ast_hash { return .Some(.CompilerDrift) }
+        return .None
+    }
+
+    if !input.old_ast_hash.is_empty() && input.old_ast_hash == input.new_ast_hash {
+        return .Some(.ClientFormattingOnly)
+    }
+    .Some(.ClientSemanticChange)
+}
+
+/// Appends a little-endian 32-bit unsigned integer to the fingerprint buffer.
+priv fn append_u32_le(mut buf: std.bytes.Bytes, value: u32) {
+    buf.push_u32_le(value)
+}
+
+/// Appends a little-endian 64-bit signed integer to the fingerprint buffer.
+priv fn append_i64_le(mut buf: std.bytes.Bytes, value: i64) {
+    buf.push_u64_le(value.to_u64())
+}
+
+/// Appends a length-prefixed UTF-8 string to the fingerprint buffer.
+priv fn append_text(mut buf: std.bytes.Bytes, text: str) {
+    append_u32_le(mut buf, text.len().to_u32())
+    buf.push_str(text)
+}
+
+/// Appends an interned symbol verbatim without identifier case folding.
+priv fn append_raw_symbol(mut buf: std.bytes.Bytes, interner: Interner, symbol: SymId) {
+    buf.push_byte(1)
+    if interner.resolve(symbol) is .Some(text) {
+        let bytes: [u8] = text
+        append_u32_le(mut buf, bytes.len().to_u32())
+        buf.push_bytes(bytes)
+    } else {
+        append_u32_le(mut buf, 0xFFFF_FFFF)
+    }
+}
+
+/// Appends an interned symbol with dialect identifier case folding applied.
+priv fn append_symbol(
+    mut buf: std.bytes.Bytes,
+    interner: Interner,
+    symbol: SymId,
+    quoted: bool,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+) {
+    let keep_exact = (quoted && quoted_case_sensitive) || folding == .PreserveCase
+    buf.push_byte(if quoted && quoted_case_sensitive { 1 } else { 0 })
+    if interner.resolve(symbol) is .Some(text) {
+        let bytes: [u8] = text
+        append_u32_le(mut buf, bytes.len().to_u32())
+        if keep_exact {
+            buf.push_bytes(bytes)
+        } else {
+            for b in bytes {
+                if folding == .FoldLower && b >= 'A' && b <= 'Z' {
+                    buf.push_byte(b + 32)
+                } else if folding == .FoldUpper && b >= 'a' && b <= 'z' {
+                    buf.push_byte(b - 32)
+                } else {
+                    buf.push_byte(b)
+                }
+            }
+        }
+    } else {
+        append_u32_le(mut buf, 0xFFFF_FFFF)
+    }
+}
+
+/// Appends the scalar discriminant and parameters of a non-nested DataType.
+priv fn append_type(mut buf: std.bytes.Bytes, dtype: DataType) {
+    match dtype {
+        .Unknown => { append_u32_le(mut buf, 1) },
+        .Null => { append_u32_le(mut buf, 2) },
+        .Bool => { append_u32_le(mut buf, 3) },
+        .Int8 => { append_u32_le(mut buf, 4) },
+        .TinyIntUnsigned => { append_u32_le(mut buf, 17) },
+        .Int16 => { append_u32_le(mut buf, 5) },
+        .Int32 => { append_u32_le(mut buf, 6) },
+        .Int64 => { append_u32_le(mut buf, 7) },
+        .Float32 => { append_u32_le(mut buf, 8) },
+        .Float64 => { append_u32_le(mut buf, 9) },
+        .DecimalBare => { append_u32_le(mut buf, 22) },
+        .Decimal { precision, scale } => {
+            append_u32_le(mut buf, 10)
+            buf.push_byte(precision)
+            buf.push_byte(scale)
+        },
+        .Money => { append_u32_le(mut buf, 11) },
+        .SmallMoney => { append_u32_le(mut buf, 12) },
+        .Varchar { max_len } => { append_u32_le(mut buf, 13); append_u32_le(mut buf, max_len) },
+        .Char { len } => { append_u32_le(mut buf, 14); append_u32_le(mut buf, len) },
+        .NationalVarchar { max_len } => { append_u32_le(mut buf, 24); append_u32_le(mut buf, max_len) },
+        .NationalChar { len } => { append_u32_le(mut buf, 25); append_u32_le(mut buf, len) },
+        .Varbinary { max_len } => { append_u32_le(mut buf, 18); append_u32_le(mut buf, max_len) },
+        .Date => { append_u32_le(mut buf, 15) },
+        .Time => { append_u32_le(mut buf, 19) },
+        .TimeDigits { digits } => { append_u32_le(mut buf, 26); buf.push_byte(digits) },
+        .Timestamp => { append_u32_le(mut buf, 16) },
+        .TimestampDigits { digits } => { append_u32_le(mut buf, 27); buf.push_byte(digits) },
+        .TimestampTz => { append_u32_le(mut buf, 23) },
+        .TimestampTzDigits { digits } => { append_u32_le(mut buf, 28); buf.push_byte(digits) },
+        .TimestampNs => { append_u32_le(mut buf, 20) },
+        .DateTime => { append_u32_le(mut buf, 60) },
+        .SmallDateTime => { append_u32_le(mut buf, 61) },
+        .Uuid => { append_u32_le(mut buf, 21) },
+        .Native { .. } | .List { .. } | .FixedList { .. } | .Map { .. } | .Struct { .. } => {},
+    }
+}
+
+/// Serializes a list range of expressions prefixed by its length.
+priv fn serialize_expr_list_into(
+    store: Store,
+    range: ListRange,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    append_u32_le(mut out, range.len)
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        let stack: Vec<WorkItem> = [.Expr { id: store.expr_lists[start + offset] }]
+        serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+    }
+}
+
+/// Serializes a DDL/DML write specification and its option clauses.
+priv fn serialize_write_spec_into(
+    store: Store,
+    spec: WriteSpec,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let target = spec.target
+    append_text(mut out, spec.kind.as_str())
+    append_text(mut out, spec.mode.as_str())
+    append_symbol(mut out, store.interner, target.catalog, target.catalog_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.schema, target.schema_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.table, target.table_quoted, folding, quoted_case_sensitive)
+    serialize_expr_list_into(store, spec.columns, folding, quoted_case_sensitive, mut out)
+    serialize_expr_list_into(store, spec.column_comments, folding, quoted_case_sensitive, mut out)
+
+    append_u32_le(mut out, spec.options.len)
+    let start = spec.options.start.to_u64()
+    for offset in 0..spec.options.len.to_u64() {
+        let option = store.write_options[start + offset]
+        append_text(mut out, option.clause())
+        match option {
+            .SchemaBinding | .ClusterByAuto => {},
+            .Comment { text: value } | .Using { format: value } | .Location { path: value } => {
+                let stack: Vec<WorkItem> = [.Expr { id: value }]
+                serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+            },
+            .PartitionedBy { columns: items } | .ClusterBy { columns: items } | .Properties { entries: items } => {
+                serialize_expr_list_into(store, items, folding, quoted_case_sensitive, mut out)
+            },
+        }
+    }
+}
+
+/// Serializes a list range of SQL function parameters or table return columns.
+priv fn serialize_function_params_into(
+    store: Store,
+    range: ListRange,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    append_u32_le(mut out, range.len)
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        let param = store.function_params[start + offset]
+        append_symbol(mut out, store.interner, param.name, param.quoted, folding, quoted_case_sensitive)
+        if param.dtype.is_none() {
+            out.push_byte(0)
+        } else {
+            out.push_byte(1)
+            append_type_tree(mut out, store, param.dtype, folding, quoted_case_sensitive)
+        }
+        let d_stack: Vec<WorkItem> = [.Expr { id: param.default_expr }]
+        serialize_worklist_into(store, mut d_stack, folding, quoted_case_sensitive, mut out)
+        let c_stack: Vec<WorkItem> = [.Expr { id: param.comment }]
+        serialize_worklist_into(store, mut c_stack, folding, quoted_case_sensitive, mut out)
+    }
+}
+
+/// Serializes a SQL CREATE FUNCTION / MACRO specification.
+priv fn serialize_function_spec_into(
+    store: Store,
+    spec: FunctionSpec,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let target = spec.target
+    append_text(mut out, spec.mode.as_str())
+    out.push_byte(if spec.temporary { 1 } else { 0 })
+    append_symbol(mut out, store.interner, target.catalog, target.catalog_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.schema, target.schema_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.table, target.table_quoted, folding, quoted_case_sensitive)
+    serialize_function_params_into(store, spec.params, folding, quoted_case_sensitive, mut out)
+    out.push_byte(if spec.returns_table { 1 } else { 0 })
+    if spec.return_type.is_none() {
+        out.push_byte(0)
+    } else {
+        out.push_byte(1)
+        append_type_tree(mut out, store, spec.return_type, folding, quoted_case_sensitive)
+    }
+    serialize_function_params_into(store, spec.return_columns, folding, quoted_case_sensitive, mut out)
+    out.push_byte(match spec.determinism {
+        .Default => 0,
+        .Deterministic => 1,
+        .NotDeterministic => 2,
+    })
+    out.push_byte(match spec.data_access {
+        .Default => 0,
+        .ContainsSql => 1,
+        .ReadsSqlData => 2,
+    })
+    let c_stack: Vec<WorkItem> = [.Expr { id: spec.comment }]
+    serialize_worklist_into(store, mut c_stack, folding, quoted_case_sensitive, mut out)
+    if !spec.body_expr.is_none() {
+        out.push_byte(1)
+        let stack: Vec<WorkItem> = [.Expr { id: spec.body_expr }]
+        serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+    } else {
+        out.push_byte(2)
+        let stack: Vec<WorkItem> = [.Rel { id: spec.body_query }]
+        serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+    }
+}
+
+/// Serializes any frontend staging requirements into the fingerprint buffer.
+priv fn serialize_stages_into(
+    store: Store,
+    stages: [StageRequirement],
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if stages.is_empty() { return }
+    append_u32_le(mut out, 600)
+    append_u32_le(mut out, stages.len().to_u32())
+    for st in stages {
+        match st {
+            .LookupJoin { stage_id, relation, key_expr, default_expr, .. } => {
+                append_u32_le(mut out, 601)
+                append_u32_le(mut out, stage_id)
+                append_symbol(mut out, store.interner, relation, false, folding, quoted_case_sensitive)
+                let stack: Vec<WorkItem> = [.Expr { id: default_expr }, .Expr { id: key_expr }]
+                serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+            },
+            .OrderedState { stage_id, variable, .. } => {
+                append_u32_le(mut out, 602)
+                append_u32_le(mut out, stage_id)
+                append_symbol(mut out, store.interner, variable, false, folding, quoted_case_sensitive)
+            },
+            .FilteredMeasure { stage_id, base, predicate, .. } => {
+                append_u32_le(mut out, 603)
+                append_u32_le(mut out, stage_id)
+                append_symbol(mut out, store.interner, base, false, folding, quoted_case_sensitive)
+                let stack: Vec<WorkItem> = [.Expr { id: predicate }]
+                serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+            },
+        }
+    }
+}
+
+/// Computes the canonical BLAKE3 hex digest for an expression root.
+pub fn fingerprint_expr_blake3(store: Store, root: ExprId, folding: IdentFolding) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let stack: Vec<WorkItem> = [.Expr { id: root }]
+    serialize_worklist_into(store, mut stack, folding, true, mut out)
+    let hasher = std.hash.Blake3.derive_key("bloodglot.ast.fingerprint.v1")
+    hasher.update(out)
+    std.enc.hex_32(hasher.finish())
+}
+
+/// Computes the canonical SHA-256 hex digest for an expression root.
+pub fn fingerprint_expr_sha256(store: Store, root: ExprId, folding: IdentFolding) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let stack: Vec<WorkItem> = [.Expr { id: root }]
+    serialize_worklist_into(store, mut stack, folding, true, mut out)
+    std.enc.hex_32(std.crypto.sha256(out))
+}
+
+/// Computes the canonical BLAKE3 hex digest for a statement list and stage requirements.
+pub fn fingerprint_program_blake3(
+    store: Store,
+    stmts: [StmtId],
+    stages: [StageRequirement],
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    append_u32_le(mut out, stmts.len().to_u32())
+    for sid in stmts {
+        serialize_stmt_into(store, sid, folding, quoted_case_sensitive, mut out)
+    }
+    serialize_stages_into(store, stages, folding, quoted_case_sensitive, mut out)
+    let hasher = std.hash.Blake3.derive_key("bloodglot.ast.fingerprint.v1")
+    hasher.update(out)
+    std.enc.hex_32(hasher.finish())
+}
+
+/// Computes the canonical SHA-256 hex digest for a statement list and stage requirements.
+pub fn fingerprint_program_sha256(
+    store: Store,
+    stmts: [StmtId],
+    stages: [StageRequirement],
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    append_u32_le(mut out, stmts.len().to_u32())
+    for sid in stmts {
+        serialize_stmt_into(store, sid, folding, quoted_case_sensitive, mut out)
+    }
+    serialize_stages_into(store, stages, folding, quoted_case_sensitive, mut out)
+    std.enc.hex_32(std.crypto.sha256(out))
+}
+
+/// Computes the canonical SHA-256 hex digest for a statement list.
+pub fn fingerprint_stmts_sha256(store: Store, stmts: [StmtId], folding: IdentFolding) -> str {
+    fingerprint_program_sha256(store, stmts, [], folding, true)
+}
+
+/// Computes the canonical SHA-256 hex digest for a single statement root.
+pub fn fingerprint_stmt_sha256(store: Store, root: StmtId, folding: IdentFolding) -> str {
+    fingerprint_stmts_sha256(store, [root], folding)
+}

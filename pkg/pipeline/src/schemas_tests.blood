@@ -1,0 +1,79 @@
+namespace bloodglot.pipeline
+
+priv fn sample_schemas() -> Vec<TableSchema> {
+    [
+        TableSchema { name: "t", columns: ["k", "a", "b"] },
+        TableSchema { name: "u", columns: ["k", "v"] },
+        TableSchema { name: "s.w", columns: ["k", "a", "z"] },
+    ]
+}
+
+priv fn schema_lineage(source: str, move schemas: Vec<TableSchema>, text: str) -> str {
+    let request: Request = Request.sql(source, .DuckDb, text)
+    request.schemas = move schemas
+    let outcome: Outcome = compile(request)
+    if outcome.status == .FailedClosed { return "failed: ${outcome.reason_code.as_str()}" }
+    let parts: Vec<str> = []
+    for output in outcome.outputs {
+        let line: str = "${output.name}=${output.kind}"
+        if !output.inputs.is_empty() { line.push(" ${std.text.join(output.inputs, ",")}") }
+        if !output.unresolved.is_empty() { line.push(" ?${std.text.join(output.unresolved, ",")}") }
+        if !output.missing.is_empty() { line.push(" !${std.text.join(output.missing, ",")}") }
+        parts.push(line)
+    }
+    std.text.join(parts, "; ")
+}
+
+test "schemas expand stars through ctes, joins, set operations, and views" {
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT * FROM t") == "k=exact t.k; a=exact t.a; b=exact t.b"
+    assert schema_lineage("duckdb", sample_schemas(), "WITH x AS (SELECT * FROM T) SELECT u.*, x.a FROM x JOIN u ON x.k = u.k") == "k=exact u.k; v=exact u.v; a=exact t.a"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT * FROM t UNION ALL SELECT * FROM s.w") == "k=derived s.w.k,t.k; a=derived s.w.a,t.a; b=derived s.w.z,t.b"
+    assert schema_lineage("duckdb", sample_schemas(), "CREATE VIEW x (p, q) AS SELECT * FROM u") == "p=exact u.k; q=exact u.v"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT * FROM w") == "*=star ?w.*"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT EXISTS (SELECT * FROM u WHERE u.k = t.k) AS e FROM t") == "e=no_columns"
+}
+
+test "schemas resolve an unqualified column only when one owner is proven" {
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT v, b, k FROM t JOIN u ON t.k = u.k") == "v=exact u.v; b=exact t.b; k=ambiguous ?t.k,u.k"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT v, m FROM u JOIN n ON u.k = n.k") == "v=ambiguous ?n.v,u.v; m=exact n.m"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT (SELECT MAX(a) FROM u) AS m FROM t") == "m=derived t.a"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT (SELECT MAX(a) FROM n) AS m FROM t") == "m=partial ?n.a,t.a"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT a + 1 AS b, b * 2 AS c FROM t") == "b=derived t.a; c=derived t.b"
+    assert schema_lineage("clickhouse", sample_schemas(), "SELECT a + 1 AS b, b * 2 AS c FROM t") == "b=derived t.a; c=partial ?t.a,t.b"
+}
+
+test "schemas report a column that no table lists apart from an ambiguous one" {
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT gone, x.old, k + gone AS m FROM t AS x JOIN u ON x.k = u.k") == "gone=missing !gone; old=missing !t.old; m=missing ?t.k,u.k !gone"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT t FROM t") == "t=partial ?t"
+    assert schema_lineage("duckdb", [], "SELECT gone FROM t") == "gone=exact t.gone"
+}
+
+test "schemas merge using columns in the order of the dialect" {
+    let query: str = "SELECT * FROM t JOIN s.w USING (a, k)"
+    assert schema_lineage("duckdb", sample_schemas(), query) == "k=derived s.w.k,t.k; a=derived s.w.a,t.a; b=exact t.b; z=exact s.w.z"
+    assert schema_lineage("postgres", sample_schemas(), query) == "a=derived s.w.a,t.a; k=derived s.w.k,t.k; b=exact t.b; z=exact s.w.z"
+    assert schema_lineage("mysql", sample_schemas(), query) == "k=derived s.w.k,t.k; a=derived s.w.a,t.a; b=exact t.b; z=exact s.w.z"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT * FROM t, u JOIN s.w USING (k)") == "k=exact t.k; a=exact t.a; b=exact t.b; k=derived s.w.k,u.k; v=exact u.v; a=exact s.w.a; z=exact s.w.z"
+    assert schema_lineage("postgres", sample_schemas(), "SELECT * FROM t, u JOIN s.w USING (k)") == "*=ambiguous ?t.*,u.*,s.w.*"
+    assert schema_lineage("duckdb", sample_schemas(), "SELECT * FROM t JOIN n USING (k)") == "k=derived n.k,t.k; a=exact t.a; b=exact t.b; *=star ?n.*"
+}
+
+test "schemas never change the sql, the fingerprints, or a response that lists none" {
+    let query: str = "WITH x AS (SELECT * FROM t) SELECT x.*, v FROM x JOIN u USING (k) WHERE gone > 1"
+    let plain: Outcome = compile(Request.sql("duckdb", .Snowflake, query))
+    let request: Request = Request.sql("duckdb", .Snowflake, query)
+    request.schemas = sample_schemas()
+    let described: Outcome = compile(request)
+    assert plain.sql == described.sql && plain.fingerprint_sha256 == described.fingerprint_sha256
+    assert plain.fingerprint_blake3 == described.fingerprint_blake3 && plain.used_columns == described.used_columns
+    assert !encode_outcome_json("a", plain).contains("missing")
+}
+
+test "json requests read schemas and reject invalid ones" {
+    let head: str = "{\"mode\":\"stmt\",\"source_lang\":\"snowflake\",\"target_dialect\":\"snowflake\",\"text\":\"SELECT * FROM \\\"My T\\\"\",\"schemas\":"
+    let listed: str = eval_json_request("$head{\"\\\"My T\\\"\":[\"id\"]}}")
+    assert listed.contains("\"inputs\":[\"My T.ID\"]")
+    for schemas in ["[]", "{\"t\":\"id\"}", "{\"t\":[1]}", "{\"t\":[]}", "{\"t\":[\"a\"],\"T\":[\"a\"]}"] {
+        assert eval_json_request("$head$schemas}").contains("\"reason_code\":\"invalid_request\"")
+    }
+}

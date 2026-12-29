@@ -1,0 +1,12 @@
+namespace bloodglot.dialect
+
+test "query forms follow the clauses that each dialect has" {
+    assert star_exclusion_word(.DuckDb) == "EXCLUDE" && star_exclusion_word(.BigQuery) == "EXCEPT"
+    assert star_exclusion_word(.Postgres).is_empty() && !supports_star_replace(.Databricks)
+    assert shares_star_edits(.Snowflake) && !shares_star_edits(.ClickHouse) && !shares_star_edits(.TSql)
+    assert supports_arrow_lambda(.Trino) && !supports_arrow_lambda(.BigQuery)
+    assert takes_lambda("LIST_TRANSFORM") && !takes_lambda("JSON_EXTRACT")
+    assert supports_null_treatment(.Oracle) && !supports_null_treatment(.Postgres)
+    assert supports_lateral_subquery(.Postgres) && !supports_lateral_subquery(.BigQuery)
+    assert shares_lateral_subquery(.DuckDb) && !shares_lateral_subquery(.Snowflake)
+}

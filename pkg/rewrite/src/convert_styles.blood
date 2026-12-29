@@ -1,0 +1,99 @@
+/// Lowering passes for T-SQL styled CONVERT(VARCHAR, date, style) expressions.
+namespace bloodglot.rewrite
+
+/// Text layouts of CONVERT styles that ISO date and time casts can rebuild.
+@derive(Copy, Eq)
+priv enum StyleLayout {
+    CompactDate
+    IsoDate
+    IsoSeconds
+}
+
+/// Maps a T-SQL CONVERT numeric style, operand kind, and target width to a reproducible ISO layout.
+priv fn style_layout(style: i64, kind: ValueKind, width: u32) -> Option<StyleLayout> {
+    if kind != .Date && !is_naive_timestamp(kind) { return .None }
+    let cuts_time = width > 0 && width <= 10
+    match style {
+        112 => .Some(.CompactDate),
+        23 => .Some(.IsoDate),
+        20 | 120 => .Some(if kind == .Date || cuts_time { .IsoDate } else { .IsoSeconds }),
+        21 | 121 => if kind == .Date || cuts_time { .Some(.IsoDate) } else { .None },
+        126 => if cuts_time { .Some(.IsoDate) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Extracts the character width limit of a VARCHAR or bounded CHAR target type.
+priv fn text_width(store: bloodglot.ir.Store, target_type: bloodglot.ir.TypeId, longest: u32) -> Option<u32> {
+    match store.type_at(target_type) {
+        .Some(.Varchar { max_len }) | .Some(.NationalVarchar { max_len }) => .Some(max_len),
+        .Some(.Char { len }) | .Some(.NationalChar { len }) => if len > 0 && len <= longest { .Some(len) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Emits ISO text formatting expressions matching the requested StyleLayout.
+priv fn push_layout(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    layout: StyleLayout,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if layout == .IsoSeconds {
+        let unit = push_text_literal(mut store, "second", span)?
+        let seconds = store.push_expr_budgeted(.BuiltinCall { kind: .DateTrunc, distinct: false, args: store.push_expr_list([unit, expr]) }, span)?
+        return ensure_cast(mut store, seconds, .Varchar { max_len: 0 }, span, mut weights)
+    }
+
+    let day = ensure_cast(mut store, expr, .Date, span, mut weights)?
+    let text = ensure_cast(mut store, day, .Varchar { max_len: 0 }, span, mut weights)?
+    if layout == .IsoDate { return .Ok(text) }
+    let dash = push_text_literal(mut store, "-", span)?
+    let nothing = push_text_literal(mut store, "", span)?
+    store.push_expr_budgeted(.BuiltinCall { kind: .Replace, distinct: false, args: store.push_expr_list([text, dash, nothing]) }, span)
+}
+
+/// Lowers a StyledCast (T-SQL CONVERT with style) onto ISO-formatting targets or fails closed.
+priv fn lower_styled_cast(
+    mut store: bloodglot.ir.Store,
+    styled: bloodglot.ir.StyledCastSpec,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 8 + get_weight(weights, styled.expr) + get_weight(weights, styled.style)
+    charge_tree_weight(mut store, weight, span)?
+    if opts.source_dialect == opts.target_dialect {
+        if !store.budget.charge(1) {
+            return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output expression node budget exceeded" })
+        }
+        let kept = store.push_styled_cast(styled, span)
+        set_weight(mut weights, kept, weight)
+        if store.type_at(styled.target_type) is .Some(dtype) { set_kind(mut kinds, kept, kind_from_data_type(dtype)) }
+        return .Ok(kept)
+    }
+
+    let rejected = not_portable(span, "this CONVERT style has no proven equivalent on the target dialect")
+    let has_iso_text = opts.target_dialect == .DuckDb || is_spark_family(opts.target_dialect)
+    let .Some(.IntLit { value: style }) = store.expr_at(styled.style) else { return .Err(rejected) }
+    let .Some(width) = text_width(store, styled.target_type, if style == 112 { 8 } else { 10 }) else { return .Err(rejected) }
+    let .Some(layout) = style_layout(style, get_kind(kinds, styled.expr), width) else { return .Err(rejected) }
+    if !has_iso_text { return .Err(rejected) }
+
+    let lowered = push_layout(mut store, styled.expr, layout, span, mut weights)?
+    let longest: u32 = match layout {
+        .CompactDate => 8,
+        .IsoDate => 10,
+        .IsoSeconds => 19,
+    }
+    if width > 0 && width < longest {
+        let size = store.push_expr_budgeted(.IntLit { value: width.to_i64() }, span)?
+        if opts.target_dialect == .DuckDb { size = ensure_cast(mut store, size, .Int64, span, mut weights)? }
+        lowered = store.push_expr_budgeted(.BuiltinCall { kind: .Left, distinct: false, args: store.push_expr_list([lowered, size]) }, span)?
+    }
+    set_weight(mut weights, lowered, weight)
+    set_kind(mut kinds, lowered, .String)
+    .Ok(lowered)
+}

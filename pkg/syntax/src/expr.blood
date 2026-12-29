@@ -1,0 +1,491 @@
+/// Prefix expression parsing for literals, CASE, parameters, and qualified names.
+namespace bloodglot.syntax
+
+/// Parses a simple or searched `CASE [operand] WHEN ... THEN ... [ELSE ...] END` expression.
+priv fn parse_case_expr(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start_tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if !check_depth(mut state, tokens, depth) { return .None }
+    let operand = bloodglot.ir.EXPR_NONE
+    if !token_is_keyword(source, peek(state, tokens), "WHEN") {
+        let .Some(op_expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        operand = op_expr
+    }
+
+    let branches: Vec<bloodglot.ir.CaseBranch> = []
+    while token_is_keyword(source, peek(state, tokens), "WHEN") {
+        state.cursor += 1
+        let .Some(when_expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        if !token_is_keyword(source, peek(state, tokens), "THEN") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected THEN inside CASE")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(then_expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        branches.push(bloodglot.ir.CaseBranch { when_expr, then_expr })
+    }
+
+    if branches.is_empty() {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "CASE expression requires at least one WHEN branch")
+        return .None
+    }
+
+    let else_expr = bloodglot.ir.EXPR_NONE
+    if token_is_keyword(source, peek(state, tokens), "ELSE") {
+        state.cursor += 1
+        let .Some(e) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        else_expr = e
+    }
+
+    let end_tok = peek(state, tokens)
+    if !token_is_keyword(source, end_tok, "END") {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected END closing CASE")
+        return .None
+    }
+    state.cursor += 1
+
+    let branch_range = store.push_case_branches(branches)
+    .Some(store.push_case(
+        bloodglot.ir.CaseSpec { operand, branches: branch_range, else_expr },
+        bloodglot.ir.Span.new(start_tok.start, end_tok.start + end_tok.len)
+    ))
+}
+
+/// Parses a schema- or catalog-qualified function call `a.b(...)` or `a.b.c(...)`.
+priv fn parse_schema_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    spec: bloodglot.ir.DynamicCallSpec,
+    start: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    state.cursor += 1
+    let args: Vec<bloodglot.ir.ExprId> = []
+    if peek(state, tokens).kind != .RParen {
+        loop {
+            let .Some(arg) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            args.push(arg)
+            if peek(state, tokens).kind != .Comma { break }
+            state.cursor += 1
+        }
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing function call")
+        return .None
+    }
+    state.cursor += 1
+
+    let next = peek(state, tokens)
+    if token_is_keyword(source, next, "OVER") || token_is_keyword(source, next, "FILTER") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "OVER and FILTER on a schema function are not yet modeled")
+        return .None
+    }
+    let call = spec
+    call.args = store.push_expr_list(args)
+    .Some(store.push_dynamic_call(call, bloodglot.ir.Span.new(start, close.start + close.len)))
+}
+
+/// Parses the third segment of a 3-part qualified column, star, or schema function call.
+priv fn parse_third_ident_part(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    first_sym: bloodglot.ir.SymId,
+    first_quoted: bool,
+    s2: bloodglot.ir.SymId,
+    q2: bool,
+    first_start: u32,
+    reads_param: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    state.cursor += 1
+    let third_tok = peek(state, tokens)
+    if third_tok.kind == .Star {
+        state.cursor += 1
+        return .Some(store.push_edited_star(
+            s2,
+            q2,
+            bloodglot.ir.StarEdits.at_path(first_sym, first_quoted),
+            bloodglot.ir.Span.new(first_start, third_tok.start + third_tok.len)
+        ))
+    }
+    let .Some((s3, q3, sp3)) = parse_ident_sym(mut state, mut store, source, tokens, true) else {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name after second '.'")
+        return .None
+    }
+    if peek(state, tokens).kind == .LParen && has_schema_functions(state.spec.kind) {
+        return parse_schema_call(
+            mut state,
+            mut store,
+            source,
+            tokens,
+            bloodglot.ir.DynamicCallSpec {
+                catalog: first_sym, catalog_quoted: first_quoted
+                schema: s2, schema_quoted: q2
+                callee: s3, callee_quoted: q3
+                distinct: false, args: bloodglot.ir.LIST_EMPTY
+            },
+            first_start,
+            depth
+        )
+    }
+    .Some(push_name_ref(
+        mut store,
+        bloodglot.ir.ColumnRefSpec {
+            schema: first_sym, schema_quoted: first_quoted
+            qualifier: s2, qualifier_quoted: q2
+            column: s3, column_quoted: q3
+        },
+        reads_param,
+        bloodglot.ir.Span.new(first_start, sp3.end)
+    ))
+}
+
+/// Parses optional `.col`, `.*`, or `.fn(...)` tails after an initial identifier.
+priv fn parse_qualified_ident_tail(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    first_sym: bloodglot.ir.SymId,
+    first_quoted: bool,
+    first_start: u32,
+    first_end: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let sep1 = peek(state, tokens)
+    if sep1.kind != .Dot && sep1.kind != .Tilde {
+        let name_span = bloodglot.ir.Span.new(first_start, first_end)
+        if names_lambda_param(state, store, first_sym, first_quoted) {
+            return .Some(push_lambda_param(mut store, first_sym, first_quoted, name_span))
+        }
+        return .Some(store.push_expr(.Ident { name: first_sym, quoted: first_quoted }, name_span))
+    }
+    let reads_param = names_lambda_param(state, store, first_sym, first_quoted)
+    state.cursor += 1
+    let second_tok = peek(state, tokens)
+    if second_tok.kind == .Star {
+        state.cursor += 1
+        return .Some(store.push_expr(
+            .Star { qualifier: first_sym, quoted: first_quoted, edits: bloodglot.ir.STAR_PLAIN },
+            bloodglot.ir.Span.new(first_start, second_tok.start + second_tok.len)
+        ))
+    }
+    let .Some((s2, q2, sp2)) = parse_ident_sym(mut state, mut store, source, tokens, true) else {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column or table name after '.'")
+        return .None
+    }
+
+    let sep2 = peek(state, tokens)
+    if sep2.kind == .Dot || sep2.kind == .Tilde {
+        return parse_third_ident_part(mut state, mut store, source, tokens, first_sym, first_quoted, s2, q2, first_start, reads_param, depth)
+    }
+
+    if peek(state, tokens).kind == .LParen && (has_schema_functions(state.spec.kind) || is_rowset_metadata_call(store, s2, state.spec.kind)) {
+        return parse_schema_call(
+            mut state,
+            mut store,
+            source,
+            tokens,
+            bloodglot.ir.DynamicCallSpec {
+                catalog: bloodglot.ir.SYM_NONE, catalog_quoted: false
+                schema: first_sym, schema_quoted: first_quoted
+                callee: s2, callee_quoted: q2
+                distinct: false, args: bloodglot.ir.LIST_EMPTY
+            },
+            first_start,
+            depth
+        )
+    }
+
+    .Some(push_name_ref(
+        mut store,
+        bloodglot.ir.ColumnRefSpec {
+            schema: bloodglot.ir.SYM_NONE, schema_quoted: false
+            qualifier: first_sym, qualifier_quoted: first_quoted
+            column: s2, column_quoted: q2
+        },
+        reads_param,
+        bloodglot.ir.Span.new(first_start, sp2.end)
+    ))
+}
+
+/// Parses `@name`, `:name`, or `#name#` parameter tokens into a Param node.
+priv fn parse_param_token(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tok: Token,
+    style: bloodglot.ir.ParamStyle,
+    trim_end: u64,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId {
+    state.cursor += 1
+    let s = tok.start.to_u64()
+    let e = s + tok.len.to_u64()
+    let min_len = 1 + trim_end
+    let name = if tok.len.to_u64() > min_len && e <= source.len() {
+        std.text.from_utf8_slice(source[(s + 1)..(e - trim_end)]) ?? ""
+    } else {
+        ""
+    }
+    store.push_expr(.Param { name: store.interner.intern(name), style }, span)
+}
+
+/// Parses a parenthesized subquery, row value tuple, or grouped expression.
+priv fn parse_paren_prefix(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    state.cursor += 1
+    let inner_tok = peek(state, tokens)
+    if starts_signed_values(state, source, tokens) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "VALUES before a sign can be a row or a column name")
+        return .None
+    }
+    if token_is_keyword(source, inner_tok, "SELECT") || token_is_keyword(source, inner_tok, "WITH") || starts_values(state, source, tokens) {
+        let .Some(rel) = parse_query(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        let close = peek(state, tokens)
+        if close.kind != .RParen {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing subquery")
+            return .None
+        }
+        state.cursor += 1
+        return .Some(store.push_expr(.Subquery { rel, kind: .Scalar }, bloodglot.ir.Span.new(tok.start, close.start + close.len)))
+    }
+    let .Some(inner) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    let close = peek(state, tokens)
+    if close.kind == .Comma && bloodglot.dialect.has_row_values(state.spec.kind) {
+        return parse_row_value(mut state, mut store, source, tokens, inner, tok.start, depth)
+    }
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected closing parenthesis")
+        return .None
+    }
+    state.cursor += 1
+    .Some(store.push_expr(.Group { inner }, bloodglot.ir.Span.new(tok.start, close.start + close.len)))
+}
+
+/// Parses `DATE '...'`, `TIMESTAMP '...'`, and Db2 `CURRENT DATE/TIMESTAMP` prefix forms.
+priv fn parse_temporal_prefix(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    tok: Token,
+    upper: view str,
+) -> Option<bloodglot.ir.ExprId> {
+    let span = bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+    if upper == "CURRENT_DATE" && peek_offset(state, tokens, 1).kind != .LParen {
+        state.cursor += 1
+        return .Some(store.push_expr(.BuiltinCall { kind: .CurrentDate, distinct: false, args: bloodglot.ir.LIST_EMPTY }, span))
+    }
+    if upper == "CURRENT_TIMESTAMP" && peek_offset(state, tokens, 1).kind != .LParen {
+        state.cursor += 1
+        return .Some(store.push_expr(.BuiltinCall { kind: .CurrentTimestamp, distinct: false, args: bloodglot.ir.LIST_EMPTY }, span))
+    }
+    if state.spec.kind == .Db2 && upper == "CURRENT" {
+        let next_tok = peek_offset(state, tokens, 1)
+        let full_span = bloodglot.ir.Span.new(tok.start, next_tok.start + next_tok.len)
+        if token_is_keyword(source, next_tok, "DATE") {
+            state.cursor += 2
+            return .Some(store.push_expr(.BuiltinCall { kind: .CurrentDate, distinct: false, args: bloodglot.ir.LIST_EMPTY }, full_span))
+        }
+        if token_is_keyword(source, next_tok, "TIMESTAMP") {
+            state.cursor += 2
+            return .Some(store.push_expr(.BuiltinCall { kind: .CurrentTimestamp, distinct: false, args: bloodglot.ir.LIST_EMPTY }, full_span))
+        }
+        if token_is_keyword(source, next_tok, "TIME") {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span: full_span, message: "Db2 CURRENT TIME is not yet modeled" })
+            return .None
+        }
+    }
+    if upper == "DATE" && peek_offset(state, tokens, 1).kind == .String {
+        state.cursor += 1
+        let str_tok = peek(state, tokens)
+        state.cursor += 1
+        let sym = store.interner.intern(decode_string_literal(source, str_tok, state.spec))
+        let lit_id = store.push_expr(.StringLit { text: sym, national: false }, bloodglot.ir.Span.new(str_tok.start, str_tok.start + str_tok.len))
+        let date_tid = store.push_type(.Date)
+        return .Some(store.push_expr(.Cast { expr: lit_id, target_type: date_tid, try_cast: false }, bloodglot.ir.Span.new(tok.start, str_tok.start + str_tok.len)))
+    }
+    if upper == "TIMESTAMP" && peek_offset(state, tokens, 1).kind == .String {
+        state.cursor += 1
+        let str_tok = peek(state, tokens)
+        state.cursor += 1
+        let decoded = decode_string_literal(source, str_tok, state.spec)
+        let has_tz = state.spec.kind == .BigQuery || timestamp_text_has_zone(decoded)
+        let written_digits: Option<i64> = if state.spec.kind == .Trino { .Some(fraction_digit_count(decoded).to_i64()) } else { .None }
+        let type_name = if has_tz { "TIMESTAMPTZ" } else { "TIMESTAMP_NTZ" }
+        let bare_dtype: bloodglot.ir.DataType = if has_tz { .TimestampTz } else { .Timestamp }
+        let ts_dtype = bloodglot.dialect.resolve_type_alias(state.spec.kind, type_name, written_digits, .None, false) ?? bare_dtype
+        let sym = store.interner.intern(decoded)
+        let lit_id = store.push_expr(.StringLit { text: sym, national: false }, bloodglot.ir.Span.new(str_tok.start, str_tok.start + str_tok.len))
+        return .Some(store.push_expr(.Cast { expr: lit_id, target_type: store.push_type(ts_dtype), try_cast: false }, bloodglot.ir.Span.new(tok.start, str_tok.start + str_tok.len)))
+    }
+    .None
+}
+
+/// Parses an identifier-led prefix expression (keywords, calls, literals, column names).
+priv fn parse_ident_prefix(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let span = bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+    let upper = token_upper(source, tok)
+    if upper == "NULL" {
+        state.cursor += 1
+        return .Some(store.push_expr(.NullLit, span))
+    }
+    if upper == "TRUE" || upper == "FALSE" {
+        state.cursor += 1
+        return .Some(store.push_expr(.BoolLit { value: upper == "TRUE" }, span))
+    }
+    if upper == "NOT" {
+        state.cursor += 1
+        let .Some(operand) = parse_expr_bp(mut state, mut store, source, tokens, 25, depth + 1) else { return .None }
+        let op_span = store.expr_span_at(operand) ?? span
+        return .Some(store.push_expr(.Unary { op: .Not, operand }, bloodglot.ir.Span.new(span.start, op_span.end)))
+    }
+    if upper == "CASE" {
+        state.cursor += 1
+        return parse_case_expr(mut state, mut store, source, tokens, tok, depth + 1)
+    }
+    let calls_exists = upper == "EXISTS" && is_exists_function(state, source, tokens)
+    if upper == "EXISTS" && peek_offset(state, tokens, 1).kind == .LParen && !calls_exists {
+        state.cursor += 2
+        let .Some(rel) = parse_query(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        let close = peek(state, tokens)
+        if close.kind != .RParen {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing EXISTS")
+            return .None
+        }
+        state.cursor += 1
+        return .Some(store.push_expr(.Subquery { rel, kind: .Exists }, bloodglot.ir.Span.new(tok.start, close.start + close.len)))
+    }
+    let diag_before = state.diagnostics.len()
+    if parse_temporal_prefix(mut state, mut store, source, tokens, tok, upper) is .Some(expr) { return .Some(expr) }
+    if state.diagnostics.len() > diag_before { return .None }
+    if upper == "INTERVAL" && peek_offset(state, tokens, 1).kind != .Dot && !is_interval_name(state, source, tokens) {
+        return parse_interval(mut state, mut store, source, tokens, depth)
+    }
+    if starts_typed_constructor(state, tokens, upper) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "typed array and struct constructors are not yet modeled")
+        return .None
+    }
+    if starts_aliased_struct(state, source, tokens, upper) { return parse_aliased_struct(mut state, mut store, source, tokens, depth) }
+    if starts_struct_pack(state, tokens, upper) { return parse_struct_pack(mut state, mut store, source, tokens, depth) }
+    if starts_nested_literal(state, tokens, upper) { return parse_nested_prefix(mut state, mut store, source, tokens, upper, depth) }
+
+    if peek_offset(state, tokens, 1).kind == .LParen {
+        let is_range_call = upper == "RANGE" && state.spec.kind == .DuckDb
+        if is_reserved_keyword(upper) && !is_range_call && upper != "LEFT" && upper != "RIGHT" && upper != "VALUES" && upper != "ISNULL" && !calls_exists {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ParseUnexpectedToken, span, message: "unexpected reserved keyword before '('" })
+            return .None
+        }
+        state.cursor += 1
+        return parse_function_call(mut state, mut store, source, tokens, tok, upper, depth + 1)
+    }
+    if is_reserved_keyword(upper) && !bloodglot.dialect.accepts_keyword_name(state.spec.kind, upper, .Column) {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ParseUnexpectedToken, span, message: "unexpected SQL keyword in expression" })
+        return .None
+    }
+    state.cursor += 1
+    let sym = store.interner.intern(token_text(source, tok))
+    parse_qualified_ident_tail(mut state, mut store, source, tokens, sym, false, tok.start, tok.start + tok.len, depth)
+}
+
+/// Parses one prefix expression (literal, parameter, unary op, grouping, or identifier).
+priv fn parse_prefix(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if !charge_step(mut state, tokens) { return .None }
+    if !check_depth(mut state, tokens, depth) { return .None }
+
+    let tok = peek(state, tokens)
+    let span = bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+    match tok.kind {
+        .Int => {
+            state.cursor += 1
+            let digits = number_text(source, tok)
+            if parse_int_bytes(digits) is .Some(v) { return .Some(store.push_expr(.IntLit { value: v }, span)) }
+            .Some(store.push_expr(.DecimalLit { text: store.interner.intern(digits) }, span))
+        },
+        .Number => {
+            state.cursor += 1
+            .Some(store.push_expr(.DecimalLit { text: store.interner.intern(number_text(source, tok)) }, span))
+        },
+        .HexLit => {
+            state.cursor += 1
+            .Some(store.push_expr(.HexLit { text: store.interner.intern(token_text(source, tok)) }, span))
+        },
+        .String => {
+            state.cursor += 1
+            let sym = store.interner.intern(decode_string_literal(source, tok, state.spec))
+            .Some(store.push_expr(.StringLit { text: sym, national: false }, span))
+        },
+        .NationalString => {
+            state.cursor += 1
+            let sym = store.interner.intern(decode_string_literal(source, tok, state.spec))
+            .Some(store.push_expr(.StringLit { text: sym, national: true }, span))
+        },
+        .ParamAt => .Some(parse_param_token(mut state, mut store, source, tok, .At, 0, span)),
+        .ParamColon => .Some(parse_param_token(mut state, mut store, source, tok, .Colon, 0, span)),
+        .ParamHash => .Some(parse_param_token(mut state, mut store, source, tok, .Hash, 1, span)),
+        .Question => {
+            state.cursor += 1
+            .Some(store.push_expr(.Param { name: bloodglot.ir.SYM_NONE, style: .Question }, span))
+        },
+        .Star => {
+            state.cursor += 1
+            .Some(store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, span))
+        },
+        .Minus | .Plus => {
+            let op: bloodglot.ir.UnaryOp = if tok.kind == .Minus { .Neg } else { .Pos }
+            state.cursor += 1
+            let .Some(operand) = parse_expr_bp(mut state, mut store, source, tokens, 70, depth + 1) else { return .None }
+            let op_span = store.expr_span_at(operand) ?? span
+            .Some(store.push_expr(.Unary { op, operand }, bloodglot.ir.Span.new(span.start, op_span.end)))
+        },
+        .LParen => parse_paren_prefix(mut state, mut store, source, tokens, tok, depth),
+        .LBracket => {
+            if !bloodglot.dialect.has_bracket_lists(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "unexpected token in expression")
+                return .None
+            }
+            parse_list_literal(mut state, mut store, source, tokens, tok.start, depth)
+        },
+        .LBrace => parse_brace_literal(mut state, mut store, source, tokens, tok.start, false, depth),
+        .QuotedIdent => {
+            state.cursor += 1
+            let sym = store.interner.intern(decode_quoted_ident(source, tok))
+            parse_qualified_ident_tail(mut state, mut store, source, tokens, sym, true, tok.start, tok.start + tok.len, depth)
+        },
+        .Ident => parse_ident_prefix(mut state, mut store, source, tokens, tok, depth),
+        _ => {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ParseUnexpectedToken, span, message: "unexpected token in expression" })
+            .None
+        },
+    }
+}

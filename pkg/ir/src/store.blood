@@ -1,0 +1,570 @@
+/// Flat typed arena owning all IR nodes, spans, pools, trivia, and output budget state.
+namespace bloodglot.ir
+
+/// Comment trivia classification stored outside the semantic IR.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TriviaKind {
+    LineComment
+    BlockComment
+}
+
+/// Byte-span record for a source comment.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Trivia {
+    pub kind: TriviaKind
+    pub span: Span
+}
+
+/// Side-table storing comments separately from semantic expressions and relations.
+pub struct TriviaStore {
+    pub items: Vec<Trivia>
+}
+
+/// Creates an empty trivia store.
+pub fn TriviaStore.new() -> TriviaStore {
+    TriviaStore { items: [] }
+}
+
+/// Appends a comment trivia record.
+pub fn TriviaStore.push(mut trivia: TriviaStore, kind: TriviaKind, span: Span) {
+    trivia.items.push(Trivia { kind, span })
+}
+
+/// Allocation counter preventing exponential AST blowup during lowering passes.
+@derive(Copy, Eq, Show)
+pub struct OutputBudget {
+    pub limit: u64
+    pub allocated: u64
+}
+
+/// Creates a default output budget scaled from input node count.
+pub fn OutputBudget.for_input(input_nodes: u64) -> OutputBudget {
+    OutputBudget {
+        limit: input_nodes * 64 + 1024
+        allocated: 0
+    }
+}
+
+/// Creates an explicit output node budget.
+pub fn OutputBudget.with_limit(limit: u64) -> OutputBudget {
+    OutputBudget { limit, allocated: 0 }
+}
+
+/// Charges newly allocated nodes against the budget, returning false on overflow.
+pub fn OutputBudget.charge(mut budget: OutputBudget, count: u64) -> bool {
+    if budget.allocated + count > budget.limit {
+        return false
+    }
+    budget.allocated += count
+    true
+}
+
+/// Flat typed arena owning all IR nodes, spans, pools, trivia, and output budget state.
+pub struct Store {
+    pub interner: Interner
+    pub exprs: Vec<ExprNode>
+    pub expr_spans: Vec<Span>
+    pub expr_types: Vec<TypeId>
+    pub rels: Vec<RelNode>
+    pub rel_spans: Vec<Span>
+    pub stmts: Vec<StmtNode>
+    pub stmt_spans: Vec<Span>
+    pub types: Vec<DataType>
+    pub struct_fields: Vec<StructField>
+    pub subscript_specs: Vec<SubscriptSpec>
+    pub expr_lists: Vec<ExprId>
+    pub col_refs: Vec<ColumnRefSpec>
+    pub like_specs: Vec<LikeSpec>
+    pub styled_casts: Vec<StyledCastSpec>
+    pub dynamic_calls: Vec<DynamicCallSpec>
+    pub string_aggs: Vec<StringAggSpec>
+    pub array_aggs: Vec<ArrayAggSpec>
+    pub case_branches: Vec<CaseBranch>
+    pub case_specs: Vec<CaseSpec>
+    pub window_specs: Vec<WindowSpec>
+    pub window_defs: Vec<WindowDef>
+    pub sort_keys: Vec<SortKey>
+    pub project_items: Vec<ProjectItem>
+    pub star_edits: Vec<StarEdits>
+    pub cte_defs: Vec<CteDef>
+    pub table_scans: Vec<TableScanSpec>
+    pub table_functions: Vec<TableFunctionSpec>
+    pub table_args: Vec<TableArg>
+    pub declared_columns: Vec<DeclaredColumn>
+    pub write_specs: Vec<WriteSpec>
+    pub write_options: Vec<WriteOption>
+    pub function_specs: Vec<FunctionSpec>
+    pub function_params: Vec<FunctionParam>
+    pub join_specs: Vec<JoinSpec>
+    pub vendor_ops: Vec<VendorOp>
+    pub trivia: TriviaStore
+    pub budget: OutputBudget
+}
+
+/// Creates a new store with a deterministic SipHash key.
+pub fn Store.new() -> Store {
+    Store.with_key(std.crypto.SipKey.from_bytes([
+        0x62, 0x6c, 0x6f, 0x6f, 0x64, 0x67, 0x6c, 0x6f,
+        0x74, 0x5f, 0x69, 0x72, 0x5f, 0x76, 0x30, 0x31
+    ]))
+}
+
+/// Creates a new store with a caller-supplied SipHash key.
+pub fn Store.with_key(key: std.crypto.SipKey) -> Store {
+    Store {
+        interner: Interner.with_key(key)
+        exprs: []
+        expr_spans: []
+        expr_types: []
+        rels: []
+        rel_spans: []
+        stmts: []
+        stmt_spans: []
+        types: []
+        struct_fields: []
+        subscript_specs: []
+        expr_lists: []
+        col_refs: []
+        like_specs: []
+        styled_casts: []
+        dynamic_calls: []
+        string_aggs: []
+        array_aggs: []
+        case_branches: []
+        case_specs: []
+        window_specs: []
+        window_defs: []
+        sort_keys: []
+        project_items: []
+        star_edits: []
+        cte_defs: []
+        table_scans: []
+        table_functions: []
+        table_args: []
+        declared_columns: []
+        write_specs: []
+        write_options: []
+        function_specs: []
+        function_params: []
+        join_specs: []
+        vendor_ops: []
+        trivia: TriviaStore.new()
+        budget: OutputBudget.with_limit(65536)
+    }
+}
+
+/// Returns the SipHash key used to seed maps and deduplicators for this store.
+pub fn Store.sip_key(store: Store) -> std.crypto.SipKey {
+    store.interner.sip_key()
+}
+
+/// Interns a canonical data type in the type pool.
+pub fn Store.push_type(mut store: Store, dtype: DataType) -> TypeId {
+    let id = TypeId { raw: store.types.len().to_u32() }
+    store.types.push(dtype)
+    id
+}
+
+/// Pushes an expression node with its byte span and returns its handle.
+pub fn Store.push_expr(mut store: Store, node: ExprNode, span: Span) -> ExprId {
+    let id = ExprId { raw: store.exprs.len().to_u32() }
+    store.exprs.push(node)
+    store.expr_spans.push(span)
+    store.expr_types.push(TYPE_NONE)
+    id
+}
+
+/// Charges one expression allocation against the store budget or returns a budget diagnostic.
+priv fn charge_expr_budget(mut store: Store, span: Span) -> Result<(), Diagnostic> {
+    if !store.budget.charge(1) {
+        return .Err(Diagnostic {
+            code: .LimitOutputNodes
+            span
+            message: "output expression node budget exceeded"
+        })
+    }
+    .Ok(())
+}
+
+/// Charges one relational allocation against the store budget or returns a budget diagnostic.
+priv fn charge_rel_budget(mut store: Store, span: Span) -> Result<(), Diagnostic> {
+    if !store.budget.charge(1) {
+        return .Err(Diagnostic {
+            code: .LimitOutputNodes
+            span
+            message: "output relational node budget exceeded"
+        })
+    }
+    .Ok(())
+}
+
+/// Pushes an expression node while charging the store's OutputBudget.
+pub fn Store.push_expr_budgeted(mut store: Store, node: ExprNode, span: Span) -> Result<ExprId, Diagnostic> {
+    charge_expr_budget(mut store, span)?
+    .Ok(store.push_expr(node, span))
+}
+
+/// Pushes an out-of-line column reference expression node.
+pub fn Store.push_col_ref(mut store: Store, spec: ColumnRefSpec, span: Span) -> ExprId {
+    let ref_idx = store.col_refs.len().to_u32()
+    store.col_refs.push(spec)
+    store.push_expr(.ColumnRef { ref_idx }, span)
+}
+
+/// Pushes a reference to a lambda parameter or to a field of it.
+pub fn Store.push_lambda_ref(mut store: Store, spec: ColumnRefSpec, span: Span) -> ExprId {
+    let ref_idx = store.col_refs.len().to_u32()
+    store.col_refs.push(spec)
+    store.push_expr(.LambdaRef { ref_idx }, span)
+}
+
+/// Pushes a star that leaves out or replaces columns.
+pub fn Store.push_edited_star(mut store: Store, qualifier: SymId, quoted: bool, edits: StarEdits, span: Span) -> ExprId {
+    let index = store.star_edits.len().to_u32()
+    store.star_edits.push(edits)
+    store.push_expr(.Star { qualifier, quoted, edits: index }, span)
+}
+
+/// Reports whether a star leaves out or replaces columns.
+pub fn Store.changes_star_columns(store: Store, edits: u32) -> bool {
+    let .Some(spec) = store.star_edits.get_cloned(edits.to_u64()) else { return false }
+    spec.excluded.len > 0 || spec.replaced.len > 0
+}
+
+/// Pushes an out-of-line LIKE/ILIKE specification expression node.
+pub fn Store.push_like(mut store: Store, spec: LikeSpec, span: Span) -> ExprId {
+    let spec_idx = store.like_specs.len().to_u32()
+    store.like_specs.push(spec)
+    store.push_expr(.Like { spec_idx }, span)
+}
+
+/// Pushes an out-of-line LIKE/ILIKE expression node while charging OutputBudget.
+pub fn Store.push_like_budgeted(mut store: Store, spec: LikeSpec, span: Span) -> Result<ExprId, Diagnostic> {
+    charge_expr_budget(mut store, span)?
+    .Ok(store.push_like(spec, span))
+}
+
+/// Pushes a cast with a CONVERT style.
+pub fn Store.push_styled_cast(mut store: Store, spec: StyledCastSpec, span: Span) -> ExprId {
+    let spec_idx = store.styled_casts.len().to_u32()
+    store.styled_casts.push(spec)
+    store.push_expr(.StyledCast { spec_idx }, span)
+}
+
+/// Pushes an out-of-line dynamic function call expression node.
+pub fn Store.push_dynamic_call(mut store: Store, spec: DynamicCallSpec, span: Span) -> ExprId {
+    let spec_idx = store.dynamic_calls.len().to_u32()
+    store.dynamic_calls.push(spec)
+    store.push_expr(.DynamicCall { spec_idx }, span)
+}
+
+/// Pushes an out-of-line dynamic function call while charging OutputBudget.
+pub fn Store.push_dynamic_call_budgeted(mut store: Store, spec: DynamicCallSpec, span: Span) -> Result<ExprId, Diagnostic> {
+    charge_expr_budget(mut store, span)?
+    .Ok(store.push_dynamic_call(spec, span))
+}
+
+/// Pushes an out-of-line ordered string aggregation node.
+pub fn Store.push_string_agg(mut store: Store, spec: StringAggSpec, span: Span) -> ExprId {
+    let spec_idx = store.string_aggs.len().to_u32()
+    store.string_aggs.push(spec)
+    store.push_expr(.StringAgg { spec_idx }, span)
+}
+
+/// Pushes an out-of-line ordered string aggregation node while charging OutputBudget.
+pub fn Store.push_string_agg_budgeted(mut store: Store, spec: StringAggSpec, span: Span) -> Result<ExprId, Diagnostic> {
+    charge_expr_budget(mut store, span)?
+    .Ok(store.push_string_agg(spec, span))
+}
+
+/// Pushes an out-of-line ordered array aggregation node.
+pub fn Store.push_array_agg(mut store: Store, spec: ArrayAggSpec, span: Span) -> ExprId {
+    let spec_idx = store.array_aggs.len().to_u32()
+    store.array_aggs.push(spec)
+    store.push_expr(.ArrayAgg { spec_idx }, span)
+}
+
+/// Pushes an out-of-line ordered array aggregation node while charging OutputBudget.
+pub fn Store.push_array_agg_budgeted(mut store: Store, spec: ArrayAggSpec, span: Span) -> Result<ExprId, Diagnostic> {
+    charge_expr_budget(mut store, span)?
+    .Ok(store.push_array_agg(spec, span))
+}
+
+/// Pushes a vendor operator expression node and returns its handle.
+pub fn Store.push_vendor(mut store: Store, op: VendorOp, args: ListRange, span: Span) -> ExprId {
+    let op_idx = store.vendor_ops.len().to_u32()
+    store.vendor_ops.push(op)
+    store.push_expr(.VendorCall { op_idx, args }, span)
+}
+
+/// Pushes a CASE expression and its out-of-line specification.
+pub fn Store.push_case(mut store: Store, spec: CaseSpec, span: Span) -> ExprId {
+    let spec_idx = store.case_specs.len().to_u32()
+    store.case_specs.push(spec)
+    store.push_expr(.Case { spec_idx }, span)
+}
+
+/// Pushes a window expression and its out-of-line OVER specification.
+pub fn Store.push_window(mut store: Store, func: ExprId, spec: WindowSpec, span: Span) -> ExprId {
+    let spec_idx = store.push_window_spec(spec)
+    store.push_expr(.Window { func, spec_idx }, span)
+}
+
+/// Pushes a window specification and returns its index.
+pub fn Store.push_window_spec(mut store: Store, spec: WindowSpec) -> u32 {
+    let spec_idx = store.window_specs.len().to_u32()
+    store.window_specs.push(spec)
+    spec_idx
+}
+
+/// Pushes the definitions of one WINDOW clause and returns their range.
+pub fn Store.push_window_defs(mut store: Store, defs: [WindowDef]) -> ListRange {
+    let start = store.window_defs.len().to_u32()
+    for def in defs { store.window_defs.push(def) }
+    ListRange { start, len: defs.len().to_u32() }
+}
+
+/// Pushes a table scan relation and its out-of-line quote-preserving specification.
+pub fn Store.push_table_scan(mut store: Store, spec: TableScanSpec, span: Span) -> RelId {
+    let spec_idx = store.table_scans.len().to_u32()
+    store.table_scans.push(spec)
+    store.push_rel(.TableScan { spec_idx }, span)
+}
+
+/// Pushes a table function relation and its out-of-line specification.
+pub fn Store.push_table_function(mut store: Store, spec: TableFunctionSpec, span: Span) -> RelId {
+    let spec_idx = store.table_functions.len().to_u32()
+    store.table_functions.push(spec)
+    store.push_rel(.TableFunction { spec_idx }, span)
+}
+
+/// Pushes a table function relation while charging OutputBudget.
+pub fn Store.push_table_function_budgeted(mut store: Store, spec: TableFunctionSpec, span: Span) -> Result<RelId, Diagnostic> {
+    charge_rel_budget(mut store, span)?
+    .Ok(store.push_table_function(spec, span))
+}
+
+/// Commits a slice of table function arguments into the contiguous argument pool.
+pub fn Store.push_table_args(mut store: Store, items: [TableArg]) -> ListRange {
+    let start = store.table_args.len().to_u32()
+    for item in items { store.table_args.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of declared columns into the contiguous declared column pool.
+pub fn Store.push_declared_columns(mut store: Store, items: [DeclaredColumn]) -> ListRange {
+    let start = store.declared_columns.len().to_u32()
+    for item in items { store.declared_columns.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Pushes a join relation and its out-of-line join specification.
+pub fn Store.push_join(mut store: Store, spec: JoinSpec, span: Span) -> RelId {
+    let spec_idx = store.join_specs.len().to_u32()
+    store.join_specs.push(spec)
+    store.push_rel(.Join { spec_idx }, span)
+}
+
+/// Pushes a join relation while charging OutputBudget.
+pub fn Store.push_join_budgeted(mut store: Store, spec: JoinSpec, span: Span) -> Result<RelId, Diagnostic> {
+    charge_rel_budget(mut store, span)?
+    .Ok(store.push_join(spec, span))
+}
+
+/// Pushes a relational node with its byte span.
+pub fn Store.push_rel(mut store: Store, node: RelNode, span: Span) -> RelId {
+    let id = RelId { raw: store.rels.len().to_u32() }
+    store.rels.push(node)
+    store.rel_spans.push(span)
+    id
+}
+
+/// Pushes a relational node while charging OutputBudget.
+pub fn Store.push_rel_budgeted(mut store: Store, node: RelNode, span: Span) -> Result<RelId, Diagnostic> {
+    charge_rel_budget(mut store, span)?
+    .Ok(store.push_rel(node, span))
+}
+
+/// Pushes a top-level statement node with its byte span.
+pub fn Store.push_stmt(mut store: Store, node: StmtNode, span: Span) -> StmtId {
+    let id = StmtId { raw: store.stmts.len().to_u32() }
+    store.stmts.push(node)
+    store.stmt_spans.push(span)
+    id
+}
+
+/// Pushes a statement that writes a query to a target.
+pub fn Store.push_write(mut store: Store, spec: WriteSpec, query: RelId, span: Span) -> StmtId {
+    let spec_idx = store.write_specs.len().to_u32()
+    store.write_specs.push(spec)
+    store.push_stmt(.Write { spec_idx, query }, span)
+}
+
+/// Pushes a statement that creates a schema or a database.
+pub fn Store.push_namespace(mut store: Store, spec: WriteSpec, span: Span) -> StmtId {
+    let spec_idx = store.write_specs.len().to_u32()
+    store.write_specs.push(spec)
+    store.push_stmt(.CreateNamespace { spec_idx }, span)
+}
+
+/// Commits a slice of CREATE options into the contiguous option pool.
+pub fn Store.push_write_options(mut store: Store, items: [WriteOption]) -> ListRange {
+    let start = store.write_options.len().to_u32()
+    for item in items { store.write_options.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Pushes a SQL CREATE FUNCTION / MACRO statement.
+pub fn Store.push_function(mut store: Store, spec: FunctionSpec, span: Span) -> StmtId {
+    let spec_idx = store.function_specs.len().to_u32()
+    store.function_specs.push(spec)
+    store.push_stmt(.CreateFunction { spec_idx }, span)
+}
+
+/// Commits a slice of function parameters or return columns into the contiguous pool.
+pub fn Store.push_function_params(mut store: Store, items: [FunctionParam]) -> ListRange {
+    let start = store.function_params.len().to_u32()
+    for item in items { store.function_params.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of expression handles into the contiguous expression list pool.
+pub fn Store.push_expr_list(mut store: Store, items: [ExprId]) -> ListRange {
+    let start = store.expr_lists.len().to_u32()
+    for item in items { store.expr_lists.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of CASE branches into the contiguous branch pool.
+pub fn Store.push_case_branches(mut store: Store, items: [CaseBranch]) -> ListRange {
+    let start = store.case_branches.len().to_u32()
+    for item in items { store.case_branches.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of sort keys into the contiguous sort key pool.
+pub fn Store.push_sort_keys(mut store: Store, items: [SortKey]) -> ListRange {
+    let start = store.sort_keys.len().to_u32()
+    for item in items { store.sort_keys.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of projection items into the contiguous projection pool.
+pub fn Store.push_project_items(mut store: Store, items: [ProjectItem]) -> ListRange {
+    let start = store.project_items.len().to_u32()
+    for item in items { store.project_items.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of CTE definitions into the contiguous CTE pool.
+pub fn Store.push_cte_defs(mut store: Store, items: [CteDef]) -> ListRange {
+    let start = store.cte_defs.len().to_u32()
+    for item in items { store.cte_defs.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Reads an expression node by handle.
+pub fn Store.expr_at(store: Store, id: ExprId) -> Option<ExprNode> {
+    if id.is_none() { return .None }
+    store.exprs.get_cloned(id.index())
+}
+
+/// Reads an expression byte span by handle.
+pub fn Store.expr_span_at(store: Store, id: ExprId) -> Option<Span> {
+    if id.is_none() { return .None }
+    store.expr_spans.get_cloned(id.index())
+}
+
+/// Reads a relational node by handle.
+pub fn Store.rel_at(store: Store, id: RelId) -> Option<RelNode> {
+    if id.is_none() { return .None }
+    store.rels.get_cloned(id.index())
+}
+
+/// Reads a relational byte span by handle.
+pub fn Store.rel_span_at(store: Store, id: RelId) -> Option<Span> {
+    if id.is_none() { return .None }
+    store.rel_spans.get_cloned(id.index())
+}
+
+/// Reads a statement node by handle.
+pub fn Store.stmt_at(store: Store, id: StmtId) -> Option<StmtNode> {
+    if id.is_none() { return .None }
+    store.stmts.get_cloned(id.index())
+}
+
+/// Reads a canonical data type by handle.
+pub fn Store.type_at(store: Store, id: TypeId) -> Option<DataType> {
+    if id.is_none() { return .None }
+    store.types.get_cloned(id.index())
+}
+
+/// Reads a column reference specification by index.
+pub fn Store.col_ref_at(store: Store, idx: u32) -> Option<ColumnRefSpec> {
+    store.col_refs.get_cloned(idx.to_u64())
+}
+
+/// Reads a LIKE/ILIKE specification by index.
+pub fn Store.like_spec_at(store: Store, idx: u32) -> Option<LikeSpec> {
+    store.like_specs.get_cloned(idx.to_u64())
+}
+
+/// Reads a cast with a CONVERT style by index.
+pub fn Store.styled_cast_at(store: Store, idx: u32) -> Option<StyledCastSpec> {
+    store.styled_casts.get_cloned(idx.to_u64())
+}
+
+/// Reads a dynamic function call specification by index.
+pub fn Store.dynamic_call_at(store: Store, idx: u32) -> Option<DynamicCallSpec> {
+    store.dynamic_calls.get_cloned(idx.to_u64())
+}
+
+/// Reads an ordered string aggregation specification by index.
+pub fn Store.string_agg_at(store: Store, idx: u32) -> Option<StringAggSpec> {
+    store.string_aggs.get_cloned(idx.to_u64())
+}
+
+/// Reads an ordered array aggregation specification by index.
+pub fn Store.array_agg_at(store: Store, idx: u32) -> Option<ArrayAggSpec> {
+    store.array_aggs.get_cloned(idx.to_u64())
+}
+
+/// Reads a vendor operator specification by index.
+pub fn Store.vendor_op_at(store: Store, idx: u32) -> Option<VendorOp> {
+    store.vendor_ops.get_cloned(idx.to_u64())
+}
+
+/// Reads a CASE specification by index.
+pub fn Store.case_spec_at(store: Store, idx: u32) -> Option<CaseSpec> {
+    store.case_specs.get_cloned(idx.to_u64())
+}
+
+/// Reads a window OVER specification by index.
+pub fn Store.window_spec_at(store: Store, idx: u32) -> Option<WindowSpec> {
+    store.window_specs.get_cloned(idx.to_u64())
+}
+
+/// Reads a table scan specification by index.
+pub fn Store.table_scan_at(store: Store, idx: u32) -> Option<TableScanSpec> {
+    store.table_scans.get_cloned(idx.to_u64())
+}
+
+/// Reads a table function specification by index.
+pub fn Store.table_function_at(store: Store, idx: u32) -> Option<TableFunctionSpec> {
+    store.table_functions.get_cloned(idx.to_u64())
+}
+
+/// Reads a write target specification by index.
+pub fn Store.write_spec_at(store: Store, idx: u32) -> Option<WriteSpec> {
+    store.write_specs.get_cloned(idx.to_u64())
+}
+
+/// Reads a SQL function specification by index.
+pub fn Store.function_spec_at(store: Store, idx: u32) -> Option<FunctionSpec> {
+    store.function_specs.get_cloned(idx.to_u64())
+}
+
+/// Reads a join specification by index.
+pub fn Store.join_spec_at(store: Store, idx: u32) -> Option<JoinSpec> {
+    store.join_specs.get_cloned(idx.to_u64())
+}

@@ -1,0 +1,35 @@
+namespace bloodglot.emit
+
+test "emitter writes value rows by width and spells regular expression operators" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let one: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 1 }, span)
+    let text: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("\\d"), national: false }, span)
+    let cells: bloodglot.ir.ListRange = store.push_expr_list([one, text, one, text])
+    let rows: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: store.push_rel(.Values { rows: cells, width: 2 }, span) }, span)
+    assert emit_stmt(store, rows, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("VALUES (1, '\\d'), (1, '\\d')")
+
+    let matched: bloodglot.ir.ExprId = store.push_expr(.Binary { op: .NotRegexMatch, left: text, right: text }, span)
+    let predicate: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: matched }, span)
+    assert emit_stmt(store, predicate, bloodglot.dialect.spec_for(.Databricks)) == .Ok("'\\\\d' NOT RLIKE '\\\\d'")
+    assert emit_stmt(store, predicate, bloodglot.dialect.spec_for(.SQLite)) == .Ok("'\\d' NOT REGEXP '\\d'")
+}
+
+test "emitter quotes a keyword name only where the dialect reserves it" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let name: bloodglot.ir.SymId = store.interner.intern("Window")
+    let column: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: store.push_expr(.Ident { name, quoted: false }, span) }, span)
+    let parameter: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: store.push_expr(.Param { name, style: .Colon }, span) }, span)
+    let cases: Vec<(bloodglot.dialect.Kind, str, str)> = [
+        (.Databricks, "Window", ":Window"),
+        (.DuckDb, "\"window\"", ":Window"),
+        (.Postgres, "\"window\"", ":Window"),
+        (.Oracle, "\"WINDOW\"", ":Window"),
+        (.MySQL, "`window`", "@Window"),
+    ]
+    for (kind, quoted, bound) in cases {
+        assert emit_stmt(store, column, bloodglot.dialect.spec_for(kind)) == .Ok(quoted.clone())
+        assert emit_stmt(store, parameter, bloodglot.dialect.spec_for(kind)) == .Ok(bound.clone())
+    }
+}

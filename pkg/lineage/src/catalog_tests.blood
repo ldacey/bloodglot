@@ -1,0 +1,42 @@
+namespace bloodglot.lineage
+
+priv fn table_key(name: str, kind: bloodglot.dialect.Kind) -> str {
+    if read_table_parts(name, bloodglot.dialect.spec_for(kind)) is .Some(parts) { std.text.join(parts, "|") } else { "invalid" }
+}
+
+priv fn add_error(name: str, columns: Vec<str>) -> str {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let catalog: Catalog = Catalog.with_key(store.sip_key())
+    let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.DuckDb)
+    assert catalog.add_table("known", ["a"], spec).is_ok()
+    catalog.add_table(name, columns, spec).err() ?? ""
+}
+
+test "catalog reads table names with the quoting and folding of the dialect" {
+    assert table_key("Sales.Orders", .DuckDb) == "sales|orders"
+    assert table_key("db.s.\"My T\"", .Snowflake) == "DB|S|My T"
+    assert table_key("[dbo].[Order Lines]", .TSql) == "dbo|order lines"
+    assert table_key("`p.d.t`", .BigQuery) == "p|d|t"
+    assert table_key("\"a.b\".t", .Postgres) == "a.b|t"
+    assert table_key("\"a\"\"b\"", .Postgres) == "a\"b"
+    for name in ["", "a..b", "a.", "a.b.c.d", "\"a", "\"a\"b", "\"\""] {
+        assert table_key(name, .Postgres) == "invalid"
+    }
+}
+
+test "catalog keeps the case of quoted and of irregular column names" {
+    let postgres: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Postgres)
+    assert read_column_name("Amount", postgres) == .Some("amount")
+    assert read_column_name("\"Amount\"", postgres) == .Some("Amount")
+    assert read_column_name("Net Amount", postgres) == .Some("Net Amount")
+    assert read_column_name("Net Amount", bloodglot.dialect.spec_for(.TSql)) == .Some("net amount")
+    assert read_column_name("", postgres) is .None
+}
+
+test "catalog rejects contradictory descriptions" {
+    assert add_error("other", ["a", "b"]) == ""
+    assert add_error("KNOWN", ["a"]) == "schemas describes the same table twice: KNOWN"
+    assert add_error("other", ["a", "A"]) == "schemas lists the same column twice in table: other"
+    assert add_error("other", []) == "schemas lists no column for table: other"
+    assert add_error("a..b", ["a"]) == "schemas has an invalid table name: a..b"
+}

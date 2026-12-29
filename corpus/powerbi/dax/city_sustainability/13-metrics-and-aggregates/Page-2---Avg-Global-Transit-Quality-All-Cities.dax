@@ -1,0 +1,9 @@
+-- Measure: Page 2 - Avg Global Transit Quality (All Cities)
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+CALCULATE(
+    [Avg Transit Score],
+    ALL('City Lookup'[City])
+)

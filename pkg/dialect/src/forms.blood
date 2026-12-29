@@ -1,0 +1,158 @@
+/// Dialect rules for raw strings, dollar quotes, grouping sets, and ordered aggregates.
+namespace bloodglot.dialect
+
+/// Lexical rule of raw string literals such as r'\d'.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RawStringStyle {
+    Unsupported
+    Verbatim
+    KeepsEscapedQuotes
+}
+
+/// Returns the raw string rule of a dialect.
+pub fn raw_string_style(kind: Kind) -> RawStringStyle {
+    match kind {
+        .Databricks | .Spark => .Verbatim,
+        .BigQuery => .KeepsEscapedQuotes,
+        _ => .Unsupported,
+    }
+}
+
+/// Reports whether a dialect has this word as an infix regular expression operator.
+pub fn has_regex_operator(kind: Kind, upper: view str) -> bool {
+    match kind {
+        .Databricks | .Spark | .Hive | .MySQL | .Snowflake => upper == "RLIKE" || upper == "REGEXP",
+        .SQLite => upper == "REGEXP",
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect groups by every non-aggregate output with GROUP BY ALL.
+pub fn supports_group_by_all(kind: Kind) -> bool {
+    match kind {
+        .Databricks | .Spark | .DuckDb | .Snowflake | .BigQuery | .Redshift | .ClickHouse => true,
+        _ => false,
+    }
+}
+
+/// Reports whether GROUP BY ALL without a grouping column is documented as one group over all rows.
+pub fn group_by_all_allows_no_key(kind: Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .DuckDb || kind == .Snowflake
+}
+
+/// Reports whether a dialect supports ANSI ROLLUP, CUBE, GROUPING SETS, and single-argument GROUPING.
+pub fn supports_grouping_sets(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Databricks | .Spark | .Snowflake | .Postgres | .Trino | .TSql | .Oracle | .Redshift | .Teradata | .Db2 | .Netezza | .BigQuery => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect supports sample standard deviation (STDDEV_SAMP / T-SQL STDEV).
+pub fn supports_stddev_samp(kind: Kind) -> bool {
+    match kind {
+        .SQLite | .SapOpenSql => false,
+        _ => true,
+    }
+}
+
+/// Ordered string aggregation syntax supported by a dialect.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StringAggStyle {
+    Unsupported
+    InlineOrder
+    WithinGroup
+    TSqlWithinGroup
+}
+
+/// Returns the ordered string aggregation syntax of a dialect.
+pub fn string_agg_style(kind: Kind) -> StringAggStyle {
+    match kind {
+        .Databricks | .Spark | .Snowflake | .Oracle | .Redshift | .Teradata | .Db2 => .WithinGroup,
+        .TSql => .TSqlWithinGroup,
+        .DuckDb | .Postgres | .BigQuery => .InlineOrder,
+        _ => .Unsupported,
+    }
+}
+
+/// Reports whether a dialect supports DISTINCT inside STRING_AGG or LISTAGG.
+pub fn string_agg_supports_distinct(kind: Kind) -> bool {
+    match kind {
+        .Databricks | .Spark | .Snowflake | .DuckDb | .Postgres | .BigQuery | .Oracle | .Redshift | .Db2 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether DISTINCT inside ordered string aggregation requires ORDER BY keys to match the value expression.
+pub fn string_agg_distinct_requires_matching_order(kind: Kind) -> bool {
+    kind != .DuckDb
+}
+
+/// Reports whether a dialect requires WITHIN GROUP (ORDER BY ...) on LISTAGG calls.
+pub fn string_agg_requires_within_group(kind: Kind) -> bool {
+    match kind {
+        .Oracle | .Teradata | .Db2 | .Redshift => true,
+        _ => false,
+    }
+}
+
+/// Ordered array aggregation syntax supported by a dialect.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ArrayAggStyle {
+    Unsupported
+    InlineOrder
+    WithinGroup
+    UnorderedOnly
+}
+
+/// Returns the ordered array aggregation syntax of a dialect.
+pub fn array_agg_style(kind: Kind) -> ArrayAggStyle {
+    match kind {
+        .DuckDb | .Postgres | .BigQuery | .Trino => .InlineOrder,
+        .Snowflake => .WithinGroup,
+        .Databricks | .Spark | .Hive => .UnorderedOnly,
+        _ => .Unsupported,
+    }
+}
+
+/// Default NULL element and empty-group behavior of ARRAY_AGG / COLLECT_LIST.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ArrayAggNullBehavior {
+    PreserveNulls
+    DropNullsEmptyArray
+    ErrorOnNull
+}
+
+/// Returns the default NULL behavior of ARRAY_AGG / COLLECT_LIST on a dialect.
+pub fn array_agg_null_behavior(kind: Kind) -> ArrayAggNullBehavior {
+    match kind {
+        .Snowflake | .Databricks | .Spark | .Hive => .DropNullsEmptyArray,
+        .BigQuery => .ErrorOnNull,
+        _ => .PreserveNulls,
+    }
+}
+
+/// Reports whether DISTINCT inside ordered ARRAY_AGG requires ORDER BY keys to match the value expression.
+pub fn array_agg_distinct_requires_matching_order(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .Snowflake | .BigQuery | .Trino => true,
+        _ => false,
+    }
+}
+
+/// Dollar-quoted raw string literal rule of a dialect.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DollarQuoteStyle {
+    Unsupported
+    PlainOnly
+    Tagged
+}
+
+/// Returns the dollar-quoting rule of a dialect.
+pub fn dollar_quote_style(kind: Kind) -> DollarQuoteStyle {
+    match kind {
+        .Postgres | .DuckDb => .Tagged,
+        .Snowflake | .Databricks | .Spark | .ClickHouse => .PlainOnly,
+        _ => .Unsupported,
+    }
+}

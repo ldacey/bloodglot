@@ -1,0 +1,29 @@
+-- Measure: Performance Tier
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+
+VAR RankGlobal = 
+    RANKX(
+        ALL('City Lookup'[City]), 
+        [Avg Livability Score], 
+        , 
+        DESC, 
+        DENSE
+    )
+
+
+VAR TotalGlobal = CALCULATE(COUNTROWS('City Lookup'), ALL('City Lookup'[City]))
+
+
+VAR Percentile = DIVIDE(RankGlobal, TotalGlobal)
+
+RETURN
+SWITCH(
+    TRUE(),
+    ISBLANK([Avg Livability Score]), BLANK(),
+    Percentile <= 0.33, "Upper Tier",
+    Percentile <= 0.66, "Middle Tier",
+    "Lower Tier"
+)

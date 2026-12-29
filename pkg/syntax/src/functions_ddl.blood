@@ -1,0 +1,344 @@
+/// Parsing helpers for pure SQL CREATE FUNCTION and DuckDB CREATE MACRO statements.
+namespace bloodglot.syntax
+
+/// Leading tokens of a SQL CREATE FUNCTION or CREATE MACRO statement.
+@derive(Copy)
+priv struct FunctionHeader {
+    pub mode: bloodglot.ir.CreateMode
+    pub temporary: bool
+    pub is_macro: bool
+    pub token_count: u64
+}
+
+/// Recognizes a CREATE [OR REPLACE] [TEMP|TEMPORARY] FUNCTION/MACRO header at the cursor.
+priv fn function_header_at(state: State, source: [u8], tokens: Token.SoA) -> Option<FunctionHeader> {
+    let kind = state.spec.kind
+    if !bloodglot.dialect.supports_create_function(kind) { return .None }
+    if !token_is_keyword(source, peek(state, tokens), "CREATE") { return .None }
+
+    let offset: u64 = 1
+    let mode: bloodglot.ir.CreateMode = .Plain
+    if token_is_keyword(source, peek_offset(state, tokens, offset), "OR")
+        && token_is_keyword(source, peek_offset(state, tokens, offset + 1), "REPLACE") {
+        mode = .Replace
+        offset += 2
+    }
+    let temporary = false
+    if token_is_keyword(source, peek_offset(state, tokens, offset), "TEMPORARY")
+        || token_is_keyword(source, peek_offset(state, tokens, offset), "TEMP") {
+        temporary = true
+        offset += 1
+    }
+    let obj_tok = peek_offset(state, tokens, offset)
+    if token_is_keyword(source, obj_tok, "FUNCTION") {
+        return .Some(FunctionHeader { mode, temporary, is_macro: false, token_count: offset + 1 })
+    }
+    if kind == .DuckDb && token_is_keyword(source, obj_tok, "MACRO") {
+        return .Some(FunctionHeader { mode, temporary, is_macro: true, token_count: offset + 1 })
+    }
+    .None
+}
+
+/// Parses a parenthesized parameter list or RETURNS TABLE column list.
+priv fn parse_function_param_list(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    is_return_cols: bool,
+) -> Option<bloodglot.ir.ListRange> {
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected '(' starting parameter list")
+        return .None
+    }
+    state.cursor += 1
+    let items: Vec<bloodglot.ir.FunctionParam> = []
+    if peek(state, tokens).kind == .RParen {
+        state.cursor += 1
+        return .Some(bloodglot.ir.LIST_EMPTY)
+    }
+
+    let untyped = !is_return_cols && state.spec.kind == .DuckDb
+    let allows_defaults = !is_return_cols && (state.spec.kind == .Databricks || state.spec.kind == .Spark)
+    let allows_comments = state.spec.kind == .Databricks || state.spec.kind == .Spark
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some((name, quoted, _)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected parameter or column name")
+            return .None
+        }
+        let dtype = bloodglot.ir.TYPE_NONE
+        let default_expr = bloodglot.ir.EXPR_NONE
+        let comment = bloodglot.ir.EXPR_NONE
+
+        if untyped {
+            if peek(state, tokens).kind == .ColonEq {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "named parameter defaults (:=) in DuckDB CREATE MACRO are not modeled")
+                return .None
+            }
+        } else {
+            if !is_return_cols && token_is_keyword(source, peek(state, tokens), "TABLE") {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "TABLE parameters in CREATE FUNCTION are not modeled")
+                return .None
+            }
+            if state.spec.kind == .BigQuery
+                && token_is_keyword(source, peek(state, tokens), "ANY")
+                && token_is_keyword(source, peek_offset(state, tokens, 1), "TYPE") {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ANY TYPE parameters in CREATE FUNCTION are not modeled")
+                return .None
+            }
+            let .Some(parsed_type) = parse_data_type(mut state, mut store, source, tokens, 1) else { return .None }
+            dtype = parsed_type
+            if allows_defaults && token_is_keyword(source, peek(state, tokens), "DEFAULT") {
+                state.cursor += 1
+                let .Some(def_val) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return .None }
+                default_expr = def_val
+            }
+            if allows_comments && token_is_keyword(source, peek(state, tokens), "COMMENT") {
+                state.cursor += 1
+                let .Some(text) = parse_option_text(mut state, mut store, source, tokens) else { return .None }
+                comment = text
+            }
+        }
+
+        items.push(bloodglot.ir.FunctionParam { name, quoted, dtype, default_expr, comment })
+        match peek(state, tokens).kind {
+            .Comma => { state.cursor += 1 },
+            .RParen => {
+                state.cursor += 1
+                break
+            },
+            _ => {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ',' or ')' in parameter list")
+                return .None
+            },
+        }
+    }
+    .Some(store.push_function_params(items))
+}
+
+/// Parses the `AS [TABLE] body` portion of a DuckDB CREATE MACRO statement.
+priv fn parse_duckdb_macro_body(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    mut spec: bloodglot.ir.FunctionSpec,
+) -> bool {
+    if !token_is_keyword(source, peek(state, tokens), "AS") {
+        fail_at_cursor(mut state, tokens, .UnsupportedStatement, "expected AS in DuckDB CREATE MACRO")
+        return false
+    }
+    state.cursor += 1
+    if token_is_keyword(source, peek(state, tokens), "TABLE") {
+        state.cursor += 1
+        spec.returns_table = true
+        let .Some(q) = parse_query(mut state, mut store, source, tokens, 1) else { return false }
+        spec.body_query = q
+    } else {
+        let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return false }
+        spec.body_expr = expr
+    }
+    true
+}
+
+/// Parses the `[RETURNS type] AS (expr)` portion of a BigQuery CREATE FUNCTION statement.
+priv fn parse_bigquery_function_body(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    mut spec: bloodglot.ir.FunctionSpec,
+) -> bool {
+    if token_is_keyword(source, peek(state, tokens), "RETURNS") {
+        state.cursor += 1
+        let .Some(rt) = parse_data_type(mut state, mut store, source, tokens, 1) else { return false }
+        spec.return_type = rt
+    }
+    if token_is_keyword(source, peek(state, tokens), "LANGUAGE") {
+        fail_at_cursor(mut state, tokens, .UnsupportedStatement, "non-SQL CREATE FUNCTION language is not modeled")
+        return false
+    }
+    if !token_is_keyword(source, peek(state, tokens), "AS") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "CREATE FUNCTION option is not modeled")
+        return false
+    }
+    state.cursor += 1
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .UnsupportedStatement, "external or procedural CREATE FUNCTION is not modeled")
+        return false
+    }
+    state.cursor += 1
+    let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return false }
+    if peek(state, tokens).kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing CREATE FUNCTION body")
+        return false
+    }
+    state.cursor += 1
+    spec.body_expr = expr
+    true
+}
+
+/// Parses LANGUAGE SQL, DETERMINISTIC, data-access, and COMMENT clauses before RETURN.
+priv fn parse_sql_function_options(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    mut spec: bloodglot.ir.FunctionSpec,
+) -> bool {
+    loop {
+        if !charge_step(mut state, tokens) { return false }
+        let tok = peek(state, tokens)
+        let second = peek_offset(state, tokens, 1)
+        if token_is_keyword(source, tok, "RETURN") {
+            state.cursor += 1
+            return true
+        }
+        if token_is_keyword(source, tok, "LANGUAGE") {
+            state.cursor += 1
+            if token_is_keyword(source, peek(state, tokens), "SQL") {
+                state.cursor += 1
+                spec.language_sql = true
+                continue
+            }
+            fail_at_cursor(mut state, tokens, .UnsupportedStatement, "non-SQL CREATE FUNCTION language is not modeled")
+            return false
+        }
+        if token_is_keyword(source, tok, "DETERMINISTIC") {
+            state.cursor += 1
+            spec.determinism = .Deterministic
+            continue
+        }
+        if token_is_keyword(source, tok, "NOT") && token_is_keyword(source, second, "DETERMINISTIC") {
+            state.cursor += 2
+            spec.determinism = .NotDeterministic
+            continue
+        }
+        if token_is_keyword(source, tok, "CONTAINS") && token_is_keyword(source, second, "SQL") {
+            state.cursor += 2
+            spec.data_access = .ContainsSql
+            continue
+        }
+        if token_is_keyword(source, tok, "READS")
+            && token_is_keyword(source, second, "SQL")
+            && token_is_keyword(source, peek_offset(state, tokens, 2), "DATA") {
+            state.cursor += 3
+            spec.data_access = .ReadsSqlData
+            continue
+        }
+        if token_is_keyword(source, tok, "COMMENT") {
+            state.cursor += 1
+            let .Some(text) = parse_option_text(mut state, mut store, source, tokens) else { return false }
+            spec.comment = text
+            continue
+        }
+        if token_is_keyword(source, tok, "AS") || token_is_keyword(source, tok, "USING") {
+            fail_at_cursor(mut state, tokens, .UnsupportedStatement, "external or procedural CREATE FUNCTION is not modeled")
+            return false
+        }
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "CREATE FUNCTION option is not modeled")
+        return false
+    }
+}
+
+/// Parses RETURNS, characteristic options, and RETURN body for Databricks/Spark/Trino SQL functions.
+priv fn parse_sql_function_body(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    mut spec: bloodglot.ir.FunctionSpec,
+) -> bool {
+    if token_is_keyword(source, peek(state, tokens), "RETURNS") {
+        state.cursor += 1
+        if token_is_keyword(source, peek(state, tokens), "TABLE") {
+            if !bloodglot.dialect.supports_table_function_ddl(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support RETURNS TABLE functions")
+                return false
+            }
+            state.cursor += 1
+            spec.returns_table = true
+            if peek(state, tokens).kind == .LParen {
+                let .Some(cols) = parse_function_param_list(mut state, mut store, source, tokens, true) else { return false }
+                spec.return_columns = cols
+            }
+        } else {
+            let .Some(rt) = parse_data_type(mut state, mut store, source, tokens, 1) else { return false }
+            spec.return_type = rt
+        }
+    }
+
+    if !parse_sql_function_options(mut state, mut store, source, tokens, mut spec) { return false }
+
+    let body_tok = peek(state, tokens)
+    let is_query_body = spec.returns_table
+        || token_is_keyword(source, body_tok, "SELECT")
+        || (token_is_keyword(source, body_tok, "WITH") && peek_offset(state, tokens, 1).kind != .LParen)
+    if is_query_body {
+        let .Some(q) = parse_query(mut state, mut store, source, tokens, 1) else { return false }
+        spec.body_query = q
+    } else {
+        let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return false }
+        spec.body_expr = expr
+    }
+    true
+}
+
+/// Parses a pure SQL CREATE FUNCTION or CREATE MACRO statement.
+priv fn parse_create_function(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    header: FunctionHeader,
+) -> Option<bloodglot.ir.StmtId> {
+    let start_tok = peek(state, tokens)
+    let mode = header.mode
+    state.cursor += header.token_count
+    if has_if_not_exists(source, tokens, state.cursor) {
+        if mode == .Replace {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "OR REPLACE and IF NOT EXISTS exclude each other")
+            return .None
+        }
+        mode = .IfNotExists
+        state.cursor += 3
+    }
+    if !bloodglot.dialect.supports_function_create_mode(state.spec.kind, mode) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect has no ${mode.as_str()} on CREATE FUNCTION")
+        return .None
+    }
+
+    let .Some(target) = parse_target_name(mut state, mut store, source, tokens) else { return .None }
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .UnsupportedStatement, "external or non-SQL CREATE FUNCTION is not modeled")
+        return .None
+    }
+    let .Some(params) = parse_function_param_list(mut state, mut store, source, tokens, false) else { return .None }
+
+    let spec = bloodglot.ir.FunctionSpec {
+        mode
+        temporary: header.temporary
+        is_macro: header.is_macro || state.spec.kind == .DuckDb
+        target
+        params
+        returns_table: false
+        return_type: bloodglot.ir.TYPE_NONE
+        return_columns: bloodglot.ir.LIST_EMPTY
+        language_sql: false
+        determinism: .Default
+        data_access: .Default
+        comment: bloodglot.ir.EXPR_NONE
+        body_expr: bloodglot.ir.EXPR_NONE
+        body_query: bloodglot.ir.REL_NONE
+    }
+    let parsed_body = if state.spec.kind == .DuckDb {
+        parse_duckdb_macro_body(mut state, mut store, source, tokens, mut spec)
+    } else if state.spec.kind == .BigQuery {
+        parse_bigquery_function_body(mut state, mut store, source, tokens, mut spec)
+    } else {
+        parse_sql_function_body(mut state, mut store, source, tokens, mut spec)
+    }
+    if !parsed_body { return .None }
+    .Some(store.push_function(spec, bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)))
+}

@@ -1,0 +1,441 @@
+/// Decimal precision/scale propagation and CTE output column type tracking for lowering.
+namespace bloodglot.rewrite
+
+/// Fixed decimal precision and scale pair propagated across arithmetic and averages.
+@derive(Copy, Eq, Show)
+priv struct DecimalScale {
+    pub precision: u8
+    pub scale: u8
+}
+
+/// Output column name, ValueKind, and optional DecimalScale recorded for a relational node.
+priv struct ColTypeEntry {
+    pub name: str
+    pub kind: ValueKind
+    pub scale: Option<DecimalScale>
+}
+
+/// Reads the inferred DecimalScale for an expression id, or None.
+priv fn get_scale(scales: Vec<Option<DecimalScale>>, id: bloodglot.ir.ExprId) -> Option<DecimalScale> {
+    if id.is_none() { return .None }
+    scales.get_cloned(id.index()) ?? .None
+}
+
+/// Records the inferred DecimalScale for an expression id, growing the table as needed.
+priv fn set_scale(mut scales: Vec<Option<DecimalScale>>, id: bloodglot.ir.ExprId, scale: Option<DecimalScale>) {
+    while scales.len() <= id.index() { scales.push(.None) }
+    scales[id.index()] = scale
+}
+
+/// Extracts precision and scale from a decimal or money IR DataType.
+priv fn scale_from_data_type(dtype: bloodglot.ir.DataType, source_spec: bloodglot.dialect.Spec) -> Option<DecimalScale> {
+    match dtype {
+        .Decimal { precision, scale } => .Some(DecimalScale { precision, scale }),
+        .Money => .Some(DecimalScale { precision: 19, scale: 4 }),
+        .SmallMoney => .Some(DecimalScale { precision: 10, scale: 4 }),
+        .DecimalBare => if source_spec.bare_decimal_fixed {
+            .Some(DecimalScale { precision: source_spec.default_decimal_precision, scale: source_spec.default_decimal_scale })
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Infers DecimalScale from a non-scientific decimal literal string.
+priv fn scale_from_decimal_lit(text: view str) -> Option<DecimalScale> {
+    let raw: [u8] = text
+    let int_digits: u64 = 0
+    let frac_digits: u64 = 0
+    let seen_dot = false
+    let seen_nonzero_int = false
+
+    for b in raw {
+        if b == 'e' || b == 'E' { return .None }
+        if b == '+' || b == '-' { continue }
+        if b == '.' {
+            if seen_dot { return .None }
+            seen_dot = true
+            continue
+        }
+        if b < '0' || b > '9' { return .None }
+        if seen_dot {
+            frac_digits += 1
+        } else {
+            if b != '0' { seen_nonzero_int = true }
+            if seen_nonzero_int { int_digits += 1 }
+        }
+    }
+
+    let total = int_digits + frac_digits
+    let precision = if total == 0 { 1 } else if total > 38 { 38 } else { total }
+    let scale = if frac_digits > precision { precision } else { frac_digits }
+    .Some(DecimalScale { precision: precision.to_u8(), scale: scale.to_u8() })
+}
+
+/// Resolves a column reference's DecimalScale from caller-supplied column_types.
+priv fn lookup_column_scale(
+    store: bloodglot.ir.Store,
+    expr_id: bloodglot.ir.ExprId,
+    node: bloodglot.ir.ExprNode,
+    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
+    derived_aliases: Vec<str>,
+    ident_from_derived: Vec<bool>,
+    spec: bloodglot.dialect.Spec,
+) -> Option<DecimalScale> {
+    if column_types.is_empty() { return .None }
+    match node {
+        .Ident { name, quoted } => {
+            if ident_from_derived.get_cloned(expr_id.index()) ?? false { return .None }
+            if store.interner.resolve(name) is .Some(n) {
+                let norm = bloodglot.resolve.normalize_ident_for_spec(n, quoted, spec)
+                if column_types.get_cloned_str(norm) is .Some(dt) { return scale_from_data_type(dt, spec) }
+                let lower = bloodglot.resolve.normalize_ident(n, .FoldLower)
+                if column_types.get_cloned_str(lower) is .Some(dt) { return scale_from_data_type(dt, spec) }
+            }
+            .None
+        },
+        .ColumnRef { ref_idx } => {
+            if store.col_ref_at(ref_idx) is .Some(cr) {
+                if store.interner.resolve(cr.column) is .Some(c) {
+                    let col_lower = bloodglot.resolve.normalize_ident(c, .FoldLower)
+                    let qual_is_derived = false
+                    if store.interner.resolve(cr.qualifier) is .Some(q) {
+                        let q_lower = bloodglot.resolve.normalize_ident(q, .FoldLower)
+                        if column_types.get_cloned_str("$q_lower.$col_lower") is .Some(dt) { return scale_from_data_type(dt, spec) }
+                        if derived_aliases.contains(q_lower) { qual_is_derived = true }
+                    }
+                    if !qual_is_derived {
+                        if column_types.get_cloned_str(col_lower) is .Some(dt) { return scale_from_data_type(dt, spec) }
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Infers initial DecimalScale for a leaf literal or column reference expression.
+priv fn infer_leaf_scale(
+    store: bloodglot.ir.Store,
+    expr_id: bloodglot.ir.ExprId,
+    node: bloodglot.ir.ExprNode,
+    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
+    derived_aliases: Vec<str>,
+    ident_from_derived: Vec<bool>,
+    spec: bloodglot.dialect.Spec,
+) -> Option<DecimalScale> {
+    match node {
+        .DecimalLit { text } => if store.interner.resolve(text) is .Some(raw) { scale_from_decimal_lit(raw) } else { .None },
+        .Ident { .. } | .ColumnRef { .. } => lookup_column_scale(store, expr_id, node, column_types, derived_aliases, ident_from_derived, spec),
+        _ => .None,
+    }
+}
+
+/// Clamps raw Spark Catalyst decimal precision and scale into valid (1..=38, 0..=p) bounds.
+priv fn adjust_catalyst_precision_scale(p_raw: i64, s_raw: i64) -> DecimalScale {
+    if p_raw <= 38 {
+        let p = if p_raw < 1 { 1 } else { p_raw.to_u8() }
+        let s = if s_raw < 0 { 0 } else if s_raw > p.to_i64() { p } else { s_raw.to_u8() }
+        return DecimalScale { precision: p, scale: s }
+    }
+    let int_digits = p_raw - s_raw
+    let min_scale = if s_raw < 6 { s_raw } else { 6 }
+    let adj_raw = 38 - int_digits
+    let adj_scale = if adj_raw > min_scale { adj_raw } else { min_scale }
+    let clamped_s = if adj_scale < 0 { 0 } else if adj_scale > 38 { 38 } else { adj_scale }
+    DecimalScale { precision: 38, scale: clamped_s.to_u8() }
+}
+
+/// Computes Spark Catalyst result DecimalScale for AVG(decimal).
+priv fn catalyst_avg_scale(arg: DecimalScale) -> DecimalScale {
+    adjust_catalyst_precision_scale(arg.precision.to_i64() + 4, arg.scale.to_i64() + 4)
+}
+
+/// Computes Spark Catalyst result DecimalScale for decimal division.
+priv fn catalyst_div_scale(left: DecimalScale, right: DecimalScale) -> DecimalScale {
+    let s1 = left.scale.to_i64()
+    let p1 = left.precision.to_i64()
+    let s2 = right.scale.to_i64()
+    let p2 = right.precision.to_i64()
+    let s_calc = s1 + p2 + 1
+    let s_raw = if s_calc > 6 { s_calc } else { 6 }
+    let p_raw = p1 - s1 + s2 + s_raw
+    adjust_catalyst_precision_scale(p_raw, s_raw)
+}
+
+/// Propagates DecimalScale across binary addition, subtraction, and multiplication.
+priv fn propagate_binary_scale(
+    op: bloodglot.ir.BinaryOp,
+    left_scale: Option<DecimalScale>,
+    right_scale: Option<DecimalScale>,
+) -> Option<DecimalScale> {
+    let .Some(a) = left_scale else { return .None }
+    let .Some(b) = right_scale else { return .None }
+    match op {
+        .Add | .Sub => {
+            let s = if a.scale >= b.scale { a.scale.to_i64() } else { b.scale.to_i64() }
+            let int_a = a.precision.to_i64() - a.scale.to_i64()
+            let int_b = b.precision.to_i64() - b.scale.to_i64()
+            let max_int = if int_a >= int_b { int_a } else { int_b }
+            .Some(adjust_catalyst_precision_scale(max_int + 1 + s, s))
+        },
+        .Mul => .Some(adjust_catalyst_precision_scale(a.precision.to_i64() + b.precision.to_i64() + 1, a.scale.to_i64() + b.scale.to_i64())),
+        _ => .None,
+    }
+}
+
+/// Merges DecimalScales across CASE or COALESCE branches when all non-null branches agree.
+priv fn merge_branch_scales(items: [Option<DecimalScale>], kinds: [ValueKind]) -> Option<DecimalScale> {
+    let shared: Option<DecimalScale> = .None
+    for idx in 0..items.len() {
+        if kinds[idx] == .Null { continue }
+        let .Some(current) = items[idx] else { return .None }
+        if shared is .Some(prev) {
+            if prev != current { return .None }
+        } else {
+            shared = .Some(current)
+        }
+    }
+    shared
+}
+
+/// Computes Snowflake result DecimalScale for division and AVG on fixed-scale numbers.
+priv fn snowflake_div_scale(arg: DecimalScale) -> DecimalScale {
+    let scale: u8 = if arg.scale <= 6 { arg.scale + 6 } else if arg.scale < 12 { 12 } else { arg.scale }
+    DecimalScale { precision: 38, scale }
+}
+
+/// Returns the target DecimalScale required to preserve source AVG scale rules across dialects.
+priv fn avg_target_decimal_scale(
+    arg_kind: ValueKind,
+    arg_scale: Option<DecimalScale>,
+    opts: Options,
+) -> Option<DecimalScale> {
+    if opts.source_dialect == opts.target_dialect { return .None }
+    if arg_kind == .Int {
+        if opts.source_dialect == .MySQL && opts.target_dialect != .MySQL { return .Some(DecimalScale { precision: 38, scale: 4 }) }
+        if (opts.source_dialect == .Snowflake || opts.source_dialect == .Netezza) && opts.target_dialect != .Snowflake && opts.target_dialect != .Netezza {
+            return .Some(DecimalScale { precision: 38, scale: 6 })
+        }
+        return .None
+    }
+    if arg_kind == .Decimal || arg_kind == .Money {
+        let .Some(dec) = arg_scale else { return .None }
+        if (opts.source_dialect == .Redshift || opts.source_dialect == .Trino) && opts.target_dialect != .Redshift && opts.target_dialect != .Trino {
+            return .Some(DecimalScale { precision: 38, scale: dec.scale })
+        }
+        if opts.source_dialect == .Snowflake && opts.target_dialect != .Snowflake { return .Some(snowflake_div_scale(dec)) }
+        if is_spark_family(opts.source_dialect) && !is_spark_family(opts.target_dialect) { return .Some(catalyst_avg_scale(dec)) }
+    }
+    .None
+}
+
+/// Returns the target DecimalScale required to preserve source division scale rules across dialects.
+priv fn div_target_decimal_scale(
+    lk: ValueKind,
+    rk: ValueKind,
+    ls: Option<DecimalScale>,
+    rs: Option<DecimalScale>,
+    opts: Options,
+) -> Option<DecimalScale> {
+    if opts.source_dialect == opts.target_dialect { return .None }
+    if lk == .Int && rk == .Int {
+        if opts.source_dialect == .MySQL && opts.target_dialect != .MySQL { return .Some(DecimalScale { precision: 38, scale: 4 }) }
+        if opts.source_dialect == .Snowflake && opts.target_dialect != .Snowflake { return .Some(DecimalScale { precision: 38, scale: 6 }) }
+        return .None
+    }
+    if opts.source_dialect == .Snowflake && opts.target_dialect != .Snowflake {
+        if (lk == .Decimal || lk == .Money) && (rk == .Decimal || rk == .Money || rk == .Int) {
+            if ls is .Some(a) { return .Some(snowflake_div_scale(a)) }
+        }
+        if lk == .Int && (rk == .Decimal || rk == .Money) { return .Some(DecimalScale { precision: 38, scale: 6 }) }
+    }
+    if is_spark_family(opts.source_dialect) && !is_spark_family(opts.target_dialect) {
+        if (lk == .Decimal || lk == .Money) && (rk == .Decimal || rk == .Money) {
+            if ls is .Some(a) && rs is .Some(b) { return .Some(catalyst_div_scale(a, b)) }
+        }
+    }
+    .None
+}
+
+/// Wraps an expression in CAST(ROUND(expr, scale) AS DECIMAL(precision, scale)).
+priv fn wrap_decimal_scale(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    target: DecimalScale,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+    mut scales: Vec<Option<DecimalScale>>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let scale_lit = push_int(mut store, target.scale.to_i64(), span)?
+    let rounded = push_builtin(mut store, .Round, [expr, scale_lit], .Decimal, span, mut weights, mut kinds)?
+    let dec_tid = store.push_type(.Decimal { precision: target.precision, scale: target.scale })
+    let weight = 2 + get_weight(weights, rounded)
+    charge_tree_weight(mut store, weight, span)?
+    let casted = store.push_expr_budgeted(.Cast { expr: rounded, target_type: dec_tid, try_cast: false }, span)?
+    set_weight(mut weights, casted, weight)
+    set_kind(mut kinds, casted, .Decimal)
+    set_scale(mut scales, casted, .Some(target))
+    .Ok(casted)
+}
+
+/// Wraps an AVG call with source decimal scale rounding when crossing dialects.
+priv fn restore_decimal_average(
+    mut store: bloodglot.ir.Store,
+    id: bloodglot.ir.ExprId,
+    func: bloodglot.ir.ExprId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+    mut scales: Vec<Option<DecimalScale>>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some((.Avg, _, args)) = aggregate_call(store, func) else { return .Ok(id) }
+    if args.len != 1 { return .Ok(id) }
+    let arg_id = store.expr_lists[args.start.to_u64()]
+    let .Some(target) = avg_target_decimal_scale(get_kind(kinds, arg_id), get_scale(scales, arg_id), opts) else { return .Ok(id) }
+    wrap_decimal_scale(mut store, id, target, span, mut weights, mut kinds, mut scales)
+}
+
+/// Computes the lowercase inferred column name of one projection item for CTE type propagation.
+priv fn output_column_name(store: bloodglot.ir.Store, item: bloodglot.ir.ProjectItem) -> str {
+    if !item.alias.is_none() {
+        if store.interner.resolve(item.alias) is .Some(a) { return bloodglot.resolve.normalize_ident(a, .FoldLower) }
+    }
+    match store.expr_at(peel_groups(store, item.expr)) {
+        .Some(.Ident { name, .. }) => if store.interner.resolve(name) is .Some(n) { bloodglot.resolve.normalize_ident(n, .FoldLower) } else { "" },
+        .Some(.ColumnRef { ref_idx }) => if store.col_ref_at(ref_idx) is .Some(cr) {
+            if store.interner.resolve(cr.column) is .Some(c) { bloodglot.resolve.normalize_ident(c, .FoldLower) } else { "" }
+        } else {
+            ""
+        },
+        _ => "",
+    }
+}
+
+/// Records inferred output column ValueKinds and DecimalScales for a relational node.
+priv fn record_rel_outputs(
+    store: bloodglot.ir.Store,
+    orig_id: bloodglot.ir.RelId,
+    node: bloodglot.ir.RelNode,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    kinds: Vec<ValueKind>,
+    scales: Vec<Option<DecimalScale>>,
+    mut rel_outputs: Vec<Vec<ColTypeEntry>>,
+) {
+    let entries: Vec<ColTypeEntry> = []
+    match node {
+        .Project { items, .. } => {
+            let start = items.start.to_u64()
+            for offset in 0..items.len.to_u64() {
+                let item = store.project_items[start + offset]
+                let mapped = map_expr(expr_map, item.expr)
+                entries.push(ColTypeEntry { name: output_column_name(store, item), kind: get_kind(kinds, mapped), scale: get_scale(scales, mapped) })
+            }
+        },
+        .Filter { input, .. } | .Aggregate { input, .. } | .Windows { input, .. } | .Qualify { input, .. } | .Sort { input, .. } => {
+            if !input.is_none() && input.index() < rel_outputs.len() {
+                for entry in rel_outputs[input.index()] {
+                    entries.push(ColTypeEntry { name: entry.name.clone(), kind: entry.kind, scale: entry.scale })
+                }
+            }
+        },
+        .SetOp { left, right, .. } => {
+            if !left.is_none() && left.index() < rel_outputs.len() && !right.is_none() && right.index() < rel_outputs.len() {
+                let left_cols = rel_outputs[left.index()].clone()
+                let right_cols = rel_outputs[right.index()].clone()
+                if left_cols.len() == right_cols.len() {
+                    for idx in 0..left_cols.len() {
+                        let lk = left_cols[idx].kind
+                        let rk = right_cols[idx].kind
+                        let merged_k = if lk == rk { lk } else if lk == .Null { rk } else if rk == .Null { lk } else { ValueKind.Unknown }
+                        let merged_s: Option<DecimalScale> = if left_cols[idx].scale == right_cols[idx].scale {
+                            left_cols[idx].scale
+                        } else if lk == .Null {
+                            right_cols[idx].scale
+                        } else if rk == .Null {
+                            left_cols[idx].scale
+                        } else {
+                            .None
+                        }
+                        entries.push(ColTypeEntry { name: left_cols[idx].name.clone(), kind: merged_k, scale: merged_s })
+                    }
+                }
+            }
+        },
+        .SubqueryScan { rel, .. } => {
+            if !rel.is_none() && rel.index() < rel_outputs.len() {
+                for entry in rel_outputs[rel.index()] {
+                    entries.push(ColTypeEntry { name: entry.name.clone(), kind: entry.kind, scale: entry.scale })
+                }
+            }
+        },
+        _ => {},
+    }
+    if orig_id.index() < rel_outputs.len() { rel_outputs[orig_id.index()] = entries }
+}
+
+/// Inserts a derived column's qualified and unqualified type entry, widening conflicting duplicates to Unknown.
+priv fn register_derived_column(
+    rel_alias: str,
+    entry: ColTypeEntry,
+    mut derived_col_types: std.SecureMap<str, (ValueKind, Option<DecimalScale>)>,
+) {
+    if entry.name.is_empty() || entry.kind == .Unknown { return }
+    if !rel_alias.is_empty() { derived_col_types.insert("$rel_alias.${entry.name}", (entry.kind, entry.scale)) }
+    if derived_col_types.get_cloned_str(entry.name) is .Some((prev_k, prev_s)) {
+        if prev_k != entry.kind || prev_s != entry.scale {
+            derived_col_types.insert(entry.name.clone(), (.Unknown, .None))
+        }
+    } else {
+        derived_col_types.insert(entry.name.clone(), (entry.kind, entry.scale))
+    }
+}
+
+/// Registers all recorded output column types of a CTE into derived_col_types.
+priv fn bind_cte_outputs(
+    store: bloodglot.ir.Store,
+    cte_name: bloodglot.ir.SymId,
+    cte_rel: bloodglot.ir.RelId,
+    rel_outputs: Vec<Vec<ColTypeEntry>>,
+    mut derived_col_types: std.SecureMap<str, (ValueKind, Option<DecimalScale>)>,
+) {
+    if cte_rel.is_none() || cte_rel.index() >= rel_outputs.len() { return }
+    let alias_lower = if store.interner.resolve(cte_name) is .Some(n) { bloodglot.resolve.normalize_ident(n, .FoldLower) } else { "" }
+    for entry in rel_outputs[cte_rel.index()] { register_derived_column(alias_lower, entry, mut derived_col_types) }
+}
+
+/// Looks up the inferred ValueKind and DecimalScale of a column reading from a CTE or derived scope.
+priv fn lookup_derived_col(
+    store: bloodglot.ir.Store,
+    orig_id: bloodglot.ir.ExprId,
+    node: bloodglot.ir.ExprNode,
+    derived_aliases: Vec<str>,
+    ident_from_derived: Vec<bool>,
+    derived_col_types: std.SecureMap<str, (ValueKind, Option<DecimalScale>)>,
+) -> Option<(ValueKind, Option<DecimalScale>)> {
+    if derived_col_types.is_empty() { return .None }
+    match node {
+        .Ident { name, .. } => {
+            if !(ident_from_derived.get_cloned(orig_id.index()) ?? false) { return .None }
+            if store.interner.resolve(name) is .Some(n) {
+                return derived_col_types.get_cloned_str(bloodglot.resolve.normalize_ident(n, .FoldLower))
+            }
+            .None
+        },
+        .ColumnRef { ref_idx } => {
+            if store.col_ref_at(ref_idx) is .Some(cr) {
+                if store.interner.resolve(cr.qualifier) is .Some(q) && store.interner.resolve(cr.column) is .Some(c) {
+                    let q_lower = bloodglot.resolve.normalize_ident(q, .FoldLower)
+                    let c_lower = bloodglot.resolve.normalize_ident(c, .FoldLower)
+                    if derived_aliases.contains(q_lower) { return derived_col_types.get_cloned_str("$q_lower.$c_lower") }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}

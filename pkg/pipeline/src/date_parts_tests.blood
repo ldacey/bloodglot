@@ -1,0 +1,32 @@
+namespace bloodglot.pipeline
+
+test "pipeline converts date parts by their documented meaning" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str, str)> = [
+        ("databricks", .DuckDb, "EXTRACT(DOW FROM d)", "EXTRACT(ISODOW FROM d) % 7 + 1"),
+        ("duckdb", .Databricks, "EXTRACT(DOW FROM d)", "EXTRACT(DAYOFWEEK_ISO FROM d) % 7"),
+        ("databricks", .Snowflake, "EXTRACT(WEEK FROM d)", "EXTRACT(WEEKISO FROM d)"),
+        ("tsql", .Databricks, "DATEPART(isowk, d)", "EXTRACT(WEEK FROM d)"),
+        ("databricks", .TSql, "EXTRACT(W FROM d)", "DATEPART(ISO_WEEK, d)"),
+        ("snowflake", .DuckDb, "EXTRACT(YEAROFWEEKISO FROM d)", "EXTRACT(ISOYEAR FROM d)"),
+        ("bigquery", .Databricks, "EXTRACT(DAYOFWEEK FROM d)", "EXTRACT(DAYOFWEEK FROM d)"),
+        ("duckdb", .Spark, "EXTRACT(SECOND FROM d)", "CAST(FLOOR(EXTRACT(SECOND FROM d)) AS INT)"),
+        ("postgres", .DuckDb, "EXTRACT(SECOND FROM d)", "CAST(EXTRACT(MICROSECOND FROM d) / 1000000.0 AS DECIMAL(8, 6))"),
+        ("databricks", .Databricks, "EXTRACT(DAYOFWEEK_ISO FROM d)", "EXTRACT(DAYOFWEEK_ISO FROM d)"),
+        ("tsql", .TSql, "DATEPART(dw, d)", "DATEPART(WEEKDAY, d)"),
+    ]
+    for (source, target, text, expected) in cases {
+        assert sql_text(source, target, "SELECT $text FROM t") == "SELECT $expected FROM t"
+    }
+}
+
+test "pipeline fails closed on date parts without one meaning" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str)> = [
+        ("tsql", .Databricks, "DATEPART(dw, d)"),
+        ("snowflake", .Databricks, "EXTRACT(DOW FROM d)"),
+        ("duckdb", .Databricks, "EXTRACT(EPOCH FROM d)"),
+        ("databricks", .TSql, "EXTRACT(YEAROFWEEK FROM d)"),
+        ("databricks", .Snowflake, "EXTRACT(SECOND FROM d)"),
+        ("databricks", .Databricks, "EXTRACT(FORTNIGHT FROM d)"),
+    ]
+    for (source, target, text) in cases { assert sql_text(source, target, "SELECT $text FROM t") == "failed: unsupported_construct" }
+}

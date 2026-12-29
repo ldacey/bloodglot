@@ -1,0 +1,151 @@
+namespace bloodglot.pipeline
+
+test "ordered string aggregation lowers between LISTAGG and STRING_AGG with null ordering" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str, str)> = [
+        (
+            "databricks",
+            .DuckDb,
+            "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY k) AS s FROM t",
+            "SELECT STRING_AGG(v, ',' ORDER BY k NULLS FIRST) AS s FROM t",
+        ),
+        (
+            "databricks",
+            .DuckDb,
+            "SELECT LISTAGG(DISTINCT v, ',') WITHIN GROUP (ORDER BY v) AS s FROM t",
+            "SELECT STRING_AGG(DISTINCT v, ',' ORDER BY v NULLS FIRST) AS s FROM t",
+        ),
+        (
+            "databricks",
+            .DuckDb,
+            "SELECT LISTAGG(v) WITHIN GROUP (ORDER BY k DESC) AS s FROM t",
+            "SELECT STRING_AGG(v, '' ORDER BY k DESC) AS s FROM t",
+        ),
+        (
+            "duckdb",
+            .Databricks,
+            "SELECT STRING_AGG(v, ',' ORDER BY k) AS s FROM t",
+            "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY k NULLS LAST) AS s FROM t",
+        ),
+        (
+            "duckdb",
+            .Databricks,
+            "SELECT STRING_AGG(v) AS s FROM t",
+            "SELECT LISTAGG(v, ',') AS s FROM t",
+        ),
+        (
+            "duckdb",
+            .Snowflake,
+            "SELECT STRING_AGG(DISTINCT v, ',' ORDER BY v DESC) AS s FROM t",
+            "SELECT CASE WHEN COUNT(v) = 0 THEN NULL ELSE LISTAGG(DISTINCT v, ',') WITHIN GROUP (ORDER BY v DESC NULLS LAST) END AS s FROM t",
+        ),
+        (
+            "snowflake",
+            .DuckDb,
+            "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY k) AS s FROM t",
+            "SELECT COALESCE(STRING_AGG(v, ',' ORDER BY k), '') AS s FROM t",
+        ),
+        (
+            "tsql",
+            .DuckDb,
+            "SELECT STRING_AGG(v, '|') WITHIN GROUP (ORDER BY k) AS s FROM t",
+            "SELECT STRING_AGG(v, '|' ORDER BY k NULLS FIRST) AS s FROM t",
+        ),
+        (
+            "databricks",
+            .TSql,
+            "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY k) AS s FROM t",
+            "SELECT STRING_AGG(v, ',') WITHIN GROUP (ORDER BY k) AS s FROM t",
+        ),
+    ]
+    for (source, target, sql, expected) in cases {
+        assert sql_text(source, target, sql) == expected
+    }
+}
+
+test "ordered string aggregation enforces DISTINCT ORDER BY rules and traces lineage" {
+    assert sql_text("duckdb", .Databricks, "SELECT STRING_AGG(DISTINCT v, ',' ORDER BY k) FROM t") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Snowflake, "SELECT STRING_AGG(DISTINCT v, ',' ORDER BY k) FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .TSql, "SELECT LISTAGG(DISTINCT v, ',') WITHIN GROUP (ORDER BY v) FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .SQLite, "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY k) FROM t") == "failed: function_unsupported"
+
+    let res: Outcome = compile(Request.sql(
+        "databricks",
+        .DuckDb,
+        "SELECT o.dept, LISTAGG(o.item, o.sep) WITHIN GROUP (ORDER BY o.seq) AS items FROM orders AS o GROUP BY ALL"
+    ))
+    assert res.status == .Compiled
+    assert res.outputs.len() == 2
+    assert res.outputs[1].name == "items"
+    assert res.outputs[1].inputs.contains("orders.item")
+    assert res.outputs[1].inputs.contains("orders.sep")
+    assert res.outputs[1].inputs.contains("orders.seq")
+
+    let a: Outcome = compile(Request.sql("databricks", .Databricks, "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY k) FROM t"))
+    let b: Outcome = compile(Request.sql("duckdb", .DuckDb, "SELECT STRING_AGG(v, ',' ORDER BY k) FROM t"))
+    assert a.status == .Compiled && b.status == .Compiled
+    assert a.fingerprint_blake3 == b.fingerprint_blake3
+}
+
+test "e4 scalar function map lowers across targets and fails closed outside proven domain" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str, str)> = [
+        ("databricks", .DuckDb, "STARTSWITH('abcdef', 'abc')", "STARTS_WITH('abcdef', 'abc')"),
+        ("databricks", .DuckDb, "ENDSWITH('abcdef', 'def')", "ENDS_WITH('abcdef', 'def')"),
+        ("databricks", .DuckDb, "CONTAINS('abcdef', 'bcd')", "CONTAINS('abcdef', 'bcd')"),
+        ("databricks", .DuckDb, "CONTAINS('abcdef', NULL)", "CONTAINS('abcdef', CAST(NULL AS VARCHAR))"),
+        ("databricks", .Snowflake, "STARTSWITH(a, 'x')", "STARTSWITH(a, 'x')"),
+        ("databricks", .Snowflake, "CONTAINS(a, 'x')", "CONTAINS(a, 'x')"),
+        ("databricks", .DuckDb, "ADD_MONTHS(DATE'2024-01-31', 1)", "CAST((CAST('2024-01-31' AS DATE) + CAST(1 AS BIGINT) * INTERVAL 1 MONTH) AS DATE)"),
+        ("databricks", .DuckDb, "DAYOFWEEK(DATE'2024-01-07')", "EXTRACT(ISODOW FROM CAST('2024-01-07' AS DATE)) % 7 + 1"),
+        ("databricks", .DuckDb, "WEEKOFYEAR(DATE'2024-01-01')", "EXTRACT(WEEK FROM CAST('2024-01-01' AS DATE))"),
+        ("databricks", .Snowflake, "DAYOFWEEK(d)", "EXTRACT(DAYOFWEEKISO FROM d) % 7 + 1"),
+        ("databricks", .Snowflake, "WEEKOFYEAR(d)", "EXTRACT(WEEKISO FROM d)"),
+        ("databricks", .DuckDb, "SUBSTRING_INDEX('a.b.c.d', '.', 2)", "ARRAY_TO_STRING(STRING_SPLIT('a.b.c.d', '.')[1:2], '.')"),
+        ("databricks", .DuckDb, "SUBSTRING_INDEX('a.b.c.d', '.', -2)", "ARRAY_TO_STRING(STRING_SPLIT('a.b.c.d', '.')[-2:], '.')"),
+        ("databricks", .DuckDb, "SUBSTRING_INDEX('a.b', '.', 0)", "''"),
+        ("databricks", .DuckDb, "GET_JSON_OBJECT(j, '$.a.b')", "JSON_EXTRACT_STRING(CAST(j AS VARCHAR), '$.a.b')"),
+        ("databricks", .DuckDb, "REGEXP_EXTRACT('a1_b2', '([a-z])([0-9])')", "REGEXP_EXTRACT('a1_b2', '([a-z])([0-9])', 1)"),
+        ("duckdb", .Databricks, "REGEXP_EXTRACT(s, '([a-z]+)')", "REGEXP_EXTRACT(s, '([a-z]+)', 0)"),
+        ("databricks", .DuckDb, "REGEXP_EXTRACT_ALL('a1_b2', '([a-z][0-9])', 1)", "REGEXP_EXTRACT_ALL('a1_b2', '([a-z][0-9])', 1)"),
+        ("databricks", .DuckDb, "TO_DATE('2024-05-15')", "CAST('2024-05-15' AS DATE)"),
+        ("databricks", .DuckDb, "TO_DATE('2024-05-15', 'yyyy-MM-dd')", "CAST(STRPTIME('2024-05-15', '%Y-%m-%d') AS DATE)"),
+        ("databricks", .DuckDb, "TO_TIMESTAMP('2024-05-15 13:45:00')", "CAST('2024-05-15 13:45:00' AS TIMESTAMP)"),
+        ("databricks", .DuckDb, "TO_TIMESTAMP(1659981729)", "TO_TIMESTAMP(1659981729)"),
+        ("databricks", .DuckDb, "DATE_FORMAT(TIMESTAMP'2024-05-15 13:45:09', 'yyyy-MM-dd HH:mm:ss')", "STRFTIME(CAST('2024-05-15 13:45:09' AS TIMESTAMP), '%Y-%m-%d %H:%M:%S')"),
+        ("databricks", .Snowflake, "DATE_FORMAT(TIMESTAMP'2024-05-15 13:45:09', 'yyyy-MM-dd HH:mm:ss')", "TO_CHAR(CAST('2024-05-15 13:45:09' AS TIMESTAMP), 'YYYY-MM-DD HH24:MI:SS')"),
+        ("databricks", .DuckDb, "ARRAY_COMPACT(ARRAY(1, NULL, 2, NULL, 3))", "LIST_FILTER([1, NULL, 2, NULL, 3], LAMBDA _x : _x IS NOT NULL)"),
+        ("databricks", .Snowflake, "ARRAY_COMPACT(arr)", "ARRAY_COMPACT(arr)"),
+    ]
+    for (source, target, expr, expected) in cases {
+        assert sql_text(source, target, "SELECT $expr FROM t") == "SELECT $expected FROM t"
+    }
+
+    let typed_req: Request = Request {
+        mode: "stmt"
+        source_lang: "databricks"
+        target_dialect: .DuckDb
+        text: "SELECT ADD_MONTHS(d, n), TO_TIMESTAMP(epoch_s), DATE_FORMAT(ts, 'yyyy-MM-dd') FROM t"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: [
+            ColumnType { name: "d", type_sql: "DATE" },
+            ColumnType { name: "n", type_sql: "INT" },
+            ColumnType { name: "epoch_s", type_sql: "BIGINT" },
+            ColumnType { name: "ts", type_sql: "TIMESTAMP" },
+        ]
+    }
+    let typed_res: Outcome = compile(typed_req)
+    assert typed_res.status == .Compiled
+
+    assert sql_text("databricks", .TSql, "SELECT CONTAINS(a, 'b') FROM t") == "failed: function_unsupported"
+    assert sql_text("tsql", .DuckDb, "SELECT CONTAINS(a, 'b') FROM t") == "failed: function_unsupported"
+    assert sql_text("oracle", .DuckDb, "SELECT ADD_MONTHS(DATE'2023-02-28', 1) FROM dual") == "failed: function_unsupported"
+    assert sql_text("snowflake", .DuckDb, "SELECT DAYOFWEEK(d) FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .DuckDb, "SELECT SUBSTRING_INDEX(a, b, 2) FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .DuckDb, "SELECT GET_JSON_OBJECT(j, '$.a[*]') FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .DuckDb, "SELECT REGEXP_EXTRACT(s, '([a-z])', 2) FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .DuckDb, "SELECT TO_DATE(s, 'yyyy-MMM-dd') FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .DuckDb, "SELECT TO_TIMESTAMP(x) FROM t") == "failed: operator_ambiguous"
+}

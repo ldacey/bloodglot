@@ -1,0 +1,91 @@
+-- Measure: Page 2 - Insight - Performance Analysis
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR SelectedCityName = SELECTEDVALUE('City Lookup'[City], "No City")
+VAR CurrentYear = MAX('City Metrics'[Year])
+
+
+VAR LivabilityScore = [Avg Livability Score]
+VAR HousingScore = [Avg Housing Affordability]
+VAR TransitScore = [Avg Transit Score]
+VAR GreenScore = [Avg Green Space]
+VAR EmissionsScore = [Avg Emissions]
+
+
+VAR MaxScore = MAX(LivabilityScore, MAX(HousingScore, MAX(TransitScore, MAX(GreenScore, EmissionsScore))))
+VAR StrongestDimension = 
+    SWITCH(
+        TRUE(),
+        MaxScore = LivabilityScore, "livability",
+        MaxScore = HousingScore, "housing affordability",
+        MaxScore = TransitScore, "transit infrastructure",
+        MaxScore = GreenScore, "green space coverage",
+        MaxScore = EmissionsScore, "emissions control",
+        "performance"
+    )
+
+
+VAR MinScore = MIN(LivabilityScore, MIN(HousingScore, MIN(TransitScore, MIN(GreenScore, EmissionsScore))))
+VAR WeakestDimension = 
+    SWITCH(
+        TRUE(),
+        MinScore = LivabilityScore, "livability",
+        MinScore = HousingScore, "housing affordability",
+        MinScore = TransitScore, "transit quality",
+        MinScore = GreenScore, "green space availability",
+        MinScore = EmissionsScore, "emissions management",
+        "dimension"
+    )
+
+
+VAR AvgScore = (LivabilityScore + HousingScore + TransitScore + GreenScore + EmissionsScore) / 5
+VAR Variancee = 
+    (POWER(LivabilityScore - AvgScore, 2) + 
+     POWER(HousingScore - AvgScore, 2) + 
+     POWER(TransitScore - AvgScore, 2) + 
+     POWER(GreenScore - AvgScore, 2) + 
+     POWER(EmissionsScore - AvgScore, 2)) / 5
+VAR IsBalanced = Variancee < 200
+
+
+VAR OverallCategory = 
+    SWITCH(
+        TRUE(),
+        AvgScore >= 70, "strong",
+        AvgScore >= 50, "moderate",
+        "developing"
+    )
+
+
+VAR DimensionsAboveAvg = 
+    IF(LivabilityScore > AvgScore, 1, 0) +
+    IF(HousingScore > AvgScore, 1, 0) +
+    IF(TransitScore > AvgScore, 1, 0) +
+    IF(GreenScore > AvgScore, 1, 0) +
+    IF(EmissionsScore > AvgScore, 1, 0)
+
+RETURN
+"<div style='font-family:Segoe UI,system-ui,sans-serif;padding:10px 14px;background:transparent;border-left:3px solid #0066CC;border-radius:6px;line-height:1.45;overflow:hidden;height:auto;max-height:100%;box-sizing:border-box'>" &
+ 
+  "<div style='font-size:16px;font-weight:600;color:#0A1628;margin-bottom:6px'>" &
+    SelectedCityName & " demonstrates " & OverallCategory & " urban performance " &
+  "</div>" &
+ 
+  "<div style='font-size:13px;color:#475569;font-weight:400;line-height:1.5'>" &
+    "Excels in <span style='font-weight:600;color:#0066CC'>" & StrongestDimension & "</span> (" & FORMAT(MaxScore, "0.0") & "%), " &
+    "while <span style='font-weight:600;color:#0066CC'>" & WeakestDimension & "</span> (" & FORMAT(MinScore, "0.0") & "%) " &
+    "presents the key development opportunity. " &
+    
+    IF(
+        IsBalanced,
+        "Performance is <span style='font-weight:600;color:#059669'>well-balanced</span> across metrics.",
+        "<span style='font-weight:600;color:#DC2626'>Variance</span> suggests focused intervention potential."
+    ) &
+    
+    " <span style='font-weight:600'>" & DimensionsAboveAvg & "/5 dimensions</span> exceed baseline." &
+  "</div>" &
+ 
+
+"</div>"

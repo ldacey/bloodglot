@@ -1,0 +1,91 @@
+namespace bloodglot.lineage
+
+test "lineage extracts projection provenance and row-affecting filter and order-limit columns" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let orders_sym: bloodglot.ir.SymId = store.interner.intern("orders")
+    let o_alias: bloodglot.ir.SymId = store.interner.intern("o")
+    let id_sym: bloodglot.ir.SymId = store.interner.intern("id")
+    let status_sym: bloodglot.ir.SymId = store.interner.intern("status")
+    let created_sym: bloodglot.ir.SymId = store.interner.intern("created_at")
+
+    let scan: bloodglot.ir.RelId = store.push_table_scan(
+        bloodglot.ir.TableScanSpec {
+            catalog: bloodglot.ir.SYM_NONE
+            catalog_quoted: false
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            table: orders_sym
+            table_quoted: false
+            alias: o_alias
+            alias_quoted: false
+        },
+        bloodglot.ir.Span.new(0, 10)
+    )
+    let status_ref: bloodglot.ir.ExprId = store.push_col_ref(
+        bloodglot.ir.ColumnRefSpec { schema: bloodglot.ir.SYM_NONE, schema_quoted: false, qualifier: o_alias, qualifier_quoted: false, column: status_sym, column_quoted: false },
+        bloodglot.ir.Span.new(0, 8)
+    )
+    let open_lit: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("open"), national: false }, bloodglot.ir.Span.new(0, 6))
+    let pred: bloodglot.ir.ExprId = store.push_expr(.Binary { op: .Eq, left: status_ref, right: open_lit }, bloodglot.ir.Span.new(0, 15))
+    let filt: bloodglot.ir.RelId = store.push_rel(.Filter { input: scan, predicate: pred }, bloodglot.ir.Span.new(0, 20))
+
+    let id_ref: bloodglot.ir.ExprId = store.push_col_ref(
+        bloodglot.ir.ColumnRefSpec { schema: bloodglot.ir.SYM_NONE, schema_quoted: false, qualifier: o_alias, qualifier_quoted: false, column: id_sym, column_quoted: false },
+        bloodglot.ir.Span.new(0, 4)
+    )
+    let items: bloodglot.ir.ListRange = store.push_project_items([
+        bloodglot.ir.ProjectItem { expr: id_ref, alias: bloodglot.ir.SYM_NONE, quoted: false }
+    ])
+    let proj: bloodglot.ir.RelId = store.push_rel(.Project { input: filt, items, distinct: false }, bloodglot.ir.Span.new(0, 25))
+
+    let created_ref: bloodglot.ir.ExprId = store.push_col_ref(
+        bloodglot.ir.ColumnRefSpec { schema: bloodglot.ir.SYM_NONE, schema_quoted: false, qualifier: o_alias, qualifier_quoted: false, column: created_sym, column_quoted: false },
+        bloodglot.ir.Span.new(0, 12)
+    )
+    let keys: bloodglot.ir.ListRange = store.push_sort_keys([
+        bloodglot.ir.SortKey { expr: created_ref, descending: true, null_order: .Default }
+    ])
+    let lim: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 5 }, bloodglot.ir.Span.new(0, 1))
+    let sorted: bloodglot.ir.RelId = store.push_rel(.Sort { input: proj, keys, limit: lim, offset: bloodglot.ir.EXPR_NONE }, bloodglot.ir.Span.new(0, 35))
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: sorted }, bloodglot.ir.Span.new(0, 35))
+
+    let report: Report = extract_stmt(store, stmt, bloodglot.dialect.spec_for(.DuckDb))
+    assert report.outputs.len() == 1
+    assert report.outputs[0].name == "id"
+    assert report.outputs[0].provenance == .Exact { table: "orders", column: "id" }
+    assert report.row_columns.contains("o.status")
+    assert report.row_columns.contains("o.created_at")
+    assert report.row_tables.contains("orders")
+}
+
+test "lineage names create view outputs from the view column list" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let absent: bloodglot.ir.SymId = bloodglot.ir.SYM_NONE
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let orders: bloodglot.ir.TableScanSpec = bloodglot.ir.TableScanSpec {
+        catalog: absent
+        catalog_quoted: false
+        schema: absent
+        schema_quoted: false
+        table: store.interner.intern("orders")
+        table_quoted: false
+        alias: absent
+        alias_quoted: false
+    }
+    let scan: bloodglot.ir.RelId = store.push_table_scan(orders, span)
+    let id_ref: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("id"), quoted: false }, span)
+    let items: bloodglot.ir.ListRange = store.push_project_items([bloodglot.ir.ProjectItem { expr: id_ref, alias: absent, quoted: false }])
+    let query: bloodglot.ir.RelId = store.push_rel(.Project { input: scan, items, distinct: false }, span)
+    let renamed: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("order_id"), quoted: false }, span)
+    let columns: bloodglot.ir.ListRange = store.push_expr_list([renamed])
+    let view_name: bloodglot.ir.TableScanSpec = orders
+    view_name.table = store.interner.intern("order_view")
+    let written: bloodglot.ir.WriteSpec = bloodglot.ir.WriteSpec.for_target(.CreateView, .Replace, view_name)
+    written.columns = columns
+    let stmt: bloodglot.ir.StmtId = store.push_write(written, query, span)
+
+    let report: Report = extract_stmt(store, stmt, bloodglot.dialect.spec_for(.DuckDb))
+    assert report.outputs.len() == 1 && report.outputs[0].name == "order_id"
+    assert report.outputs[0].provenance == .Exact { table: "orders", column: "id" }
+    assert report.physical_tables == ["orders"] && report.used_columns == ["id"]
+}

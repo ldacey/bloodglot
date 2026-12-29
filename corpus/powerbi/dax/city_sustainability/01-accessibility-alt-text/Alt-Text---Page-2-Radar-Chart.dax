@@ -1,0 +1,58 @@
+-- Measure: Alt Text - Page 2 Radar Chart
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CityName = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR CurrentYear = SELECTEDVALUE('City Metrics'[Year], 2024)
+
+
+VAR LivabilityScore = [Avg Livability Score]
+VAR HousingScore = [Avg Housing Affordability]
+VAR TransitScore = [Avg Transit Score]
+VAR GreenScore = [Avg Green Space]
+VAR EmissionsScore = [Avg Emissions]
+
+
+VAR BaselineScore = (LivabilityScore + HousingScore + TransitScore + GreenScore + EmissionsScore) / 5
+
+
+VAR MaxScore = MAX(LivabilityScore, MAX(HousingScore, MAX(TransitScore, MAX(GreenScore, EmissionsScore))))
+VAR StrongestDimension = 
+    SWITCH(
+        TRUE(),
+        MaxScore = LivabilityScore, "Livability Index",
+        MaxScore = HousingScore, "Housing Affordability",
+        MaxScore = TransitScore, "Transit Quality",
+        MaxScore = GreenScore, "Green Space",
+        MaxScore = EmissionsScore, "Emissions",
+        "performance"
+    )
+
+
+VAR MinScore = MIN(LivabilityScore, MIN(HousingScore, MIN(TransitScore, MIN(GreenScore, EmissionsScore))))
+VAR WeakestDimension = 
+    SWITCH(
+        TRUE(),
+        MinScore = LivabilityScore, "Livability Index",
+        MinScore = HousingScore, "Housing Affordability",
+        MinScore = TransitScore, "Transit Quality",
+        MinScore = GreenScore, "Green Space",
+        MinScore = EmissionsScore, "Emissions",
+        "dimension"
+    )
+
+VAR AltText = 
+    "Pentagon radar chart showing five urban performance dimensions for " & CityName & " in " & CurrentYear & ". " &
+    "Transit Quality: " & FORMAT(TransitScore, "0.0") & "%, " &
+    "Livability Index: " & FORMAT(LivabilityScore, "0.0") & "%, " &
+    "Green Space: " & FORMAT(GreenScore, "0.0") & "%, " &
+    "Housing Affordability: " & FORMAT(HousingScore, "0.0") & "%, " &
+    "Emissions: " & FORMAT(EmissionsScore, "0.0") & "%. " &
+    "Overall baseline is " & FORMAT(BaselineScore, "0.0") & "%. " &
+    "Strongest dimension is " & StrongestDimension & " at " & FORMAT(MaxScore, "0.0") & "%. " &
+    "Weakest dimension is " & WeakestDimension & " at " & FORMAT(MinScore, "0.0") & "%. " &
+    "The chart uses a 0-100% scale with concentric circles at 25%, 50%, 75%, and 100% for reference."
+
+RETURN
+AltText

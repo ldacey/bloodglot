@@ -1,0 +1,11 @@
+/// Manifest for bloodglot.cli native command-line compiler and batch runner.
+Package {
+    name: "bloodglot.cli"
+    caps: [.Fs, .Stdio, .Env, .Random]
+    test_caps: [.Fs, .Stdio, .Env, .Random]
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+        Dep { name: "bloodglot.dialect", caps: [] }
+        Dep { name: "bloodglot.pipeline", caps: [] }
+    ]
+}

@@ -1,0 +1,213 @@
+namespace bloodglot.emit
+
+test "emitter formats dialect quotes, escaping, try_cast, double negation, and null-safe equality" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let col_sym: bloodglot.ir.SymId = store.interner.intern("Order Details")
+    let col_expr: bloodglot.ir.ExprId = store.push_expr(.Ident { name: col_sym, quoted: true }, bloodglot.ir.Span.new(0, 13))
+    let dec_tid: bloodglot.ir.TypeId = store.push_type(.Decimal { precision: 19, scale: 4 })
+    let cast_expr: bloodglot.ir.ExprId = store.push_expr(.Cast { expr: col_expr, target_type: dec_tid, try_cast: true }, bloodglot.ir.Span.new(0, 20))
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: cast_expr }, bloodglot.ir.Span.new(0, 20))
+
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("TRY_CAST(\"Order Details\" AS DECIMAL(19, 4))")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Databricks)) == .Ok("TRY_CAST(`Order Details` AS DECIMAL(19, 4))")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.TSql)) == .Ok("TRY_CAST([Order Details] AS DECIMAL(19, 4))")
+
+    let one: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 1 }, bloodglot.ir.Span.new(0, 1))
+    let neg1: bloodglot.ir.ExprId = store.push_expr(.Unary { op: .Neg, operand: one }, bloodglot.ir.Span.new(0, 2))
+    let neg2: bloodglot.ir.ExprId = store.push_expr(.Unary { op: .Neg, operand: neg1 }, bloodglot.ir.Span.new(0, 3))
+    let neg_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: neg2 }, bloodglot.ir.Span.new(0, 3))
+    assert emit_stmt(store, neg_stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("-(-1)")
+
+    let bs_sym: bloodglot.ir.SymId = store.interner.intern("x\\")
+    let bs_lit: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: bs_sym, national: false }, bloodglot.ir.Span.new(0, 4))
+    let bs_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: bs_lit }, bloodglot.ir.Span.new(0, 4))
+    assert emit_stmt(store, bs_stmt, bloodglot.dialect.spec_for(.Databricks)) == .Ok("'x\\\\'")
+    assert emit_stmt(store, bs_stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("'x\\'")
+}
+
+test "emitter reuses Bytes buffer across multiple emissions cleanly" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let left: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 40 }, bloodglot.ir.Span.new(0, 2))
+    let right: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 2 }, bloodglot.ir.Span.new(5, 6))
+    let sum: bloodglot.ir.ExprId = store.push_expr(.Binary { op: .Add, left, right }, bloodglot.ir.Span.new(0, 6))
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: sum }, bloodglot.ir.Span.new(0, 6))
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    assert emit_stmt_into(store, stmt, bloodglot.dialect.spec_for(.DuckDb), mut buf).is_ok()
+    assert (buf.to_str() ?? "") == "40 + 2"
+    buf.clear()
+    assert emit_stmt_into(store, stmt, bloodglot.dialect.spec_for(.Snowflake), mut buf).is_ok()
+    assert (buf.to_str() ?? "") == "40 + 2"
+}
+
+test "emitter renders whitespace trim sets per dialect without mutating the store" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let column: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("x"), quoted: false }, bloodglot.ir.Span.new(0, 1))
+    let chars: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern(" \t"), national: false }, bloodglot.ir.Span.new(0, 1))
+    let both: bloodglot.ir.ExprId = store.push_expr(.Trim { expr: column, chars, mode: .Both }, bloodglot.ir.Span.new(0, 1))
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: both }, bloodglot.ir.Span.new(0, 1))
+
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Databricks)) == .Ok("TRIM(BOTH ' \\t' FROM x)")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Spark)) == .Ok("TRIM(BOTH ' \\t' FROM x)")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Snowflake)) == .Ok("TRIM(x, ' \\t')")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("TRIM(x, ' ' || CHR(9))")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Oracle)) == .Ok("RTRIM(LTRIM(x, ' ' || CHR(9)), ' ' || CHR(9))")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.TSql)) == .Ok("TRIM(BOTH ' ' + CHAR(9) FROM x)")
+}
+
+test "emitter parenthesizes predicate operands inside trim from clauses" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let column: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("a"), quoted: false }, span)
+    let zero: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 0 }, span)
+    let chars: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("x"), national: false }, span)
+    let items: bloodglot.ir.ListRange = store.push_expr_list([column, zero])
+    let equal: bloodglot.ir.ExprId = store.push_expr(.Binary { op: .Eq, left: column, right: zero }, span)
+    let member: bloodglot.ir.ExprId = store.push_expr(.InList { items, negated: false }, span)
+    let grouped: bloodglot.ir.ExprId = store.push_expr(.Group { inner: equal }, span)
+
+    let cases: Vec<(bloodglot.ir.ExprId, str)> = [
+        (column, "TRIM(BOTH 'x' FROM a)"),
+        (equal, "TRIM(BOTH 'x' FROM (a = 0))"),
+        (member, "TRIM(BOTH 'x' FROM (a IN (0)))"),
+        (grouped, "TRIM(BOTH 'x' FROM (a = 0))"),
+    ]
+    for item in cases {
+        let (subject, expected) = item
+        let trimmed: bloodglot.ir.ExprId = store.push_expr(.Trim { expr: subject, chars, mode: .Both }, span)
+        let stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: trimmed }, span)
+        assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Databricks)) == .Ok(expected.clone())
+    }
+}
+
+test "emitter preserves offset with fetch on fetch targets and quotes only table name" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let only_sym: bloodglot.ir.SymId = store.interner.intern("only")
+    let scan: bloodglot.ir.RelId = store.push_table_scan(
+        bloodglot.ir.TableScanSpec {
+            catalog: bloodglot.ir.SYM_NONE
+            catalog_quoted: false
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            table: only_sym
+            table_quoted: false
+            alias: bloodglot.ir.SYM_NONE
+            alias_quoted: false
+        },
+        span
+    )
+    let star: bloodglot.ir.ExprId = store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, span)
+    let items: bloodglot.ir.ListRange = store.push_project_items([bloodglot.ir.ProjectItem { expr: star, alias: bloodglot.ir.SYM_NONE, quoted: false }])
+    let proj: bloodglot.ir.RelId = store.push_rel(.Project { input: scan, items, distinct: false }, span)
+    let id_sym: bloodglot.ir.SymId = store.interner.intern("i")
+    let id_expr: bloodglot.ir.ExprId = store.push_expr(.Ident { name: id_sym, quoted: false }, span)
+    let keys: bloodglot.ir.ListRange = store.push_sort_keys([bloodglot.ir.SortKey { expr: id_expr, descending: false, null_order: .Default }])
+    let lim: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 5 }, span)
+    let off: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 10 }, span)
+    let sort_rel: bloodglot.ir.RelId = store.push_rel(.Sort { input: proj, keys, limit: lim, offset: off }, span)
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: sort_rel }, span)
+
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Oracle)) == .Ok("SELECT * FROM \"ONLY\" ORDER BY i OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Db2)) == .Ok("SELECT * FROM \"ONLY\" ORDER BY i OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.TSql)) == .Ok("SELECT * FROM [only] ORDER BY i OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("SELECT * FROM \"only\" ORDER BY i LIMIT 5 OFFSET 10")
+}
+
+test "emitter wraps a sorted set operation for clickhouse and a sorted set arm elsewhere" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let one: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 1 }, span)
+    let items: bloodglot.ir.ListRange = store.push_project_items([bloodglot.ir.ProjectItem { expr: one, alias: bloodglot.ir.SYM_NONE, quoted: false }])
+    let empty: bloodglot.ir.RelId = store.push_rel(.EmptyScan, span)
+    let arm: bloodglot.ir.RelId = store.push_rel(.Project { input: empty, items, distinct: false }, span)
+    let limited_arm: bloodglot.ir.RelId = store.push_rel(.Sort { input: arm, keys: bloodglot.ir.LIST_EMPTY, limit: one, offset: bloodglot.ir.EXPR_NONE }, span)
+
+    let whole: bloodglot.ir.RelId = store.push_rel(.SetOp { op: .Union, left: arm, right: arm, all: true }, span)
+    let limited_whole: bloodglot.ir.RelId = store.push_rel(.Sort { input: whole, keys: bloodglot.ir.LIST_EMPTY, limit: one, offset: bloodglot.ir.EXPR_NONE }, span)
+    let whole_stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: limited_whole }, span)
+    assert emit_stmt(store, whole_stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("SELECT 1 UNION ALL SELECT 1 LIMIT 1")
+    assert emit_stmt(store, whole_stmt, bloodglot.dialect.spec_for(.ClickHouse)) == .Ok("SELECT * FROM (SELECT 1 UNION ALL SELECT 1) AS _bg_s LIMIT 1")
+
+    let last: bloodglot.ir.RelId = store.push_rel(.SetOp { op: .Union, left: arm, right: limited_arm, all: true }, span)
+    let last_stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: last }, span)
+    assert emit_stmt(store, last_stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("SELECT 1 UNION ALL SELECT * FROM (SELECT 1 LIMIT 1) AS _u")
+    assert emit_stmt(store, last_stmt, bloodglot.dialect.spec_for(.ClickHouse)) == .Ok("SELECT 1 UNION ALL SELECT 1 LIMIT 1")
+}
+
+test "emitter formats clickhouse, sqlite, and netezza native types, operators, and builtins" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let five: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 5 }, span)
+    let two: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 2 }, span)
+    let int_div: bloodglot.ir.ExprId = store.push_expr(.Binary { op: .IntDiv, left: five, right: two }, span)
+    let div_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: int_div }, span)
+
+    assert emit_stmt(store, div_stmt, bloodglot.dialect.spec_for(.ClickHouse)) == .Ok("intDiv(5, 2)")
+    assert emit_stmt(store, div_stmt, bloodglot.dialect.spec_for(.SQLite)) == .Ok("CAST(5 / 2 AS INTEGER)")
+    assert emit_stmt(store, div_stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("5 // 2")
+
+    let a_sym: bloodglot.ir.SymId = store.interner.intern("a")
+    let b_sym: bloodglot.ir.SymId = store.interner.intern("b")
+    let a_expr: bloodglot.ir.ExprId = store.push_expr(.Ident { name: a_sym, quoted: false }, span)
+    let b_expr: bloodglot.ir.ExprId = store.push_expr(.Ident { name: b_sym, quoted: false }, span)
+    let gl_args: bloodglot.ir.ListRange = store.push_expr_list([a_expr, b_expr])
+    let greatest: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Greatest, distinct: false, args: gl_args }, span)
+    let gl_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: greatest }, span)
+    assert emit_stmt(store, gl_stmt, bloodglot.dialect.spec_for(.SQLite)) == .Ok("MAX(a, b)")
+    assert emit_stmt(store, gl_stmt, bloodglot.dialect.spec_for(.ClickHouse)) == .Ok("GREATEST(a, b)")
+
+    let i8_tid: bloodglot.ir.TypeId = store.push_type(.Int8)
+    let i8_stmt: bloodglot.ir.StmtId = store.push_stmt(.TypeFragment { dtype: i8_tid }, span)
+    assert emit_stmt(store, i8_stmt, bloodglot.dialect.spec_for(.ClickHouse)) == .Ok("Int8")
+    assert emit_stmt(store, i8_stmt, bloodglot.dialect.spec_for(.SQLite)) == .Ok("INTEGER")
+    assert emit_stmt(store, i8_stmt, bloodglot.dialect.spec_for(.Netezza)) == .Ok("BYTEINT")
+
+    let ch_fixed_tid: bloodglot.ir.TypeId = store.push_type(.Char { len: 4 })
+    let ch_fixed_stmt: bloodglot.ir.StmtId = store.push_stmt(.TypeFragment { dtype: ch_fixed_tid }, span)
+    assert emit_stmt(store, ch_fixed_stmt, bloodglot.dialect.spec_for(.ClickHouse)) == .Ok("FixedString(4)")
+
+    let nz_nv_tid: bloodglot.ir.TypeId = store.push_type(.NationalVarchar { max_len: 16 })
+    let nz_nv_stmt: bloodglot.ir.StmtId = store.push_stmt(.TypeFragment { dtype: nz_nv_tid }, span)
+    assert emit_stmt(store, nz_nv_stmt, bloodglot.dialect.spec_for(.Netezza)) == .Ok("NVARCHAR(16)")
+
+    let i64_tid: bloodglot.ir.TypeId = store.push_type(.Int64)
+    let ch_cast: bloodglot.ir.ExprId = store.push_expr(.Cast { expr: a_expr, target_type: i64_tid, try_cast: false }, span)
+    let ch_cast_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: ch_cast }, span)
+    assert emit_stmt(store, ch_cast_stmt, bloodglot.dialect.spec_for(.ClickHouse)) == .Ok("CAST(a AS Nullable(Int64))")
+
+    let ch_try_cast: bloodglot.ir.ExprId = store.push_expr(.Cast { expr: a_expr, target_type: i64_tid, try_cast: true }, span)
+    let ch_try_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: ch_try_cast }, span)
+    assert emit_stmt(store, ch_try_stmt, bloodglot.dialect.spec_for(.ClickHouse)) == .Ok("toInt64OrNull(a)")
+
+    let not_distinct: bloodglot.ir.ExprId = store.push_expr(.IsDistinctFrom { left: a_expr, right: b_expr, negated: true }, span)
+    let nd_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: not_distinct }, span)
+    assert emit_stmt(store, nd_stmt, bloodglot.dialect.spec_for(.Oracle)) == .Ok("DECODE(a, b, 1, 0) = 1")
+    assert emit_stmt(store, nd_stmt, bloodglot.dialect.spec_for(.Netezza)) == .Ok("DECODE(a, b, 1, 0) = 1")
+
+    let distinct_expr: bloodglot.ir.ExprId = store.push_expr(.IsDistinctFrom { left: a_expr, right: b_expr, negated: false }, span)
+    let dist_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: distinct_expr }, span)
+    assert emit_stmt(store, dist_stmt, bloodglot.dialect.spec_for(.Oracle)) == .Ok("DECODE(a, b, 1, 0) = 0")
+    assert emit_stmt(store, dist_stmt, bloodglot.dialect.spec_for(.Netezza)) == .Ok("DECODE(a, b, 1, 0) = 0")
+}
+
+test "emitter renders window frames and filters" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let value: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("v"), quoted: false }, span)
+    let two: bloodglot.ir.ExprId = store.push_expr(.IntLit { value: 2 }, span)
+    let call: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Sum, distinct: false, args: store.push_expr_list([value]) }, span)
+    let filtered: bloodglot.ir.ExprId = store.push_expr(.AggFilter { call, predicate: value }, span)
+    let keys: bloodglot.ir.ListRange = store.push_sort_keys([bloodglot.ir.SortKey { expr: value, descending: true, null_order: .Default }])
+    let frame: bloodglot.ir.WindowFrame = bloodglot.ir.WindowFrame {
+        unit: .Groups
+        between: true
+        start: .Preceding
+        start_offset: two
+        end: .UnboundedFollowing
+        end_offset: bloodglot.ir.EXPR_NONE
+    }
+    let window: bloodglot.ir.ExprId = store.push_window(filtered, bloodglot.ir.WindowSpec.inline(store.push_expr_list([value]), keys, frame), span)
+    let stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: window }, span)
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("SUM(v) FILTER (WHERE v) OVER (PARTITION BY v ORDER BY v DESC GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING)")
+}

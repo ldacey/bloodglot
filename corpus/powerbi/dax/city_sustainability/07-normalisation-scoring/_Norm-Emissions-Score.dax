@@ -1,0 +1,19 @@
+-- Measure: _Norm Emissions Score
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+// Normalise Emissions Index (inverted: lower is better)
+// Range: 30.29 a 66.89
+VAR CurrentValue = AVERAGE('City Metrics'[EmissionsIndex])
+VAR MinValue = 30.29
+VAR MaxValue = 66.89
+
+// Invert the scale: the LOWER emissions, the HIGHER the score
+VAR NormalizedScore = 
+    DIVIDE(
+        MaxValue - CurrentValue,
+        MaxValue - MinValue,
+        0
+    ) * 100
+
+RETURN NormalizedScore

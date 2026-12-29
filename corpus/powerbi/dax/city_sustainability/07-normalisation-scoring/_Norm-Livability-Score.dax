@@ -1,0 +1,18 @@
+-- Measure: _Norm Livability Score
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+// Normalise Livability Composite (higher is better)
+// Range: 48.00 a 68.54
+VAR CurrentValue = AVERAGE('City Metrics'[LivabilityComposite])
+VAR MinValue = 48.00
+VAR MaxValue = 68.54
+
+VAR NormalizedScore = 
+    DIVIDE(
+        CurrentValue - MinValue,
+        MaxValue - MinValue,
+        0
+    ) * 100
+
+RETURN NormalizedScore

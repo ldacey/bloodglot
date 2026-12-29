@@ -1,0 +1,416 @@
+/// JSON request decoding and canonical batch-eval response encoding with line-column spans.
+namespace bloodglot.pipeline
+
+/// Serialized diagnostic entry carrying byte spans and 1-based line and column coordinates.
+@derive(std.Json)
+priv struct DiagPayload {
+    pub code: str
+    pub severity: str
+    pub span_start: u32
+    pub span_end: u32
+    pub line: u32
+    pub col: u32
+    pub message: str
+}
+
+/// Serialized relational or stateful stage descriptor emitted under needs_stage or preserved on failure.
+@derive(std.Json)
+priv struct StagePayload {
+    pub stage_id: u32
+    pub kind: str
+    pub relation: str
+    pub key_sql: str
+    pub default_sql: str
+    pub return_sql: str
+    pub span_start: u32
+    pub span_end: u32
+}
+
+/// Serialized output column lineage record.
+@derive(std.Json)
+priv struct OutputPayload {
+    pub name: str
+    pub kind: str
+    pub inputs: Vec<str>
+    pub unresolved: Vec<str>
+    @std.Json(omit_empty)
+    pub missing: Vec<str>
+    @std.Json(omit_empty)
+    pub excluded: Vec<str>
+}
+
+/// Serialized per-statement compilation, location, fingerprint, and lineage summary.
+@derive(std.Json)
+priv struct StatementPayload {
+    pub kind: str
+    pub target: str
+    pub status: str
+    pub reason_code: str
+    pub span_start: u32
+    pub span_end: u32
+    pub line: u32
+    pub col: u32
+    pub sql: str
+    pub fingerprint_sha256: str
+    pub physical_tables: Vec<str>
+    pub used_columns: Vec<str>
+    pub row_columns: Vec<str>
+    pub outputs: Vec<OutputPayload>
+}
+
+/// Serialized table function invocation metadata in FROM.
+@derive(std.Json)
+priv struct TableFunctionPayload {
+    pub id: str
+    pub name: str
+    pub alias: str
+    pub locations: Vec<str>
+    pub data_source: str
+    pub format: str
+}
+
+/// Canonical JSON response payload for batch-eval, lineage CLI, and C-ABI/Wasm32 JSON entrypoints.
+@derive(std.Json)
+priv struct BatchResponse {
+    pub id: str
+    pub status: str
+    pub sql: str
+    pub statements: Vec<StatementPayload>
+    pub table_functions: Vec<TableFunctionPayload>
+    pub fingerprint_sha256: str
+    pub fingerprint_blake3: str
+    pub physical_tables: Vec<str>
+    pub used_columns: Vec<str>
+    pub row_columns: Vec<str>
+    pub row_tables: Vec<str>
+    pub outputs: Vec<OutputPayload>
+    pub stages: Vec<StagePayload>
+    pub diagnostics: Vec<DiagPayload>
+    pub reason_code: str
+}
+
+/// Reads an optional string or integer `id` field as a string.
+priv fn read_id_str(cursor: std.json.Cursor) -> str {
+    let field_opt: Option<std.json.Cursor> = try {
+        cursor.opt_field("id")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(f) = field_opt else { return "" }
+    let as_s: Option<str> = try { .Some(f.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if as_s is .Some(s) { return s }
+    let as_i: Option<i64> = try { .Some(f.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    if as_i is .Some(n) { return "$n" }
+    ""
+}
+
+/// Reads an optional string field with a fallback value.
+priv fn read_opt_str(cursor: std.json.Cursor, field: str, fallback: str) -> str {
+    try {
+        cursor.field(field)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+/// Reads an optional boolean field with a fallback value.
+priv fn read_opt_bool(cursor: std.json.Cursor, field: str, fallback: bool) -> bool {
+    try {
+        cursor.field(field)?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+/// Reads an optional u32 field with a fallback value.
+priv fn read_opt_u32(cursor: std.json.Cursor, field: str, fallback: u32) -> u32 {
+    try {
+        let val = cursor.field(field)?.as_u64()?
+        if val > 0xFFFF_FFFF { fallback } else { val.to_u32() }
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+/// Reads an optional u64 field with a fallback value.
+priv fn read_opt_u64(cursor: std.json.Cursor, field: str, fallback: u64) -> u64 {
+    try {
+        cursor.field(field)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+/// Reads an optional string array field, returning an empty list when absent.
+priv fn read_opt_str_list(cursor: std.json.Cursor, field: str) -> Vec<str> {
+    try {
+        cursor.field(field)?.decode<Vec<str>>()?
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+/// Decodes a JSON object mapping column names to SQL type strings into ColumnType bindings.
+pub fn parse_column_types_cursor(mut obj: std.json.Cursor) -> Result<Vec<ColumnType>, str> {
+    let kind_res: Option<std.json.Kind> = try { .Some(obj.kind()?) } catch { std.json.Bad { .. } => .None }
+    if kind_res != .Some(.Object) {
+        return .Err("column_types must be a JSON object")
+    }
+    let out = Vec.with_capacity<ColumnType>(0)
+    let parse_ok = try {
+        while obj.next_field()? is .Some(member) {
+            let .Ok(key_str) = try std.text.from_utf8_slice(member.key_raw) else {
+                return .Err("invalid UTF-8 column name in column_types")
+            }
+            out.push(ColumnType { name: key_str, type_sql: member.value.as_str()? })
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !parse_ok { return .Err("column_types values must be SQL type strings") }
+    .Ok(out)
+}
+
+/// Reads an optional `column_types` JSON object field.
+priv fn read_opt_column_types(cursor: std.json.Cursor, field: str) -> Result<Vec<ColumnType>, str> {
+    let field_opt: Option<std.json.Cursor> = try {
+        cursor.opt_field(field)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(obj) = field_opt else { return .Ok([]) }
+    parse_column_types_cursor(mut obj)
+}
+
+/// Decodes a JSON object that maps table names to ordered column name lists.
+pub fn parse_schemas_cursor(mut obj: std.json.Cursor) -> Result<Vec<TableSchema>, str> {
+    let out = Vec.with_capacity<TableSchema>(0)
+    let parse_ok = try {
+        if obj.kind()? != .Object { return .Err("schemas must be a JSON object") }
+        while obj.next_field()? is .Some(member) {
+            out.push(TableSchema { name: member.key_str()?, columns: member.value.decode<Vec<str>>()? })
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !parse_ok { return .Err("schemas values must be lists of column names") }
+    .Ok(out)
+}
+
+/// Reads an optional `schemas` JSON object field.
+priv fn read_opt_schemas(cursor: std.json.Cursor) -> Result<Vec<TableSchema>, str> {
+    let field_opt: Option<std.json.Cursor> = try {
+        cursor.opt_field("schemas")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(obj) = field_opt else { return .Ok([]) }
+    parse_schemas_cursor(mut obj)
+}
+
+/// Converts OutputSummary records to JSON OutputPayload records.
+priv fn encode_output_payloads(items: Vec<OutputSummary>) -> Vec<OutputPayload> {
+    let payloads = Vec.with_capacity<OutputPayload>(items.len())
+    for output in items {
+        payloads.push(OutputPayload {
+            name: output.name.clone()
+            kind: output.kind.clone()
+            inputs: output.inputs.clone()
+            unresolved: output.unresolved.clone()
+            missing: output.missing.clone()
+            excluded: output.excluded.clone()
+        })
+    }
+    payloads
+}
+
+/// Encodes a structured fail-closed JSON response payload with a single diagnostic.
+pub fn encode_error_json(id: str, code: str, message: str) -> str {
+    let resp = BatchResponse {
+        id: id.clone()
+        status: "failed_closed"
+        sql: ""
+        statements: []
+        table_functions: []
+        fingerprint_sha256: ""
+        fingerprint_blake3: ""
+        physical_tables: []
+        used_columns: []
+        row_columns: []
+        row_tables: []
+        outputs: []
+        stages: []
+        diagnostics: [DiagPayload { code: code.clone(), severity: "error", span_start: 0, span_end: 0, line: 1, col: 1, message: message.clone() }]
+        reason_code: code.clone()
+    }
+    std.json.encode(resp)
+}
+
+/// Encodes a pipeline Outcome into the canonical batch-eval JSON response schema.
+pub fn encode_outcome_json(id: str, outcome: Outcome) -> str {
+    let stages = Vec.with_capacity<StagePayload>(outcome.stages.len())
+    for st in outcome.stages {
+        stages.push(StagePayload {
+            stage_id: st.stage_id
+            kind: st.kind.clone()
+            relation: st.relation.clone()
+            key_sql: st.key_sql.clone()
+            default_sql: st.default_sql.clone()
+            return_sql: st.return_sql.clone()
+            span_start: st.span_start
+            span_end: st.span_end
+        })
+    }
+    let statements = Vec.with_capacity<StatementPayload>(outcome.statements.len())
+    for statement in outcome.statements {
+        statements.push(StatementPayload {
+            kind: statement.kind.clone()
+            target: statement.target.clone()
+            status: statement.status.clone()
+            reason_code: statement.reason_code.clone()
+            span_start: statement.span_start
+            span_end: statement.span_end
+            line: statement.line
+            col: statement.col
+            sql: statement.sql.clone()
+            fingerprint_sha256: statement.fingerprint_sha256.clone()
+            physical_tables: statement.physical_tables.clone()
+            used_columns: statement.used_columns.clone()
+            row_columns: statement.row_columns.clone()
+            outputs: encode_output_payloads(statement.outputs)
+        })
+    }
+    let table_functions = Vec.with_capacity<TableFunctionPayload>(outcome.table_functions.len())
+    for called in outcome.table_functions {
+        table_functions.push(TableFunctionPayload {
+            id: called.id.clone()
+            name: called.name.clone()
+            alias: called.alias.clone()
+            locations: called.locations.clone()
+            data_source: called.data_source.clone()
+            format: called.format.clone()
+        })
+    }
+    let diags = Vec.with_capacity<DiagPayload>(outcome.diagnostics.len())
+    for d in outcome.diagnostics {
+        let loc = outcome.line_index.locate(d.span.start)
+        diags.push(DiagPayload {
+            code: d.code.as_str()
+            severity: d.severity.as_str()
+            span_start: d.span.start
+            span_end: d.span.end
+            line: loc.line
+            col: loc.col
+            message: d.message.clone()
+        })
+    }
+    let resp = BatchResponse {
+        id: id.clone()
+        status: outcome.status.as_str()
+        sql: outcome.sql.clone()
+        statements
+        table_functions
+        fingerprint_sha256: outcome.fingerprint_sha256.clone()
+        fingerprint_blake3: outcome.fingerprint_blake3.clone()
+        physical_tables: outcome.physical_tables.clone()
+        used_columns: outcome.used_columns.clone()
+        row_columns: outcome.row_columns.clone()
+        row_tables: outcome.row_tables.clone()
+        outputs: encode_output_payloads(outcome.outputs)
+        stages
+        diagnostics: diags
+        reason_code: outcome.reason_code.as_str()
+    }
+    std.json.encode(resp)
+}
+
+/// Evaluates a single UTF-8 JSON compilation request with a caller-supplied SipHash key and batch defaults.
+pub fn eval_json_request_with_options(
+    raw_json: view str,
+    key: std.crypto.SipKey,
+    default_target_name: view str,
+    default_allow_unverified: bool,
+) -> str {
+    let envelope_limit = bloodglot.ir.MAX_INPUT_BYTES * 16
+    if raw_json.len() > envelope_limit {
+        return encode_error_json("", "limit_input", "JSON request size ${raw_json.len()} bytes exceeds maximum envelope limit of $envelope_limit bytes")
+    }
+
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return encode_error_json("", "invalid_request", "empty JSON request")
+    }
+
+    let check_cur = std.json.Cursor.new(trimmed)
+    let valid_object = try {
+        let kind = check_cur.kind()?
+        check_cur.skip_value()?
+        kind == .Object && check_cur.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid_object {
+        return encode_error_json("", "invalid_request", "malformed JSON request line")
+    }
+    let cursor = std.json.Cursor.new(trimmed)
+
+    let id = read_id_str(cursor)
+    let mode = read_opt_str(cursor, "mode", "stmt")
+    let source_lang = read_opt_str(cursor, "source_lang", "duckdb")
+    let target_name = read_opt_str(cursor, "target_dialect", default_target_name.to_owned())
+    let text = read_opt_str(cursor, "text", "")
+    let rtrim = read_opt_bool(cursor, "rtrim_comparisons", false)
+    let strict_collation = read_opt_bool(cursor, "strict_collation", false)
+    let collapse_tabs = read_opt_bool(cursor, "collapse_tabs", true)
+    let allow_unverified_target = read_opt_bool(cursor, "allow_unverified_target", default_allow_unverified)
+    let max_depth = read_opt_u32(cursor, "max_depth", 256)
+    let max_input_bytes = read_opt_u64(cursor, "max_input_bytes", bloodglot.ir.MAX_INPUT_BYTES)
+    let params = read_opt_str_list(cursor, "params")
+    let secret_params = read_opt_str_list(cursor, "secret_params")
+    let .Ok(column_types) = read_opt_column_types(cursor, "column_types") else {
+        return encode_error_json(id, "invalid_request", "invalid column_types object in JSONL request")
+    }
+    let .Ok(schemas) = read_opt_schemas(cursor) else {
+        return encode_error_json(id, "invalid_request", "invalid schemas object in JSONL request")
+    }
+
+    let .Some(target_dialect) = bloodglot.dialect.Kind.from_name(target_name) else {
+        return encode_error_json(id, "unsupported_dialect", "unsupported target dialect: $target_name")
+    }
+
+    let req = Request {
+        mode
+        source_lang
+        target_dialect
+        text
+        rtrim_comparisons: rtrim
+        collapse_tabs
+        max_depth
+        param_names: params
+        secret_param_names: secret_params
+        column_types
+        schemas
+        strict_collation
+        max_input_bytes
+        allow_unverified_target
+    }
+
+    let outcome = compile_with_key(req, key)
+    encode_outcome_json(id, outcome)
+}
+
+/// Evaluates a single UTF-8 JSON compilation request with a caller-supplied SipHash key.
+pub fn eval_json_request_with_key(raw_json: view str, key: std.crypto.SipKey) -> str {
+    eval_json_request_with_options(raw_json, key, "duckdb", false)
+}
+
+/// Evaluates a single UTF-8 JSON compilation request with a deterministic SipHash key.
+pub fn eval_json_request(raw_json: view str) -> str {
+    let key = std.crypto.SipKey.from_bytes([
+        0x62, 0x6c, 0x6f, 0x6f, 0x64, 0x67, 0x6c, 0x6f,
+        0x74, 0x5f, 0x6a, 0x73, 0x6f, 0x6e, 0x5f, 0x31
+    ])
+    eval_json_request_with_key(raw_json, key)
+}

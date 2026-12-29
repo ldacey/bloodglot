@@ -1,0 +1,237 @@
+/// SQL token tags, columnar Token.SoA records, and token literal decoders.
+namespace bloodglot.syntax
+
+/// Compact lexical token tag stored in columnar Token.SoA streams.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TokenKind {
+    Int
+    Number
+    HexLit
+    String
+    NationalString
+    Ident
+    QuotedIdent
+    ParamAt
+    ParamColon
+    ParamHash
+    Question
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Colon
+    Comma
+    Dot
+    Tilde
+    Semicolon
+    ColonColon
+    ColonEq
+    Plus
+    Minus
+    Star
+    Slash
+    SlashSlash
+    Percent
+    PipePipe
+    Arrow
+    LongArrow
+    Eq
+    Neq
+    NullSafeEq
+    Lt
+    Lte
+    Gt
+    Gte
+    Trivia
+    Unterminated
+    Invalid
+    Eof
+}
+
+/// Columnar-friendly flat token record backed by @derive(std.SoA).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct Token {
+    pub kind: TokenKind
+    pub start: u32
+    pub len: u32
+}
+
+/// Reads a token by index from a Token.SoA stream, returning Eof if out of range.
+pub fn token_at(tokens: Token.SoA, index: u64) -> Token {
+    if index >= tokens.len() {
+        return Token { kind: .Eof, start: 0, len: 0 }
+    }
+    let view_ref = tokens.view_of()
+    Token {
+        kind: view_ref.kind[index]
+        start: view_ref.start[index]
+        len: view_ref.len[index]
+    }
+}
+
+/// Checks whether a token matches an uppercase ASCII keyword without heap allocation.
+pub fn token_is_keyword(source: [u8], tok: Token, upper_kw: view str) -> bool {
+    if tok.kind != .Ident { return false }
+    let kw_bytes: [u8] = upper_kw
+    let tok_len = tok.len.to_u64()
+    if tok_len != kw_bytes.len() { return false }
+    let start = tok.start.to_u64()
+    if start + tok_len > source.len() { return false }
+    for offset in 0..tok_len {
+        let raw_b = source[start + offset]
+        let upper_b = if raw_b >= 'a' && raw_b <= 'z' { raw_b - 32 } else { raw_b }
+        if upper_b != kw_bytes[offset] { return false }
+    }
+    true
+}
+
+/// Extracts a token slice uppercased into an owned ASCII string.
+pub fn token_upper(source: [u8], tok: Token) -> str {
+    let start = tok.start.to_u64()
+    let len = tok.len.to_u64()
+    if start + len > source.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for offset in 0..len {
+        let b = source[start + offset]
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Extracts raw UTF-8 text covered by a token span.
+pub fn token_text(source: [u8], tok: Token) -> str {
+    let start = tok.start.to_u64()
+    let end = start + tok.len.to_u64()
+    if end > source.len() { return "" }
+    std.text.from_utf8_slice(source[start..end]) ?? ""
+}
+
+/// Extracts the digits of a number token without the separators that DuckDB allows.
+pub fn number_text(source: [u8], tok: Token) -> str {
+    token_text(source, tok).replace("_", "")
+}
+
+/// Decodes a quoted identifier token by stripping delimiters and unescaping doubled close quotes.
+pub fn decode_quoted_ident(source: [u8], tok: Token) -> str {
+    let start = tok.start.to_u64()
+    let len = tok.len.to_u64()
+    if len < 2 || start + len > source.len() { return "" }
+    let close_ch = source[start + len - 1]
+    let inner_start = start + 1
+    let inner_end = start + len - 1
+    let out = std.bytes.Bytes.with_capacity(len)
+    loop (cursor: u64 = inner_start) {
+        if cursor >= inner_end { break }
+        let b = source[cursor]
+        if b == close_ch && cursor + 1 < inner_end && source[cursor + 1] == close_ch {
+            out.push_byte(b)
+            continue(cursor + 2)
+        }
+        out.push_byte(b)
+        continue(cursor + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Reports whether a dialect decodes `\f` as form feed inside string literals.
+priv fn decodes_form_feed(kind: bloodglot.dialect.Kind) -> bool {
+    kind != .Databricks && kind != .Spark && kind != .Hive && kind != .MySQL
+}
+
+/// Returns 3 for triple-quoted raw strings or 1 for single-quoted raw strings.
+priv fn raw_delimiter_width(source: [u8], start: u64, style: bloodglot.dialect.RawStringStyle) -> u64 {
+    let quote_ch = source[start + 1]
+    let is_triple = style == .KeepsEscapedQuotes
+        && start + 3 < source.len()
+        && source[start + 2] == quote_ch
+        && source[start + 3] == quote_ch
+    if is_triple { 3 } else { 1 }
+}
+
+/// Reports whether a string token starts with a raw `r` or `R` prefix.
+priv fn is_raw_string(source: [u8], tok: Token) -> bool {
+    let first = source[tok.start.to_u64()]
+    tok.kind == .String && (first == 'r' || first == 'R')
+}
+
+/// Reports whether a string token uses dollar-quoted delimiters.
+priv fn is_dollar_string(source: [u8], tok: Token) -> bool {
+    tok.kind == .String && tok.len >= 4 && source[tok.start.to_u64()] == '$'
+}
+
+/// Decodes one backslash escape sequence into out according to dialect rules.
+priv fn push_escaped_byte(mut out: std.bytes.Bytes, next_b: u8, spec: bloodglot.dialect.Spec) {
+    match next_b {
+        'n' => { out.push_byte('\n') },
+        'r' => { out.push_byte('\r') },
+        't' => { out.push_byte('\t') },
+        'b' => { out.push_byte(8) },
+        'a' => { out.push_byte(if spec.kind == .BigQuery { 7 } else { next_b }) },
+        'f' => { out.push_byte(if decodes_form_feed(spec.kind) { 12 } else { next_b }) },
+        'v' => { out.push_byte(if spec.kind == .BigQuery { 11 } else { next_b }) },
+        '\\' => { out.push_byte('\\') },
+        '\'' => { out.push_byte('\'') },
+        '"' => { out.push_byte('"') },
+        '%' | '_' => {
+            if spec.keep_like_backslash_escapes { out.push_byte('\\') }
+            out.push_byte(next_b)
+        },
+        _ => { out.push_byte(next_b) },
+    }
+}
+
+/// Decodes a string literal token honoring raw strings, dollar-quoted strings, dialect backslash escapes, and doubled quotes.
+pub fn decode_string_literal(
+    source: [u8],
+    tok: Token,
+    spec: bloodglot.dialect.Spec,
+) -> str {
+    let start = tok.start.to_u64()
+    let len = tok.len.to_u64()
+    let quote_offset: u64 = if tok.kind == .NationalString { 1 } else { 0 }
+    if len < quote_offset + 2 || start + len > source.len() { return "" }
+    if is_dollar_string(source, tok) {
+        let end = start + len
+        let tag_close = loop (cursor: u64 = start + 1) {
+            if cursor >= end { break end }
+            if source[cursor] == '$' { break cursor }
+            continue(cursor + 1)
+        }
+        let delim_len = tag_close - start + 1
+        if len < delim_len * 2 { return "" }
+        return std.text.from_utf8_slice(source[(start + delim_len)..(end - delim_len)]) ?? ""
+    }
+    if is_raw_string(source, tok) {
+        let width = raw_delimiter_width(source, start, bloodglot.dialect.raw_string_style(spec.kind))
+        return std.text.from_utf8_slice(source[(start + 1 + width)..(start + len - width)]) ?? ""
+    }
+    let quote_ch = source[start + quote_offset]
+    let is_triple = !spec.doubled_quote_escapes
+        && len >= quote_offset + 6
+        && source[start + quote_offset + 1] == quote_ch
+        && source[start + quote_offset + 2] == quote_ch
+        && source[start + len - 1] == quote_ch
+        && source[start + len - 2] == quote_ch
+        && source[start + len - 3] == quote_ch
+    let delim_width: u64 = if is_triple { 3 } else { 1 }
+    let inner_start = start + quote_offset + delim_width
+    let inner_end = start + len - delim_width
+    let out = std.bytes.Bytes.with_capacity(len)
+    loop (cursor: u64 = inner_start) {
+        if cursor >= inner_end { break }
+        let b = source[cursor]
+        if spec.backslash_escapes && b == '\\' && cursor + 1 < inner_end {
+            push_escaped_byte(mut out, source[cursor + 1], spec)
+            continue(cursor + 2)
+        }
+        if spec.doubled_quote_escapes && b == quote_ch && cursor + 1 < inner_end && source[cursor + 1] == quote_ch {
+            out.push_byte(quote_ch)
+            continue(cursor + 2)
+        }
+        out.push_byte(b)
+        continue(cursor + 1)
+    }
+    out.to_str() ?? ""
+}

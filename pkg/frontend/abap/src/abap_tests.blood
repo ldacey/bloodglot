@@ -1,0 +1,553 @@
+namespace bloodglot.frontend.abap
+
+priv fn reason_for(text: str) -> bloodglot.ir.ReasonCode {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    if out.diagnostics.is_empty() { return .None }
+    assert out.status == .FailedClosed && out.expr.is_none() && out.stages.is_empty()
+    assert out.diagnostics.len() == 1
+    out.diagnostics[0].code
+}
+
+priv fn compiles(text: str) -> bool {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    out.status == .Compiled && bloodglot.ir.verify_ir(store).is_ok()
+}
+
+priv fn typed_options(mut store: bloodglot.ir.Store, bindings: Vec<(str, bloodglot.ir.DataType)>) -> Options {
+    let options: Options = Options.default()
+    for (name, data_type) in bindings {
+        options.bindings.push(bloodglot.ir.Binding {
+            name: store.interner.intern(name)
+            kind: .LinkColumn
+            data_type
+            secrecy: .Public
+        })
+    }
+    options
+}
+
+priv fn text_of(store: bloodglot.ir.Store, symbol: bloodglot.ir.SymId) -> str {
+    (store.interner.resolve(symbol) ?? "").to_owned()
+}
+
+priv fn literals_of(store: bloodglot.ir.Store) -> Vec<str> {
+    let texts: Vec<str> = []
+    for node in store.exprs {
+        if node is .StringLit { text, .. } { texts.push(text_of(store, text)) }
+    }
+    texts
+}
+
+priv fn column_of(text: str) -> (str, str, bool) {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    match store.expr_at(root) {
+        .Some(.ColumnRef { ref_idx }) => {
+            let .Some(spec) = store.col_ref_at(ref_idx) else { assert false }
+            (text_of(store, spec.qualifier), text_of(store, spec.column), spec.column_quoted)
+        },
+        .Some(.Ident { name, quoted }) => ("", text_of(store, name), quoted),
+        _ => ("", "", false),
+    }
+}
+
+priv fn substring_bounds(text: str) -> (i64, i64) {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.Substring { args }) = store.expr_at(root) else { assert false }
+    let first: u64 = args.start.to_u64()
+    assert store.expr_at(store.expr_lists[first]) is .Some(.Cast { .. })
+    let .Some(.IntLit { value: start }) = store.expr_at(store.expr_lists[first + 1]) else { assert false }
+    if args.len == 2 { return (start, -1) }
+    let .Some(.IntLit { value: length }) = store.expr_at(store.expr_lists[first + 2]) else { assert false }
+    (start, length)
+}
+
+priv fn root_binary(text: str) -> Option<bloodglot.ir.BinaryOp> {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    let .Some(root) = out.expr else { return .None }
+    match store.expr_at(root) {
+        .Some(.Binary { op, .. }) => .Some(op),
+        _ => .None,
+    }
+}
+
+priv fn case_branch_count(text: str) -> u32 {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    assert out.status == .Compiled && bloodglot.ir.verify_ir(store).is_ok()
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.Case { spec_idx }) = store.expr_at(root) else { return 0 }
+    let .Some(spec) = store.case_spec_at(spec_idx) else { assert false }
+    assert spec.operand.is_none()
+    spec.branches.len
+}
+
+test "abap separates component selectors from subtraction by surrounding blanks" {
+    assert column_of("SOURCE_FIELDS-matnr") == ("source_fields", "matnr", false)
+    assert column_of("<SOURCE_FIELDS>-MATNR") == ("source_fields", "matnr", false)
+    assert column_of("_ty_s_sc_1-col") == ("_ty_s_sc_1", "col", false)
+    assert column_of("TRAN_STRUCTURE-kunnr") == ("tran_structure", "kunnr", false)
+    assert column_of("SOURCE_FIELDS-/bic/zregion") == ("source_fields", "/BIC/ZREGION", true)
+    assert column_of("matnr") == ("", "matnr", false)
+    assert root_binary("a - b") == .Some(.Sub)
+    assert root_binary("SOURCE_FIELDS-a - SOURCE_FIELDS-b") == .Some(.Sub)
+    for text in ["a-1", "a- b", "a+ b", "1+1", "a(2)-b"] {
+        assert reason_for(text) == .OperatorAmbiguous
+    }
+    assert reason_for("a-b-c-d") == .UnsupportedConstruct
+}
+
+test "abap maps system fields to current date and client parameters" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let date: Result = compile("sy-datum", Options.default(), mut store)
+    let .Some(date_root) = date.expr else { assert false }
+    assert store.expr_at(date_root) is .Some(.BuiltinCall { kind: .CurrentDate, .. })
+
+    let client: Result = compile("SY-MANDT", Options.default(), mut store)
+    let .Some(client_root) = client.expr else { assert false }
+    let .Some(.Param { name, style }) = store.expr_at(client_root) else { assert false }
+    assert text_of(store, name) == "sy_mandt" && style == .Colon
+
+    assert reason_for("sy-tabix") == .NeedsRowOrder
+    assert reason_for("sy-subrc") == .UnsupportedConstruct
+}
+
+test "abap offset and length access shifts the zero-based offset to one" {
+    assert substring_bounds("SOURCE_FIELDS-matnr+2(4)") == (3, 4)
+    assert substring_bounds("<SOURCE_FIELDS>-matnr+0(4)") == (1, 4)
+    assert substring_bounds("matnr(4)") == (1, 4)
+    assert substring_bounds("matnr+6") == (7, -1)
+    assert substring_bounds("matnr+6(*)") == (7, -1)
+    assert substring_bounds("substring( val = matnr off = 2 len = 4 )") == (3, 4)
+    assert substring_bounds("substring( val = matnr len = 4 )") == (1, 4)
+    assert substring_bounds("RESULT = SOURCE_FIELDS-matnr. RESULT = RESULT+2(4).") == (3, 4)
+    assert reason_for("matnr+2(0)") == .InvalidRequest
+    assert compiles("matnr+lv_off(lv_len)")
+}
+
+test "abap literals keep blanks only in backquotes and templates" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("'it''s  ' && ` `` ` && |a\\|\\{\\}\\n{ x }  |", Options.default(), mut store)
+    assert out.status == .Compiled
+    let texts: Vec<str> = literals_of(store)
+    assert texts.contains("it's") && texts.contains(" ` ")
+    assert texts.contains("a|{}\n") && texts.contains("  ")
+    assert reason_for("|a\\x|") == .LexInvalidChar
+    assert reason_for("|a}|") == .LexInvalidChar
+}
+
+test "abap string templates coalesce every slot and accept format options" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("|{ SOURCE_FIELDS-bukrs }-{ SOURCE_FIELDS-belnr }|", Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    assert store.expr_at(root) is .Some(.Binary { op: .Concat, .. })
+    let slots: u64 = 0
+    for node in store.exprs {
+        if node is .Coalesce { args } {
+            slots += 1
+            assert store.expr_at(store.expr_lists[args.start.to_u64()]) is .Some(.Cast { .. })
+        }
+    }
+    assert slots == 2
+
+    for text in ["|{ x ALPHA = OUT }|", "|{ x ALPHA = IN WIDTH = 10 }|", "|{ '12' ALPHA = IN }|", "|{ x CASE = UPPER }|", "|{ x WIDTH = 8 ALIGN = RIGHT PAD = '0' }|", "|{ sy-datum DATE = ISO }|", "|a{ |b{ c }| }|", "||"] {
+        assert compiles(text)
+    }
+    assert reason_for("|{ x ALPHA = IN }|") == .ConversionExitUnsupported
+    assert reason_for("|{ x TIME = ISO }|") == .UnsupportedConstruct
+    assert reason_for("|{ x DECIMALS = 2 }|") == .UnsupportedConstruct
+}
+
+test "abap skips full-line and trailing comments but not indented asterisks" {
+    let noisy: str = "* RESULT = 'old'.\nRESULT = a. \" it's a note\n* another 'note\n"
+    assert compiles(noisy)
+    assert root_binary("a\n * b") == .Some(.Mul)
+    assert compiles("a\n* b")
+}
+
+test "abap comparisons treat a null operand as the initial value" {
+    assert root_binary("x = 'A'") == .Some(.Eq)
+    assert root_binary("x EQ 5") == .Some(.Eq)
+    assert root_binary("x > 5") == .Some(.Gt)
+    for text in ["x <> 'A'", "x NE 'A'", "x < 5", "x LE 5", "x = 0", "x >= 0", "x = ''", "x = ' '", "x = space", "x IS INITIAL", "'A' <> x", "x BETWEEN 0 AND 5", "a = b"] {
+        assert root_binary(text) == .Some(.Or)
+    }
+    assert root_binary("a <> b") == .None && compiles("a <> b")
+    assert root_binary("x IS NOT INITIAL") == .Some(.And)
+    assert root_binary("x <> ''") == .Some(.And)
+    assert root_binary("x BETWEEN 1 AND 5") == .None
+    assert root_binary("to_upper( a ) = to_lower( b )") == .Some(.Eq)
+    assert root_binary("a = to_upper( b )") == .Some(.Or)
+    assert compiles("IF ( a = 'X' OR b = 'Y' ) AND c = 'Z'. RESULT = 1. ENDIF.")
+    assert reason_for("a = b = c") == .ParseUnexpectedToken
+    assert reason_for("a AND b") == .ParseUnexpectedToken
+    assert reason_for("x CO '0123456789'") == .UnsupportedConstruct
+    assert reason_for("x IN r_x") == .UnsupportedConstruct
+    assert reason_for("x IS BOUND") == .UnsupportedConstruct
+}
+
+test "abap negation stays two-valued when the condition can be null" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let nullable: Result = compile("NOT x = 'A'", Options.default(), mut store)
+    let .Some(nullable_root) = nullable.expr else { assert false }
+    assert store.expr_at(nullable_root) is .Some(.IsBool { expected: true, negated: true, .. })
+    let known: Result = compile("NOT x IS INITIAL", Options.default(), mut store)
+    let .Some(known_root) = known.expr else { assert false }
+    assert store.expr_at(known_root) is .Some(.Unary { op: .Not, .. })
+}
+
+test "abap initial checks follow the declared column type" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let options: Options = typed_options(mut store, [("SOURCE_FIELDS-amount", .Decimal { precision: 15, scale: 2 })])
+    let out: Result = compile("<SOURCE_FIELDS>-amount IS INITIAL", options, mut store)
+    assert out.status == .Compiled
+    assert literals_of(store).is_empty()
+    assert store.exprs.contains(.IntLit { value: 0 })
+}
+
+test "abap conditional expressions fold into case nodes" {
+    assert case_branch_count("COND #( WHEN a = 'X' THEN 1 WHEN b = 'Y' THEN 2 ELSE 3 )") == 2
+    assert case_branch_count("SWITCH #( a WHEN 'A' OR 'B' THEN 1 WHEN 'C' THEN 2 )") == 2
+    assert case_branch_count("COND string( WHEN a > 1 THEN 'x' )") == 1
+    assert case_branch_count("xsdbool( a = 'X' )") == 1
+    assert compiles("CONV string( a )") && compiles("CONV i( a )")
+    assert reason_for("COND #( LET x = 1 IN WHEN a = 'X' THEN 1 )") == .UnsupportedConstruct
+    assert reason_for("COND #( WHEN a = 'X' THEN 1 ELSE THROW cx_any( ) )") == .UnsupportedConstruct
+    assert reason_for("COND #( ELSE 1 )") == .ParseUnexpectedToken
+    assert reason_for("VALUE #( a = 1 )") == .UnsupportedConstruct
+}
+
+test "abap threads result through straight-line statements" {
+    for text in [
+        "RESULT = SOURCE_FIELDS-kunnr. SHIFT RESULT LEFT DELETING LEADING '0'.",
+        "RESULT = SOURCE_FIELDS-name. CONDENSE RESULT.",
+        "RESULT = SOURCE_FIELDS-name. CONDENSE RESULT NO-GAPS.",
+        "RESULT = SOURCE_FIELDS-name. TRANSLATE RESULT TO UPPER CASE.",
+        "RESULT = SOURCE_FIELDS-name. TRANSLATE RESULT TO LOWER CASE.",
+        "RESULT = SOURCE_FIELDS-name. REPLACE ALL OCCURRENCES OF '-' IN RESULT WITH ''.",
+        "RESULT = SOURCE_FIELDS-name. REPLACE FIRST OCCURRENCE OF 'a' IN RESULT WITH 'b'.",
+        "CONCATENATE SOURCE_FIELDS-a '-' SOURCE_FIELDS-b INTO RESULT SEPARATED BY space.",
+        "DATA: lv_a TYPE c LENGTH 4, lv_b(2) TYPE c. lv_a = x. lv_b = lv_a+1(2). RESULT = lv_b.",
+        "DATA(lv_a) = to_upper( x ). MOVE lv_a TO RESULT. RETURNCODE = 0. ABORT = 0.",
+        "CLEAR RESULT.",
+    ] {
+        assert compiles(text)
+    }
+    assert case_branch_count("lv_only = COND #( WHEN a = 'X' THEN 1 ELSE 2 ).") == 1
+    assert reason_for("lv_a = 1. lv_b = 2.") == .NameAmbiguous
+    assert reason_for("DATA lv_a TYPE i.") == .UnsupportedConstruct
+    assert reason_for("RESULT = SOURCE_FIELDS-a") == .ParseIncomplete
+    assert reason_for("RESULT = a. REPLACE ALL OCCURRENCES OF ' ' IN RESULT WITH 'x'.") == .UnsupportedConstruct
+}
+
+test "abap keeps the last assignment and the value from before a branch" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("RESULT = 'old'. IF a = 'X'. RESULT = 'new'. ENDIF.", Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.Case { spec_idx }) = store.expr_at(root) else { assert false }
+    let .Some(spec) = store.case_spec_at(spec_idx) else { assert false }
+    let .Some(.StringLit { text, .. }) = store.expr_at(spec.else_expr) else { assert false }
+    assert text_of(store, text) == "old"
+
+    let unset_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let unset: Result = compile("IF a = 'X'. RESULT = 'new'. ENDIF.", Options.default(), mut unset_store)
+    let .Some(unset_root) = unset.expr else { assert false }
+    let .Some(.Case { spec_idx: unset_idx }) = unset_store.expr_at(unset_root) else { assert false }
+    let .Some(unset_spec) = unset_store.case_spec_at(unset_idx) else { assert false }
+    assert unset_store.expr_at(unset_spec.else_expr) == .Some(.NullLit)
+}
+
+test "abap branch statements fold every changed variable into case nodes" {
+    assert case_branch_count("IF a = 1. RESULT = 1. ELSEIF a = 2. RESULT = 2. ELSE. RESULT = 3. ENDIF.") == 2
+    assert case_branch_count("CASE a. WHEN 'A' OR 'B'. RESULT = 1. WHEN 'C'. RESULT = 2. WHEN OTHERS. RESULT = 3. ENDCASE.") == 2
+    assert case_branch_count("CASE a. WHEN OTHERS. RESULT = 1. ENDCASE.") == 0
+    assert case_branch_count("IF a = 1. IF b = 1. RESULT = 1. ENDIF. ELSE. RESULT = 2. ENDIF.") == 1
+    assert compiles("IF a = 1. lv_x = 1. lv_y = 2. ELSE. lv_y = 3. ENDIF. RESULT = lv_x + lv_y.")
+    assert reason_for("IF a = 1. RESULT = 1.") == .ParseIncomplete
+    assert reason_for("ENDIF.") == .ParseUnexpectedToken
+    assert reason_for("IF a. RESULT = 1. ENDIF.") == .ParseUnexpectedToken
+}
+
+test "abap alpha output strips zeros and alpha input needs a known width" {
+    let output: str = "CALL FUNCTION 'CONVERSION_EXIT_ALPHA_OUTPUT' EXPORTING input = x IMPORTING output = RESULT."
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let stripped: Result = compile(output, Options.default(), mut store)
+    let .Some(root) = stripped.expr else { assert false }
+    assert store.expr_at(root) is .Some(.Trim { mode: .Leading, .. })
+    assert literals_of(store) == ["0"]
+
+    let input: str = "CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT' EXPORTING input = x IMPORTING output = RESULT"
+    assert reason_for("$input.") == .ConversionExitUnsupported
+    assert compiles("DATA lv_x(10) TYPE c. CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT' EXPORTING input = x IMPORTING output = lv_x EXCEPTIONS OTHERS = 1. RESULT = lv_x.")
+    assert case_branch_count("alpha_input( val = x width = 10 )") == 1
+    assert reason_for("alpha_input( val = x )") == .ConversionExitUnsupported
+    assert reason_for("alpha_input( val = x width = n )") == .ConversionExitUnsupported
+
+    for data_type in [bloodglot.ir.DataType.Char { len: 10 }, bloodglot.ir.DataType.Varchar { max_len: 10 }] {
+        let typed_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let options: Options = typed_options(mut typed_store, [("RESULT", data_type)])
+        let typed: Result = compile("$input.", options, mut typed_store)
+        assert typed.status == .Compiled
+        assert typed_store.exprs.contains(.IntLit { value: 10 })
+    }
+}
+
+test "abap rejects other conversion exits and function modules" {
+    for name in ["CONVERSION_EXIT_MATN1_INPUT", "CONVERSION_EXIT_ISOLA_OUTPUT", "conversion_exit_cunit_input"] {
+        assert reason_for("CALL FUNCTION '$name' EXPORTING input = x IMPORTING output = RESULT.") == .ConversionExitUnsupported
+    }
+    assert reason_for("CALL FUNCTION 'DATE_CONVERT' EXPORTING input = x IMPORTING output = RESULT.") == .FunctionUnsupported
+    assert reason_for("CALL METHOD lo_x->run.") == .UnsupportedConstruct
+    assert reason_for("RESULT = lookup_text( x ).") == .FunctionUnsupported
+}
+
+test "abap truncates assignments to the declared field length" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("DATA lv_x TYPE c LENGTH 4. lv_x = SOURCE_FIELDS-matnr. RESULT = lv_x.", Options.default(), mut store)
+    let .Some(root) = out.expr else { assert false }
+    assert store.expr_at(root) is .Some(.Substring { .. })
+    let fits_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let fits: Result = compile("DATA lv_x TYPE c LENGTH 4. lv_x = 'ab'. RESULT = lv_x.", Options.default(), mut fits_store)
+    let .Some(fits_root) = fits.expr else { assert false }
+    assert fits_store.expr_at(fits_root) is .Some(.StringLit { .. })
+    let packed_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let packed_options: Options = typed_options(mut packed_store, [("qty", .Varchar { max_len: 4 })])
+    let packed: Result = compile("DATA: lv_p TYPE p DECIMALS 2, lv_x(4) TYPE c. lv_p = qty. lv_x = |{ lv_p }|. RESULT = lv_x.", packed_options, mut packed_store)
+    let .Some(packed_root) = packed.expr else { assert false }
+    assert packed_store.expr_at(packed_root) is .Some(.Substring { .. })
+    assert reason_for("DATA lv_x(4) TYPE n. lv_x = x. RESULT = lv_x.") == .TypeUnsupported
+    assert reason_for("DATA lv_x TYPE string. lv_x = strlen( y ). RESULT = lv_x.") == .TypeUnsupported
+}
+
+test "abap select single becomes a lookup stage with qualified keys" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let text: str = "RESULT = 'none'. SELECT SINGLE name1 FROM KNA1 INTO @RESULT WHERE kunnr = @SOURCE_FIELDS-kunnr AND spras = sy-langu."
+    let out: Result = compile(text, Options.default(), mut store)
+    assert out.status == .NeedsStage && out.stages.len() == 1
+    assert bloodglot.ir.verify_ir(store).is_ok()
+    let .LookupJoin { stage_id, relation, key_expr, default_expr, .. } = out.stages[0] else { assert false }
+    assert stage_id == 0 && text_of(store, relation) == "KNA1"
+    assert store.expr_at(key_expr) is .Some(.Binary { op: .And, .. })
+    assert store.expr_at(default_expr) is .Some(.StringLit { .. })
+
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.VendorCall { op_idx, args }) = store.expr_at(root) else { assert false }
+    assert store.vendor_op_at(op_idx) == .Some(.StageHole { stage_id: 0 })
+    let .Some(.ColumnRef { ref_idx }) = store.expr_at(store.expr_lists[args.start.to_u64()]) else { assert false }
+    let .Some(spec) = store.col_ref_at(ref_idx) else { assert false }
+    assert text_of(store, spec.qualifier) == "kna1" && text_of(store, spec.column) == "name1"
+}
+
+test "abap drops lookup stages that no longer reach the result" {
+    let lookup: str = "SELECT SINGLE name1 FROM kna1 INTO RESULT WHERE kunnr = SOURCE_FIELDS-kunnr."
+    assert compiles("$lookup RESULT = 'X'.")
+    assert compiles("$lookup CLEAR RESULT.")
+
+    let cases: Vec<(str, Vec<u32>)> = [
+        ("SELECT SINGLE a FROM t1 INTO lv_a WHERE k = x. SELECT SINGLE b FROM t2 INTO lv_b WHERE k = lv_a. SELECT SINGLE c FROM t3 INTO lv_c WHERE k = y. RESULT = lv_b.", [0, 1]),
+        ("SELECT SINGLE a FROM t1 INTO RESULT WHERE k = x. SELECT SINGLE b FROM t2 INTO RESULT WHERE k = y.", [0, 1]),
+        ("SELECT SINGLE a FROM t1 INTO lv_a WHERE k = x. SELECT SINGLE b FROM t2 INTO lv_b WHERE k = y. RESULT = to_upper( lv_b && 'x' ).", [1]),
+        ("SELECT SINGLE a FROM t1 INTO lv_a WHERE k = x. IF NOT lv_a BETWEEN 1 AND 5. RESULT = 1. ENDIF.", [0]),
+    ]
+    for (text, expected) in cases {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(text, Options.default(), mut store)
+        assert out.status == .NeedsStage && bloodglot.ir.verify_ir(store).is_ok()
+        let kept: Vec<u32> = []
+        for stage in out.stages {
+            if stage is .LookupJoin { stage_id, .. } { kept.push(stage_id) }
+        }
+        assert kept == expected
+    }
+}
+
+test "abap charges stage keys and defaults against the output budget" {
+    let doubled: str = "lv_x = a. "
+    for _ in 0..13 { doubled.push("lv_x = lv_x && lv_x. ") }
+    let keys: str = ""
+    let defaults: str = ""
+    for idx in 0..200 {
+        keys.push("SELECT SINGLE c FROM t INTO lv_y WHERE k = lv_x. ")
+        defaults.push("lv_$idx = lv_x. SELECT SINGLE c FROM t INTO lv_$idx WHERE k = b. ")
+    }
+    assert reason_for("$doubled $keys RESULT = lv_y.") == .LimitOutputNodes
+    assert reason_for("$doubled $defaults RESULT = lv_0.") == .LimitOutputNodes
+}
+
+test "abap type d variables hold calendar dates only" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("DATA lv_d TYPE d. lv_d = '20240229'. RESULT = lv_d + 1.", Options.default(), mut store)
+    assert out.status == .Compiled && bloodglot.ir.verify_ir(store).is_ok()
+    assert literals_of(store).contains("2024-02-29")
+    assert store.exprs.contains(.DatePartLit { part: .Day })
+
+    assert compiles("DATA lv_d TYPE d VALUE '20240131'. RESULT = lv_d+4(2).")
+    assert compiles("DATA lv_d TYPE d. lv_d = sy-datum. CLEAR lv_d. RESULT = lv_d.")
+    assert compiles("RESULT = CONV d( '20000229' ).")
+    for value in ["'20240230'", "'20230229'", "'19000229'", "'20241301'", "'20240100'", "'00000000'", "'2024013'", "'2024-1-1'", "' '", "20240131", "SOURCE_FIELDS-budat", "to_upper( a )", "|{ sy-datum }|"] {
+        assert reason_for("DATA lv_d TYPE d. lv_d = $value. RESULT = lv_d + 1.") == .TypeUnsupported
+    }
+
+    let typed_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let options: Options = typed_options(mut typed_store, [("budat", .Date)])
+    let typed: Result = compile("DATA lv_d TYPE d. lv_d = SOURCE_FIELDS-budat. RESULT = lv_d + 1.", options, mut typed_store)
+    assert typed.status == .Compiled
+}
+
+test "abap select single rejects shapes that are not one keyed column" {
+    for text in [
+        "SELECT SINGLE * FROM kna1 INTO ls_kna1 WHERE kunnr = x.",
+        "SELECT SINGLE name1 name2 FROM kna1 INTO ls_kna1 WHERE kunnr = x.",
+        "SELECT SINGLE name1, name2 FROM kna1 INTO ( a, b ) WHERE kunnr = x.",
+        "SELECT SINGLE max( name1 ) FROM kna1 INTO RESULT WHERE kunnr = x.",
+        "SELECT SINGLE name1 FROM kna1 INTO RESULT.",
+        "SELECT SINGLE name1 FROM kna1 WHERE kunnr = x.",
+        "SELECT SINGLE name1 FROM kna1 INTO RESULT WHERE kunnr IN r_kunnr.",
+        "SELECT name1 FROM kna1 INTO TABLE lt_kna1 WHERE kunnr = x.",
+    ] {
+        assert reason_for(text) == .UnsupportedConstruct
+    }
+}
+
+test "abap fails closed on loops, tables, and record level control flow" {
+    for statement in ["LOOP AT itab INTO wa", "WHILE a = b", "DO 3 TIMES", "MODIFY itab FROM wa", "APPEND wa TO itab", "DELETE itab INDEX 1", "PERFORM calc", "RAISE EXCEPTION TYPE cx_rsrout_skip_record", "RETURN", "EXIT", "CHECK a = b", "RESULT_FIELDS-a = 1", "RESULT+2(1) = 'x'", "<ls>-a = 1", "RETURNCODE = 4", "TRANSLATE RESULT USING 'ab'", "SHIFT RESULT BY 2 PLACES"] {
+        assert reason_for("RESULT = 1. $statement. RESULT = 2.") == .UnsupportedConstruct
+    }
+    assert reason_for("READ TABLE itab INTO wa INDEX 1.") == .NeedsLookup
+    assert reason_for("RESULT = itab[ 1 ]-a.") == .NeedsLookup
+    assert reason_for("STATICS lv_x TYPE i. RESULT = lv_x.") == .NeedsRowOrder
+}
+
+test "abap arithmetic keeps positive remainders and rejects ambiguous division" {
+    assert root_binary("a * b + c") == .Some(.Add)
+    assert root_binary("a / 2") == .Some(.Div)
+    assert root_binary("a * '1.5'") == .Some(.Mul)
+    assert root_binary("a MOD 7") == .Some(.Mod)
+    assert root_binary("a DIV 7") == .Some(.IntDiv)
+    assert reason_for("5 / 2") == .OperatorAmbiguous
+    assert reason_for("a MOD b") == .UnsupportedConstruct
+    assert reason_for("a ** 2") == .UnsupportedConstruct
+    assert reason_for("a + 'abc'") == .TypeUnsupported
+    assert reason_for("strlen( a ) && 'x'") == .OperatorAmbiguous
+    assert reason_for("sy-datum - a") == .OperatorAmbiguous
+    assert compiles("sy-datum - 30")
+}
+
+test "abap function replace changes the first occurrence unless occ is zero" {
+    assert case_branch_count("replace( val = x sub = 'a' with = 'b' )") == 1
+    assert case_branch_count("replace( val = x sub = 'a' with = 'b' occ = 1 )") == 1
+    assert case_branch_count("replace( val = x sub = 'a' with = 'b' occ = 0 )") == 0
+    assert reason_for("replace( val = x sub = 'a' with = 'b' occ = 2 )") == .FunctionUnsupported
+    assert reason_for("replace( val = x sub = 'a' )") == .ArityInvalid
+    assert reason_for("substring( val = x )") == .ArityInvalid
+    assert reason_for("condense( val = x del = 'Z' )") == .FunctionUnsupported
+}
+
+test "abap resolves parameters and secrets without regard to case" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let options: Options = Options.default()
+    for (name, secrecy) in [("P_REGION", bloodglot.ir.Secrecy.Public), ("GV_KEY", bloodglot.ir.Secrecy.Secret)] {
+        options.bindings.push(bloodglot.ir.Binding {
+            name: store.interner.intern(name)
+            kind: .JobParameter
+            data_type: .Unknown
+            secrecy
+        })
+    }
+    let out: Result = compile("DATA lv_k TYPE string. lv_k = gv_key. RESULT = p_region && lv_k.", options, mut store)
+    assert out.status == .Compiled
+    let styles: Vec<(str, bloodglot.ir.ParamStyle)> = []
+    for node in store.exprs {
+        if node is .Param { name, style } { styles.push((text_of(store, name), style)) }
+    }
+    assert styles == [("GV_KEY", .SecretRef), ("P_REGION", .Colon)]
+}
+
+test "abap fails closed on unterminated tokens, deep nesting, and doubled variables" {
+    for opener in ["'", "`", "|", "|{ ", "|{ |"] {
+        let text: str = opener.clone()
+        for _ in 0..2048 { text.push("x") }
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(text, Options.default(), mut store)
+        assert out.status == .FailedClosed && out.diagnostics.len() == 1
+        assert out.diagnostics[0].code == .LexUnterminated
+        assert out.diagnostics[0].span == bloodglot.ir.Span.new(0, text.len().to_u32())
+        assert out.lex_steps <= text.len() + 2
+    }
+
+    let parens: str = ""
+    let branches: str = ""
+    let doubled: str = "lv_x = a. "
+    let prefix: str = ""
+    let commas: str = ""
+    for _ in 0..300 {
+        parens.push("( ")
+        branches.push("IF a = b. ")
+        doubled.push("lv_x = lv_x && lv_x. ")
+        prefix.push("a ")
+        commas.push("b, ")
+    }
+    assert reason_for("${parens}1") == .LimitDepth
+    assert reason_for("$branches RESULT = 1.") == .LimitDepth
+    assert reason_for("$doubled RESULT = lv_x.") == .LimitOutputNodes
+    assert reason_for("$prefix: $commas c.") == .LimitSteps
+}
+
+test "abap counts branch nesting and operand nesting in one depth budget" {
+    for (open, close) in [("CONCATENATE ", " INTO RESULT. "), ("SHIFT RESULT LEFT DELETING LEADING ", ". "), ("CONCATENATE a b INTO RESULT SEPARATED BY ", ". "), ("RESULT = ", ". ")] {
+        let limits: Vec<(u64, bloodglot.ir.ReasonCode)> = [(100, .None), (200, .LimitDepth)]
+        for (levels, expected) in limits {
+            let text: str = ""
+            for _ in 0..levels { text.push("IF a = b. ") }
+            text.push(open)
+            for _ in 0..levels { text.push("( ") }
+            text.push("a")
+            for _ in 0..levels { text.push(" )") }
+            text.push(close)
+            for _ in 0..levels { text.push("ENDIF. ") }
+            assert reason_for(text) == expected
+        }
+    }
+}
+
+test "abap clamps caller depth limits to 256 nested levels" {
+    let nested: str = "1"
+    for _ in 0..256 { nested = "( $nested )" }
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let deepest: Result = compile(nested, Options { max_depth: 4_000_000_000, bindings: [] }, mut store)
+    assert deepest.status == .Compiled
+
+    let over_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let over: Result = compile("( $nested )", Options { max_depth: 4_000_000_000, bindings: [] }, mut over_store)
+    assert over.status == .FailedClosed && over.diagnostics[0].code == .LimitDepth
+}
+
+test "verify property abap arbitrary bytes terminate linearly" {
+    verify.property(seed: 727, trials: 240, name: "abap_arbitrary_bytes") { mut tape =>
+        let raw: Vec<u8> = tape.bytes(96)
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(raw, Options.default(), mut store)
+        out.lex_steps <= raw.len() + 2 && out.parse_steps <= (raw.len() + 1) * 256 + 4368 && bloodglot.ir.verify_ir(store).is_ok()
+    }
+}
+
+test "verify property abap token soup fails closed or yields valid ir" {
+    let words: Vec<str> = ["RESULT", "=", ".", "IF", "ENDIF", "ELSE", "CASE", "WHEN", "ENDCASE", "a", "-b", "+2(4)", "( ", ")", "'x'", "|{ ", " }|", "&&", "NOT", "AND", "IS INITIAL", "CLEAR", "DATA", "TYPE c", ":", ",", "SELECT SINGLE a FROM b INTO", "WHERE", "1", "-", "COND #( ", "THEN", "strlen( ", "sy-datum"]
+    verify.property(seed: 4242, trials: 400, name: "abap_token_soup") { mut tape =>
+        let raw: Vec<u8> = tape.bytes(40)
+        let text: str = ""
+        for b in raw {
+            text.push(words[b.to_u64() % words.len()])
+            text.push(" ")
+        }
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(text, Options.default(), mut store)
+        bloodglot.ir.verify_ir(store).is_ok() && (out.status == .FailedClosed) == out.expr.is_none()
+    }
+}

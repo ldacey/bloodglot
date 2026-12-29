@@ -1,0 +1,33 @@
+-- Measure: Alt Text - Page 1 Card Rank
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR SelectedYear = SELECTEDVALUE('City Metrics'[Year], 2024)
+VAR SelectedMetricOrder = SELECTEDVALUE('Parameter'[Parameter Order], 0)
+VAR SelectedMetric = 
+    SWITCH(
+        SelectedMetricOrder,
+        0, "Livability Index",
+        1, "Housing Affordability",
+        2, "Transit Quality",
+        3, "Green Space",
+        4, "Emissions",
+        "selected metric"
+    )
+
+VAR RankValue = [Rank Display]
+VAR RankContext = [Rank Context]
+VAR PerformanceTier = [Performance Tier]
+
+VAR AltText = 
+    "Card showing City Rank for " & CurrentCity & " in " & SelectedMetric & " for " & SelectedYear & ". " &
+    "Current rank is " & RankValue & ", indicating the city's position compared to all other cities in this metric. " &
+    "Rank context is " & RankContext & ", showing the total number of cities being compared. " &
+    "Performance tier is " & PerformanceTier & ", a classification from 'Elite' to 'Improving' based on percentile ranking. " &
+    "A trophy icon represents competitive ranking. The card includes a hover tooltip with detailed insights. " &
+    "Lower rank numbers indicate better performance (rank 1 is best)."
+
+RETURN
+AltText

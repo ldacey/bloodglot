@@ -1,0 +1,78 @@
+/// Dialect keyword-as-identifier and quoting rules.
+namespace bloodglot.dialect
+
+/// Place of a bare name, where Relation covers tables, table aliases, and common table expressions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NamePosition {
+    Column
+    Relation
+}
+
+/// Reports whether a dialect accepts window frame keywords as bare identifiers.
+priv fn accepts_frame_word(kind: Kind, upper: view str) -> bool {
+    match kind {
+        .Databricks | .Spark | .DuckDb | .Postgres | .Trino | .SQLite | .TSql => true,
+        .Snowflake => upper != "ROWS",
+        .Hive | .Oracle | .ClickHouse => upper == "GROUPS",
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect accepts limit-clause modifiers as bare identifiers.
+priv fn accepts_limit_word(kind: Kind, upper: view str) -> bool {
+    match kind {
+        .Databricks | .Spark | .DuckDb | .Postgres | .Trino | .SQLite | .Snowflake | .BigQuery | .MySQL => true,
+        .TSql => upper == "TIES",
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect accepts window-clause keywords as bare identifiers.
+priv fn accepts_window_word(kind: Kind, upper: view str) -> bool {
+    match kind {
+        .Databricks | .Spark | .Snowflake | .Trino => true,
+        .DuckDb | .Postgres => upper != "WINDOW",
+        .SQLite | .TSql => upper == "PARTITION",
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect accepts a word of the parser keyword table as a bare name.
+pub fn accepts_keyword_name(kind: Kind, upper: view str, position: NamePosition) -> bool {
+    let is_lakehouse = kind == .Databricks || kind == .Spark
+    match upper {
+        "GROUPS" | "ROWS" | "RANGE" => accepts_frame_word(kind, upper),
+        "PERCENT" | "TIES" => accepts_limit_word(kind, upper),
+        "PARTITION" | "OVER" | "WINDOW" => accepts_window_word(kind, upper),
+        "PIVOT" | "UNPIVOT" => match kind {
+            .Databricks | .Spark | .Snowflake | .Postgres | .BigQuery | .MySQL | .Trino | .SQLite => true,
+            _ => false,
+        },
+        "OFFSET" => is_lakehouse || kind == .BigQuery || kind == .SQLite || kind == .TSql || kind == .Trino,
+        "SET" => is_lakehouse || kind == .DuckDb || kind == .Postgres || kind == .Trino,
+        "ISNULL" | "NOTNULL" => kind == .BigQuery,
+        "END" | "QUALIFY" => is_lakehouse,
+        "INTERVAL" => position == .Column && (is_lakehouse || kind == .DuckDb || kind == .Postgres),
+        "VALUES" => position == .Column && (is_lakehouse || kind == .BigQuery || kind == .DuckDb || kind == .Postgres),
+        "LIMIT" | "FETCH" | "INNER" | "OUTER" | "CROSS" | "LEFT" | "RIGHT" | "FULL" | "SEMI" | "ANTI" => position == .Column && is_lakehouse,
+        _ => false,
+    }
+}
+
+/// Reports whether a keyword that a dialect accepts as a name can also follow an expression or a table as its alias without AS.
+pub fn accepts_keyword_alias(kind: Kind, upper: view str) -> bool {
+    match upper {
+        "GROUPS" | "ROWS" | "RANGE" | "PERCENT" | "TIES" | "ISNULL" | "NOTNULL" => accepts_keyword_name(kind, upper, .Relation),
+        _ => false,
+    }
+}
+
+/// Reports whether a name needs quotes because the dialect reads it as a keyword.
+pub fn needs_keyword_quotes(kind: Kind, upper: view str) -> bool {
+    match upper {
+        "GROUPS" | "ROWS" | "RANGE" | "PERCENT" | "TIES" | "PARTITION" | "OVER" | "WINDOW" | "PIVOT"
+        | "UNPIVOT" | "ISNULL" | "NOTNULL" | "SEMI" | "ANTI" | "LATERAL" | "TABLESAMPLE" | "INTERVAL"
+        | "FOR" => !accepts_keyword_name(kind, upper, .Relation),
+        _ => false,
+    }
+}

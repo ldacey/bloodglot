@@ -1,0 +1,55 @@
+namespace bloodglot.ir
+
+priv fn cast_fingerprint(mut store: Store, dtype: TypeId) -> str {
+    let span: Span = Span.new(0, 1)
+    let base: ExprId = store.push_expr(.Ident { name: store.interner.intern("x"), quoted: false }, span)
+    let cast: ExprId = store.push_expr(.Cast { expr: base, target_type: dtype, try_cast: false }, span)
+    fingerprint_expr_sha256(store, cast, .FoldLower)
+}
+
+test "nested types verify their handles and fingerprint every level" {
+    let store: Store = Store.new()
+    let small: TypeId = store.push_type(.Int32)
+    let text: TypeId = store.push_type(.Varchar { max_len: 0 })
+    let field: SymId = store.interner.intern("a")
+    let fields: ListRange = store.push_struct_fields([StructField { name: field, quoted: false, dtype: small }])
+    let list: TypeId = store.push_type(.List { element: small })
+    let types: Vec<TypeId> = [
+        small,
+        list,
+        store.push_type(.List { element: text }),
+        store.push_type(.List { element: list }),
+        store.push_type(.FixedList { element: small, size: 3 }),
+        store.push_type(.FixedList { element: small, size: 4 }),
+        store.push_type(.TimestampTzDigits { digits: 3 }),
+        store.push_type(.Map { key: text, value: small }),
+        store.push_type(.Map { key: small, value: text }),
+        store.push_type(.Struct { fields }),
+        store.push_type(.Native { name: store.interner.intern("JSON") }),
+    ]
+    let seen: Set<str> = Set.new()
+    for dtype in types { assert seen.insert(cast_fingerprint(mut store, dtype)) }
+    assert verify_ir(store).is_ok()
+
+    let _bad: TypeId = store.push_type(.List { element: TypeId { raw: 9999 } })
+    assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
+}
+
+test "subscripts and slices fingerprint each bound" {
+    let store: Store = Store.new()
+    let span: Span = Span.new(0, 1)
+    let base: ExprId = store.push_expr(.Ident { name: store.interner.intern("x"), quoted: false }, span)
+    let one: ExprId = store.push_expr(.IntLit { value: 1 }, span)
+    let seen: Set<str> = Set.new()
+    for (lower, upper, step, is_slice) in [
+        (one, EXPR_NONE, EXPR_NONE, false),
+        (one, EXPR_NONE, EXPR_NONE, true),
+        (EXPR_NONE, one, EXPR_NONE, true),
+        (EXPR_NONE, EXPR_NONE, one, true),
+        (EXPR_NONE, EXPR_NONE, EXPR_NONE, true),
+    ] {
+        let access: ExprId = store.push_subscript(SubscriptSpec { expr: base, lower, upper, step, is_slice }, span)
+        assert seen.insert(fingerprint_expr_sha256(store, access, .FoldLower))
+    }
+    assert verify_ir(store).is_ok()
+}

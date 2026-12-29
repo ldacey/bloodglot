@@ -1,0 +1,333 @@
+/// Lexer, token definitions, and literal decoding for Power BI DAX expressions.
+namespace bloodglot.frontend.dax
+
+/// Token kind produced by the Power BI DAX lexer.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum TokKind {
+    Int
+    Number
+    String
+    QuotedTable
+    BracketIdent
+    Ident
+    Dot
+    Comma
+    LParen
+    RParen
+    LBrace
+    RBrace
+    Plus
+    Minus
+    Star
+    Slash
+    Caret
+    Amp
+    Eq
+    StrictEq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    AndAnd
+    OrOr
+    Invalid
+    Eof
+}
+
+/// Compact token record stored in the token vector.
+@derive(Copy, Eq, Show)
+priv struct Tok {
+    pub kind: TokKind
+    pub start: u32
+    pub len: u32
+}
+
+/// Reports whether a byte can start a DAX identifier (ASCII or UTF-8 non-ASCII).
+priv fn is_ident_start(b: u8) -> bool {
+    bloodglot.ir.is_ascii_ident_start(b) || b >= 0x80
+}
+
+/// Reports whether a byte can continue a DAX identifier.
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || bloodglot.ir.is_ascii_digit(b)
+}
+
+/// Scans a `/* ... */` block comment starting after `/*`.
+priv fn scan_block_comment(source: [u8], pos: u64) -> Option<u64> {
+    let total = source.len()
+    loop (c: u64 = pos + 2) {
+        if c + 1 >= total { return .None }
+        if source[c] == '*' && source[c + 1] == '/' { return .Some(c + 2) }
+        continue(c + 1)
+    }
+}
+
+/// Scans a delimited DAX string, quoted table name, or bracket identifier with doubled-delimiter escapes.
+priv fn scan_doubled_delim(source: [u8], pos: u64, close: u8) -> Option<u64> {
+    let total = source.len()
+    loop (c: u64 = pos + 1) {
+        if c >= total { return .None }
+        if source[c] == close {
+            if c + 1 < total && source[c + 1] == close { continue(c + 2) }
+            return .Some(c + 1)
+        }
+        continue(c + 1)
+    }
+}
+
+/// Scans an integer or floating-point decimal literal (including leading `.5`) starting at pos.
+priv fn scan_number(source: [u8], pos: u64) -> (TokKind, u64) {
+    let total = source.len()
+    let is_float = source[pos] == '.'
+    let end = if is_float {
+        loop (c: u64 = pos + 2) {
+            if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+            continue(c + 1)
+        }
+    } else {
+        let int_end = loop (c: u64 = pos + 1) {
+            if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+            continue(c + 1)
+        }
+        if int_end + 1 < total && source[int_end] == '.' && bloodglot.ir.is_ascii_digit(source[int_end + 1]) {
+            is_float = true
+            loop (c: u64 = int_end + 2) {
+                if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+                continue(c + 1)
+            }
+        } else {
+            int_end
+        }
+    }
+    if end < total && (source[end] == 'e' || source[end] == 'E') {
+        let exp_pos = end + 1
+        if exp_pos < total && (source[exp_pos] == '+' || source[exp_pos] == '-') { exp_pos += 1 }
+        if exp_pos < total && bloodglot.ir.is_ascii_digit(source[exp_pos]) {
+            is_float = true
+            end = loop (c: u64 = exp_pos + 1) {
+                if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+                continue(c + 1)
+            }
+        }
+    }
+    (if is_float { .Number } else { .Int }, end)
+}
+
+/// Matches a two-character DAX comparison or logical operator.
+priv fn match_pair_kind(b: u8, next: u8) -> TokKind {
+    if b == '=' && next == '=' { return .StrictEq }
+    if b == '<' && next == '>' { return .Neq }
+    if b == '<' && next == '=' { return .Lte }
+    if b == '>' && next == '=' { return .Gte }
+    if b == '&' && next == '&' { return .AndAnd }
+    if b == '|' && next == '|' { return .OrOr }
+    .Invalid
+}
+
+/// Maps a single punctuation or operator byte to its DAX token kind.
+priv fn single_char_kind(b: u8) -> TokKind {
+    match b {
+        '.' => .Dot,
+        ',' => .Comma,
+        '(' => .LParen,
+        ')' => .RParen,
+        '{' => .LBrace,
+        '}' => .RBrace,
+        '+' => .Plus,
+        '-' => .Minus,
+        '*' => .Star,
+        '/' => .Slash,
+        '^' => .Caret,
+        '&' => .Amp,
+        '=' => .Eq,
+        '<' => .Lt,
+        '>' => .Gt,
+        _ => .Invalid,
+    }
+}
+
+/// Returns a lex failure tuple with one diagnostic and a trailing EOF token.
+priv fn lex_fault(
+    move tokens: Vec<Tok>,
+    code: bloodglot.ir.ReasonCode,
+    start: u64,
+    end: u64,
+    steps: u64,
+    message: str,
+) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let span = bloodglot.ir.Span.new(start.to_u32(), end.to_u32())
+    tokens.push(Tok { kind: .Eof, start: end.to_u32(), len: 0 })
+    (tokens, [bloodglot.ir.Diagnostic.new(code, span, message)], steps + (end - start))
+}
+
+/// Tokenizes a Power BI DAX expression into a token vector with linear byte progression.
+priv fn lex_dax(source: [u8]) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let tokens = Vec.with_capacity<Tok>(source.len() / 2 + 2)
+    let total = source.len()
+    let steps: u64 = 0
+
+    loop (pos: u64 = 0) {
+        if pos >= total {
+            steps += 1
+            tokens.push(Tok { kind: .Eof, start: total.to_u32(), len: 0 })
+            break
+        }
+        let b = source[pos]
+        let next: u8 = if pos + 1 < total { source[pos + 1] } else { 0 }
+
+        if bloodglot.ir.is_ascii_space(b) {
+            let end = loop (c: u64 = pos + 1) {
+                if c >= total || !bloodglot.ir.is_ascii_space(source[c]) { break c }
+                continue(c + 1)
+            }
+            steps += end - pos; continue(end)
+        }
+        if (b == '/' && next == '/') || (b == '-' && next == '-') {
+            let end = loop (c: u64 = pos + 2) {
+                if c >= total || source[c] == '\n' { break c }
+                continue(c + 1)
+            }
+            steps += end - pos; continue(end)
+        }
+        if b == '/' && next == '*' {
+            let .Some(end) = scan_block_comment(source, pos) else {
+                return lex_fault(move tokens, .LexUnterminated, pos, total, steps, "unterminated block comment in DAX expression")
+            }
+            steps += end - pos; continue(end)
+        }
+        if b == '"' || b == '\'' || b == '[' {
+            let close: u8 = if b == '[' { ']' } else { b }
+            let .Some(end) = scan_doubled_delim(source, pos, close) else {
+                let msg = if b == '"' {
+                    "unterminated string literal in DAX expression"
+                } else if b == '\'' {
+                    "unterminated quoted table name in DAX expression"
+                } else {
+                    "unterminated column or measure bracket in DAX expression"
+                }
+                return lex_fault(move tokens, .LexUnterminated, pos, total, steps, msg)
+            }
+            let kind: TokKind = if b == '"' { .String } else if b == '\'' { .QuotedTable } else { .BracketIdent }
+            steps += end - pos
+            tokens.push(Tok { kind, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if bloodglot.ir.is_ascii_digit(b) || (b == '.' && bloodglot.ir.is_ascii_digit(next)) {
+            let (kind, end) = scan_number(source, pos)
+            steps += end - pos
+            tokens.push(Tok { kind, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if is_ident_start(b) {
+            let end = loop (c: u64 = pos + 1) {
+                if c >= total || !is_ident_continue(source[c]) { break c }
+                continue(c + 1)
+            }
+            steps += end - pos
+            tokens.push(Tok { kind: .Ident, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        let pair_kind = match_pair_kind(b, next)
+        if pair_kind != .Invalid {
+            steps += 2
+            tokens.push(Tok { kind: pair_kind, start: pos.to_u32(), len: 2 })
+            continue(pos + 2)
+        }
+        let kind = single_char_kind(b)
+        if kind == .Invalid {
+            return lex_fault(move tokens, .LexInvalidChar, pos, pos + 1, steps, "unexpected character in DAX expression")
+        }
+        steps += 1
+        tokens.push(Tok { kind, start: pos.to_u32(), len: 1 })
+        continue(pos + 1)
+    }
+
+    (tokens, [], steps)
+}
+
+/// Returns the byte span covered by a token.
+priv fn tok_span(tok: Tok) -> bloodglot.ir.Span {
+    bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+}
+
+/// Extracts the raw UTF-8 slice corresponding to a token.
+priv fn tok_text(source: [u8], tok: Tok) -> str {
+    let s = tok.start.to_u64()
+    bloodglot.ir.slice_utf8(source, s, s + tok.len.to_u64())
+}
+
+/// Decodes a delimited token unescaping doubled occurrences of delim.
+priv fn decode_doubled_delim(source: [u8], tok: Tok, delim: u8) -> str {
+    let s = tok.start.to_u64()
+    let l = tok.len.to_u64()
+    if l < 2 || s + l > source.len() { return "" }
+    let end = s + l - 1
+    let out = std.bytes.Bytes.with_capacity(l)
+    loop (c: u64 = s + 1) {
+        if c >= end { break }
+        if source[c] == delim && c + 1 < end && source[c + 1] == delim {
+            out.push_byte(delim)
+            continue(c + 2)
+        }
+        out.push_byte(source[c])
+        continue(c + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes a double-quoted DAX string literal.
+priv fn decode_dax_string(source: [u8], tok: Tok) -> str { decode_doubled_delim(source, tok, '"') }
+
+/// Decodes a single-quoted DAX table name.
+priv fn decode_quoted_table(source: [u8], tok: Tok) -> str { decode_doubled_delim(source, tok, '\'') }
+
+/// Decodes a bracketed `[Column]` or `[Measure]` DAX identifier.
+priv fn decode_bracket_ident(source: [u8], tok: Tok) -> str { decode_doubled_delim(source, tok, ']') }
+
+/// Parses an integer token into a non-negative i64 when within range.
+priv fn parse_i64(source: [u8], tok: Tok) -> Option<i64> {
+    let s = tok.start.to_u64()
+    let e = s + tok.len.to_u64()
+    if e > source.len() { return .None }
+    bloodglot.ir.parse_decimal_i64(source[s..e])
+}
+
+/// Reports whether a decimal literal text represents zero.
+priv fn is_decimal_zero_text(text: view str) -> bool {
+    let raw: [u8] = text
+    let saw_digit = false
+    for b in raw {
+        if b == 'e' || b == 'E' { break }
+        if b == '.' || b == '+' || b == '-' { continue }
+        if b == '0' { saw_digit = true; continue }
+        return false
+    }
+    saw_digit
+}
+
+/// Reports whether a decimal literal text represents exact one.
+priv fn is_decimal_one_text(text: view str) -> bool {
+    let raw: [u8] = text
+    let before_dot = true
+    let int_val: u64 = 0
+    let saw_digit = false
+    for b in raw {
+        if b == 'e' || b == 'E' { return false }
+        if b == '.' {
+            if !before_dot { return false }
+            before_dot = false
+            continue
+        }
+        if !bloodglot.ir.is_ascii_digit(b) { return false }
+        saw_digit = true
+        let d = (b - '0').to_u64()
+        if before_dot {
+            if int_val > 10 { return false }
+            int_val = int_val * 10 + d
+        } else if d != 0 {
+            return false
+        }
+    }
+    saw_digit && int_val == 1
+}

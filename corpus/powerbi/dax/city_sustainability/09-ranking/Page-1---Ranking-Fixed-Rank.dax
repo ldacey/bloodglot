@@ -1,0 +1,14 @@
+-- Measure: Page 1 - Ranking Fixed Rank
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR CurrentYear = MAX('City Metrics'[Year])
+VAR RankValue = RANKX(
+    ALL('City Lookup'[City]),
+    CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear),
+    ,
+    DESC,
+    DENSE
+)
+
+RETURN RankValue

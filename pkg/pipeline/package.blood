@@ -1,0 +1,23 @@
+/// Manifest for bloodglot.pipeline pure end-to-end compilation, JSON, and Arrow IPC facade.
+Package {
+    name: "bloodglot.pipeline"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+        Dep { name: "bloodglot.dialect", caps: [] }
+        Dep { name: "bloodglot.syntax", caps: [] }
+        Dep { name: "bloodglot.frontend.datastage", caps: [] }
+        Dep { name: "bloodglot.frontend.m_query", caps: [] }
+        Dep { name: "bloodglot.frontend.atl", caps: [] }
+        Dep { name: "bloodglot.frontend.informatica", caps: [] }
+        Dep { name: "bloodglot.frontend.ssis", caps: [] }
+        Dep { name: "bloodglot.frontend.dax", caps: [] }
+        Dep { name: "bloodglot.frontend.abap", caps: [] }
+        Dep { name: "bloodglot.resolve", caps: [] }
+        Dep { name: "bloodglot.lineage", caps: [] }
+        Dep { name: "bloodglot.rewrite", caps: [] }
+        Dep { name: "bloodglot.emit", caps: [] }
+        Dep { name: "arrow", source: .Blood }
+    ]
+}

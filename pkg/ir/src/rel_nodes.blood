@@ -1,0 +1,250 @@
+/// Relational specifications, table functions, joins, and DDL write/function payloads.
+namespace bloodglot.ir
+
+/// Single SELECT projection item with optional output alias and quote flag.
+@derive(Copy, Eq, Hash, Show)
+pub struct ProjectItem {
+    pub expr: ExprId
+    pub alias: SymId
+    pub quoted: bool
+}
+
+/// Single CTE definition pairing a name, quote flag, and relational plan.
+@derive(Copy, Eq, Hash, Show)
+pub struct CteDef {
+    pub name: SymId
+    pub name_quoted: bool
+    pub rel: RelId
+}
+
+/// Out-of-line table scan specification preserving quote flags for every identifier segment.
+@derive(Copy, Eq, Hash, Show)
+pub struct TableScanSpec {
+    pub catalog: SymId
+    pub catalog_quoted: bool
+    pub schema: SymId
+    pub schema_quoted: bool
+    pub table: SymId
+    pub table_quoted: bool
+    pub alias: SymId
+    pub alias_quoted: bool
+}
+
+/// Spelling of one table function argument.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ArgStyle {
+    Positional
+    Word
+    Keyword
+    Equals
+    Assign
+    Arrow
+}
+
+/// Single table function argument with its optional name.
+@derive(Copy, Eq, Hash, Show)
+pub struct TableArg {
+    pub style: ArgStyle
+    pub name: SymId
+    pub values: ListRange
+}
+
+/// Column that a table function numbers its rows with.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RowNumbering {
+    None
+    Ordinality
+    Offset
+}
+
+/// Column declared in the WITH clause of a table function.
+@derive(Copy, Eq, Hash, Show)
+pub struct DeclaredColumn {
+    pub name: SymId
+    pub quoted: bool
+    pub type_text: SymId
+    pub collation: SymId
+    pub source: ExprId
+}
+
+/// Out-of-line table function relation with its arguments, declared columns, and aliases.
+@derive(Copy, Eq, Hash, Show)
+pub struct TableFunctionSpec {
+    pub function: TableScanSpec
+    pub args: ListRange
+    pub wrapped: bool
+    pub lateral: bool
+    pub numbering: RowNumbering
+    pub offset_name: SymId
+    pub offset_quoted: bool
+    pub declared: ListRange
+    pub column_aliases: ListRange
+}
+
+/// Relational join strategy.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum JoinKind {
+    Inner
+    Left
+    Right
+    Full
+    Cross
+    LeftSemi
+    LeftAnti
+}
+
+/// Out-of-line join specification supporting ON predicates and USING column lists.
+@derive(Copy, Eq, Hash, Show)
+pub struct JoinSpec {
+    pub left: RelId
+    pub right: RelId
+    pub kind: JoinKind
+    pub natural: bool
+    pub condition: ExprId
+    pub using_cols: ListRange
+}
+
+/// Relational set operation kind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SetOpKind {
+    Union
+    Intersect
+    Except
+}
+
+/// Statement form that stores a query definition or its rows under a target name.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WriteKind {
+    CreateView
+    CreateTable
+    InsertInto
+    InsertOverwrite
+    CreateSchema
+    CreateDatabase
+}
+
+/// Returns the statement kind name used in compiler output.
+pub fn WriteKind.as_str(kind: WriteKind) -> str {
+    match kind {
+        .CreateView => "create_view",
+        .CreateTable => "create_table",
+        .InsertInto => "insert_into",
+        .InsertOverwrite => "insert_overwrite",
+        .CreateSchema => "create_schema",
+        .CreateDatabase => "create_database",
+    }
+}
+
+/// Rule that a CREATE statement follows when the target name already exists.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CreateMode {
+    Plain
+    Replace
+    IfNotExists
+}
+
+/// Returns the clause name of a creation rule.
+pub fn CreateMode.as_str(mode: CreateMode) -> str {
+    match mode {
+        .Plain => "CREATE",
+        .Replace => "OR REPLACE",
+        .IfNotExists => "IF NOT EXISTS",
+    }
+}
+
+/// Single option clause after the target name of a CREATE statement.
+@derive(Copy, Eq, Hash, Show)
+pub enum WriteOption {
+    SchemaBinding
+    Comment { text: ExprId }
+    Using { format: ExprId }
+    PartitionedBy { columns: ListRange }
+    ClusterBy { columns: ListRange }
+    ClusterByAuto
+    Location { path: ExprId }
+    Properties { entries: ListRange }
+}
+
+/// Returns the clause name of a CREATE option.
+pub fn WriteOption.clause(option: WriteOption) -> str {
+    match option {
+        .SchemaBinding => "WITH SCHEMABINDING",
+        .Comment { .. } => "COMMENT",
+        .Using { .. } => "USING",
+        .PartitionedBy { .. } => "PARTITIONED BY",
+        .ClusterBy { .. } => "CLUSTER BY",
+        .ClusterByAuto => "CLUSTER BY AUTO",
+        .Location { .. } => "LOCATION",
+        .Properties { .. } => "TBLPROPERTIES",
+    }
+}
+
+/// Out-of-line write target with its columns, column comments, and options.
+@derive(Copy, Eq, Hash, Show)
+pub struct WriteSpec {
+    pub kind: WriteKind
+    pub mode: CreateMode
+    pub target: TableScanSpec
+    pub columns: ListRange
+    pub column_comments: ListRange
+    pub options: ListRange
+    pub leading_with: bool
+}
+
+/// Returns a write target without columns or options.
+pub fn WriteSpec.for_target(kind: WriteKind, mode: CreateMode, target: TableScanSpec) -> WriteSpec {
+    WriteSpec {
+        kind
+        mode
+        target
+        columns: LIST_EMPTY
+        column_comments: LIST_EMPTY
+        options: LIST_EMPTY
+        leading_with: false
+    }
+}
+
+/// Determinism characteristic on a SQL CREATE FUNCTION statement.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Determinism {
+    Default
+    Deterministic
+    NotDeterministic
+}
+
+/// SQL data access characteristic on a SQL CREATE FUNCTION statement.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SqlDataAccess {
+    Default
+    ContainsSql
+    ReadsSqlData
+}
+
+/// Single parameter or table return column of a SQL CREATE FUNCTION / MACRO statement.
+@derive(Copy, Eq, Hash, Show)
+pub struct FunctionParam {
+    pub name: SymId
+    pub quoted: bool
+    pub dtype: TypeId
+    pub default_expr: ExprId
+    pub comment: ExprId
+}
+
+/// Out-of-line SQL scalar or table function definition.
+@derive(Copy, Eq, Hash, Show)
+pub struct FunctionSpec {
+    pub mode: CreateMode
+    pub temporary: bool
+    pub is_macro: bool
+    pub target: TableScanSpec
+    pub params: ListRange
+    pub returns_table: bool
+    pub return_type: TypeId
+    pub return_columns: ListRange
+    pub language_sql: bool
+    pub determinism: Determinism
+    pub data_access: SqlDataAccess
+    pub comment: ExprId
+    pub body_expr: ExprId
+    pub body_query: RelId
+}

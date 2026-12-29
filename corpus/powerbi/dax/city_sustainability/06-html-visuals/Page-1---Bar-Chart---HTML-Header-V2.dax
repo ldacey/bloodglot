@@ -1,0 +1,89 @@
+-- Measure: Page 1 - Bar Chart - HTML Header V2
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MetricOrder = SELECTEDVALUE('Parameter'[Parameter Order])
+VAR MetricName = 
+    SWITCH(
+        MetricOrder,
+        0, "Livability Index",
+        1, "Housing Affordability",
+        2, "Transit Quality",
+        3, "Green Space",
+        4, "Emissions"
+    )
+VAR CurrentYear = MAX('City Metrics'[Year])
+
+
+VAR TopCityTable = 
+    ADDCOLUMNS(
+        ALL('City Lookup'[City]),
+        "@Value", CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear)
+    )
+
+VAR TopCity = TOPN(1, TopCityTable, [@Value], DESC)
+VAR TopCityName = MAXX(TopCity, 'City Lookup'[City])
+VAR TopValue = MAXX(TopCity, [@Value])
+
+
+VAR SelectedCityName = SELECTEDVALUE('City Lookup'[City])
+VAR SelectedValue = CALCULATE([Selected Metric], 'City Metrics'[Year] = CurrentYear)
+
+
+VAR BenchmarkValue = CALCULATE([All Cities Benchmark], 'City Metrics'[Year] = CurrentYear)
+
+
+VAR GapVsBenchmark = DIVIDE(SelectedValue - BenchmarkValue, BenchmarkValue, 0)
+
+
+VAR IsAboveBenchmark = (SelectedValue > BenchmarkValue)
+VAR IsNegativeBenefit = MetricOrder = 1 || MetricOrder = 4 
+
+VAR ColorGap = 
+    SWITCH(TRUE(),
+        NOT(IsNegativeBenefit) && IsAboveBenchmark, "#0066CC",
+        NOT(IsNegativeBenefit) && NOT(IsAboveBenchmark), "#C62828",
+        IsNegativeBenefit && NOT(IsAboveBenchmark), "#0066CC",
+        IsNegativeBenefit && IsAboveBenchmark, "#C62828",
+        "#0066CC"
+    )
+
+
+VAR CitiesAbove = COUNTROWS(FILTER(TopCityTable, [@Value] > BenchmarkValue))
+
+RETURN
+"<style>
+    @keyframes fadeInUp {
+        from { opacity: 0; transform: translateY(8px); }
+        to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-bar-header { 
+        animation: fadeInUp 0.8s ease-out forwards; 
+    }
+</style>
+
+<div class='animate-bar-header' style='font-family:system-ui,sans-serif;padding:8px 0;background:transparent;position:relative;line-height:1.2'>" &
+  
+  "<div style='display:inline-block;background:linear-gradient(135deg,#0066CC,#004C99);color:white;padding:3px 12px;border-radius:14px;font-size:11px;font-weight:600;margin-bottom:8px;box-shadow:0 1px 4px rgba(0,102,204,0.2)'>" & 
+    SelectedCityName &
+  "</div>" &
+  
+  "<div style='font-size:17px;font-weight:700;color:#1a1a1a;margin-bottom:6px;padding-right:250px;line-height:1.3'>" & 
+    MetricName & " <span style='color:#0066CC;font-weight:600'>(" & FORMAT(SelectedValue, "0.0") & " pts)</span>" &
+  "</div>" &
+  
+  "<div style='font-size:17px;font-weight:700;margin-bottom:10px;padding-right:250px;line-height:1.3'>" &
+    "<span style='color:" & ColorGap & "'>" & 
+        IF(GapVsBenchmark >= 0, "+", "-") & FORMAT(ABS(GapVsBenchmark), "0.0%") & 
+    "</span>" &
+    " <span style='font-weight:500;color:#666666'>" & 
+        IF(IsAboveBenchmark, "above", "below") & " benchmark" &
+    "</span>" &
+  "</div>" &
+  
+  "<div style='font-size:11px;color:#666666;font-weight:400;line-height:1.4'>" & 
+    CitiesAbove & " cities above avg (" & FORMAT(BenchmarkValue, "0.0") & " pts) • " & TopCityName & " leads (" & FORMAT(TopValue, "0.0") & ") • Year: " & CurrentYear &
+  "</div>" &
+  
+"</div>"

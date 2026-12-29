@@ -1,0 +1,9 @@
+/// Manifest for bloodglot.dialect declarative SQL dialect specifications and aliases.
+Package {
+    name: "bloodglot.dialect"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+    ]
+}

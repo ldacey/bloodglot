@@ -1,0 +1,159 @@
+namespace bloodglot.syntax
+
+priv fn first_code(kind: bloodglot.dialect.Kind, sql: str) -> Option<bloodglot.ir.ReasonCode> {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut store)
+    if out.diagnostics.is_empty() { .None } else { .Some(out.diagnostics[0].code) }
+}
+
+test "parser keeps every create table option in source order" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let sql: str = "CREATE OR REPLACE TABLE c.s.t USING delta CLUSTER BY day COMMENT 'note' TBLPROPERTIES ('a' = 'b', delta.x = true, n = 1) AS (SELECT 1 AS day)"
+    let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(.Databricks), ParseOptions.default(), mut store)
+    assert out.diagnostics.is_empty() && out.stmts.len() == 1
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    let .Some(.Write { spec_idx, .. }) = store.stmt_at(out.stmts[0]) else { assert false }
+    let .Some(written) = store.write_spec_at(spec_idx) else { assert false }
+    assert written.kind == .CreateTable && written.mode == .Replace && written.options.len == 4
+    let clauses: Vec<str> = []
+    for option in store.write_options { clauses.push(option.clause()) }
+    assert clauses == ["USING", "CLUSTER BY", "COMMENT", "TBLPROPERTIES"]
+    assert store.write_options[3] is .Properties { entries } && entries.len == 6
+}
+
+test "parser reads insert targets and leading with clauses" {
+    let cases: Vec<(bloodglot.dialect.Kind, str, bloodglot.ir.WriteKind, u32, bool)> = [
+        (.Databricks, "INSERT INTO t SELECT a FROM u", .InsertInto, 0, false),
+        (.Databricks, "INSERT INTO TABLE s.t (a, b) SELECT a, b FROM u", .InsertInto, 2, false),
+        (.Spark, "INSERT OVERWRITE t (SELECT a FROM u)", .InsertOverwrite, 0, false),
+        (.Snowflake, "INSERT OVERWRITE INTO t (a) (SELECT a FROM u)", .InsertOverwrite, 1, false),
+        (.DuckDb, "INSERT INTO t WITH c AS (SELECT a FROM u) SELECT a FROM c", .InsertInto, 0, false),
+        (.TSql, "WITH c AS (SELECT a FROM u) INSERT INTO t (a) SELECT a FROM c", .InsertInto, 1, true),
+    ]
+    for (kind, sql, expected_kind, column_count, leading_with) in cases {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut store)
+        assert out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+        let .Some(.Write { spec_idx, .. }) = store.stmt_at(out.stmts[0]) else { assert false }
+        let .Some(written) = store.write_spec_at(spec_idx) else { assert false }
+        assert written.kind == expected_kind && written.columns.len == column_count && written.leading_with == leading_with
+        assert store.interner.resolve(written.target.table) == .Some("t")
+    }
+}
+
+test "parser splits a quoted bigquery target path" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: ParseOutput = parse("CREATE VIEW `d.v` AS SELECT 1 AS a", bloodglot.dialect.spec_for(.BigQuery), ParseOptions.default(), mut store)
+    assert out.diagnostics.is_empty()
+    let .Some(written) = store.write_spec_at(0) else { assert false }
+    assert store.interner.resolve(written.target.schema) == .Some("d") && store.interner.resolve(written.target.table) == .Some("v")
+}
+
+test "parser keeps statements without a query on the unsupported node" {
+    let cases: Vec<(bloodglot.dialect.Kind, str)> = [
+        (.DuckDb, "CREATE DATABASE d"),
+        (.ClickHouse, "CREATE SCHEMA s"),
+        (.Databricks, r"CREATE FUNCTION f(s STRING) RETURNS STRING LANGUAGE PYTHON AS $$ return s $$"),
+        (.Databricks, "CREATE FUNCTION f AS 'SimpleUdf' USING JAR '/tmp/SimpleUdf.jar'"),
+        (.Databricks, "CREATE TABLE t (a INT)"),
+        (.Databricks, "CREATE TABLE IF NOT EXISTS t (a INT) USING delta"),
+        (.Databricks, "CREATE TABLE t LIKE u"),
+        (.Databricks, "CREATE TEMPORARY VIEW v AS SELECT 1 AS a"),
+        (.Databricks, "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE"),
+        (.Databricks, "UPDATE t SET a = 1"),
+        (.Databricks, "DELETE FROM t"),
+        (.Databricks, "INSERT INTO t DEFAULT VALUES"),
+        (.Databricks, "INSERT INTO t BY NAME SELECT 1 AS a"),
+        (.Databricks, "INSERT INTO t REPLACE WHERE a = 1 SELECT * FROM u"),
+        (.Databricks, "INSERT OVERWRITE t PARTITION (a = 1) SELECT b FROM u"),
+        (.DuckDb, "INSERT OVERWRITE t SELECT 1"),
+        (.TSql, "CREATE TABLE t AS SELECT 1 AS a"),
+        (.TSql, "INSERT INTO t WITH (TABLOCK) SELECT a FROM u"),
+        (.Teradata, "CREATE OR REPLACE VIEW v AS SELECT 1 AS a"),
+    ]
+    for (kind, sql) in cases { assert first_code(kind, sql) == .Some(.UnsupportedStatement) }
+}
+
+test "parser fails closed on options outside the source dialect" {
+    let cases: Vec<(bloodglot.dialect.Kind, str)> = [
+        (.DuckDb, "CREATE VIEW v COMMENT 'x' AS SELECT 1 AS a"),
+        (.Postgres, "CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS a"),
+        (.SQLite, "CREATE OR REPLACE VIEW v AS SELECT 1 AS a"),
+        (.Databricks, "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1 AS a"),
+        (.Databricks, "CREATE VIEW v LOCATION 's3://bucket' AS SELECT 1 AS a"),
+        (.Databricks, "CREATE VIEW v WITH METRICS LANGUAGE YAML AS SELECT 1 AS a"),
+        (.Databricks, "CREATE VIEW v COMMENT 'x' COMMENT 'y' AS SELECT 1 AS a"),
+        (.Databricks, "CREATE TABLE t CLUSTER BY NONE AS SELECT 1 AS a"),
+        (.Databricks, "CREATE TABLE t PARTITIONED BY (bucket(4, a)) AS SELECT 1 AS a"),
+        (.Databricks, "CREATE TABLE t TBLPROPERTIES () AS SELECT 1 AS a"),
+        (.Databricks, "INSERT INTO IDENTIFIER(a) SELECT 1"),
+        (.Spark, "CREATE TABLE t CLUSTER BY AUTO AS SELECT 1 AS a"),
+        (.Hive, "INSERT OVERWRITE TABLE t (a) SELECT 1"),
+        (.Hive, "INSERT INTO t WITH c AS (SELECT 1 AS a) SELECT a FROM c"),
+        (.TSql, "INSERT INTO t WITH c AS (SELECT 1 AS a) SELECT a FROM c"),
+        (.TSql, "WITH c AS (SELECT 1 AS a) INSERT INTO c SELECT a FROM c"),
+        (.Snowflake, "WITH c AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM c"),
+        (.DuckDb, "WITH c AS (SELECT 1 AS a) INSERT INTO t WITH d AS (SELECT 2 AS a) SELECT a FROM d"),
+        (.DuckDb, "CREATE VIEW v AS WITH c AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM c"),
+        (.BigQuery, "CREATE VIEW `a.b.c.d` AS SELECT 1 AS a"),
+    ]
+    for (kind, sql) in cases { assert first_code(kind, sql).is_some() }
+}
+
+test "parser reads schema statements with their mode and options" {
+    let cases: Vec<(bloodglot.dialect.Kind, str, bloodglot.ir.WriteKind, bloodglot.ir.CreateMode, u32)> = [
+        (.Databricks, "CREATE SCHEMA IF NOT EXISTS c.s COMMENT 'x'", .CreateSchema, .IfNotExists, 1),
+        (.Spark, "CREATE DATABASE s COMMENT r'x' LOCATION '/d'", .CreateDatabase, .Plain, 2),
+        (.Snowflake, "CREATE OR REPLACE SCHEMA d.s COMMENT = 'x'", .CreateSchema, .Replace, 1),
+        (.ClickHouse, "CREATE DATABASE IF NOT EXISTS s COMMENT 'x'", .CreateDatabase, .IfNotExists, 1),
+        (.TSql, "CREATE SCHEMA s\nGO\n", .CreateSchema, .Plain, 0),
+    ]
+    for (kind, sql, expected_kind, mode, option_count) in cases {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut store)
+        assert out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+        let .Some(.CreateNamespace { spec_idx }) = store.stmt_at(out.stmts[0]) else { assert false }
+        let .Some(created) = store.write_spec_at(spec_idx) else { assert false }
+        assert created.kind == expected_kind && created.mode == mode && created.options.len == option_count
+        assert store.interner.resolve(created.target.table) == .Some("s")
+    }
+}
+
+test "parser fails closed on schema clauses outside the source dialect" {
+    let cases: Vec<(bloodglot.dialect.Kind, str)> = [
+        (.Databricks, "CREATE SCHEMA a.b.c"),
+        (.Postgres, "CREATE SCHEMA a.b"),
+        (.TSql, "CREATE SCHEMA IF NOT EXISTS s"),
+        (.TSql, "CREATE SCHEMA s AUTHORIZATION dbo"),
+        (.DuckDb, "CREATE SCHEMA s COMMENT 'x'"),
+        (.Databricks, "CREATE SCHEMA s MANAGED LOCATION 's3://b'"),
+        (.Databricks, "CREATE SCHEMA s WITH DBPROPERTIES ('a' = 'b')"),
+        (.Databricks, "CREATE OR REPLACE SCHEMA s"),
+        (.Databricks, "CREATE SCHEMA s TBLPROPERTIES ('a' = 'b')"),
+        (.Databricks, "CREATE SCHEMA s AS SELECT 1"),
+        (.Databricks, "CREATE SCHEMA IDENTIFIER('s')"),
+        (.Snowflake, "CREATE SCHEMA s CLONE u"),
+    ]
+    for (kind, sql) in cases { assert first_code(kind, sql).is_some() }
+}
+
+test "parser reads value rows with one width" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: ParseOutput = parse("INSERT INTO s.t (a, b) VALUES (1, 'x'), (-2, NULL)", bloodglot.dialect.spec_for(.Databricks), ParseOptions.default(), mut store)
+    assert out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+    let .Some(.Write { query, .. }) = store.stmt_at(out.stmts[0]) else { assert false }
+    assert store.rel_at(query) is .Some(.Values { rows, width }) && rows.len == 4 && width == 2
+
+    let cases: Vec<(bloodglot.dialect.Kind, str, bloodglot.ir.ReasonCode)> = [
+        (.Databricks, "INSERT INTO t VALUES (1, 2), (3)", .ArityInvalid),
+        (.Databricks, "INSERT INTO t (a, b) VALUES (1)", .ArityInvalid),
+        (.Databricks, "INSERT INTO t VALUES (1, DEFAULT)", .UnsupportedConstruct),
+        (.Databricks, "INSERT INTO t VALUES 1, 2", .UnsupportedConstruct),
+        (.Databricks, "INSERT INTO t VALUES ()", .ParseUnexpectedToken),
+        (.MySQL, "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 2", .ParseIncomplete),
+        (.Postgres, "INSERT INTO t VALUES (1) RETURNING a", .ParseIncomplete),
+        (.Oracle, "INSERT INTO t VALUES (1), (2)", .UnsupportedConstruct),
+    ]
+    for (kind, sql, code) in cases { assert first_code(kind, sql) == .Some(code) }
+}

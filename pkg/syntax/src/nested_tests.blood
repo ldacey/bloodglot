@@ -1,0 +1,35 @@
+namespace bloodglot.syntax
+
+test "list, struct and map types parse only in their own dialect" {
+    assert parses(.DuckDb, "SELECT CAST(x AS JSON[]), x::VARCHAR[][], x::INT[3], x::STRUCT(a INT, b MAP(VARCHAR, INT[])) FROM t")
+    assert parses(.Databricks, "SELECT CAST(x AS ARRAY<ARRAY<INT>>), CAST(x AS STRUCT<a: INT, b: MAP<STRING, INT>>) FROM t")
+    assert parses(.Snowflake, "SELECT CAST(x AS ARRAY(INT)), x::VARIANT FROM t") && parses(.Trino, "SELECT CAST(x AS ROW(a INTEGER)) FROM t")
+    assert !parses(.TSql, "SELECT CAST(x AS INT[]) FROM t") && !parses(.DuckDb, "SELECT CAST(x AS ARRAY<INT>) FROM t")
+    assert !parses(.DuckDb, "SELECT x::INT[ FROM t") && !parses(.DuckDb, "SELECT x::INT[0] FROM t")
+}
+
+test "subscripts, slices and literals parse with colons next to names" {
+    assert parses(.DuckDb, "SELECT x[1], x[:n], x[n:n], x[1:-:2], x[:], (s).a.b[1], {'a':n}, {a: 1}, MAP {'k': 1}, [1, [2]] FROM t")
+    assert parses(.Postgres, "SELECT x[1:n], ARRAY[[1, 2], [3, 4]], :p FROM t") && parses(.Databricks, "SELECT x[:p] FROM t")
+    assert !parses(.Databricks, "SELECT x[1:2] FROM t") && !parses(.Postgres, "SELECT [1] FROM t")
+    assert !parses(.TSql, "SELECT {'a': 1}") && !parses(.DuckDb, "SELECT {'a' 1}") && !parses(.DuckDb, "SELECT x[1 FROM t")
+}
+
+test "nested input stops at the depth limit" {
+    let types: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lists: std.bytes.Bytes = std.bytes.Bytes.new()
+    types.push_str("SELECT CAST(x AS ")
+    lists.push_str("SELECT ")
+    for _ in 0..2000 {
+        types.push_str("ARRAY<")
+        lists.push_str("[")
+    }
+    assert !parses(.Databricks, types.to_str() ?? "") && !parses(.DuckDb, lists.to_str() ?? "")
+}
+
+test "rows after VALUES need one width" {
+    assert parses(.DuckDb, "VALUES (1, 'a'), (2, NULL)") && parses(.TSql, "SELECT v.a FROM (VALUES (1), (2)) AS v ([a])")
+    assert !parses(.DuckDb, "VALUES (1), (2, 3)") && !parses(.TSql, "VALUES (1)") && !parses(.DuckDb, "SELECT * FROM (VALUES ()) AS v")
+    assert parses(.Spark, "SELECT x IN (values + 1, 2) FROM t") && !parses(.Spark, "SELECT x IN (VALUES -1) FROM t")
+    assert !parses(.BigQuery, "WITH c (a) AS (SELECT 1) SELECT a FROM c") && !parses(.TSql, "SELECT 1 WHERE (1, 2) IN ((1, 2))")
+}

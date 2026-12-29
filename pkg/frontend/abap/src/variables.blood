@@ -1,0 +1,279 @@
+/// ABAP symbol resolution, component paths, SY-* fields, and scoped variable tracking.
+namespace bloodglot.frontend.abap
+
+/// Handles ABAP identifier symbol.
+priv fn identifier_symbol(mut store: bloodglot.ir.Store, tok: Tok) -> (bloodglot.ir.SymId, bool) {
+    let text = symbol_text(store, tok.text)
+    if !text.contains("/") { return (tok.text, false) }
+    (store.interner.intern(bloodglot.ir.ascii_upper(text)), true)
+}
+
+/// Handles ABAP kind of type.
+priv fn kind_of_type(data_type: bloodglot.ir.DataType) -> ValueKind {
+    if data_type.is_string() { return .String }
+    if data_type.is_integer() { return .Int }
+    match data_type {
+        .Float32 | .Float64 | .DecimalBare | .Decimal { .. } | .Money | .SmallMoney => .Numeric,
+        .Date => .Temporal,
+        _ => .Unknown,
+    }
+}
+
+/// Handles ABAP width of type.
+priv fn width_of_type(data_type: bloodglot.ir.DataType) -> u32 {
+    match data_type.to_plain_character() {
+        .Varchar { max_len } => max_len,
+        .Char { len } => len,
+        _ => 0,
+    }
+}
+
+/// Handles ABAP variable type of.
+priv fn variable_type_of(data_type: bloodglot.ir.DataType) -> VariableType {
+    match kind_of_type(data_type) {
+        .String => .Text { width: width_of_type(data_type) },
+        .Int => .Integer,
+        .Temporal => .Date,
+        .Numeric => match data_type {
+            .Decimal { precision, scale } => .Packed { precision, scale },
+            _ => .Float,
+        },
+        _ => .Unknown,
+    }
+}
+
+/// Handles ABAP column facts.
+priv fn column_facts(parser: Parser, mut store: bloodglot.ir.Store, parts: Vec<Tok>) -> Facts {
+    let facts = plain_facts(1, .Unknown)
+    if parser.column_types.is_empty() { return facts }
+    let name = symbol_text(store, parts[parts.len() - 1].text)
+    let found = parser.column_types.lookup(parts[parts.len() - 1].text.raw)
+    if parts.len() > 1 {
+        let qualifier = symbol_text(store, parts[parts.len() - 2].text)
+        let qualified = store.interner.intern("$qualifier.$name")
+        if parser.column_types.lookup(qualified.raw) is .Some(exact) { found = .Some(exact) }
+    }
+    let .Some(data_type) = found else { return facts }
+    let width = width_of_type(data_type)
+    facts.kind = kind_of_type(data_type)
+    facts.fixed = width
+    if width > 0 { facts.width = width }
+    facts
+}
+
+/// Handles ABAP system field.
+priv fn system_field(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    field: Tok,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let name = word_of(store, field)
+    match name {
+        "datum" => {
+            let id = add_builtin(mut parser, mut store, .CurrentDate, [], .Temporal, span)?
+            mark_non_null(mut parser, id)
+            id
+        },
+        "mandt" | "langu" | "uname" | "sysid" => {
+            let symbol = store.interner.intern("sy_$name")
+            let facts = plain_facts(1, .String)
+            facts.non_null = true
+            add_node(mut parser, mut store, .Param { name: symbol, style: .Colon }, facts, span)?
+        },
+        "tabix" | "index" => { fail fault(.NeedsRowOrder, span, "ABAP loop counters depend on row order") },
+        _ => { fail fault(.UnsupportedConstruct, span, "unsupported ABAP system field: sy-$name") },
+    }
+}
+
+/// Handles ABAP resolve reference.
+priv fn resolve_reference(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    parts: Vec<Tok>,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let head = parts[0]
+    if parts.len() == 1 && head.kind == .Ident {
+        if parser.variable_index.lookup(head.text.raw) is .Some(idx) {
+            return read_variable(mut parser, mut store, idx, span)?
+        }
+        return resolve_name(mut parser, mut store, head, span)?
+    }
+    resolve_component(mut parser, mut store, parts, span)?
+}
+
+/// Handles ABAP resolve name.
+priv fn resolve_name(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    head: Tok,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if parser.parameters.lookup(head.text.raw) is .Some(parameter) {
+        let facts = plain_facts(1, .Unknown)
+        facts.non_null = true
+        let style: bloodglot.ir.ParamStyle = if parameter.secret { .SecretRef } else { .Colon }
+        return add_node(mut parser, mut store, .Param { name: parameter.name, style }, facts, span)?
+    }
+    match symbol_text(store, head.text) {
+        "space" | "abap_false" => add_text(mut parser, mut store, "", span)?,
+        "abap_true" => add_text(mut parser, mut store, "X", span)?,
+        _ => resolve_component(mut parser, mut store, [head], span)?,
+    }
+}
+
+/// Handles ABAP resolve component.
+priv fn resolve_component(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    parts: Vec<Tok>,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let head = parts[0]
+    let head_name = symbol_text(store, head.text)
+    if parts.len() == 2 && (head_name == "sy" || head_name == "syst") {
+        return system_field(mut parser, mut store, parts[1], span)?
+    }
+    if parts.len() > 3 {
+        fail fault(.UnsupportedConstruct, span, "ABAP structure reference exceeds 3 components")
+    }
+
+    let facts = column_facts(parser, mut store, parts)
+    let (column, column_quoted) = identifier_symbol(mut store, parts[parts.len() - 1])
+    if parts.len() == 1 {
+        return add_node(mut parser, mut store, .Ident { name: column, quoted: column_quoted }, facts, span)?
+    }
+    let (qualifier, qualifier_quoted) = identifier_symbol(mut store, parts[parts.len() - 2])
+    let (schema, schema_quoted) = if parts.len() == 3 {
+        identifier_symbol(mut store, head)
+    } else {
+        (bloodglot.ir.SYM_NONE, false)
+    }
+    let id = store.push_col_ref(
+        bloodglot.ir.ColumnRefSpec { schema, schema_quoted, qualifier, qualifier_quoted, column, column_quoted },
+        span
+    )
+    record(mut parser, id, facts, span)?
+}
+
+/// Handles ABAP parse component path.
+priv fn parse_component_path(mut parser: Parser) -> Vec<Tok> fails { bloodglot.ir.Diagnostic } {
+    let parts: Vec<Tok> = [peek(parser)]
+    advance(mut parser)
+    while accept(mut parser, .Dash) {
+        parts.push(expect(mut parser, .Ident, "expected ABAP component name after '-'")?)
+    }
+    parts
+}
+
+/// Handles ABAP parse reference.
+priv fn parse_reference(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let first = peek(parser)
+    let parts = parse_component_path(mut parser)?
+    let next = peek(parser)
+    match next.kind {
+        .Arrow => { fail fault(.UnsupportedConstruct, span_of(next), "ABAP object access is not supported") },
+        .Tilde => { fail fault(.UnsupportedConstruct, span_of(next), "ABAP column selectors are only supported inside SELECT SINGLE") },
+        .LBracket => { fail fault(.NeedsLookup, span_of(next), "ABAP table expressions need a lookup stage") },
+        _ => {},
+    }
+
+    let name = symbol_text(store, first.text)
+    let is_glued = next.start == parser.tokens[parser.cursor - 1].end
+    let is_variable = parser.variable_index.lookup(first.text.raw).is_some()
+    if parts.len() == 1 && first.kind == .Ident && is_glued && !is_variable {
+        if next.kind == .LParen || (next.kind == .TightParen && is_supported_function(name)) {
+            return parse_function(mut parser, mut store, first, name, depth)?
+        }
+    }
+
+    let base = resolve_reference(mut parser, mut store, parts, span_since(parser, first))?
+    let has_offset = accept(mut parser, .Offset)
+    let offset = if has_offset { parse_slice_operand(mut parser, mut store)? } else { bloodglot.ir.EXPR_NONE }
+    let length = bloodglot.ir.EXPR_NONE
+    if accept(mut parser, .TightParen) {
+        if !accept(mut parser, .Star) {
+            length = parse_slice_operand(mut parser, mut store)?
+        }
+        let _ = expect(mut parser, .RParen, "expected ')' closing ABAP substring length")?
+    } else if !has_offset {
+        return base
+    }
+    add_slice(mut parser, mut store, base, offset, length, span_since(parser, first))?
+}
+
+/// Handles ABAP parse slice operand.
+priv fn parse_slice_operand(mut parser: Parser, mut store: bloodglot.ir.Store) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let tok = peek(parser)
+    if tok.kind == .Int {
+        advance(mut parser)
+        return add_number(mut parser, mut store, symbol_text(store, tok.raw), false, span_of(tok))?
+    }
+    if tok.kind != .Ident {
+        fail unexpected(parser, "expected a number or field in ABAP offset and length access")
+    }
+    let parts = parse_component_path(mut parser)?
+    resolve_reference(mut parser, mut store, parts, span_since(parser, tok))?
+}
+
+/// Handles ABAP read variable.
+priv fn read_variable(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    idx: u64,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let variable = parser.variables[idx]
+    if !variable.value.is_none() { return variable.value }
+    if !variable.declared { return resolve_name(mut parser, mut store, variable.name, span)? }
+    initial_value(mut parser, mut store, variable.value_type, span)?
+}
+
+/// Handles ABAP set variable.
+priv fn set_variable(mut parser: Parser, idx: u64, value: bloodglot.ir.ExprId) {
+    let variable = parser.variables[idx]
+    parser.undo.push(UndoEntry { variable: idx, previous: variable.value })
+    variable.value = value
+    variable.assigned = true
+    parser.variables[idx] = variable
+}
+
+/// Handles ABAP assign variable.
+priv fn assign_variable(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    idx: u64,
+    value: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) fails { bloodglot.ir.Diagnostic } {
+    let converted = convert_value(mut parser, mut store, value, parser.variables[idx].value_type, span)?
+    set_variable(mut parser, idx, converted)
+}
+
+/// Handles ABAP declare variable.
+priv fn declare_variable(mut parser: Parser, name: Tok, value_type: VariableType, declared: bool) -> u64 {
+    let resolved: VariableType = if value_type == .Unknown && parser.column_types.lookup(name.text.raw) is .Some(data_type) {
+        variable_type_of(data_type)
+    } else {
+        value_type
+    }
+    let fresh = Variable {
+        name
+        declared
+        value_type: resolved
+        value: bloodglot.ir.EXPR_NONE
+        assigned: false
+        stamp: 0
+        slot: 0
+    }
+    if parser.variable_index.lookup(name.text.raw) is .Some(idx) {
+        parser.variables[idx] = fresh
+        return idx
+    }
+    let idx = parser.variables.len()
+    parser.variables.push(fresh)
+    parser.variable_index.insert(name.text.raw, idx)
+    idx
+}
+

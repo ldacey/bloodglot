@@ -1,0 +1,23 @@
+namespace bloodglot.pipeline
+
+test "pipeline lowers regular expression operators to each engine" {
+    let sql: str = r"SELECT a NOT RLIKE r'^\d+' FROM t"
+    assert sql_text("databricks", .Spark, sql) == r"SELECT a NOT RLIKE '^\\d+' FROM t"
+    assert sql_text("databricks", .DuckDb, sql) == r"SELECT NOT REGEXP_MATCHES(CAST(a AS VARCHAR), '^\d+') FROM t"
+    assert sql_text("databricks", .Snowflake, sql) == r"SELECT REGEXP_INSTR(a, '^\\d+') = 0 FROM t"
+    assert sql_text("snowflake", .Databricks, "SELECT a RLIKE '[0-9]+' FROM t") == r"SELECT a RLIKE '^(?:[0-9]+)\\z' FROM t"
+    assert sql_text("hive", .Spark, "SELECT a RLIKE 'x(?i)y' FROM t") == "SELECT a RLIKE 'x(?i)y' FROM t"
+    for text in ["SELECT a RLIKE b FROM t", "SELECT a RLIKE '' FROM t", r"SELECT a RLIKE r'\bx' FROM t"] {
+        assert sql_text("databricks", .DuckDb, text) == "failed: unsupported_construct"
+    }
+    assert sql_text("hive", .Spark, "SELECT a RLIKE b FROM t") == "failed: unsupported_construct"
+}
+
+test "pipeline replaces only with portable patterns across engines" {
+    assert sql_text("databricks", .DuckDb, r"SELECT regexp_replace(a, r'(\d+)\s', '$1') FROM t") == r"SELECT REGEXP_REPLACE(CAST(a AS VARCHAR), '(\d+)[[:space:]]', '\1', 'g') FROM t"
+    assert sql_text("hive", .Databricks, "SELECT regexp_replace(a, b, c) FROM t") == "SELECT REGEXP_REPLACE(a, b, c) FROM t"
+    assert sql_text("databricks", .Databricks, r"SELECT regexp_replace(a, 'a$', b) FROM t") == r"SELECT REGEXP_REPLACE(a, 'a$', b) FROM t"
+    for text in [r"SELECT regexp_replace(a, 'a$', 'x') FROM t", "SELECT regexp_replace(a, b, 'x') FROM t", "SELECT regexp_replace(a, 'a', b) FROM t", "SELECT regexp_replace(a, 'a*', 'x') FROM t"] {
+        assert sql_text("databricks", .DuckDb, text) == "failed: unsupported_construct"
+    }
+}

@@ -1,0 +1,343 @@
+/// Lowering passes for aggregate averages, FILTER clauses, and window frames/specifications.
+namespace bloodglot.rewrite
+
+/// Returns the effective integer-average rounding rule for a dialect and window context.
+priv fn integer_average_rule(spec: bloodglot.dialect.Spec, in_window: bool) -> bloodglot.dialect.IntegerAverage {
+    if spec.kind == .Redshift && in_window { .Unconfirmed } else { spec.integer_average }
+}
+
+/// Reports whether AVG needs integer truncation on the target, and fails closed when the result would differ.
+priv fn average_truncates(
+    argument_kind: ValueKind,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    in_window: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bool, bloodglot.ir.Diagnostic> {
+    let source_rule = integer_average_rule(source_spec, in_window)
+    let target_rule = integer_average_rule(target_spec, in_window)
+    let is_confirmed = source_rule != .Unconfirmed && target_rule != .Unconfirmed
+    if source_spec.kind == target_spec.kind || (is_confirmed && source_rule == target_rule) { return .Ok(false) }
+
+    match argument_kind {
+        .Float | .Decimal | .Money => .Ok(false),
+        .Int => {
+            if is_confirmed && source_rule == .Truncated { return .Ok(true) }
+            .Err(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span
+                message: "AVG over integers has no confirmed equal result across these dialects"
+            })
+        },
+        _ => .Err(bloodglot.ir.Diagnostic {
+            code: .OperatorAmbiguous
+            span
+            message: "AVG over an untyped operand is ambiguous because the dialects differ for integer input"
+        }),
+    }
+}
+
+/// Writes the whole-partition frame that Teradata applies to an ordered window aggregate without a frame clause.
+priv fn with_teradata_default_frame(
+    store: bloodglot.ir.Store,
+    func: bloodglot.ir.ExprId,
+    window: bloodglot.ir.WindowSpec,
+    opts: Options,
+) -> bloodglot.ir.WindowSpec {
+    let leaves_teradata = opts.source_dialect == .Teradata && opts.target_dialect != .Teradata
+    let uses_default = window.frame.unit == .Default && window.order_by.len > 0
+    if !leaves_teradata || !uses_default || aggregate_call(store, func).is_none() { return window }
+
+    let framed = window
+    framed.base = .Inline
+    framed.frame.unit = .Rows
+    framed.frame.between = true
+    framed.frame.end = .UnboundedFollowing
+    framed
+}
+
+/// Constructs an UnsupportedConstruct diagnostic for window portability failures.
+priv fn invalid_window(span: bloodglot.ir.Span, message: str) -> Result<(), bloodglot.ir.Diagnostic> {
+    .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: message.clone() })
+}
+
+/// Determines named WINDOW clause support for the store under source and target dialects.
+priv fn window_clause_support(
+    store: bloodglot.ir.Store,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+) -> bloodglot.dialect.NamedWindowSupport {
+    if store.window_defs.is_empty() { return .Unsupported }
+    let same_dialect = source_spec.kind == target_spec.kind
+    let clause_order_known = target_spec.supports_qualify && (same_dialect || target_spec.kind != .Databricks)
+    if !clause_order_known {
+        for rel in store.rels {
+            if rel is .Qualify { .. } { return .Unsupported }
+        }
+    }
+    if same_dialect { .Extensible } else { target_spec.named_windows }
+}
+
+/// Validates cross-dialect portability of a window frame specification.
+priv fn check_frame_portable(
+    store: bloodglot.ir.Store,
+    window: bloodglot.ir.WindowSpec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let frame = window.frame
+    if frame.unit == .Default { return .Ok(()) }
+    if !target_spec.window_frames.accepts(frame.unit) {
+        return invalid_window(span, "target dialect does not support this window frame unit")
+    }
+    if window.order_by.len == 0 {
+        return invalid_window(span, "a window frame without ORDER BY is not portable across dialects")
+    }
+    for offset in [frame.start_offset, frame.end_offset] {
+        if offset.is_none() { continue }
+        if frame.unit == .Range {
+            return invalid_window(span, "RANGE frame offsets depend on the sort key type and are not portable across dialects")
+        }
+        if !(store.expr_at(offset) is .Some(.IntLit { .. })) {
+            return invalid_window(span, "only integer literal frame offsets are portable across dialects")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates cross-dialect portability of a window function call and its frame.
+priv fn check_window_portable(
+    store: bloodglot.ir.Store,
+    func: bloodglot.ir.ExprId,
+    window: bloodglot.ir.WindowSpec,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let spark_pair = is_spark_family(source_spec.kind) && is_spark_family(target_spec.kind)
+    if source_spec.kind == target_spec.kind || spark_pair { return .Ok(()) }
+    let frame = window.frame
+    let aggregate = aggregate_call(store, func)
+    if frame.unit == .Default {
+        let crosses_teradata = source_spec.kind == .Teradata || target_spec.kind == .Teradata
+        if crosses_teradata && window.order_by.len > 0 && aggregate.is_some() {
+            return invalid_window(span, "Teradata gives an ordered window without a frame clause a different default frame")
+        }
+        return .Ok(())
+    }
+
+    let .Some((kind, distinct, _)) = aggregate else {
+        return invalid_window(span, "a frame clause on this window function is not portable across dialects")
+    }
+    if distinct {
+        return invalid_window(span, "DISTINCT with a window frame is not portable across dialects")
+    }
+    let may_be_empty = frame.start > .CurrentRow || frame.end < .CurrentRow
+    let crosses_teradata = source_spec.kind == .Teradata || target_spec.kind == .Teradata
+    if may_be_empty && crosses_teradata && kind == .Count {
+        return invalid_window(span, "Teradata returns NULL instead of zero for COUNT over an empty window frame")
+    }
+    let crosses_clickhouse = source_spec.kind == .ClickHouse || target_spec.kind == .ClickHouse
+    if may_be_empty && crosses_clickhouse && kind != .Count {
+        return invalid_window(span, "ClickHouse returns a default value instead of NULL for an empty window frame")
+    }
+    check_frame_portable(store, window, target_spec, span)
+}
+
+/// Rewrites a WindowSpec's partition, order-by, and frame expressions using LowerCtx.
+priv fn lower_window_spec(
+    mut store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    window: bloodglot.ir.WindowSpec,
+    is_definition: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.WindowSpec, bloodglot.ir.Diagnostic> {
+    let lowered = window
+    let same_dialect = ctx.source_spec.kind == ctx.target_spec.kind
+    let keeps_name = same_dialect || !window.sorts_output
+    let keeps_extension = same_dialect || !window.own_partition
+    lowered.base = match window.base {
+        .Inline => .Inline,
+        .Named => if ctx.named_windows != .Unsupported && keeps_name && (same_dialect || !is_definition) { .Named } else { .Inline },
+        .Extended => if ctx.named_windows == .Extensible && keeps_name && keeps_extension { .Extended } else { .Inline },
+    }
+
+    let weight: u64 = 0
+    let parts: Vec<bloodglot.ir.ExprId> = []
+    let p_start = window.partition_by.start.to_u64()
+    for offset in 0..window.partition_by.len.to_u64() {
+        let part = map_expr(ctx.expr_map, store.expr_lists[p_start + offset])
+        weight += get_weight(ctx.weights, part)
+        parts.push(part)
+    }
+    let orders: Vec<bloodglot.ir.SortKey> = []
+    let o_start = window.order_by.start.to_u64()
+    for offset in 0..window.order_by.len.to_u64() {
+        let sk = store.sort_keys[o_start + offset]
+        let norder = resolve_null_order(sk.null_order, sk.descending, ctx.source_spec, ctx.target_spec, span)?
+        let key = map_expr(ctx.expr_map, sk.expr)
+        weight += get_weight(ctx.weights, key)
+        orders.push(bloodglot.ir.SortKey { expr: key, descending: sk.descending, null_order: norder })
+    }
+    if window.base != .Inline && lowered.base == .Inline {
+        charge_tree_weight(mut store, weight, span)?
+        if !store.budget.charge(weight) {
+            return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "expanded SQL output node budget exceeded" })
+        }
+    }
+    lowered.partition_by = store.push_expr_list(parts)
+    lowered.order_by = store.push_sort_keys(orders)
+    lowered.frame.start_offset = map_expr(ctx.expr_map, window.frame.start_offset)
+    lowered.frame.end_offset = map_expr(ctx.expr_map, window.frame.end_offset)
+    .Ok(lowered)
+}
+
+/// Wraps an AVG call in TRUNC/CAST(Int64) when lowering truncated integer AVG to a fractional target.
+priv fn restore_integer_average(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    id: bloodglot.ir.ExprId,
+    func: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some((.Avg, _, _)) = aggregate_call(store, func) else { return .Ok(id) }
+    let truncates = ctx.source_spec.integer_average == .Truncated && ctx.target_spec.integer_average == .Fractional
+    if !truncates || get_kind(ctx.kinds, func) != .Int { return .Ok(id) }
+
+    let i64_tid = store.push_type(.Int64)
+    let inner_val = if ctx.target_spec.cast_to_int_rounds {
+        let trunc_range = store.push_expr_list([id])
+        store.push_expr_budgeted(.BuiltinCall { kind: .Trunc, distinct: false, args: trunc_range }, span)?
+    } else {
+        id
+    }
+    let w = 4 + get_weight(ctx.weights, func)
+    charge_tree_weight(mut store, w, span)?
+    let wrapped = store.push_expr_budgeted(.Cast { expr: inner_val, target_type: i64_tid, try_cast: false }, span)?
+    set_weight(mut ctx.weights, wrapped, w)
+    set_kind(mut ctx.kinds, wrapped, .Int)
+    .Ok(wrapped)
+}
+
+/// Emits or merges a native aggregate FILTER (WHERE ...) node when supported by the target dialect.
+priv fn lower_native_agg_filter(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    call: bloodglot.ir.ExprId,
+    predicate: bloodglot.ir.ExprId,
+    w: u64,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if store.expr_at(call) is .Some(.AggFilter { call: inner_call, predicate: inner_pred }) {
+        let combined = store.push_expr_budgeted(.Binary { op: .And, left: inner_pred, right: predicate }, span)?
+        let merged = store.push_expr_budgeted(.AggFilter { call: inner_call, predicate: combined }, span)?
+        set_weight(mut ctx.weights, merged, w + 1)
+        set_kind(mut ctx.kinds, merged, get_kind(ctx.kinds, call))
+        return .Ok(merged)
+    }
+    if store.expr_at(call) is .Some(.Coalesce { args }) && args.len == 2 {
+        let first = store.expr_lists[args.start.to_u64()]
+        let fallback = store.expr_lists[args.start.to_u64() + 1]
+        if store.expr_at(first) is .Some(.AggFilter { call: inner_call, predicate: inner_pred }) {
+            if store.expr_at(fallback) is .Some(.ListLit { items }) && items.len == 0 {
+                let combined = store.push_expr_budgeted(.Binary { op: .And, left: inner_pred, right: predicate }, span)?
+                let merged = store.push_expr_budgeted(.AggFilter { call: inner_call, predicate: combined }, span)?
+                let new_args = store.push_expr_list([merged, fallback])
+                let wrapped = store.push_expr_budgeted(.Coalesce { args: new_args }, span)?
+                set_weight(mut ctx.weights, wrapped, w + 2)
+                set_kind(mut ctx.kinds, wrapped, get_kind(ctx.kinds, call))
+                return .Ok(wrapped)
+            }
+        }
+    }
+    let kept = store.push_expr_budgeted(.AggFilter { call, predicate }, span)?
+    set_weight(mut ctx.weights, kept, w)
+    set_kind(mut ctx.kinds, kept, get_kind(ctx.kinds, call))
+    .Ok(kept)
+}
+
+/// Lowers an aggregate FILTER (WHERE ...) clause natively or into an equivalent CASE-wrapped aggregate.
+priv fn lower_aggregate_filter(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    call: bloodglot.ir.ExprId,
+    predicate: bloodglot.ir.ExprId,
+    in_window: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let w = 3 + get_weight(ctx.weights, call) + get_weight(ctx.weights, predicate)
+    charge_tree_weight(mut store, w, span)?
+    let aggregate = aggregate_call(store, call)
+    let counts = aggregate is .Some((.Count, _, _))
+    if ctx.opts.source_dialect != ctx.opts.target_dialect && ctx.opts.source_dialect == .ClickHouse && !counts {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span
+            message: "ClickHouse returns a default value instead of NULL when an aggregate FILTER keeps no row"
+        })
+    }
+
+    let is_native = ctx.target_spec.aggregate_filter == .Full || (ctx.target_spec.aggregate_filter == .Grouped && !in_window)
+    let keeps_null = ctx.opts.target_dialect != .ClickHouse || counts
+    if ctx.opts.source_dialect == ctx.opts.target_dialect || (is_native && keeps_null) {
+        return lower_native_agg_filter(mut store, mut ctx, call, predicate, w, span)
+    }
+
+    let .Some((kind, distinct, args)) = aggregate else {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "aggregate FILTER on this function has no exact CASE form" })
+    }
+    if ctx.opts.target_dialect == .TSql {
+        let uses: Vec<bloodglot.resolve.ColumnUse> = []
+        let stars = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+        let subqueries: Vec<bloodglot.ir.RelId> = []
+        bloodglot.resolve.collect_expr_uses(store, predicate, ctx.target_spec, mut uses, mut stars, mut subqueries)
+        if !subqueries.is_empty() {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "T-SQL does not accept a subquery inside an aggregate argument" })
+        }
+    }
+    let argument: Option<bloodglot.ir.ExprId> = if args.len == 0 { .None } else { .Some(store.expr_lists[args.start.to_u64()]) }
+    let counts_rows = match argument {
+        .None => true,
+        .Some(id) => match store.expr_at(id) {
+            .Some(.Star { qualifier, .. }) => qualifier.is_none(),
+            _ => false,
+        },
+    }
+    let is_whole_row = argument is .Some(id) && !counts_rows && store.expr_at(id) is .Some(.Star { .. })
+    if args.len > 1 || is_whole_row || (counts_rows && (kind != .Count || distinct)) {
+        return .Err(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "aggregate FILTER on these arguments has no exact CASE form" })
+    }
+    let kept_value = if counts_rows { store.push_expr_budgeted(.IntLit { value: 1 }, span)? } else { argument ?? bloodglot.ir.EXPR_NONE }
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: predicate, then_expr: kept_value }])
+    let guarded = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: bloodglot.ir.EXPR_NONE }, span)
+    set_kind(mut ctx.kinds, guarded, if counts_rows { .Int } else { get_kind(ctx.kinds, kept_value) })
+    set_scale(mut ctx.scales, guarded, if counts_rows { .None } else { get_scale(ctx.scales, kept_value) })
+    let case_args = store.push_expr_list([guarded])
+    let lowered = store.push_expr_budgeted(.BuiltinCall { kind, distinct, args: case_args }, span)?
+    set_weight(mut ctx.weights, lowered, w)
+    set_kind(mut ctx.kinds, lowered, get_kind(ctx.kinds, call))
+    set_scale(mut ctx.scales, lowered, get_scale(ctx.scales, call))
+    .Ok(lowered)
+}
+
+/// Lowers a Window expression node and restores any integer or decimal AVG post-processing.
+priv fn lower_window_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    orig_id: bloodglot.ir.ExprId,
+    func: bloodglot.ir.ExprId,
+    spec_idx: u32,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let fn_new = map_expr(ctx.expr_map, func)
+    let .Some(written) = store.window_spec_at(spec_idx) else { return .Ok(orig_id) }
+    let spec = with_teradata_default_frame(store, fn_new, written, ctx.opts)
+    check_window_portable(store, fn_new, spec, ctx.source_spec, ctx.target_spec, span)?
+    let lowered = lower_window_spec(mut store, ctx, spec, false, span)?
+    let id = store.push_window(fn_new, lowered, span)
+    set_weight(mut ctx.weights, id, 1 + get_weight(ctx.weights, fn_new))
+    set_kind(mut ctx.kinds, id, get_kind(ctx.kinds, fn_new))
+    set_scale(mut ctx.scales, id, get_scale(ctx.scales, fn_new))
+    let int_restored = restore_integer_average(mut store, mut ctx, id, fn_new, span)?
+    restore_decimal_average(mut store, int_restored, fn_new, ctx.opts, span, mut ctx.weights, mut ctx.kinds, mut ctx.scales)
+}

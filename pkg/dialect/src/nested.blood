@@ -1,0 +1,174 @@
+/// Dialect rules for nested types, subscripts, struct literals, VALUES, and column lists.
+namespace bloodglot.dialect
+
+/// Spelling of list, map, and struct types in one dialect.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NestedTypeStyle {
+    Unsupported
+    Suffix
+    Angle
+    Paren
+}
+
+/// Returns how a dialect writes list, map, and struct types.
+pub fn nested_type_style(kind: Kind) -> NestedTypeStyle {
+    match kind {
+        .DuckDb | .Postgres => .Suffix,
+        .Databricks | .Spark | .Hive | .BigQuery => .Angle,
+        .Snowflake | .Trino => .Paren,
+        _ => .Unsupported,
+    }
+}
+
+/// Reports whether a dialect writes a colon between the name and the type of a struct field.
+pub fn struct_field_uses_colon(kind: Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .Hive
+}
+
+/// Reports whether a dialect names struct fields as in STRUCT(value AS name).
+pub fn has_aliased_struct(kind: Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .BigQuery
+}
+
+/// Returns the name of the struct type in a dialect, or an empty string when it has none.
+pub fn struct_type_name(kind: Kind) -> str {
+    match kind {
+        .DuckDb | .Databricks | .Spark | .Hive | .BigQuery => "STRUCT",
+        .Trino => "ROW",
+        .Snowflake => "OBJECT",
+        _ => "",
+    }
+}
+
+/// Reports whether a type name without parameters is kept as it is, because it has no portable form.
+pub fn is_native_type_name(kind: Kind, upper_name: view str) -> bool {
+    match kind {
+        .DuckDb => match upper_name {
+            "JSON" | "HUGEINT" | "UHUGEINT" | "UBIGINT" | "UINTEGER" | "USMALLINT" | "UTINYINT" | "INT128" | "BIT" | "INTERVAL" | "VARIANT" => true,
+            _ => false,
+        },
+        .Postgres => match upper_name {
+            "JSON" | "JSONB" | "INTERVAL" | "INET" => true,
+            _ => false,
+        },
+        .Snowflake => match upper_name {
+            "VARIANT" | "OBJECT" | "ARRAY" => true,
+            _ => false,
+        },
+        .BigQuery => match upper_name {
+            "JSON" | "INTERVAL" | "GEOGRAPHY" => true,
+            _ => false,
+        },
+        .Databricks | .Spark => upper_name == "VARIANT",
+        .Trino | .MySQL => upper_name == "JSON",
+        .Redshift => upper_name == "SUPER",
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect reads an element with brackets after an expression.
+pub fn has_subscripts(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .Databricks | .Spark | .Hive | .Snowflake | .BigQuery | .Trino | .ClickHouse => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect reads a slice with a colon inside brackets.
+pub fn has_slices(kind: Kind) -> bool {
+    kind == .DuckDb || kind == .Postgres
+}
+
+/// Reports whether a dialect reads a struct field with a dot after an expression.
+pub fn has_field_access(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .Databricks | .Spark | .Hive | .BigQuery | .Trino => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect writes list literals as bare brackets.
+pub fn has_bracket_lists(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Snowflake | .BigQuery | .ClickHouse => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect accepts the ARRAY keyword before a bracketed list.
+pub fn has_array_keyword(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .BigQuery | .Trino => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect writes struct literals in braces.
+pub fn has_brace_literals(kind: Kind) -> bool {
+    kind == .DuckDb || kind == .Snowflake
+}
+
+/// Reports whether the lexer of a dialect needs a colon token for slices, struct types, or struct literals.
+pub fn has_colon_token(kind: Kind) -> bool {
+    has_slices(kind) || has_brace_literals(kind) || struct_field_uses_colon(kind)
+}
+
+/// Reports whether a dialect reads a parenthesized list of expressions as a row value.
+pub fn has_row_values(kind: Kind) -> bool {
+    kind != .TSql && kind != .SapOpenSql
+}
+
+/// Reports whether a dialect accepts VALUES as a complete query.
+pub fn has_values_query(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .Databricks | .Spark | .Trino | .SQLite | .Db2 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect accepts VALUES as a derived table.
+pub fn has_values_table(kind: Kind) -> bool {
+    has_values_query(kind) || kind == .Snowflake || kind == .TSql
+}
+
+/// Reports whether FROM accepts VALUES without parentheses.
+pub fn has_bare_values_table(kind: Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .Snowflake
+}
+
+/// Reports whether a CTE name can carry a column list.
+pub fn has_cte_columns(kind: Kind) -> bool {
+    kind != .BigQuery && kind != .SapOpenSql && kind != .Hive
+}
+
+/// Reports whether the alias of a derived table can carry a column list.
+pub fn has_derived_columns(kind: Kind) -> bool {
+    match kind {
+        .BigQuery | .SapOpenSql | .Hive | .Oracle | .SQLite | .ClickHouse => false,
+        _ => true,
+    }
+}
+
+/// Reports whether the alias of a stored table can carry a column list.
+pub fn has_table_columns(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .Redshift | .Snowflake | .Databricks | .Spark | .Trino => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a column list may name fewer columns than its relation returns.
+pub fn allows_short_column_list(kind: Kind) -> bool {
+    kind == .DuckDb || kind == .Postgres || kind == .Redshift
+}
+
+/// Returns the name that a dialect gives to a VALUES column at a zero-based position.
+pub fn values_column_name(kind: Kind, position: u64) -> str {
+    let ordinal = position + 1
+    match kind {
+        .DuckDb => "col$position",
+        .Databricks | .Spark => "col$ordinal",
+        .Trino => "_col$position",
+        _ => "column$ordinal",
+    }
+}

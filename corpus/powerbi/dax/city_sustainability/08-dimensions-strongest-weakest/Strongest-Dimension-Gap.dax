@@ -1,0 +1,23 @@
+-- Measure: Strongest Dimension Gap
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR DimensionName = [Strongest Dimension Name]
+VAR CurrentValue = [Strongest Dimension Value]
+
+VAR AvgValue = 
+SWITCH(
+    DimensionName,
+    "Housing Affordability", CALCULATE([Avg Housing Affordability], ALL('City Lookup'[City])),
+    "Transit Score", CALCULATE([Avg Transit Score], ALL('City Lookup'[City])),
+    "Green Space", CALCULATE([Avg Green Space], ALL('City Lookup'[City])),
+    "Emissions", CALCULATE([Avg Emissions], ALL('City Lookup'[City])),
+    BLANK()
+)
+
+VAR Gap = CurrentValue - AvgValue
+VAR Sign = IF(Gap >= 0, "+", "")
+
+RETURN
+Sign & FORMAT(Gap, "0.0") & " vs avg"

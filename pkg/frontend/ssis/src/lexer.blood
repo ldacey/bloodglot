@@ -1,0 +1,384 @@
+/// Lexer, token definitions, escape decoding, and integer parsing for SSIS expressions.
+namespace bloodglot.frontend.ssis
+
+/// Token kind produced by the SSIS expression lexer.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum TokKind {
+    Int
+    Hex
+    Real
+    String
+    Bracketed
+    Variable
+    Lineage
+    Ident
+    Dot
+    Comma
+    LParen
+    RParen
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    And
+    Or
+    Bang
+    Question
+    Colon
+    Invalid
+    Eof
+}
+
+/// Compact token record stored in the token vector.
+@derive(Copy, Eq, Show)
+priv struct Tok {
+    pub kind: TokKind
+    pub start: u32
+    pub len: u32
+}
+
+/// Reports whether a byte can start an SSIS identifier (ASCII ident or UTF-8 non-ASCII).
+priv fn is_ident_start(b: u8) -> bool {
+    bloodglot.ir.is_ascii_ident_start(b) || b >= 0x80
+}
+
+/// Reports whether a byte can continue an SSIS identifier.
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || bloodglot.ir.is_ascii_digit(b) || b == '@' || b == '$' || b == '#'
+}
+
+/// Scans contiguous ASCII decimal digits starting at start.
+priv fn scan_digits(source: [u8], start: u64) -> u64 {
+    loop (c: u64 = start) {
+        if c >= source.len() || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+        continue(c + 1)
+    }
+}
+
+/// Scans an SSIS identifier starting at start.
+priv fn scan_ident(source: [u8], start: u64) -> u64 {
+    loop (c: u64 = start) {
+        if c >= source.len() || !is_ident_continue(source[c]) { break c }
+        continue(c + 1)
+    }
+}
+
+/// Scans until the byte close is found, returning the offset right after it.
+priv fn scan_past(source: [u8], start: u64, close: u8) -> Option<u64> {
+    loop (c: u64 = start) {
+        if c >= source.len() { break .None }
+        if source[c] == close { break .Some(c + 1) }
+        continue(c + 1)
+    }
+}
+
+/// Scans a `/* ... */` block comment starting after `/*`.
+priv fn scan_block_comment(source: [u8], start: u64) -> Option<u64> {
+    loop (c: u64 = start) {
+        if c + 1 >= source.len() { break .None }
+        if source[c] == '*' && source[c + 1] == '/' { break .Some(c + 2) }
+        continue(c + 1)
+    }
+}
+
+/// Scans a double-quoted SSIS string literal honoring backslash escapes.
+priv fn scan_string(source: [u8], start: u64) -> Option<u64> {
+    loop (c: u64 = start) {
+        if c >= source.len() { break .None }
+        if source[c] == '"' { break .Some(c + 1) }
+        continue(if source[c] == '\\' { c + 2 } else { c + 1 })
+    }
+}
+
+/// Decodes a single SSIS backslash escape character.
+priv fn decode_escape(b: u8) -> Option<u8> {
+    match b {
+        '"' => .Some('"'),
+        '\\' => .Some('\\'),
+        'n' => .Some('\n'),
+        'r' => .Some('\r'),
+        't' => .Some('\t'),
+        'b' => .Some(0x08),
+        'f' => .Some(0x0C),
+        _ => .None,
+    }
+}
+
+/// Locates the first unsupported escape sequence inside a scanned string slice.
+priv fn find_bad_escape(source: [u8], start: u64, end: u64) -> Option<u64> {
+    loop (c: u64 = start) {
+        if c >= end { break .None }
+        if source[c] != '\\' { continue(c + 1) }
+        if c + 1 >= end || decode_escape(source[c + 1]).is_none() { break .Some(c) }
+        continue(c + 2)
+    }
+}
+
+/// Scans a decimal, hexadecimal, or floating-point SSIS numeric literal with optional type suffixes.
+priv fn scan_number(source: [u8], start: u64) -> (u64, TokKind) {
+    let total = source.len()
+    if source[start] == '0' && start + 2 < total && (source[start + 1] == 'x' || source[start + 1] == 'X') && bloodglot.ir.is_ascii_hex_digit(source[start + 2]) {
+        let hex_end = loop (c: u64 = start + 2) {
+            if c >= total || !bloodglot.ir.is_ascii_hex_digit(source[c]) { break c }
+            continue(c + 1)
+        }
+        if hex_end < total && (source[hex_end] == 'u' || source[hex_end] == 'U') { hex_end += 1 }
+        return (hex_end, if hex_end < total && is_ident_continue(source[hex_end]) { .Invalid } else { .Hex })
+    }
+
+    let end = scan_digits(source, start)
+    let is_real = false
+    if end < total && source[end] == '.' {
+        is_real = true
+        end = scan_digits(source, end + 1)
+    }
+    if end < total && (source[end] == 'e' || source[end] == 'E') {
+        let exponent = end + 1
+        if exponent < total && (source[exponent] == '+' || source[exponent] == '-') { exponent += 1 }
+        if exponent < total && bloodglot.ir.is_ascii_digit(source[exponent]) {
+            is_real = true
+            end = scan_digits(source, exponent)
+        }
+    }
+
+    let has_long = false
+    let has_unsigned = false
+    loop {
+        if end >= total { break }
+        let b = source[end]
+        if (b == 'l' || b == 'L') && !has_long {
+            has_long = true
+        } else if !is_real && (b == 'u' || b == 'U') && !has_unsigned {
+            has_unsigned = true
+        } else if is_real && (b == 'f' || b == 'F') && !has_long {
+            has_long = true
+        } else {
+            break
+        }
+        end += 1
+    }
+
+    if end < total && is_ident_continue(source[end]) { return (end, .Invalid) }
+    (end, if is_real { .Real } else { .Int })
+}
+
+/// Returns a lex failure tuple with one diagnostic at [start, end).
+priv fn lex_fault(
+    move tokens: Vec<Tok>,
+    code: bloodglot.ir.ReasonCode,
+    start: u64,
+    end: u64,
+    steps: u64,
+    message: str,
+) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let span = bloodglot.ir.Span.new(start.to_u32(), end.to_u32())
+    (tokens, [bloodglot.ir.Diagnostic.new(code, span, message)], steps + (end - start))
+}
+
+/// Matches a two-character SSIS comparison or logical operator.
+priv fn match_pair_kind(b: u8, next: u8) -> TokKind {
+    if b == '=' && next == '=' { return .Eq }
+    if b == '!' && next == '=' { return .Neq }
+    if b == '<' && next == '=' { return .Lte }
+    if b == '>' && next == '=' { return .Gte }
+    if b == '&' && next == '&' { return .And }
+    if b == '|' && next == '|' { return .Or }
+    .Invalid
+}
+
+/// Maps a single punctuation or operator byte to its SSIS token kind.
+priv fn single_char_kind(b: u8) -> TokKind {
+    match b {
+        '.' => .Dot,
+        ',' => .Comma,
+        '(' => .LParen,
+        ')' => .RParen,
+        '+' => .Plus,
+        '-' => .Minus,
+        '*' => .Star,
+        '/' => .Slash,
+        '%' => .Percent,
+        '<' => .Lt,
+        '>' => .Gt,
+        '!' => .Bang,
+        '?' => .Question,
+        ':' => .Colon,
+        _ => .Invalid,
+    }
+}
+
+/// Scans a bracketed, variable (`@`), parameter (`$Scope::Name`), or lineage (`#`) token.
+priv fn lex_sigil_token(
+    source: [u8],
+    pos: u64,
+    next: u8,
+) -> std.Result<(TokKind, u64), (bloodglot.ir.ReasonCode, u64, u64, str)> {
+    let b = source[pos]
+    let total = source.len()
+    if b == '[' || (b == '@' && next == '[') || (b == '#' && next == '{') {
+        let close: u8 = if b == '#' { '}' } else { ']' }
+        let .Some(end) = scan_past(source, pos + 1, close) else {
+            return .Err((.LexUnterminated, pos, total, "unterminated bracketed identifier in SSIS expression"))
+        }
+        let kind: TokKind = if b == '[' { .Bracketed } else if b == '@' { .Variable } else { .Lineage }
+        return .Ok((kind, end))
+    }
+    if b == '@' && is_ident_start(next) {
+        return .Ok((.Variable, scan_ident(source, pos + 1)))
+    }
+    if b == '$' && is_ident_start(next) {
+        let scope_end = scan_ident(source, pos + 1)
+        let has_scope = scope_end + 2 < total && source[scope_end] == ':' && source[scope_end + 1] == ':' && is_ident_start(source[scope_end + 2])
+        if !has_scope {
+            return .Err((.LexInvalidChar, pos, scope_end, "expected '::' after parameter scope in SSIS expression"))
+        }
+        return .Ok((.Variable, scan_ident(source, scope_end + 2)))
+    }
+    .Ok((.Lineage, scan_digits(source, pos + 1)))
+}
+
+/// Tokenizes an SSIS expression into a token vector with fail-closed diagnostics.
+priv fn lex_ssis(source: [u8]) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let tokens = Vec.with_capacity<Tok>(source.len() / 2 + 2)
+    let total = source.len()
+    let steps: u64 = 0
+
+    loop (pos: u64 = 0) {
+        if pos >= total {
+            steps += 1
+            tokens.push(Tok { kind: .Eof, start: total.to_u32(), len: 0 })
+            break
+        }
+        let b = source[pos]
+        let next: u8 = if pos + 1 < total { source[pos + 1] } else { 0 }
+
+        if bloodglot.ir.is_ascii_space(b) { steps += 1; continue(pos + 1) }
+        if b == '/' && next == '/' {
+            let end = scan_past(source, pos + 2, '\n') ?? total
+            steps += end - pos; continue(end)
+        }
+        if b == '/' && next == '*' {
+            let .Some(end) = scan_block_comment(source, pos + 2) else {
+                return lex_fault(move tokens, .LexUnterminated, pos, total, steps, "unterminated block comment in SSIS expression")
+            }
+            steps += end - pos; continue(end)
+        }
+        if b == '"' {
+            let .Some(end) = scan_string(source, pos + 1) else {
+                return lex_fault(move tokens, .LexUnterminated, pos, total, steps, "unterminated string literal in SSIS expression")
+            }
+            if find_bad_escape(source, pos + 1, end - 1) is .Some(bad) {
+                return lex_fault(move tokens, .LexInvalidChar, bad, bad + 2, steps, "unsupported escape sequence in SSIS string literal")
+            }
+            steps += end - pos
+            tokens.push(Tok { kind: .String, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        let is_sigil = b == '[' || (b == '@' && (next == '[' || is_ident_start(next)))
+            || (b == '$' && is_ident_start(next))
+            || (b == '#' && (next == '{' || bloodglot.ir.is_ascii_digit(next)))
+        if is_sigil {
+            match lex_sigil_token(source, pos, next) {
+                .Ok((kind, end)) => {
+                    steps += end - pos
+                    tokens.push(Tok { kind, start: pos.to_u32(), len: (end - pos).to_u32() })
+                    continue(end)
+                },
+                .Err((code, err_start, err_end, msg)) => {
+                    return lex_fault(move tokens, code, err_start, err_end, steps, msg)
+                },
+            }
+        }
+        if bloodglot.ir.is_ascii_digit(b) || (b == '.' && bloodglot.ir.is_ascii_digit(next)) {
+            let (end, kind) = scan_number(source, pos)
+            if kind == .Invalid {
+                return lex_fault(move tokens, .LexInvalidChar, pos, end, steps, "malformed numeric literal in SSIS expression")
+            }
+            steps += end - pos
+            tokens.push(Tok { kind, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if is_ident_start(b) {
+            let end = scan_ident(source, pos + 1)
+            steps += end - pos
+            tokens.push(Tok { kind: .Ident, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        let pair_kind = match_pair_kind(b, next)
+        if pair_kind != .Invalid {
+            steps += 2
+            tokens.push(Tok { kind: pair_kind, start: pos.to_u32(), len: 2 })
+            continue(pos + 2)
+        }
+        if (b == '<' && next == '<') || (b == '>' && next == '>') || b == '&' || b == '|' || b == '^' || b == '~' {
+            return lex_fault(move tokens, .UnsupportedConstruct, pos, pos + 1, steps, "bitwise operators are not supported in SSIS expressions")
+        }
+        if b == '=' {
+            return lex_fault(move tokens, .LexInvalidChar, pos, pos + 1, steps, "single '=' is not an SSIS operator, equality is '=='")
+        }
+        let kind = single_char_kind(b)
+        if kind == .Invalid {
+            return lex_fault(move tokens, .LexInvalidChar, pos, pos + 1, steps, "unexpected character in SSIS expression")
+        }
+        steps += 1
+        tokens.push(Tok { kind, start: pos.to_u32(), len: 1 })
+        continue(pos + 1)
+    }
+
+    (tokens, [], steps)
+}
+
+/// Returns the byte span covered by a token.
+priv fn tok_span(tok: Tok) -> bloodglot.ir.Span {
+    bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+}
+
+/// Extracts the raw UTF-8 slice corresponding to a token.
+priv fn tok_text(source: [u8], tok: Tok) -> str {
+    let start = tok.start.to_u64()
+    bloodglot.ir.slice_utf8(source, start, start + tok.len.to_u64())
+}
+
+/// Decodes a double-quoted SSIS string literal with backslash escapes.
+priv fn decode_string(source: [u8], tok: Tok) -> str {
+    let start = tok.start.to_u64() + 1
+    let end = tok.start.to_u64() + tok.len.to_u64() - 1
+    let out = std.bytes.Bytes.with_capacity(tok.len.to_u64())
+    loop (c: u64 = start) {
+        if c >= end { break }
+        if source[c] == '\\' && c + 1 < end {
+            out.push_byte(decode_escape(source[c + 1]) ?? source[c + 1])
+            continue(c + 2)
+        }
+        out.push_byte(source[c])
+        continue(c + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses an unsigned decimal or hexadecimal integer byte slice into a non-negative i64.
+priv fn parse_integer(raw: [u8], radix: i64) -> Option<i64> {
+    if raw.is_empty() { return .None }
+    let acc: i64 = 0
+    for b in raw {
+        let digit: i64 = if bloodglot.ir.is_ascii_digit(b) {
+            (b - '0').to_i64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_i64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_i64() + 10
+        } else {
+            99
+        }
+        if digit >= radix || acc > (std.i64.MAX - digit) / radix { return .None }
+        acc = acc * radix + digit
+    }
+    .Some(acc)
+}

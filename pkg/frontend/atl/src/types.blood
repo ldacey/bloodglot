@@ -1,0 +1,129 @@
+/// BODS data type specification parsing and dotted date literal normalization.
+namespace bloodglot.frontend.atl
+
+/// Normalizes a `YYYY.MM.DD[ ...]` dotted BODS date literal to ISO `YYYY-MM-DD[ ...]`.
+priv fn normalize_dotted_date_literal(raw: view str) -> Option<str> {
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    if len < 10 { return .None }
+    if bytes[4] != '.' || bytes[7] != '.' { return .None }
+    let digits_ok = bloodglot.ir.is_ascii_digit(bytes[0]) && bloodglot.ir.is_ascii_digit(bytes[1])
+        && bloodglot.ir.is_ascii_digit(bytes[2]) && bloodglot.ir.is_ascii_digit(bytes[3])
+        && bloodglot.ir.is_ascii_digit(bytes[5]) && bloodglot.ir.is_ascii_digit(bytes[6])
+        && bloodglot.ir.is_ascii_digit(bytes[8]) && bloodglot.ir.is_ascii_digit(bytes[9])
+    if !digits_ok { return .None }
+    if len > 10 && bytes[10] != ' ' && bytes[10] != 'T' && bytes[10] != 't' { return .None }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for idx in 0..len {
+        out.push_byte(if idx == 4 || idx == 7 { '-' } else { bytes[idx] })
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Normalizes a literal or dynamic date operand for BODS cast/to_date lowering.
+priv fn normalize_atl_date_operand(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    operand: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let inner = bloodglot.ir.unwrap_group_expr(store, operand)
+    if store.expr_at(inner) is .Some(.StringLit { text, national }) {
+        if store.interner.resolve(text) is .Some(raw) {
+            if normalize_dotted_date_literal(raw) is .Some(fixed) {
+                let sym = store.interner.intern(fixed)
+                let lit = store.push_expr(.StringLit { text: sym, national }, span)
+                if !record_weight(mut parser, lit, 1, span) { return .None }
+                return .Some(lit)
+            }
+        }
+        return .Some(operand)
+    }
+    let range = store.push_expr_list([operand])
+    let wrapped = store.push_vendor(.AtlNormalizeDate, range, span)
+    if !record_weight(mut parser, wrapped, 1 + get_weight(parser, operand), span) { return .None }
+    .Some(wrapped)
+}
+
+/// Extracts optional parenthesized numeric type parameters `(p)` or `(p, s)` from a type spec.
+priv fn parse_type_params(raw: [u8], pidx: u64) -> Option<(Option<i64>, Option<i64>)> {
+    let total = raw.len()
+    if raw[total - 1] != ')' { return .None }
+    let inside = (std.text.from_utf8_slice(raw[(pidx + 1)..(total - 1)]) ?? "").trim()
+    if inside.is_empty() { return .None }
+    let parts = inside.split(",")
+    if parts.is_empty() || parts.len() > 2 { return .None }
+    let .Some(n1) = bloodglot.ir.parse_decimal_i64(parts[0].trim()) else { return .None }
+    if parts.len() == 2 {
+        let .Some(n2) = bloodglot.ir.parse_decimal_i64(parts[1].trim()) else { return .None }
+        return .Some((.Some(n1), .Some(n2)))
+    }
+    .Some((.Some(n1), .None))
+}
+
+/// Parses a BODS string-literal type specification (e.g. `varchar(20)`, `decimal(10, 2)`) into a DataType.
+priv fn parse_bods_type(type_text: view str) -> Option<bloodglot.ir.DataType> {
+    let trimmed = type_text.trim()
+    if trimmed.is_empty() { return .None }
+    let raw: [u8] = trimmed
+
+    let paren_pos: Option<u64> = .None
+    for idx in 0..raw.len() {
+        if raw[idx] == '(' { paren_pos = .Some(idx); break }
+    }
+
+    let base_name = if paren_pos is .Some(pidx) {
+        (std.text.from_utf8_slice(raw[0..pidx]) ?? "").trim()
+    } else {
+        trimmed.clone()
+    }
+    let upper_base = bloodglot.ir.ascii_upper(base_name)
+    let has_parens = paren_pos.is_some()
+    let arg1: Option<i64> = .None
+    let arg2: Option<i64> = .None
+
+    if paren_pos is .Some(pidx) {
+        let .Some((a1, a2)) = parse_type_params(raw, pidx) else { return .None }
+        arg1 = a1
+        arg2 = a2
+    }
+
+    match upper_base {
+        "VARCHAR" | "NVARCHAR" | "VARCHAR2" | "NVARCHAR2" | "STRING" => {
+            if arg2.is_some() { return .None }
+            if arg1 is .Some(n) {
+                if n < 1 || n > 1_000_000_000 { return .None }
+                return .Some(.Varchar { max_len: n.to_u32() })
+            }
+            if has_parens { return .None }
+            .Some(.Varchar { max_len: 0 })
+        },
+        "CHAR" | "NCHAR" | "CHARACTER" => {
+            if arg2.is_some() { return .None }
+            if arg1 is .Some(n) {
+                if n < 1 || n > 1_000_000_000 { return .None }
+                return .Some(.Char { len: n.to_u32() })
+            }
+            if has_parens { return .None }
+            .Some(.Char { len: 1 })
+        },
+        "DECIMAL" | "NUMERIC" | "DEC" => {
+            if !has_parens { return .None }
+            let .Some(p_val) = arg1 else { return .None }
+            let s_val = arg2 ?? 0
+            if p_val < 1 || p_val > 38 || s_val < 0 || s_val > p_val { return .None }
+            .Some(.Decimal { precision: p_val.to_u8(), scale: s_val.to_u8() })
+        },
+        "INT" | "INTEGER" | "INT4" | "INT32" => if has_parens { .None } else { .Some(.Int32) },
+        "SMALLINT" | "INT2" | "INT16" => if has_parens { .None } else { .Some(.Int16) },
+        "TINYINT" | "INT1" => if has_parens { .None } else { .Some(.Int8) },
+        "BIGINT" | "INT8" | "INT64" => if has_parens { .None } else { .Some(.Int64) },
+        "DOUBLE" | "DOUBLE PRECISION" | "FLOAT8" | "FLOAT64" => if has_parens { .None } else { .Some(.Float64) },
+        "REAL" | "FLOAT" | "FLOAT4" | "FLOAT32" => if has_parens { .None } else { .Some(.Float32) },
+        "DATE" => if has_parens { .None } else { .Some(.Date) },
+        "TIME" => if has_parens { .None } else { .Some(.Time) },
+        "DATETIME" | "TIMESTAMP" => if has_parens { .None } else { .Some(.Timestamp) },
+        "BOOLEAN" | "BOOL" => if has_parens { .None } else { .Some(.Bool) },
+        _ => .None,
+    }
+}

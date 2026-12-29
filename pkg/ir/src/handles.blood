@@ -1,0 +1,163 @@
+/// Compact arena handles, source spans, pool list ranges, and line-column indexing.
+namespace bloodglot.ir
+
+/// Compact 32-bit handle into the expression arena.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ExprId {
+    pub raw: u32
+}
+
+pub const EXPR_NONE: ExprId = ExprId { raw: 0xFFFF_FFFF }
+
+/// Returns the zero-based vector index for an expression handle.
+pub fn ExprId.index(id: ExprId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Reports whether an expression handle is the empty sentinel.
+pub fn ExprId.is_none(id: ExprId) -> bool {
+    id.raw == 0xFFFF_FFFF
+}
+
+/// Compact 32-bit handle into the relational arena.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RelId {
+    pub raw: u32
+}
+
+pub const REL_NONE: RelId = RelId { raw: 0xFFFF_FFFF }
+
+/// Returns the zero-based vector index for a relational handle.
+pub fn RelId.index(id: RelId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Reports whether a relational handle is the empty sentinel.
+pub fn RelId.is_none(id: RelId) -> bool {
+    id.raw == 0xFFFF_FFFF
+}
+
+/// Compact 32-bit handle into the statement arena.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StmtId {
+    pub raw: u32
+}
+
+/// Returns the zero-based vector index for a statement handle.
+pub fn StmtId.index(id: StmtId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Reports whether a statement handle is the empty sentinel.
+pub fn StmtId.is_none(id: StmtId) -> bool {
+    id.raw == 0xFFFF_FFFF
+}
+
+/// Compact 32-bit handle into the data type arena.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TypeId {
+    pub raw: u32
+}
+
+pub const TYPE_NONE: TypeId = TypeId { raw: 0xFFFF_FFFF }
+
+/// Returns the zero-based vector index for a data type handle.
+pub fn TypeId.index(id: TypeId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Reports whether a data type handle is the empty sentinel.
+pub fn TypeId.is_none(id: TypeId) -> bool {
+    id.raw == 0xFFFF_FFFF
+}
+
+/// Compact 32-bit handle into the symbol interner.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SymId {
+    pub raw: u32
+}
+
+pub const SYM_NONE: SymId = SymId { raw: 0xFFFF_FFFF }
+
+/// Returns the zero-based vector index for a symbol handle.
+pub fn SymId.index(id: SymId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Reports whether a symbol handle is the empty sentinel.
+pub fn SymId.is_none(id: SymId) -> bool {
+    id.raw == 0xFFFF_FFFF
+}
+
+/// UTF-8 byte offset span into source input.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+}
+
+/// Creates a byte span from start and end offsets.
+pub fn Span.new(start: u32, end: u32) -> Span {
+    Span { start, end }
+}
+
+/// Returns the byte length covered by a span.
+pub fn Span.len(span: Span) -> u32 {
+    if span.end >= span.start { span.end - span.start } else { 0 }
+}
+
+/// Contiguous slice range inside an arena pool vector.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ListRange {
+    pub start: u32
+    pub len: u32
+}
+
+pub const LIST_EMPTY: ListRange = ListRange { start: 0, len: 0 }
+
+/// One-based source line and column coordinates.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LineCol {
+    pub line: u32
+    pub col: u32
+}
+
+/// Line-start byte offset index for translating spans to line and column numbers.
+pub struct LineIndex {
+    priv line_starts: Vec<u32>
+}
+
+/// Builds a line index over a UTF-8 byte slice in one linear pass.
+pub fn LineIndex.build(source: [u8]) -> LineIndex {
+    let starts: Vec<u32> = [0]
+    let total = source.len()
+    loop (cursor: u64 = 0) {
+        if cursor >= total { break }
+        if source[cursor] == '\n' {
+            starts.push((cursor + 1).to_u32())
+        }
+        continue(cursor + 1)
+    }
+    LineIndex { line_starts: starts }
+}
+
+/// Resolves a byte offset to one-based line and column coordinates.
+pub fn LineIndex.locate(index: LineIndex, offset: u32) -> LineCol {
+    let count = index.line_starts.len()
+    if count == 0 {
+        return LineCol { line: 1, col: 1 }
+    }
+
+    let best = loop (lo: u64 = 0, hi: u64 = count) {
+        if lo + 1 >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if index.line_starts[mid] <= offset {
+            continue(mid, hi)
+        }
+        continue(lo, mid)
+    }
+
+    let line_start = index.line_starts[best]
+    let col = if offset >= line_start { offset - line_start + 1 } else { 1 }
+    LineCol { line: (best + 1).to_u32(), col }
+}

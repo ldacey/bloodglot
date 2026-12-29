@@ -1,0 +1,375 @@
+/// Relational plan worklist helpers for SELECT chains, joins, sorts, and set operations.
+namespace bloodglot.emit
+
+/// Pushes LIMIT, OFFSET, or FETCH clauses onto the worklist in dialect order.
+priv fn push_limit_offset_clause(
+    mut work: Vec<Work>,
+    limit: bloodglot.ir.ExprId,
+    offset: bloodglot.ir.ExprId,
+    use_offset_fetch: bool,
+    spec: bloodglot.dialect.Spec,
+) {
+    if use_offset_fetch {
+        if !limit.is_none() {
+            work.push(.Text { text: " ROWS ONLY" })
+            work.push(.Expr { id: limit, parent_prec: 0 })
+            work.push(.Text { text: " FETCH NEXT " })
+        }
+        work.push(.Text { text: " ROWS" })
+        work.push(.Expr { id: offset, parent_prec: 0 })
+        work.push(.Text { text: " OFFSET " })
+        return
+    }
+    if !offset.is_none() && spec.limit_style == .Limit {
+        work.push(.Expr { id: offset, parent_prec: 0 })
+        work.push(.Text { text: " OFFSET " })
+    }
+    if !limit.is_none() {
+        match spec.limit_style {
+            .Limit => {
+                work.push(.Expr { id: limit, parent_prec: 0 })
+                work.push(.Text { text: " LIMIT " })
+            },
+            .Fetch => {
+                work.push(.Text { text: " ROWS ONLY" })
+                work.push(.Expr { id: limit, parent_prec: 0 })
+                work.push(.Text { text: " FETCH FIRST " })
+            },
+            .Top => {},
+        }
+    }
+}
+
+/// Pushes the FROM clause for a SELECT chain, wrapping non-table inputs as a derived table.
+priv fn push_from_clause(store: bloodglot.ir.Store, mut work: Vec<Work>, from_rel: bloodglot.ir.RelId) {
+    if from_rel.is_none() { return }
+    match store.rel_at(from_rel) {
+        .Some(.EmptyScan) => {},
+        .Some(.TableScan { .. }) | .Some(.TableFunction { .. }) | .Some(.SubqueryScan { .. }) | .Some(.RenameColumns { .. }) | .Some(.Join { .. }) => {
+            work.push(.Rel { id: from_rel })
+            work.push(.Text { text: " FROM " })
+        },
+        _ => {
+            work.push(.Text { text: ") AS _sub" })
+            work.push(.Rel { id: from_rel })
+            work.push(.Text { text: " FROM (" })
+        },
+    }
+}
+
+/// Pushes comma-separated SELECT projection items with optional aliases onto the worklist.
+priv fn push_project_list(store: bloodglot.ir.Store, mut work: Vec<Work>, items: bloodglot.ir.ListRange) {
+    let start = items.start.to_u64()
+    let count = items.len.to_u64()
+    loop (rem: u64 = count) {
+        if rem == 0 { break }
+        let proj = store.project_items[start + rem - 1]
+        if !proj.alias.is_none() {
+            work.push(.Ident { symbol: proj.alias, quoted: proj.quoted })
+            work.push(.Text { text: " AS " })
+        }
+        work.push(.Expr { id: proj.expr, parent_prec: 0 })
+        if rem > 1 { work.push(.Text { text: ", " }) }
+        continue(rem - 1)
+    }
+}
+
+/// Flattens a Project/Windows/Aggregate/Filter/Qualify/Sort chain into a single SELECT query.
+priv fn push_select_chain(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    proj_rel: bloodglot.ir.RelId,
+    qualify_pred: bloodglot.ir.ExprId,
+    sort_keys: bloodglot.ir.ListRange,
+    limit: bloodglot.ir.ExprId,
+    offset: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+) {
+    let .Some(.Project { input, items, distinct }) = store.rel_at(proj_rel) else {
+        work.push(.Rel { id: proj_rel })
+        return
+    }
+    let from_rel = input
+    let where_pred = bloodglot.ir.EXPR_NONE
+    let group_by = bloodglot.ir.LIST_EMPTY
+    let groups_by_all = false
+    let having_pred = bloodglot.ir.EXPR_NONE
+    let window_defs = bloodglot.ir.LIST_EMPTY
+
+    if store.rel_at(from_rel) is .Some(.Windows { input: windowed, defs }) {
+        window_defs = defs
+        from_rel = windowed
+    }
+    if !from_rel.is_none() {
+        if store.rel_at(from_rel) is .Some(.Aggregate { input: agg_in, group_by: gb, having, by_all }) {
+            group_by = gb
+            groups_by_all = by_all
+            having_pred = having
+            from_rel = agg_in
+        }
+    }
+    if !from_rel.is_none() {
+        if store.rel_at(from_rel) is .Some(.Filter { input: f_in, predicate }) {
+            if !(store.rel_at(f_in) is .Some(.Project { .. })) {
+                where_pred = predicate
+                from_rel = f_in
+            }
+        }
+    }
+
+    let use_offset_fetch = (spec.limit_style == .Fetch || spec.kind == .TSql) && !offset.is_none()
+    push_limit_offset_clause(mut work, limit, offset, use_offset_fetch, spec)
+    if sort_keys.len > 0 {
+        push_sort_keys(store, mut work, sort_keys)
+        work.push(.Text { text: " ORDER BY " })
+    }
+    let window_follows_qualify = spec.kind == .BigQuery || spec.kind == .Databricks
+    if window_follows_qualify { push_window_clause(store, mut work, window_defs) }
+    if !qualify_pred.is_none() {
+        work.push(.Expr { id: qualify_pred, parent_prec: 0 })
+        work.push(.Text { text: " QUALIFY " })
+    }
+    if !window_follows_qualify { push_window_clause(store, mut work, window_defs) }
+    if !having_pred.is_none() {
+        work.push(.Expr { id: having_pred, parent_prec: 0 })
+        work.push(.Text { text: " HAVING " })
+    }
+    if groups_by_all {
+        work.push(.Text { text: " GROUP BY ALL" })
+    } else if group_by.len > 0 {
+        push_comma_exprs(store, mut work, group_by)
+        work.push(.Text { text: " GROUP BY " })
+    }
+    if !where_pred.is_none() {
+        work.push(.Expr { id: where_pred, parent_prec: 0 })
+        work.push(.Text { text: " WHERE " })
+    }
+    push_from_clause(store, mut work, from_rel)
+    push_project_list(store, mut work, items)
+    if !limit.is_none() && spec.limit_style == .Top && !use_offset_fetch {
+        work.push(.Text { text: ") " })
+        work.push(.Expr { id: limit, parent_prec: 0 })
+        work.push(.Text { text: "TOP (" })
+    }
+    if distinct { work.push(.Text { text: "DISTINCT " }) }
+    work.push(.Text { text: "SELECT " })
+}
+
+/// Returns precedence for UNION, INTERSECT, and EXCEPT in the target dialect.
+priv fn set_op_prec(op: bloodglot.ir.SetOpKind, spec: bloodglot.dialect.Spec) -> u8 {
+    if !spec.intersect_binds_tighter { return 1 }
+    match op {
+        .Intersect => 2,
+        .Union | .Except => 1,
+    }
+}
+
+/// Reports whether a set-operation operand must be wrapped in a derived table.
+priv fn rel_needs_set_op_wrap(
+    store: bloodglot.ir.Store,
+    arm: bloodglot.ir.RelId,
+    parent_op: bloodglot.ir.SetOpKind,
+    is_right: bool,
+    spec: bloodglot.dialect.Spec,
+) -> bool {
+    match store.rel_at(arm) {
+        .Some(.Sort { .. }) => !spec.sort_limit_binds_to_set_arm,
+        .Some(.WithCte { .. }) => true,
+        .Some(.SetOp { op: child_op, .. }) => {
+            let cp = set_op_prec(child_op, spec)
+            let pp = set_op_prec(parent_op, spec)
+            cp < pp || (is_right && cp == pp)
+        },
+        _ => false,
+    }
+}
+
+/// Pushes one arm of a set operation, wrapping when required by precedence or dialect rules.
+priv fn push_set_op_arm(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    arm: bloodglot.ir.RelId,
+    parent_op: bloodglot.ir.SetOpKind,
+    is_right: bool,
+    spec: bloodglot.dialect.Spec,
+) {
+    if rel_needs_set_op_wrap(store, arm, parent_op, is_right, spec) {
+        work.push(.Text { text: ") AS _u" })
+        work.push(.Rel { id: arm })
+        work.push(.Text { text: "SELECT * FROM (" })
+    } else {
+        work.push(.Rel { id: arm })
+    }
+}
+
+/// Pushes a JOIN relation onto the worklist.
+priv fn push_join_item(store: bloodglot.ir.Store, mut work: Vec<Work>, spec_idx: u32, spec: bloodglot.dialect.Spec) {
+    let .Some(js) = store.join_spec_at(spec_idx) else { return }
+    if !js.condition.is_none() {
+        work.push(.Expr { id: js.condition, parent_prec: 0 })
+        work.push(.Text { text: " ON " })
+    } else if js.using_cols.len > 0 {
+        work.push(.Text { text: ")" })
+        push_comma_exprs(store, mut work, js.using_cols)
+        work.push(.Text { text: " USING (" })
+    }
+    let nested_right = store.rel_at(js.right) is .Some(.Join { .. })
+    if nested_right { work.push(.Text { text: ")" }) }
+    work.push(.Rel { id: js.right })
+    if nested_right { work.push(.Text { text: "(" }) }
+    let jk_sql = match js.kind {
+        .Inner => if js.natural { " JOIN " } else { " INNER JOIN " },
+        .Left => " LEFT JOIN ",
+        .Right => " RIGHT JOIN ",
+        .Full => " FULL OUTER JOIN ",
+        .Cross => " CROSS JOIN ",
+        .LeftSemi => if spec.kind == .DuckDb { " SEMI JOIN " } else { " LEFT SEMI JOIN " },
+        .LeftAnti => if spec.kind == .DuckDb { " ANTI JOIN " } else { " LEFT ANTI JOIN " },
+    }
+    work.push(.Text { text: jk_sql })
+    if js.natural { work.push(.Text { text: " NATURAL" }) }
+    work.push(.Rel { id: js.left })
+}
+
+/// Pushes a Sort node whose input is not a plain Project or Qualify.
+priv fn push_standalone_sort(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    input: bloodglot.ir.RelId,
+    keys: bloodglot.ir.ListRange,
+    limit: bloodglot.ir.ExprId,
+    offset: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+) {
+    let wrap_inner = match store.rel_at(input) {
+        .Some(.Sort { .. }) | .Some(.WithCte { .. }) => true,
+        .Some(.SetOp { .. }) => spec.sort_limit_binds_to_set_arm,
+        _ => false,
+    }
+    let use_offset_fetch = (spec.limit_style == .Fetch || spec.kind == .TSql) && !offset.is_none()
+    if !use_offset_fetch && !limit.is_none() && spec.limit_style == .Top {
+        if keys.len > 0 {
+            push_sort_keys(store, mut work, keys)
+            work.push(.Text { text: " ORDER BY " })
+        }
+        work.push(.Text { text: ") AS _u" })
+        work.push(.Rel { id: input })
+        work.push(.Text { text: ") * FROM (" })
+        work.push(.Expr { id: limit, parent_prec: 0 })
+        work.push(.Text { text: "SELECT TOP (" })
+        return
+    }
+    push_limit_offset_clause(mut work, limit, offset, use_offset_fetch, spec)
+    if keys.len > 0 {
+        push_sort_keys(store, mut work, keys)
+        work.push(.Text { text: " ORDER BY " })
+    }
+    if wrap_inner {
+        work.push(.Text { text: ") AS _bg_s" })
+        work.push(.Rel { id: input })
+        work.push(.Text { text: "SELECT * FROM (" })
+    } else {
+        work.push(.Rel { id: input })
+    }
+}
+
+/// Dispatches one relational work item to its clause emitter.
+priv fn push_rel_item(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    id: bloodglot.ir.RelId,
+    spec: bloodglot.dialect.Spec,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let .Some(node) = store.rel_at(id) else { return .Ok(()) }
+    match node {
+        .EmptyScan => {},
+        .TableScan { spec_idx } => {
+            if store.table_scan_at(spec_idx) is .Some(ts) {
+                if !ts.alias.is_none() {
+                    work.push(.Ident { symbol: ts.alias, quoted: ts.alias_quoted })
+                    work.push(.Text { text: " AS " })
+                }
+                if !push_quoted_path(mut work, ts, spec) { push_qualified_name(mut work, ts) }
+            }
+        },
+        .TableFunction { spec_idx } => {
+            if store.table_function_at(spec_idx) is .Some(called) {
+                push_table_function(store, mut work, called, spec)
+            }
+        },
+        .SubqueryScan { rel: inner_rel, alias, alias_quoted, lateral } => {
+            if !alias.is_none() {
+                work.push(.Ident { symbol: alias, quoted: alias_quoted })
+                work.push(.Text { text: ") AS " })
+            } else {
+                work.push(.Text { text: ") AS _sub" })
+            }
+            work.push(.Rel { id: inner_rel })
+            work.push(.Text { text: if lateral { "LATERAL (" } else { "(" } })
+        },
+        .Join { spec_idx } => { push_join_item(store, mut work, spec_idx, spec) },
+        .Project { .. } => {
+            push_select_chain(store, mut work, id, bloodglot.ir.EXPR_NONE, bloodglot.ir.LIST_EMPTY, bloodglot.ir.EXPR_NONE, bloodglot.ir.EXPR_NONE, spec)
+        },
+        .Qualify { input, predicate } => {
+            push_select_chain(store, mut work, input, predicate, bloodglot.ir.LIST_EMPTY, bloodglot.ir.EXPR_NONE, bloodglot.ir.EXPR_NONE, spec)
+        },
+        .Sort { input, keys, limit, offset } => {
+            match store.rel_at(input) {
+                .Some(.Qualify { input: q_in, predicate }) => {
+                    push_select_chain(store, mut work, q_in, predicate, keys, limit, offset, spec)
+                },
+                .Some(.Project { .. }) => {
+                    push_select_chain(store, mut work, input, bloodglot.ir.EXPR_NONE, keys, limit, offset, spec)
+                },
+                _ => { push_standalone_sort(store, mut work, input, keys, limit, offset, spec) },
+            }
+        },
+        .Filter { input, predicate } => {
+            work.push(.Expr { id: predicate, parent_prec: 0 })
+            work.push(.Text { text: ") AS _q WHERE " })
+            work.push(.Rel { id: input })
+            work.push(.Text { text: "SELECT * FROM (" })
+        },
+        .SetOp { op, left, right, all } => {
+            let kw = match op {
+                .Union => if all { " UNION ALL " } else if spec.kind == .ClickHouse || spec.kind == .BigQuery { " UNION DISTINCT " } else { " UNION " },
+                .Intersect => if all { " INTERSECT ALL " } else if spec.kind == .ClickHouse || spec.kind == .BigQuery { " INTERSECT DISTINCT " } else { " INTERSECT " },
+                .Except => if all { " EXCEPT ALL " } else if spec.kind == .ClickHouse || spec.kind == .BigQuery { " EXCEPT DISTINCT " } else { " EXCEPT " },
+            }
+            push_set_op_arm(store, mut work, right, op, true, spec)
+            work.push(.Text { text: kw })
+            push_set_op_arm(store, mut work, left, op, false, spec)
+        },
+        .WithCte { ctes, body, recursive } => {
+            work.push(.Rel { id: body })
+            work.push(.Text { text: " " })
+            push_with_clause(store, mut work, ctes, recursive, spec)
+        },
+        .Aggregate { input, .. } | .Windows { input, .. } => { work.push(.Rel { id: input }) },
+        .Values { rows, width } => {
+            loop (rem: u32 = rows.len) {
+                if rem < width || width == 0 { break }
+                let row = bloodglot.ir.ListRange { start: rows.start + rem - width, len: width }
+                work.push(.Text { text: ")" })
+                push_comma_exprs(store, mut work, row)
+                work.push(.Text { text: if rem == width { "VALUES (" } else { ", (" } })
+                continue(rem - width)
+            }
+        },
+        .RenameColumns { input, columns } => {
+            work.push(.Text { text: ")" })
+            push_comma_exprs(store, mut work, columns)
+            work.push(.Text { text: "(" })
+            work.push(.Rel { id: input })
+        },
+        .Error { .. } => {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .InternalInvariant
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "cannot emit error relational node"
+            })
+        },
+    }
+    .Ok(())
+}

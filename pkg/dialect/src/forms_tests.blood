@@ -1,0 +1,34 @@
+namespace bloodglot.dialect
+
+test "raw strings, regular expression operators, and GROUP BY ALL follow each dialect" {
+    assert raw_string_style(.Databricks) == .Verbatim && raw_string_style(.Spark) == .Verbatim
+    assert raw_string_style(.BigQuery) == .KeepsEscapedQuotes && raw_string_style(.DuckDb) == .Unsupported
+    assert has_regex_operator(.Databricks, "RLIKE") && has_regex_operator(.Databricks, "REGEXP")
+    assert has_regex_operator(.SQLite, "REGEXP") && !has_regex_operator(.SQLite, "RLIKE") && !has_regex_operator(.DuckDb, "RLIKE")
+    assert supports_group_by_all(.Databricks) && !supports_group_by_all(.Postgres) && !supports_group_by_all(.TSql)
+    assert group_by_all_allows_no_key(.Snowflake) && !group_by_all_allows_no_key(.BigQuery)
+}
+
+test "schema statements follow the object levels of each dialect" {
+    assert database_holds_tables(.Databricks) && database_holds_tables(.ClickHouse) && !database_holds_tables(.Snowflake)
+    assert supports_create_mode(.Databricks, .CreateSchema, .IfNotExists) && !supports_create_mode(.TSql, .CreateSchema, .IfNotExists)
+    assert supports_create_mode(.Snowflake, .CreateDatabase, .Replace) && !supports_create_mode(.Databricks, .CreateSchema, .Replace)
+    assert namespace_name_parts(.Databricks, .CreateSchema) == 2 && namespace_name_parts(.Snowflake, .CreateDatabase) == 1
+    assert supports_many_value_rows(.DuckDb) && !supports_many_value_rows(.Oracle)
+}
+
+test "grouping sets, stddev_samp, and 2-arg date_sub follow dialect rules" {
+    assert supports_grouping_sets(.DuckDb) && supports_grouping_sets(.Databricks) && supports_grouping_sets(.Spark) && supports_grouping_sets(.Snowflake)
+    assert supports_grouping_sets(.Postgres) && supports_grouping_sets(.TSql) && supports_grouping_sets(.Trino) && supports_grouping_sets(.BigQuery)
+    assert !supports_grouping_sets(.SQLite) && !supports_grouping_sets(.SapOpenSql) && !supports_grouping_sets(.MySQL)
+    assert supports_stddev_samp(.DuckDb) && supports_stddev_samp(.Databricks) && supports_stddev_samp(.TSql)
+    assert !supports_stddev_samp(.SQLite) && !supports_stddev_samp(.SapOpenSql)
+    assert resolve_function_alias(.TSql, "STDEV") == .Builtin { func: .StddevSamp }
+    assert resolve_function_alias(.DuckDb, "STDEV") == .Dynamic
+    assert resolve_function_alias(.DuckDb, "STDDEV_SAMP") == .Builtin { func: .StddevSamp }
+    assert resolve_function_alias(.DuckDb, "GROUPING") == .Builtin { func: .Grouping }
+    assert resolve_function_alias(.Databricks, "DATE_SUB") == .DateSub
+    assert resolve_function_alias(.Spark, "DATE_SUB") == .DateSub
+    assert resolve_function_alias(.Hive, "DATE_SUB") == .DateSub
+    assert resolve_function_alias(.DuckDb, "DATE_SUB") == .Dynamic
+}

@@ -1,0 +1,258 @@
+/// Child expression and relation collection helpers for iterative IR graph traversal.
+namespace bloodglot.ir
+
+/// Returns the expressions that replace columns of a star.
+pub fn Store.star_values(store: Store, edits: u32) -> Vec<ExprId> {
+    let values: Vec<ExprId> = []
+    let .Some(spec) = store.star_edits.get_cloned(edits.to_u64()) else { return values }
+    let start = spec.replaced.start.to_u64()
+    for offset in 0..spec.replaced.len.to_u64() { values.push(store.project_items[start + offset].expr) }
+    values
+}
+
+/// Collects the value, optional separator, and sort key expressions of an ordered string aggregate.
+pub fn Store.collect_string_agg_exprs(store: Store, spec_idx: u32, mut out: Vec<ExprId>) {
+    let .Some(spec) = store.string_agg_at(spec_idx) else { return }
+    out.push(spec.expr)
+    if !spec.separator.is_none() { out.push(spec.separator) }
+    let start = spec.order_by.start.to_u64()
+    for offset in 0..spec.order_by.len.to_u64() { out.push(store.sort_keys[start + offset].expr) }
+}
+
+/// Collects the value and sort key expressions of an ordered array aggregate.
+pub fn Store.collect_array_agg_exprs(store: Store, spec_idx: u32, mut out: Vec<ExprId>) {
+    let .Some(spec) = store.array_agg_at(spec_idx) else { return }
+    out.push(spec.expr)
+    let start = spec.order_by.start.to_u64()
+    for offset in 0..spec.order_by.len.to_u64() { out.push(store.sort_keys[start + offset].expr) }
+}
+
+/// Collects the partition, sort key and frame offset expressions of a window specification.
+pub fn Store.collect_window_exprs(store: Store, spec_idx: u32, mut out: Vec<ExprId>) {
+    let .Some(spec) = store.window_spec_at(spec_idx) else { return }
+    let p_start = spec.partition_by.start.to_u64()
+    for offset in 0..spec.partition_by.len.to_u64() { out.push(store.expr_lists[p_start + offset]) }
+    let o_start = spec.order_by.start.to_u64()
+    for offset in 0..spec.order_by.len.to_u64() { out.push(store.sort_keys[o_start + offset].expr) }
+    if !spec.frame.start_offset.is_none() { out.push(spec.frame.start_offset) }
+    if !spec.frame.end_offset.is_none() { out.push(spec.frame.end_offset) }
+}
+
+/// Collects the expressions of every definition in a WINDOW clause.
+pub fn Store.collect_window_def_exprs(store: Store, defs: ListRange, mut out: Vec<ExprId>) {
+    let start = defs.start.to_u64()
+    for offset in 0..defs.len.to_u64() {
+        store.collect_window_exprs(store.window_defs[start + offset].spec_idx, mut out)
+    }
+}
+
+/// Returns every argument value of a table function in source order.
+pub fn Store.table_function_values(store: Store, spec: TableFunctionSpec) -> Vec<ExprId> {
+    let values: Vec<ExprId> = []
+    let start = spec.args.start.to_u64()
+    for offset in 0..spec.args.len.to_u64() {
+        let range = store.table_args[start + offset].values
+        for position in 0..range.len.to_u64() {
+            values.push(store.expr_lists[range.start.to_u64() + position])
+        }
+    }
+    values
+}
+
+/// Reports whether the FROM clause below a projection contains a NATURAL JOIN.
+pub fn Store.joins_naturally(store: Store, root: RelId) -> bool {
+    let work: Vec<RelId> = [root]
+    while (try work.pop()).ok() is .Some(current) {
+        match store.rel_at(current) {
+            .Some(.Filter { input, .. }) | .Some(.Aggregate { input, .. }) | .Some(.Windows { input, .. }) => { work.push(input) },
+            .Some(.Join { spec_idx }) => {
+                let .Some(join) = store.join_spec_at(spec_idx) else { continue }
+                if join.natural { return true }
+                work.push(join.right)
+                work.push(join.left)
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Appends the vertex indices of every expression handle in a list range.
+priv fn push_expr_range_indices(store: Store, range: ListRange, mut out: Vec<u64>) {
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        out.push(store.expr_lists[start + offset].index())
+    }
+}
+
+/// Appends combined expression and relation child vertices for an expression node.
+priv fn push_expr_children(store: Store, node: ExprNode, expr_count: u64, mut out: Vec<u64>) {
+    match node {
+        .Unary { operand, .. } | .Interval { amount: operand, .. } | .NullTreatment { call: operand, .. } => {
+            out.push(operand.index())
+        },
+        .IsNull { expr, .. } | .IsBool { expr, .. } | .Cast { expr, .. } | .Collate { expr, .. } | .FieldAccess { expr, .. } | .Group { inner: expr } => {
+            out.push(expr.index())
+        },
+        .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } | .NullIf { left, right } | .AtTimeZone { expr: left, zone: right } | .AggFilter { call: left, predicate: right } => {
+            out.push(left.index())
+            out.push(right.index())
+        },
+        .Trim { expr, chars, .. } => {
+            out.push(expr.index())
+            if !chars.is_none() { out.push(chars.index()) }
+        },
+        .InSubquery { expr, rel, .. } => {
+            out.push(expr.index())
+            out.push(expr_count + rel.index())
+        },
+        .Subquery { rel, .. } => { out.push(expr_count + rel.index()) },
+        .InList { items, .. } | .Between { items, .. } | .Lambda { items, .. } | .ListLit { items } | .StructLit { entries: items, .. } | .Tuple { items } | .GroupingSet { items, .. } => {
+            push_expr_range_indices(store, items, mut out)
+        },
+        .Coalesce { args } | .Substring { args } | .Pad { args, .. } | .BuiltinCall { args, .. } | .VendorCall { args, .. } => {
+            push_expr_range_indices(store, args, mut out)
+        },
+        _ => { push_expr_spec_children(store, node, mut out) },
+    }
+}
+
+/// Appends child expression vertices for out-of-line expression specifications.
+priv fn push_expr_spec_children(store: Store, node: ExprNode, mut out: Vec<u64>) {
+    match node {
+        .Like { spec_idx } => {
+            if store.like_spec_at(spec_idx) is .Some(ls) {
+                out.push(ls.expr.index())
+                out.push(ls.pattern.index())
+                if !ls.escape.is_none() { out.push(ls.escape.index()) }
+            }
+        },
+        .Subscript { spec_idx } => {
+            let children: Vec<ExprId> = []
+            store.collect_subscript_exprs(spec_idx, mut children)
+            for child in children { out.push(child.index()) }
+        },
+        .Case { spec_idx } => {
+            if store.case_spec_at(spec_idx) is .Some(spec) {
+                if !spec.operand.is_none() { out.push(spec.operand.index()) }
+                let start = spec.branches.start.to_u64()
+                for offset in 0..spec.branches.len.to_u64() {
+                    let branch = store.case_branches[start + offset]
+                    out.push(branch.when_expr.index())
+                    out.push(branch.then_expr.index())
+                }
+                if !spec.else_expr.is_none() { out.push(spec.else_expr.index()) }
+            }
+        },
+        .DynamicCall { spec_idx } => {
+            if store.dynamic_call_at(spec_idx) is .Some(dc) { push_expr_range_indices(store, dc.args, mut out) }
+        },
+        .StringAgg { spec_idx } => {
+            let children: Vec<ExprId> = []
+            store.collect_string_agg_exprs(spec_idx, mut children)
+            for child in children { out.push(child.index()) }
+        },
+        .ArrayAgg { spec_idx } => {
+            let children: Vec<ExprId> = []
+            store.collect_array_agg_exprs(spec_idx, mut children)
+            for child in children { out.push(child.index()) }
+        },
+        .StyledCast { spec_idx } => {
+            if store.styled_cast_at(spec_idx) is .Some(styled) {
+                out.push(styled.expr.index())
+                out.push(styled.style.index())
+            }
+        },
+        .Star { edits, .. } => {
+            for value in store.star_values(edits) { out.push(value.index()) }
+        },
+        .Window { func, spec_idx } => {
+            out.push(func.index())
+            let children: Vec<ExprId> = []
+            store.collect_window_exprs(spec_idx, mut children)
+            for child in children { out.push(child.index()) }
+        },
+        _ => {},
+    }
+}
+
+/// Appends combined expression and relation child vertices for a relational node.
+priv fn push_rel_children(store: Store, node: RelNode, expr_count: u64, mut out: Vec<u64>) {
+    match node {
+        .SubqueryScan { rel, .. } | .RenameColumns { input: rel, .. } => { out.push(expr_count + rel.index()) },
+        .TableFunction { spec_idx } => {
+            if store.table_function_at(spec_idx) is .Some(spec) {
+                for value in store.table_function_values(spec) { out.push(value.index()) }
+            }
+        },
+        .Project { input, items, .. } => {
+            if !input.is_none() { out.push(expr_count + input.index()) }
+            let start = items.start.to_u64()
+            for offset in 0..items.len.to_u64() { out.push(store.project_items[start + offset].expr.index()) }
+        },
+        .Filter { input, predicate } | .Qualify { input, predicate } => {
+            out.push(expr_count + input.index())
+            out.push(predicate.index())
+        },
+        .Join { spec_idx } => {
+            if store.join_spec_at(spec_idx) is .Some(js) {
+                out.push(expr_count + js.left.index())
+                out.push(expr_count + js.right.index())
+                if !js.condition.is_none() { out.push(js.condition.index()) }
+                push_expr_range_indices(store, js.using_cols, mut out)
+            }
+        },
+        .Aggregate { input, group_by, having, .. } => {
+            out.push(expr_count + input.index())
+            push_expr_range_indices(store, group_by, mut out)
+            if !having.is_none() { out.push(having.index()) }
+        },
+        .Windows { input, defs } => {
+            out.push(expr_count + input.index())
+            let children: Vec<ExprId> = []
+            store.collect_window_def_exprs(defs, mut children)
+            for child in children { out.push(child.index()) }
+        },
+        .Sort { input, keys, limit, offset } => {
+            out.push(expr_count + input.index())
+            let start = keys.start.to_u64()
+            for idx in 0..keys.len.to_u64() { out.push(store.sort_keys[start + idx].expr.index()) }
+            if !limit.is_none() { out.push(limit.index()) }
+            if !offset.is_none() { out.push(offset.index()) }
+        },
+        .SetOp { left, right, .. } => {
+            out.push(expr_count + left.index())
+            out.push(expr_count + right.index())
+        },
+        .WithCte { ctes, body, .. } => {
+            let start = ctes.start.to_u64()
+            for offset in 0..ctes.len.to_u64() { out.push(expr_count + store.cte_defs[start + offset].rel.index()) }
+            out.push(expr_count + body.index())
+        },
+        .Values { rows, .. } => { push_expr_range_indices(store, rows, mut out) },
+        _ => {},
+    }
+}
+
+/// Appends combined expression and relation child vertices for any vertex in [0, expr_count + rel_count).
+priv fn push_combined_children(store: Store, vertex: u64, expr_count: u64, mut out: Vec<u64>) {
+    if vertex < expr_count {
+        let .Some(node) = store.expr_at(ExprId { raw: vertex.to_u32() }) else { return }
+        push_expr_children(store, node, expr_count, mut out)
+        return
+    }
+    let rel_idx = vertex - expr_count
+    let .Some(node) = store.rel_at(RelId { raw: rel_idx.to_u32() }) else { return }
+    push_rel_children(store, node, expr_count, mut out)
+}
+
+/// Collects the direct child expressions of an expression, without subqueries.
+pub fn Store.collect_child_exprs(store: Store, id: ExprId, mut out: Vec<ExprId>) {
+    let expr_count = store.exprs.len()
+    if id.is_none() || id.index() >= expr_count { return }
+    let children: Vec<u64> = []
+    push_combined_children(store, id.index(), expr_count, mut children)
+    for child in children {
+        if child < expr_count { out.push(ExprId { raw: child.to_u32() }) }
+    }
+}

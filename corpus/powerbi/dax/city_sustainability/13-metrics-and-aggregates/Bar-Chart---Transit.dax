@@ -1,0 +1,12 @@
+-- Measure: Bar Chart - Transit
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CidadeNoEixo = SELECTEDVALUE('City Slicer'[City])
+RETURN
+CALCULATE(
+    [Avg Transit Score], 
+    REMOVEFILTERS('City Lookup'[City]),
+    'City Lookup'[City] = CidadeNoEixo
+)

@@ -1,0 +1,271 @@
+/// Batch evaluation runners for newline-delimited JSONL and zero-disk-write Arrow IPC streams.
+namespace bloodglot.cli
+
+/// Parsed configuration for the `batch` (alias `batch-eval`) CLI subcommand.
+priv struct BatchOptions {
+    pub in_format: str
+    pub out_format: str
+    pub target_name: str
+    pub allow_unverified_target: bool
+    pub table_name: str
+    pub out_path: str
+    pub show_help: bool
+}
+
+/// Evaluates raw bytes for one JSONL batch request using batch target and verification defaults.
+priv fn eval_batch_bytes_with_options(
+    raw_line: [u8],
+    key: std.crypto.SipKey,
+    default_target: view str,
+    allow_unverified: bool,
+) -> str {
+    let all_space = for b in raw_line {
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { break false }
+    } else {
+        true
+    }
+    if all_space { return "" }
+
+    let envelope_limit = bloodglot.ir.MAX_INPUT_BYTES * 16
+    if raw_line.len() > envelope_limit {
+        return bloodglot.pipeline.encode_error_json("", "limit_input", "JSON request size ${raw_line.len()} bytes exceeds maximum envelope limit of $envelope_limit bytes")
+    }
+
+    let .Ok(decoded_str) = try std.text.from_utf8_slice(raw_line) else {
+        return bloodglot.pipeline.encode_error_json("", "invalid_request", "invalid UTF-8 bytes in JSONL request line")
+    }
+    let trimmed = decoded_str.trim()
+    if trimmed.is_empty() { return "" }
+    bloodglot.pipeline.eval_json_request_with_options(trimmed, key, default_target, allow_unverified)
+}
+
+/// Evaluates raw bytes for one JSONL batch request, always producing one JSON response line for non-empty input.
+pub fn eval_batch_bytes(raw_line: [u8], key: std.crypto.SipKey) -> str {
+    eval_batch_bytes_with_options(raw_line, key, "duckdb", false)
+}
+
+/// Evaluates a single JSONL batch request and encodes a structured JSON response line.
+pub fn eval_batch_line(line: view str, key: std.crypto.SipKey) -> str {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return "" }
+    bloodglot.pipeline.eval_json_request_with_key(trimmed, key)
+}
+
+/// Reads all raw bytes from stdin into a Vec<u8>.
+priv fn read_stdin_bytes() -> Vec<u8> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 { break }
+        buf.push_bytes(chunk.view_of())
+    }
+    buf.into_vec()
+}
+
+/// Writes raw binary bytes either to stdout (`-`) or to a file path.
+priv fn write_binary_output(bytes: Vec<u8>, out_path: view str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    if out_path.is_empty() || out_path == "-" {
+        return try {
+            std.sys.Stdio.write_out(bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    try {
+        std.sys.Fs.write(out_path.to_owned(), bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Parses flags for `bloodglot batch` and `bloodglot batch-eval`.
+priv fn parse_batch_args(args: Vec<str>) -> Result<BatchOptions, str> {
+    let opts = BatchOptions {
+        in_format: "jsonl"
+        out_format: "jsonl"
+        target_name: "duckdb"
+        allow_unverified_target: false
+        table_name: "outcomes"
+        out_path: "-"
+        show_help: false
+    }
+    let idx: u64 = 1
+    while idx < args.len() {
+        let flag = args[idx].clone()
+        if flag == "--help" || flag == "-h" {
+            opts.show_help = true
+            return .Ok(opts)
+        } else if flag == "--jsonl" {
+            opts.in_format = "jsonl"
+            opts.out_format = "jsonl"
+            idx += 1
+        } else if flag == "--ipc" {
+            opts.in_format = "ipc"
+            opts.out_format = "ipc"
+            idx += 1
+        } else if flag == "--allow-unverified-target" {
+            opts.allow_unverified_target = true
+            idx += 1
+        } else if flag == "--in-format" && idx + 1 < args.len() {
+            opts.in_format = args[idx + 1].clone()
+            idx += 2
+        } else if flag == "--format" && idx + 1 < args.len() {
+            opts.out_format = args[idx + 1].clone()
+            idx += 2
+        } else if flag == "--to" && idx + 1 < args.len() {
+            opts.target_name = args[idx + 1].clone()
+            idx += 2
+        } else if flag == "--table" && idx + 1 < args.len() {
+            opts.table_name = args[idx + 1].clone()
+            idx += 2
+        } else if flag == "--out" && idx + 1 < args.len() {
+            opts.out_path = args[idx + 1].clone()
+            idx += 2
+        } else {
+            return .Err("error: unknown flag for batch: $flag")
+        }
+    }
+    if opts.in_format != "jsonl" && opts.in_format != "ipc" {
+        return .Err("error: unsupported --in-format for batch: ${opts.in_format}")
+    }
+    if opts.out_format != "jsonl" && opts.out_format != "ipc" {
+        return .Err("error: unsupported --format for batch: ${opts.out_format}")
+    }
+    if opts.in_format != opts.out_format {
+        return .Err("error: --in-format and --format must both be ipc or both be jsonl")
+    }
+    let .Some(target_kind) = bloodglot.dialect.Kind.from_name(opts.target_name) else {
+        return .Err(format_target_dialect_error(opts.target_name))
+    }
+    if !target_kind.is_supported_target() && !opts.allow_unverified_target {
+        return .Err("error: unsupported_dialect: ${bloodglot.pipeline.unverified_target_message(target_kind)}")
+    }
+    .Ok(opts)
+}
+
+/// Evaluates an Arrow IPC batch request stream from stdin and writes an Arrow IPC stream to stdout or a file.
+priv fn run_ipc_batch(opts: BatchOptions, key: std.crypto.SipKey) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let input_bytes = read_stdin_bytes()
+    match bloodglot.pipeline.eval_ipc_stream_with_options(
+        input_bytes,
+        opts.target_name,
+        opts.table_name,
+        opts.allow_unverified_target,
+        key,
+    ) {
+        .Ok(output_ipc) => {
+            if !write_binary_output(output_ipc, opts.out_path) {
+                std.sys.Stdio.eprintln("error: failed to write Arrow IPC output")
+                return 1
+            }
+            0
+        },
+        .Err(.InvalidDialect { name }) => {
+            std.sys.Stdio.eprintln(format_target_dialect_error(name))
+            1
+        },
+        .Err(.UnverifiedTarget { target }) => {
+            std.sys.Stdio.eprintln("error: unsupported_dialect: ${bloodglot.pipeline.unverified_target_message(target)}")
+            1
+        },
+        .Err(.UnknownTable { name }) => {
+            std.sys.Stdio.eprintln("error: unknown Arrow IPC output table: $name")
+            1
+        },
+        .Err(.MalformedIpc { message }) => {
+            std.sys.Stdio.eprintln("error: $message")
+            1
+        },
+    }
+}
+
+/// Streams newline-delimited JSON requests from stdin and writes one JSON response line per request.
+priv fn run_jsonl_batch(opts: BatchOptions, key: std.crypto.SipKey) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let to_stdout = opts.out_path.is_empty() || opts.out_path == "-"
+    let file_buf = std.bytes.Bytes.with_capacity(if to_stdout { 0 } else { 4096 })
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        chunk.clear()
+        let read_res = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if read_res > 0 { pending.push_bytes(chunk.view_of()) }
+
+        loop {
+            let bytes = pending.view_of()
+            let total = bytes.len()
+            let nl_pos: Option<u64> = .None
+            for i in 0..total {
+                if bytes[i] == '\n' { nl_pos = .Some(i); break }
+            }
+            let .Some(idx) = nl_pos else { break }
+
+            let line_bytes: Vec<u8> = []
+            for j in 0..idx { line_bytes.push(bytes[j]) }
+            let remainder: Vec<u8> = []
+            for j in (idx + 1)..total { remainder.push(bytes[j]) }
+            pending.clear()
+            pending.push_bytes(remainder)
+
+            let encoded = eval_batch_bytes_with_options(line_bytes, key, opts.target_name, opts.allow_unverified_target)
+            if !encoded.is_empty() {
+                if to_stdout {
+                    if !write_line(encoded) { return 1 }
+                } else {
+                    file_buf.push_str(encoded)
+                    file_buf.push_byte('\n')
+                }
+            }
+        }
+
+        if read_res == 0 {
+            if !pending.is_empty() {
+                let encoded = eval_batch_bytes_with_options(pending.view_of(), key, opts.target_name, opts.allow_unverified_target)
+                if !encoded.is_empty() {
+                    if to_stdout {
+                        if !write_line(encoded) { return 1 }
+                    } else {
+                        file_buf.push_str(encoded)
+                        file_buf.push_byte('\n')
+                    }
+                }
+            }
+            break
+        }
+    }
+    if !to_stdout && !write_binary_output(file_buf.into_vec(), opts.out_path) {
+        std.sys.Stdio.eprintln("error: failed to write JSONL batch output")
+        return 1
+    }
+    0
+}
+
+/// Dispatches `bloodglot batch` (alias `batch-eval`) in JSONL or Arrow IPC mode.
+priv fn run_batch_command(args: Vec<str>, key: std.crypto.SipKey) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let parsed = parse_batch_args(args)
+    let .Ok(opts) = parsed else {
+        let msg = parsed.err() ?? "error: invalid batch arguments"
+        let _ = write_line(msg)
+        return 1
+    }
+    if opts.show_help {
+        let _ = write_line(format_help())
+        return 0
+    }
+    if opts.in_format == "ipc" {
+        return run_ipc_batch(opts, key)
+    }
+    run_jsonl_batch(opts, key)
+}

@@ -1,0 +1,155 @@
+/// Frontend status, staging requirements, bindings, secrecy, and structured diagnostics.
+namespace bloodglot.ir
+
+/// Default and hard ceiling on input source size in bytes (1 MiB).
+pub const MAX_INPUT_BYTES: u64 = 1_048_576
+
+/// Clamps a requested input byte budget into (0, MAX_INPUT_BYTES], defaulting 0 to MAX_INPUT_BYTES.
+pub fn effective_max_input_bytes(requested: u64) -> u64 {
+    if requested == 0 || requested > MAX_INPUT_BYTES { MAX_INPUT_BYTES } else { requested }
+}
+
+/// Three-state compilation outcome distinguishing clean lowering, staged dependencies, and fail-closed errors.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FrontendStatus {
+    Compiled
+    NeedsStage
+    FailedClosed
+}
+
+/// Returns the stable machine-readable status label.
+pub fn FrontendStatus.as_str(status: FrontendStatus) -> str {
+    match status {
+        .Compiled => "compiled",
+        .NeedsStage => "needs_stage",
+        .FailedClosed => "failed_closed",
+    }
+}
+
+/// Structured relational or stateful stage required to materialize a legacy expression.
+@derive(Copy, Eq, Hash, Show)
+pub enum StageRequirement {
+    LookupJoin { stage_id: u32, relation: SymId, key_expr: ExprId, default_expr: ExprId, return_expr: ExprId, span: Span }
+    OrderedState { stage_id: u32, variable: SymId, span: Span }
+    FilteredMeasure { stage_id: u32, base: SymId, predicate: ExprId, span: Span }
+}
+
+/// Scope precedence class for external and local identifier bindings.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BindingKind {
+    LookupKey
+    StageVariable
+    JobParameter
+    LinkColumn
+    SystemVariable
+}
+
+/// Precedence rank where smaller values win during bare identifier resolution.
+pub fn BindingKind.precedence(kind: BindingKind) -> u8 {
+    match kind {
+        .LookupKey => 0,
+        .StageVariable => 1,
+        .JobParameter => 2,
+        .LinkColumn => 3,
+        .SystemVariable => 4,
+    }
+}
+
+/// Confidentiality classification preventing secrets from leaking into SQL or diagnostics.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Secrecy {
+    Public
+    Secret
+}
+
+/// Declared binding supplied to or discovered by a frontend.
+@derive(Copy, Eq, Hash, Show)
+pub struct Binding {
+    pub name: SymId
+    pub kind: BindingKind
+    pub data_type: DataType
+    pub secrecy: Secrecy
+}
+
+/// Closed versioned enum of structured failure and staging reason codes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ReasonCode {
+    None
+    InvalidRequest
+    UnsupportedDialect
+    LexInvalidChar
+    LexUnterminated
+    ParseUnexpectedToken
+    ParseIncomplete
+    LimitInput
+    LimitDepth
+    LimitSteps
+    LimitOutputNodes
+    UnsupportedStatement
+    UnsupportedConstruct
+    TypeUnsupported
+    OperatorAmbiguous
+    FunctionUnsupported
+    ArityInvalid
+    NameAmbiguous
+    NameUnresolved
+    DependencyCycle
+    NeedsLookup
+    NeedsRowOrder
+    ConversionExitUnsupported
+    InternalInvariant
+}
+
+/// Returns the stable snake_case identifier for a reason code.
+pub fn ReasonCode.as_str(code: ReasonCode) -> str {
+    match code {
+        .None => "",
+        .InvalidRequest => "invalid_request",
+        .UnsupportedDialect => "unsupported_dialect",
+        .LexInvalidChar => "lex_invalid_character",
+        .LexUnterminated => "lex_unterminated",
+        .ParseUnexpectedToken => "parse_unexpected_token",
+        .ParseIncomplete => "parse_incomplete",
+        .LimitInput => "limit_input",
+        .LimitDepth => "limit_depth",
+        .LimitSteps => "limit_steps",
+        .LimitOutputNodes => "limit_output_nodes",
+        .UnsupportedStatement => "unsupported_statement",
+        .UnsupportedConstruct => "unsupported_construct",
+        .TypeUnsupported => "type_unsupported",
+        .OperatorAmbiguous => "operator_ambiguous",
+        .FunctionUnsupported => "function_unsupported",
+        .ArityInvalid => "arity_invalid",
+        .NameAmbiguous => "name_ambiguous",
+        .NameUnresolved => "name_unresolved",
+        .DependencyCycle => "dependency_cycle",
+        .NeedsLookup => "needs_lookup",
+        .NeedsRowOrder => "needs_row_order",
+        .ConversionExitUnsupported => "conversion_exit_unsupported",
+        .InternalInvariant => "internal_invariant",
+    }
+}
+
+/// Severity classification distinguishing fatal errors from non-fatal semantic warnings.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DiagnosticSeverity {
+    Error
+    Warning
+}
+
+/// Returns the stable lowercase label for a diagnostic severity.
+pub fn DiagnosticSeverity.as_str(severity: DiagnosticSeverity) -> str {
+    match severity {
+        .Error => "error",
+        .Warning => "warning",
+    }
+}
+
+/// Structured diagnostic carrying a reason code, severity, and source span.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub code: ReasonCode
+    pub span: Span
+    pub message: str
+    pub severity: DiagnosticSeverity = .Error
+}

@@ -1,0 +1,26 @@
+-- Measure: Alt Text - Page 1 Header
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR SelectedCity = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR SelectedMetricOrder = SELECTEDVALUE('Parameter'[Parameter Order], 0)
+VAR SelectedMetric = 
+    SWITCH(
+        SelectedMetricOrder,
+        0, "Livability Index",
+        1, "Housing Affordability",
+        2, "Transit Quality",
+        3, "Green Space",
+        4, "Emissions",
+        "Livability Index"
+    )
+VAR SelectedYear = SELECTEDVALUE('City Metrics'[Year], YEAR(TODAY()))
+
+VAR AltText = 
+    "Page header displaying 'Executive Summary' as the main title. " &
+    "Context shows selected city: " & SelectedCity & ", selected metric: " & SelectedMetric & ", and selected year: " & SelectedYear & ". " &
+    "This header provides navigation context for the detailed single-metric analysis and city performance comparison displayed on this page."
+
+RETURN
+AltText

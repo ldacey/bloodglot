@@ -1,0 +1,11 @@
+/// Manifest for bloodglot.lineage schema-free and schema-bound column lineage extraction.
+Package {
+    name: "bloodglot.lineage"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+        Dep { name: "bloodglot.dialect", caps: [] }
+        Dep { name: "bloodglot.resolve", caps: [] }
+    ]
+}

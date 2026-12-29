@@ -1,0 +1,275 @@
+/// Lowering passes for ordered string aggregation (STRING_AGG/LISTAGG) and array aggregation (ARRAY_AGG/COLLECT_LIST).
+namespace bloodglot.rewrite
+
+/// Maps ORDER BY keys for STRING_AGG or ARRAY_AGG and resolves cross-dialect NULL ordering.
+priv fn map_agg_sort_keys(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    order_by: bloodglot.ir.ListRange,
+    span: bloodglot.ir.Span,
+) -> Result<(Vec<bloodglot.ir.SortKey>, u64), bloodglot.ir.Diagnostic> {
+    let mapped_keys: Vec<bloodglot.ir.SortKey> = []
+    let extra_w: u64 = 0
+    let o_start = order_by.start.to_u64()
+    for offset in 0..order_by.len.to_u64() {
+        let sk = store.sort_keys[o_start + offset]
+        let key_expr = map_expr(ctx.expr_map, sk.expr)
+        extra_w += 1 + get_weight(ctx.weights, key_expr)
+        let resolved_null = if ctx.opts.source_dialect == ctx.opts.target_dialect {
+            sk.null_order
+        } else {
+            resolve_null_order(sk.null_order, sk.descending, ctx.source_spec, ctx.target_spec, span)?
+        }
+        mapped_keys.push(bloodglot.ir.SortKey { expr: key_expr, descending: sk.descending, null_order: resolved_null })
+    }
+    .Ok((mapped_keys, extra_w))
+}
+
+/// Validates cross-dialect portability constraints for STRING_AGG/LISTAGG.
+priv fn check_string_agg_portable(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    spec: bloodglot.ir.StringAggSpec,
+    val: bloodglot.ir.ExprId,
+    mapped_keys: Vec<bloodglot.ir.SortKey>,
+    in_window_fn: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.dialect.StringAggStyle, bloodglot.ir.Diagnostic> {
+    let source_style = bloodglot.dialect.string_agg_style(ctx.opts.source_dialect)
+    let target_style = bloodglot.dialect.string_agg_style(ctx.opts.target_dialect)
+    if source_style == .Unsupported || target_style == .Unsupported {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "ordered string aggregation has no proven equivalent on source or target dialect" })
+    }
+    if in_window_fn && (ctx.opts.source_dialect == .Snowflake || ctx.opts.target_dialect == .Snowflake) {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "windowed or filtered LISTAGG/STRING_AGG across Snowflake has no exact empty-group parity lowering" })
+    }
+    if spec.distinct && !bloodglot.dialect.string_agg_supports_distinct(ctx.opts.target_dialect) {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect does not support DISTINCT in STRING_AGG or LISTAGG" })
+    }
+    if spec.distinct && !mapped_keys.is_empty() && bloodglot.dialect.string_agg_distinct_requires_matching_order(ctx.opts.target_dialect) {
+        let val_fp = bloodglot.ir.fingerprint_expr_blake3(store, val, ctx.target_spec.ident_folding)
+        let matches_value = mapped_keys.len() == 1
+            && bloodglot.ir.fingerprint_expr_blake3(store, mapped_keys[0].expr, ctx.target_spec.ident_folding) == val_fp
+        if !matches_value {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect requires DISTINCT LISTAGG/STRING_AGG ORDER BY expression to match value expression" })
+        }
+    }
+    if mapped_keys.is_empty() && bloodglot.dialect.string_agg_requires_within_group(ctx.opts.target_dialect) {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect requires WITHIN GROUP (ORDER BY ...) on LISTAGG" })
+    }
+    .Ok(target_style)
+}
+
+/// Wraps a lowered STRING_AGG/LISTAGG for Snowflake empty-group empty-string vs NULL parity.
+priv fn wrap_string_agg_snowflake(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    agg_id: bloodglot.ir.ExprId,
+    val: bloodglot.ir.ExprId,
+    w: u64,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if ctx.opts.source_dialect == .Snowflake {
+        let wrapped_w = w + 2
+        charge_tree_weight(mut store, wrapped_w, span)?
+        let empty_lit = push_text_literal(mut store, "", span)?
+        let coalesced = store.push_expr_budgeted(.Coalesce { args: store.push_expr_list([agg_id, empty_lit]) }, span)?
+        set_weight(mut ctx.weights, coalesced, wrapped_w)
+        set_kind(mut ctx.kinds, coalesced, .String)
+        return .Ok(coalesced)
+    }
+    if ctx.opts.target_dialect == .Snowflake {
+        let wrapped_w = w + 5 + get_weight(ctx.weights, val)
+        charge_tree_weight(mut store, wrapped_w, span)?
+        let count_call = store.push_expr_budgeted(.BuiltinCall { kind: .Count, distinct: false, args: store.push_expr_list([val]) }, span)?
+        let zero_lit = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
+        let is_empty = store.push_expr_budgeted(.Binary { op: .Eq, left: count_call, right: zero_lit }, span)?
+        let null_lit = store.push_expr_budgeted(.NullLit, span)?
+        if !store.budget.charge(1) {
+            return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output expression node budget exceeded" })
+        }
+        let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: is_empty, then_expr: null_lit }])
+        let guarded = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: agg_id }, span)
+        set_weight(mut ctx.weights, guarded, wrapped_w)
+        set_kind(mut ctx.kinds, guarded, .String)
+        return .Ok(guarded)
+    }
+    .Ok(agg_id)
+}
+
+/// Lowers a StringAgg IR node across dialects while preserving delimiter, ordering, and empty-group semantics.
+priv fn lower_string_agg(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    spec_idx: u32,
+    in_window_fn: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some(spec) = store.string_agg_at(spec_idx) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .InternalInvariant, span, message: "missing string aggregation specification" })
+    }
+    let val = map_expr(ctx.expr_map, spec.expr)
+    let sep = if spec.separator.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(ctx.expr_map, spec.separator) }
+    let (mapped_keys, keys_w) = map_agg_sort_keys(store, ctx, spec.order_by, span)?
+    let w = 2 + get_weight(ctx.weights, val) + (if sep.is_none() { 0 } else { get_weight(ctx.weights, sep) }) + keys_w
+
+    if ctx.opts.source_dialect == ctx.opts.target_dialect {
+        charge_tree_weight(mut store, w, span)?
+        let order_by = store.push_sort_keys(mapped_keys)
+        let id = store.push_string_agg_budgeted(
+            bloodglot.ir.StringAggSpec { expr: val, separator: sep, order_by, distinct: spec.distinct, within_group: spec.within_group, is_listagg: spec.is_listagg },
+            span
+        )?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .String)
+        return .Ok(id)
+    }
+
+    let target_style = check_string_agg_portable(store, ctx, spec, val, mapped_keys, in_window_fn, span)?
+    let final_sep = if sep.is_none() {
+        w += 1
+        push_text_literal(mut store, if spec.is_listagg { "" } else { "," }, span)?
+    } else {
+        sep
+    }
+    charge_tree_weight(mut store, w, span)?
+    let order_by = store.push_sort_keys(mapped_keys)
+    let out_within_group = target_style == .WithinGroup || target_style == .TSqlWithinGroup
+    let agg_id = store.push_string_agg_budgeted(
+        bloodglot.ir.StringAggSpec { expr: val, separator: final_sep, order_by, distinct: spec.distinct, within_group: out_within_group, is_listagg: target_style == .WithinGroup },
+        span
+    )?
+    set_weight(mut ctx.weights, agg_id, w)
+    set_kind(mut ctx.kinds, agg_id, .String)
+    wrap_string_agg_snowflake(mut store, mut ctx, agg_id, val, w, span)
+}
+
+/// Pushes an ARRAY_AGG node with optional FILTER (WHERE val IS NOT NULL) and COALESCE(..., []) wrappers.
+priv fn push_lowered_array_agg(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    val: bloodglot.ir.ExprId,
+    mapped_keys: Vec<bloodglot.ir.SortKey>,
+    distinct: bool,
+    null_treatment: bloodglot.ir.ArrayAggNulls,
+    within_group: bool,
+    is_collect_list: bool,
+    filter_nulls: bool,
+    coalesce_empty: bool,
+    w: u64,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let extra_w: u64 = if coalesce_empty { 5 + get_weight(ctx.weights, val) } else if filter_nulls { 3 + get_weight(ctx.weights, val) } else { 0 }
+    let total_w = w + extra_w
+    charge_tree_weight(mut store, total_w, span)?
+    let order_by = store.push_sort_keys(mapped_keys)
+    let mut_id = store.push_array_agg_budgeted(
+        bloodglot.ir.ArrayAggSpec { expr: val, order_by, distinct, null_treatment, within_group, is_collect_list },
+        span
+    )?
+    if filter_nulls {
+        let not_null = store.push_expr_budgeted(.IsNull { expr: val, negated: true }, span)?
+        mut_id = store.push_expr_budgeted(.AggFilter { call: mut_id, predicate: not_null }, span)?
+    }
+    if coalesce_empty {
+        let empty_arr = store.push_expr_budgeted(.ListLit { items: bloodglot.ir.LIST_EMPTY }, span)?
+        mut_id = store.push_expr_budgeted(.Coalesce { args: store.push_expr_list([mut_id, empty_arr]) }, span)?
+    }
+    set_weight(mut ctx.weights, mut_id, total_w)
+    set_kind(mut ctx.kinds, mut_id, .Unknown)
+    .Ok(mut_id)
+}
+
+/// Validates cross-dialect portability for ARRAY_AGG ordering, DISTINCT, and NULL handling.
+priv fn check_array_agg_portable(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    spec: bloodglot.ir.ArrayAggSpec,
+    val: bloodglot.ir.ExprId,
+    mapped_keys: Vec<bloodglot.ir.SortKey>,
+    span: bloodglot.ir.Span,
+) -> Result<(bloodglot.dialect.ArrayAggStyle, bloodglot.dialect.ArrayAggNullBehavior, bloodglot.dialect.ArrayAggNullBehavior), bloodglot.ir.Diagnostic> {
+    let source_style = bloodglot.dialect.array_agg_style(ctx.opts.source_dialect)
+    let target_style = bloodglot.dialect.array_agg_style(ctx.opts.target_dialect)
+    if source_style == .Unsupported || target_style == .Unsupported {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "ARRAY_AGG has no proven equivalent on source or target dialect" })
+    }
+    if !mapped_keys.is_empty() && target_style == .UnorderedOnly {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect does not support ordered ARRAY_AGG" })
+    }
+    if spec.distinct && !mapped_keys.is_empty() && bloodglot.dialect.array_agg_distinct_requires_matching_order(ctx.opts.target_dialect) {
+        let val_fp = bloodglot.ir.fingerprint_expr_blake3(store, val, ctx.target_spec.ident_folding)
+        let matches_value = mapped_keys.len() == 1
+            && bloodglot.ir.fingerprint_expr_blake3(store, mapped_keys[0].expr, ctx.target_spec.ident_folding) == val_fp
+        if !matches_value {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect requires DISTINCT ARRAY_AGG ORDER BY expression to match value expression" })
+        }
+    }
+    let source_nulls = bloodglot.dialect.array_agg_null_behavior(ctx.opts.source_dialect)
+    let target_nulls = bloodglot.dialect.array_agg_null_behavior(ctx.opts.target_dialect)
+    if source_nulls == .ErrorOnNull && spec.null_treatment != .Ignore {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "BigQuery ARRAY_AGG without IGNORE NULLS errors on NULL elements, which has no exact equivalent on target dialect" })
+    }
+    if source_nulls == .DropNullsEmptyArray && spec.null_treatment == .Respect {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "source dialect ARRAY_AGG does not preserve NULL elements" })
+    }
+    .Ok((target_style, source_nulls, target_nulls))
+}
+
+/// Lowers an ArrayAgg IR node across dialects while preserving NULL and empty-group semantics.
+priv fn lower_array_agg(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    spec_idx: u32,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some(spec) = store.array_agg_at(spec_idx) else {
+        return .Err(bloodglot.ir.Diagnostic { code: .InternalInvariant, span, message: "missing array aggregation specification" })
+    }
+    let val = map_expr(ctx.expr_map, spec.expr)
+    let (mapped_keys, keys_w) = map_agg_sort_keys(store, ctx, spec.order_by, span)?
+    let w = 2 + get_weight(ctx.weights, val) + keys_w
+
+    if ctx.opts.source_dialect == ctx.opts.target_dialect {
+        if ctx.opts.target_dialect == .DuckDb && spec.null_treatment == .Ignore {
+            return push_lowered_array_agg(mut store, mut ctx, val, mapped_keys, spec.distinct, .Default, false, false, true, false, w, span)
+        }
+        let out_nulls = if ctx.opts.target_dialect == .DuckDb && spec.null_treatment == .Respect { bloodglot.ir.ArrayAggNulls.Default } else { spec.null_treatment }
+        return push_lowered_array_agg(mut store, mut ctx, val, mapped_keys, spec.distinct, out_nulls, spec.within_group, spec.is_collect_list, false, false, w, span)
+    }
+
+    let same_spark_family = (is_spark_family(ctx.opts.source_dialect) || ctx.opts.source_dialect == .Hive)
+        && (is_spark_family(ctx.opts.target_dialect) || ctx.opts.target_dialect == .Hive)
+    if same_spark_family && mapped_keys.is_empty() && spec.null_treatment == .Default {
+        let out_collect = if ctx.opts.target_dialect == .Hive { true } else { spec.is_collect_list }
+        return push_lowered_array_agg(mut store, mut ctx, val, [], spec.distinct, .Default, false, out_collect, false, false, w, span)
+    }
+
+    let (target_style, source_nulls, target_nulls) = check_array_agg_portable(store, ctx, spec, val, mapped_keys, span)?
+    let source_keeps_nulls = spec.null_treatment == .Respect || (spec.null_treatment == .Default && source_nulls == .PreserveNulls)
+    if source_keeps_nulls {
+        if target_nulls != .PreserveNulls {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect ARRAY_AGG cannot preserve NULL elements identically to source dialect" })
+        }
+        return push_lowered_array_agg(mut store, mut ctx, val, mapped_keys, spec.distinct, .Default, false, false, false, false, w, span)
+    }
+
+    if source_nulls != .DropNullsEmptyArray {
+        if ctx.opts.target_dialect == .DuckDb || ctx.opts.target_dialect == .Postgres {
+            return push_lowered_array_agg(mut store, mut ctx, val, mapped_keys, spec.distinct, .Default, false, false, true, false, w, span)
+        }
+        if ctx.opts.target_dialect == .BigQuery {
+            return push_lowered_array_agg(mut store, mut ctx, val, mapped_keys, spec.distinct, .Ignore, false, false, false, false, w, span)
+        }
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect ARRAY_AGG differs on NULL or empty-group semantics" })
+    }
+
+    if target_nulls == .DropNullsEmptyArray {
+        let out_within = target_style == .WithinGroup && !mapped_keys.is_empty()
+        return push_lowered_array_agg(mut store, mut ctx, val, mapped_keys, spec.distinct, .Default, out_within, ctx.opts.target_dialect == .Hive, false, false, w, span)
+    }
+    if ctx.opts.target_dialect == .DuckDb {
+        return push_lowered_array_agg(mut store, mut ctx, val, mapped_keys, spec.distinct, .Default, false, false, true, true, w, span)
+    }
+    .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect ARRAY_AGG differs on NULL or empty-group semantics" })
+}

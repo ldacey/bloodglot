@@ -1,0 +1,500 @@
+/// SQL function call parsing for special syntax forms and call dispatch.
+namespace bloodglot.syntax
+
+/// Attaches optional IGNORE/RESPECT NULLS, FILTER, and OVER clauses after a call.
+priv fn parse_call_postfixes(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    initial_call: bloodglot.ir.ExprId,
+    inner_nulls: Option<bloodglot.ir.NullTreatment>,
+    start: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let call_expr = initial_call
+    if inner_nulls is .Some(treatment) {
+        let .Some(treated) = apply_null_treatment(mut state, mut store, source, tokens, call_expr, treatment, true, start) else { return .None }
+        call_expr = treated
+    }
+    if token_is_keyword(source, peek(state, tokens), "FILTER") && peek_offset(state, tokens, 1).kind == .LParen {
+        let .Some(filtered) = parse_aggregate_filter(mut state, mut store, source, tokens, call_expr, start, depth) else { return .None }
+        call_expr = filtered
+    }
+    if !leaves_null_treatment(state, source, tokens) && take_null_treatment(mut state, source, tokens) is .Some(treatment) {
+        let .Some(treated) = apply_null_treatment(mut state, mut store, source, tokens, call_expr, treatment, false, start) else { return .None }
+        call_expr = treated
+    }
+    if token_is_keyword(source, peek(state, tokens), "OVER") {
+        state.cursor += 1
+        let .Some(spec) = parse_window_spec(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        let window_span = bloodglot.ir.Span.new(start, peek(state, tokens).start)
+        if spec.base != .Inline {
+            state.window_uses.push(WindowUse { spec_idx: store.window_specs.len().to_u32(), span: window_span })
+        }
+        return .Some(store.push_window(call_expr, spec, window_span))
+    }
+    .Some(call_expr)
+}
+
+/// Parses `CAST(expr AS type)`, `TRY_CAST(...)`, or BigQuery `SAFE_CAST(...)`.
+priv fn parse_cast_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    upper_name: view str,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let .Some(inner) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    if !token_is_keyword(source, peek(state, tokens), "AS") {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected AS inside CAST")
+        return .None
+    }
+    state.cursor += 1
+    let .Some(target_type) = parse_data_type(mut state, mut store, source, tokens, depth) else { return .None }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing CAST")
+        return .None
+    }
+    state.cursor += 1
+    let try_cast = upper_name == "TRY_CAST" || upper_name == "SAFE_CAST"
+    .Some(store.push_expr(.Cast { expr: inner, target_type, try_cast }, bloodglot.ir.Span.new(name_tok.start, close.start + close.len)))
+}
+
+/// Parses ANSI `SUBSTRING(s FROM pos [FOR len])` or `SUBSTRING(s FOR len)`.
+priv fn parse_substring_from_for(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    subject: bloodglot.ir.ExprId,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let from_arg: Option<bloodglot.ir.ExprId> = .None
+    let for_arg: Option<bloodglot.ir.ExprId> = .None
+    loop {
+        let kw_tok = peek(state, tokens)
+        if token_is_keyword(source, kw_tok, "FROM") {
+            if from_arg.is_some() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate FROM clause in SUBSTRING")
+                return .None
+            }
+            state.cursor += 1
+            let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            from_arg = .Some(expr)
+        } else if token_is_keyword(source, kw_tok, "FOR") {
+            if for_arg.is_some() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate FOR clause in SUBSTRING")
+                return .None
+            }
+            state.cursor += 1
+            let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            for_arg = .Some(expr)
+        } else {
+            break
+        }
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing SUBSTRING")
+        return .None
+    }
+    state.cursor += 1
+    let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+    let sub_args: Vec<bloodglot.ir.ExprId> = [subject]
+    if from_arg is .Some(s) {
+        if store.expr_at(s) is .Some(.StringLit { .. }) {
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span: store.expr_span_at(s) ?? span
+                message: "regex SUBSTRING(... FROM pattern) is not yet modeled"
+            })
+            return .None
+        }
+        sub_args.push(s)
+        if for_arg is .Some(l) { sub_args.push(l) }
+    } else if for_arg is .Some(l) {
+        sub_args.push(store.push_expr(.IntLit { value: 1 }, span))
+        sub_args.push(l)
+    } else {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "SUBSTRING requires FROM or FOR argument" })
+        return .None
+    }
+    .Some(store.push_expr(.Substring { args: store.push_expr_list(sub_args) }, span))
+}
+
+/// Parses `SUBSTRING`/`SUBSTR` in either ANSI `FROM/FOR` or comma-separated argument form.
+priv fn parse_substring_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if peek(state, tokens).kind == .RParen {
+        let close_tok = peek(state, tokens)
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .ArityInvalid
+            span: bloodglot.ir.Span.new(name_tok.start, close_tok.start + close_tok.len)
+            message: "SUBSTRING requires 2 or 3 arguments"
+        })
+        return .None
+    }
+    let .Some(subject) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    if token_is_keyword(source, peek(state, tokens), "FROM") || token_is_keyword(source, peek(state, tokens), "FOR") {
+        return parse_substring_from_for(mut state, mut store, source, tokens, name_tok, subject, depth)
+    }
+    let sub_args: Vec<bloodglot.ir.ExprId> = [subject]
+    while peek(state, tokens).kind == .Comma {
+        state.cursor += 1
+        let .Some(arg) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        sub_args.push(arg)
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing SUBSTRING")
+        return .None
+    }
+    state.cursor += 1
+    let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+    if sub_args.len() < 2 || sub_args.len() > 3 {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "SUBSTRING requires 2 or 3 arguments" })
+        return .None
+    }
+    .Some(store.push_expr(.Substring { args: store.push_expr_list(sub_args) }, span))
+}
+
+/// Parses `TRIM([LEADING|TRAILING|BOTH] [chars FROM] target)` or 2-argument TRIM.
+priv fn parse_trim_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let mode: bloodglot.ir.TrimMode = .Both
+    let has_mode = false
+    if token_is_keyword(source, peek(state, tokens), "LEADING") {
+        state.cursor += 1
+        mode = .Leading
+        has_mode = true
+    } else if token_is_keyword(source, peek(state, tokens), "TRAILING") {
+        state.cursor += 1
+        mode = .Trailing
+        has_mode = true
+    } else if token_is_keyword(source, peek(state, tokens), "BOTH") {
+        state.cursor += 1
+        has_mode = true
+    }
+
+    let chars = bloodglot.ir.EXPR_NONE
+    let target = bloodglot.ir.EXPR_NONE
+    if token_is_keyword(source, peek(state, tokens), "FROM") {
+        state.cursor += 1
+        let .Some(t) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        target = t
+    } else {
+        let .Some(first_arg) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        if token_is_keyword(source, peek(state, tokens), "FROM") {
+            state.cursor += 1
+            chars = first_arg
+            let .Some(t) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            target = t
+        } else if peek(state, tokens).kind == .Comma && !has_mode {
+            state.cursor += 1
+            let .Some(c) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            let takes_chars_first = state.spec.kind == .Databricks || state.spec.kind == .Spark
+            target = if takes_chars_first { c } else { first_arg }
+            chars = if takes_chars_first { first_arg } else { c }
+        } else {
+            target = first_arg
+        }
+    }
+
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing TRIM")
+        return .None
+    }
+    state.cursor += 1
+    .Some(store.push_expr(.Trim { expr: target, chars, mode }, bloodglot.ir.Span.new(name_tok.start, close.start + close.len)))
+}
+
+/// Parses `CONVERT(type, expr [, style])` and `TRY_CONVERT(...)`.
+priv fn parse_convert_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    is_try: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let .Some(target_type) = parse_data_type(mut state, mut store, source, tokens, depth) else { return .None }
+    if peek(state, tokens).kind != .Comma {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ',' after target type in CONVERT")
+        return .None
+    }
+    state.cursor += 1
+    let .Some(value_expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    let style_expr = bloodglot.ir.EXPR_NONE
+    if peek(state, tokens).kind == .Comma {
+        if state.spec.kind != .TSql {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "CONVERT with three arguments is modeled on T-SQL only")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(style) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        style_expr = style
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing CONVERT")
+        return .None
+    }
+    state.cursor += 1
+    let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+    if !style_expr.is_none() {
+        return .Some(store.push_styled_cast(
+            bloodglot.ir.StyledCastSpec { expr: value_expr, style: style_expr, target_type, try_cast: is_try },
+            span
+        ))
+    }
+    .Some(store.push_expr(.Cast { expr: value_expr, target_type, try_cast: is_try }, span))
+}
+
+/// Parses `EXTRACT(unit FROM expr)` and `DATEPART(unit, expr)`.
+priv fn parse_datepart_extract_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    is_extract: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let unit_tok = peek(state, tokens)
+    let is_text_unit = is_extract && unit_tok.kind == .String && bloodglot.dialect.accepts_text_extract_unit(state.spec.kind)
+    let unit_name = if is_text_unit { ascii_upper(decode_string_literal(source, unit_tok, state.spec)) } else { token_upper(source, unit_tok) }
+    let extract_part = bloodglot.dialect.resolve_extract_part(state.spec.kind, unit_name)
+    let known_part = if extract_part.is_some() { extract_part } else { parse_date_part(unit_name, state.spec.kind) }
+    let .Some(part) = known_part else {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "expected known temporal unit keyword in DATEPART/EXTRACT")
+        return .None
+    }
+    state.cursor += 1
+    let dp_id = store.push_expr(.DatePartLit { part }, bloodglot.ir.Span.new(unit_tok.start, unit_tok.start + unit_tok.len))
+    let sep_tok = peek(state, tokens)
+    if is_extract {
+        if !token_is_keyword(source, sep_tok, "FROM") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected FROM inside EXTRACT")
+            return .None
+        }
+    } else if sep_tok.kind != .Comma {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ',' inside DATEPART")
+        return .None
+    }
+    state.cursor += 1
+    let .Some(val_expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing DATEPART/EXTRACT")
+        return .None
+    }
+    state.cursor += 1
+    let range = store.push_expr_list([dp_id, val_expr])
+    .Some(store.push_expr(.BuiltinCall { kind: .Extract, distinct: false, args: range }, bloodglot.ir.Span.new(name_tok.start, close.start + close.len)))
+}
+
+/// Parses `DATEADD`, `DATE_ADD`, `DATE_SUB`, `DATEDIFF`, and `DATE_DIFF` calls.
+priv fn parse_date_add_diff_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    alias: bloodglot.dialect.FunctionAlias,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let args: Vec<bloodglot.ir.ExprId> = []
+    let first_tok = peek(state, tokens)
+    let first_was_ident_unit = false
+    let shifts_first = token_is_keyword(source, peek_offset(state, tokens, 2), "INTERVAL")
+    if alias != .DateSub && first_tok.kind == .Ident && peek_offset(state, tokens, 1).kind == .Comma && !shifts_first {
+        if parse_date_part(token_upper(source, first_tok), state.spec.kind) is .Some(part) {
+            state.cursor += 2
+            args.push(store.push_expr(.DatePartLit { part }, bloodglot.ir.Span.new(first_tok.start, first_tok.start + first_tok.len)))
+            first_was_ident_unit = true
+        }
+    } else if alias != .DateSub && first_tok.kind == .String && peek_offset(state, tokens, 1).kind == .Comma {
+        let unit_upper = ascii_upper(decode_string_literal(source, first_tok, state.spec))
+        if parse_date_part(unit_upper, state.spec.kind) is .Some(part) {
+            state.cursor += 2
+            args.push(store.push_expr(.DatePartLit { part }, bloodglot.ir.Span.new(first_tok.start, first_tok.start + first_tok.len)))
+        }
+    }
+    if peek(state, tokens).kind != .RParen {
+        loop {
+            let .Some(arg) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            args.push(arg)
+            if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+        }
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing temporal function")
+        return .None
+    }
+    state.cursor += 1
+    let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+    finish_date_add_diff_call(mut state, mut store, source, name_tok, first_tok, first_was_ident_unit, alias, mut args, span)
+}
+
+/// Validates arity and builds the canonical IR node for DATEADD/DATE_SUB/DATEDIFF.
+priv fn finish_date_add_diff_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    name_tok: Token,
+    first_tok: Token,
+    first_was_ident_unit: bool,
+    alias: bloodglot.dialect.FunctionAlias,
+    mut args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let is_day_shift_dialect = state.spec.kind == .Databricks || state.spec.kind == .Spark || state.spec.kind == .Hive
+    if alias == .DateSub {
+        if args.len() != 2 {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "DATE_SUB requires 2 arguments (start_date, num_days)" })
+            return .None
+        }
+        return .Some(store.push_expr(.BuiltinCall { kind: .DateSubDays, distinct: false, args: store.push_expr_list(args) }, span))
+    }
+    if alias == .DateAdd && args.len() == 2 && store.expr_at(args[1]) is .Some(.Interval { .. }) {
+        let callee = store.interner.intern(token_text(source, name_tok))
+        return .Some(store.push_dynamic_call(
+            bloodglot.ir.DynamicCallSpec {
+                catalog: bloodglot.ir.SYM_NONE, catalog_quoted: false
+                schema: bloodglot.ir.SYM_NONE, schema_quoted: false
+                callee, callee_quoted: false, distinct: false, args: store.push_expr_list(args)
+            },
+            span
+        ))
+    }
+    if alias == .DateAdd && args.len() == 2 && is_day_shift_dialect {
+        if first_was_ident_unit {
+            let col_sym = store.interner.intern(token_text(source, first_tok))
+            args[0] = store.push_expr(.Ident { name: col_sym, quoted: false }, bloodglot.ir.Span.new(first_tok.start, first_tok.start + first_tok.len))
+        }
+        return .Some(store.push_expr(.BuiltinCall { kind: .DateAddDays, distinct: false, args: store.push_expr_list(args) }, span))
+    }
+    if alias == .DateAdd && args.len() != 3 {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "DATEADD requires 3 arguments (unit, amount, date)" })
+        return .None
+    }
+    if alias == .DateDiff && args.len() != 2 && args.len() != 3 {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "DATEDIFF requires 2 or 3 arguments" })
+        return .None
+    }
+    if alias == .DateDiff && args.len() == 2 {
+        if is_day_shift_dialect || state.spec.kind == .MySQL {
+            let dp_id = store.push_expr(.DatePartLit { part: .Day }, span)
+            let ignores_time = state.spec.kind == .Databricks || state.spec.kind == .Spark
+            let earlier = if ignores_time { push_date_cast(mut store, args[1], span) } else { args[1] }
+            let later = if ignores_time { push_date_cast(mut store, args[0], span) } else { args[0] }
+            return .Some(store.push_expr(.BuiltinCall { kind: .DateDiff, distinct: false, args: store.push_expr_list([dp_id, earlier, later]) }, span))
+        }
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "2-argument DATEDIFF is supported only in Databricks, Spark, Hive, and MySQL" })
+        return .None
+    }
+    if args.len() == 3 && !(store.expr_at(args[0]) is .Some(.DatePartLit { .. })) {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "expected known temporal unit keyword as first argument" })
+        return .None
+    }
+    let kind: bloodglot.ir.BuiltinFunc = if alias == .DateAdd { .DateAdd } else { .DateDiff }
+    .Some(store.push_expr(.BuiltinCall { kind, distinct: false, args: store.push_expr_list(args) }, span))
+}
+
+/// Parses a SQL function call expression, dispatching special syntax forms and dialect aliases.
+priv fn parse_function_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    upper_name: view str,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if !check_depth(mut state, tokens, depth) { return .None }
+    state.cursor += 1
+
+    if upper_name == "CAST" || upper_name == "TRY_CAST" || (state.spec.kind == .BigQuery && upper_name == "SAFE_CAST") {
+        return parse_cast_call(mut state, mut store, source, tokens, name_tok, upper_name, depth)
+    }
+    if upper_name == "SUBSTRING" || upper_name == "SUBSTR" {
+        return parse_substring_call(mut state, mut store, source, tokens, name_tok, depth)
+    }
+    if upper_name == "TRIM" {
+        return parse_trim_call(mut state, mut store, source, tokens, name_tok, depth)
+    }
+
+    let alias = bloodglot.dialect.resolve_function_alias(state.spec.kind, upper_name)
+    if alias is .StringAgg { is_listagg } {
+        let .Some(agg) = parse_string_agg_call(mut state, mut store, source, tokens, name_tok, is_listagg, depth) else { return .None }
+        return parse_call_postfixes(mut state, mut store, source, tokens, agg, .None, name_tok.start, depth)
+    }
+    if alias is .ArrayAgg { is_collect_list } {
+        let .Some(agg) = parse_array_agg_call(mut state, mut store, source, tokens, name_tok, is_collect_list, depth) else { return .None }
+        return parse_call_postfixes(mut state, mut store, source, tokens, agg, .None, name_tok.start, depth)
+    }
+    if alias == .Convert || alias == .TryConvert {
+        return parse_convert_call(mut state, mut store, source, tokens, name_tok, alias == .TryConvert, depth)
+    }
+    if alias == .DatePart || alias == .Extract {
+        return parse_datepart_extract_call(mut state, mut store, source, tokens, name_tok, alias == .Extract, depth)
+    }
+    if alias == .DateAdd || alias == .DateDiff || alias == .DateSub {
+        return parse_date_add_diff_call(mut state, mut store, source, tokens, name_tok, alias, depth)
+    }
+
+    let distinct = false
+    let args: Vec<bloodglot.ir.ExprId> = []
+    if peek(state, tokens).kind != .RParen {
+        if token_is_keyword(source, peek(state, tokens), "DISTINCT") {
+            state.cursor += 1
+            distinct = true
+        }
+        loop {
+            let .Some(arg) = parse_call_argument(mut state, mut store, source, tokens, upper_name, depth + 1) else { return .None }
+            args.push(arg)
+            if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+        }
+    }
+
+    let inner_nulls = take_null_treatment(mut state, source, tokens)
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing function call")
+        return .None
+    }
+    state.cursor += 1
+
+    let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+    if distinct && args.is_empty() {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "DISTINCT modifier requires at least one argument" })
+        return .None
+    }
+    if alias != .Dynamic && has_lambda(store, args) {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "function does not take a lambda argument" })
+        return .None
+    }
+
+    let .Some(call_expr) = lower_function_alias(mut state, mut store, source, name_tok, alias, upper_name, distinct, args, span) else { return .None }
+    parse_call_postfixes(mut state, mut store, source, tokens, call_expr, inner_nulls, name_tok.start, depth)
+}

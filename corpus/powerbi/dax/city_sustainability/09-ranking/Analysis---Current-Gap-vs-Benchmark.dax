@@ -1,0 +1,11 @@
+-- Measure: Analysis - Current Gap vs Benchmark
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentValue = CALCULATE([Selected City Metric], 'City Metrics'[Year] = 2024)
+VAR BenchmarkValue = CALCULATE([All Cities Benchmark], 'City Metrics'[Year] = 2024)
+VAR Gap = CurrentValue - BenchmarkValue
+
+RETURN
+Gap

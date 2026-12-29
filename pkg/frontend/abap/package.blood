@@ -1,0 +1,12 @@
+/// Manifest for bloodglot.frontend.abap SAP ABAP and BW field routine frontend.
+Package {
+    name: "bloodglot.frontend.abap"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

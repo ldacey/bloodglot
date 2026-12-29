@@ -1,0 +1,419 @@
+/// Lexer, token definitions, string template scanning, and chained statement expansion for ABAP.
+namespace bloodglot.frontend.abap
+
+priv const WIDTH_UNKNOWN: u32 = 0xFFFF_FFFF
+priv const MAX_FIELD_WIDTH: i64 = 262_143
+priv const VALUE_POWER: u8 = 35
+
+/// Token kind produced by the SAP ABAP lexer.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum TokKind {
+    Ident
+    FieldSymbol
+    Int
+    Quote
+    Backtick
+    TemplateOpen
+    TemplateText
+    TemplateClose
+    SlotOpen
+    SlotClose
+    Period
+    Comma
+    Colon
+    LParen
+    TightParen
+    RParen
+    LBracket
+    RBracket
+    Dash
+    Offset
+    Plus
+    Minus
+    Star
+    Slash
+    Power
+    Concat
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    Hash
+    Tilde
+    At
+    Arrow
+    Eof
+}
+
+/// Token record carrying byte range, folded lowercase text symbol, and raw text symbol.
+@derive(Copy, Eq, Show)
+priv struct Tok {
+    pub kind: TokKind
+    pub start: u32
+    pub end: u32
+    pub text: bloodglot.ir.SymId
+    pub raw: bloodglot.ir.SymId
+}
+
+/// Strips trailing ASCII space characters from an ABAP character literal.
+priv fn trim_trailing_blanks(text: view str) -> str {
+    let raw: [u8] = text
+    let end = raw.len()
+    while end > 0 && raw[end - 1] == ' ' { end -= 1 }
+    std.text.from_utf8_slice(raw[0..end]) ?? ""
+}
+
+/// Counts Unicode scalar values in a string view.
+priv fn char_count(text: view str) -> u32 {
+    let count: u32 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+/// Scans an ASCII identifier segment starting at start.
+priv fn scan_name_part(source: [u8], start: u64) -> u64 {
+    loop (c: u64 = start) {
+        if c >= source.len() || !bloodglot.ir.is_ascii_ident_continue(source[c]) { break c }
+        continue(c + 1)
+    }
+}
+
+/// Scans a plain or `/NS/NAME` namespaced ABAP identifier starting at start.
+priv fn scan_name(source: [u8], start: u64) -> u64 {
+    if start >= source.len() { return start }
+    if source[start] != '/' {
+        return if bloodglot.ir.is_ascii_ident_start(source[start]) { scan_name_part(source, start) } else { start }
+    }
+    let slash = scan_name_part(source, start + 1)
+    if slash == start + 1 || slash >= source.len() || source[slash] != '/' { return start }
+    let end = scan_name_part(source, slash + 1)
+    if end == slash + 1 { start } else { end }
+}
+
+/// Scans to the next newline or end of source.
+priv fn scan_line_end(source: [u8], start: u64) -> u64 {
+    loop (c: u64 = start) {
+        if c >= source.len() || source[c] == '\n' { break c }
+        continue(c + 1)
+    }
+}
+
+/// Scans a single-quoted or backtick ABAP character literal honoring doubled delimiters.
+priv fn scan_literal_end(source: [u8], start: u64, delimiter: u8) -> Option<u64> {
+    loop (c: u64 = start + 1) {
+        if c >= source.len() { break .None }
+        if source[c] == delimiter {
+            if c + 1 < source.len() && source[c + 1] == delimiter { continue(c + 2) }
+            break .Some(c + 1)
+        }
+        continue(c + 1)
+    }
+}
+
+/// Scans literal text inside an ABAP `|...|` string template up to `|`, `{`, or `}`.
+priv fn scan_template_text(source: [u8], start: u64) -> u64 {
+    loop (c: u64 = start) {
+        if c >= source.len() { break source.len() }
+        let b = source[c]
+        if b == '|' || b == '{' || b == '}' { break c }
+        continue(if b == '\\' { c + 2 } else { c + 1 })
+    }
+}
+
+/// Decodes a single-quoted or backtick ABAP literal unescaping doubled delimiters.
+priv fn decode_literal(source: [u8], start: u64, end: u64, delimiter: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    loop (c: u64 = start + 1) {
+        if c + 1 >= end { break }
+        out.push_byte(source[c])
+        continue(if source[c] == delimiter { c + 2 } else { c + 1 })
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes escape sequences inside an ABAP string template text span.
+priv fn decode_template_text(source: [u8], start: u64, end: u64) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let valid = loop (c: u64 = start) {
+        if c >= end { break true }
+        if source[c] != '\\' {
+            out.push_byte(source[c])
+            continue(c + 1)
+        }
+        if c + 1 >= end { break false }
+        match source[c + 1] {
+            'n' => { out.push_byte('\n') },
+            'r' => { out.push_byte('\r') },
+            't' => { out.push_byte('\t') },
+            '\\' | '|' | '{' | '}' => { out.push_byte(source[c + 1]) },
+            _ => { break false },
+        }
+        continue(c + 2)
+    }
+    if valid { .Some(out.to_str() ?? "") } else { .None }
+}
+
+/// Returns a lex failure tuple with one diagnostic at [start, end).
+priv fn lex_failure(
+    code: bloodglot.ir.ReasonCode,
+    start: u64,
+    end: u64,
+    steps: u64,
+    message: str,
+) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    ([], [fault(code, bloodglot.ir.Span.new(start.to_u32(), end.to_u32()), message)], steps)
+}
+
+/// Creates a punctuation or operator token with no interned text.
+priv fn symbol_token(kind: TokKind, start: u64, end: u64) -> Tok {
+    Tok { kind, start: start.to_u32(), end: end.to_u32(), text: bloodglot.ir.SYM_NONE, raw: bloodglot.ir.SYM_NONE }
+}
+
+/// Creates a token carrying raw and lowercase-folded interned symbols.
+priv fn text_token(mut store: bloodglot.ir.Store, kind: TokKind, start: u64, end: u64, raw: str) -> Tok {
+    let raw_symbol = store.interner.intern(raw)
+    let text = if kind == .Ident || kind == .FieldSymbol {
+        store.interner.intern(bloodglot.ir.ascii_lower(raw))
+    } else {
+        raw_symbol
+    }
+    Tok { kind, start: start.to_u32(), end: end.to_u32(), text, raw: raw_symbol }
+}
+
+/// Matches a 1- or 2-character ABAP operator or delimiter starting at pos.
+priv fn operator_token(source: [u8], pos: u64) -> Option<(TokKind, u64)> {
+    let next: u8 = if pos + 1 < source.len() { source[pos + 1] } else { 0 }
+    match source[pos] {
+        '.' => .Some((.Period, 1)),
+        ',' => .Some((.Comma, 1)),
+        ':' => .Some((.Colon, 1)),
+        '(' => .Some((.LParen, 1)),
+        ')' => .Some((.RParen, 1)),
+        '[' => .Some((.LBracket, 1)),
+        ']' => .Some((.RBracket, 1)),
+        '+' => .Some((.Plus, 1)),
+        '-' => .Some(if next == '>' { (.Arrow, 2) } else { (.Minus, 1) }),
+        '*' => .Some(if next == '*' { (.Power, 2) } else { (.Star, 1) }),
+        '/' => .Some((.Slash, 1)),
+        '#' => .Some((.Hash, 1)),
+        '~' => .Some((.Tilde, 1)),
+        '@' => .Some((.At, 1)),
+        '=' => .Some(if next == '>' { (.Arrow, 2) } else { (.Eq, 1) }),
+        '>' => .Some(if next == '=' { (.Gte, 2) } else { (.Gt, 1) }),
+        '<' => .Some(if next == '=' { (.Lte, 2) } else if next == '>' { (.Neq, 2) } else { (.Lt, 1) }),
+        '&' => if next == '&' { .Some((.Concat, 2)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Advances one step inside ABAP `|...|` string template text mode.
+priv fn lex_template_step(
+    source: [u8],
+    pos: u64,
+    mut store: bloodglot.ir.Store,
+    mut tokens: Vec<Tok>,
+    mut open_templates: Vec<u64>,
+    mut in_template_text: bool,
+    mut steps: u64,
+) -> std.Result<u64, bloodglot.ir.Diagnostic> {
+    let end = scan_template_text(source, pos)
+    if end > pos {
+        steps += end - pos
+        if end >= source.len() { return .Ok(end) }
+        let .Some(decoded) = decode_template_text(source, pos, end) else {
+            return .Err(fault(.LexInvalidChar, bloodglot.ir.Span.new(pos.to_u32(), end.to_u32()), "unknown escape sequence in ABAP string template"))
+        }
+        tokens.push(text_token(mut store, .TemplateText, pos, end, decoded))
+        return .Ok(end)
+    }
+    steps += 1
+    if source[pos] == '}' {
+        return .Err(fault(.LexInvalidChar, bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32()), "unescaped '}' in ABAP string template text"))
+    }
+    in_template_text = false
+    if source[pos] == '{' {
+        tokens.push(symbol_token(.SlotOpen, pos, pos + 1))
+    } else {
+        tokens.push(symbol_token(.TemplateClose, pos, pos + 1))
+        let _ = (try open_templates.pop()).ok()
+    }
+    .Ok(pos + 1)
+}
+
+/// Lexes an ABAP operator or delimiter while distinguishing glued `-`, `+`, and `(` forms.
+priv fn lex_operator_step(
+    source: [u8],
+    pos: u64,
+    mut tokens: Vec<Tok>,
+    mut steps: u64,
+) -> std.Result<u64, bloodglot.ir.Diagnostic> {
+    let total = source.len()
+    let last_kind: TokKind = if tokens.is_empty() { .Eof } else { tokens[tokens.len() - 1].kind }
+    let glued = !tokens.is_empty() && tokens[tokens.len() - 1].end == pos.to_u32()
+    let follows_name = glued && (last_kind == .Ident || last_kind == .FieldSymbol)
+    let next_starts_name = scan_name(source, pos + 1) > pos + 1
+
+    let .Some((kind, length)) = operator_token(source, pos) else {
+        steps += 1
+        return .Err(fault(.LexInvalidChar, bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32()), "unexpected character in ABAP source"))
+    }
+    steps += length
+
+    if follows_name && (kind == .Minus || kind == .Plus) {
+        let next_is_digit = pos + 1 < total && bloodglot.ir.is_ascii_digit(source[pos + 1])
+        if kind == .Minus && next_starts_name {
+            tokens.push(symbol_token(.Dash, pos, pos + 1))
+        } else if kind == .Plus && (next_starts_name || next_is_digit) {
+            tokens.push(symbol_token(.Offset, pos, pos + 1))
+        } else {
+            return .Err(fault(.OperatorAmbiguous, bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32()), "ABAP arithmetic operators need blanks on both sides"))
+        }
+        return .Ok(pos + 1)
+    }
+    let follows_operand = glued && (last_kind == .Int || last_kind == .RParen || last_kind == .Quote || last_kind == .Backtick)
+    if follows_operand && (kind == .Minus || kind == .Plus) {
+        return .Err(fault(.OperatorAmbiguous, bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32()), "ABAP arithmetic operators need blanks on both sides"))
+    }
+    if kind == .LParen && (follows_name || (glued && last_kind == .Int)) {
+        if pos + 1 < total && !bloodglot.ir.is_ascii_space(source[pos + 1]) {
+            tokens.push(symbol_token(.TightParen, pos, pos + 1))
+            return .Ok(pos + 1)
+        }
+    }
+    tokens.push(symbol_token(kind, pos, pos + length))
+    .Ok(pos + length)
+}
+
+/// Tokenizes ABAP source into a token vector with linear byte progression.
+priv fn lex_abap(source: [u8], mut store: bloodglot.ir.Store) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let tokens = Vec.with_capacity<Tok>(source.len() / 3 + 2)
+    let total = source.len()
+    let steps: u64 = 0
+    let open_templates: Vec<u64> = []
+    let in_template_text = false
+
+    loop (pos: u64 = 0) {
+        if pos >= total {
+            if !open_templates.is_empty() {
+                return lex_failure(.LexUnterminated, open_templates[0], total, steps, "unterminated ABAP string template")
+            }
+            tokens.push(symbol_token(.Eof, total, total))
+            break
+        }
+        let b = source[pos]
+        if in_template_text {
+            match lex_template_step(source, pos, mut store, mut tokens, mut open_templates, mut in_template_text, mut steps) {
+                .Ok(next_pos) => { continue(next_pos) },
+                .Err(diag) => { return ([], [diag], steps) },
+            }
+        }
+        if bloodglot.ir.is_ascii_space(b) { steps += 1; continue(pos + 1) }
+        let at_line_start = pos == 0 || source[pos - 1] == '\n'
+        if b == '"' || (b == '*' && at_line_start) {
+            let end = scan_line_end(source, pos)
+            steps += end - pos; continue(end)
+        }
+        if b == '#' && pos + 1 < total && source[pos + 1] == '#' {
+            let end = scan_name_part(source, pos + 2)
+            steps += end - pos; continue(end)
+        }
+        if b == '|' {
+            steps += 1
+            tokens.push(symbol_token(.TemplateOpen, pos, pos + 1))
+            open_templates.push(pos)
+            in_template_text = true
+            continue(pos + 1)
+        }
+        if b == '}' && !open_templates.is_empty() {
+            steps += 1
+            tokens.push(symbol_token(.SlotClose, pos, pos + 1))
+            in_template_text = true
+            continue(pos + 1)
+        }
+        if b == '\'' || b == '`' {
+            let .Some(end) = scan_literal_end(source, pos, b) else {
+                return lex_failure(.LexUnterminated, pos, total, steps + total - pos, "unterminated ABAP character literal")
+            }
+            steps += end - pos
+            let kind: TokKind = if b == '\'' { .Quote } else { .Backtick }
+            tokens.push(text_token(mut store, kind, pos, end, decode_literal(source, pos, end, b)))
+            continue(end)
+        }
+        if bloodglot.ir.is_ascii_digit(b) {
+            let end = scan_name_part(source, pos)
+            steps += end - pos
+            for c in pos..end {
+                if !bloodglot.ir.is_ascii_digit(source[c]) {
+                    return lex_failure(.LexInvalidChar, pos, end, steps, "ABAP names cannot start with a digit")
+                }
+            }
+            tokens.push(text_token(mut store, .Int, pos, end, bloodglot.ir.slice_utf8(source, pos, end)))
+            continue(end)
+        }
+        let name_end = scan_name(source, pos)
+        if name_end > pos {
+            steps += name_end - pos
+            tokens.push(text_token(mut store, .Ident, pos, name_end, bloodglot.ir.slice_utf8(source, pos, name_end)))
+            continue(name_end)
+        }
+        if b == '<' {
+            let end = scan_name(source, pos + 1)
+            if end > pos + 1 && end < total && source[end] == '>' {
+                steps += end + 1 - pos
+                tokens.push(text_token(mut store, .FieldSymbol, pos, end + 1, bloodglot.ir.slice_utf8(source, pos + 1, end)))
+                continue(end + 1)
+            }
+        }
+        match lex_operator_step(source, pos, mut tokens, mut steps) {
+            .Ok(next_pos) => { continue(next_pos) },
+            .Err(diag) => { return ([], [diag], steps) },
+        }
+    }
+
+    (tokens, [], steps)
+}
+
+/// Finds the next top-level token of kind wanted inside [start, stop).
+priv fn scan_top_level(tokens: Vec<Tok>, start: u64, stop: u64, wanted: TokKind) -> u64 {
+    let nesting: u64 = 0
+    for idx in start..stop {
+        match tokens[idx].kind {
+            .LParen | .TightParen | .LBracket | .SlotOpen => { nesting += 1 },
+            .RParen | .RBracket | .SlotClose => { if nesting > 0 { nesting -= 1 } },
+            _ => { if nesting == 0 && tokens[idx].kind == wanted { return idx } },
+        }
+    }
+    stop
+}
+
+/// Expands ABAP colon-chained statements (`DATA: a, b.`) within a linear token budget.
+priv fn expand_chained_statements(tokens: Vec<Tok>) -> Option<Vec<Tok>> {
+    let limit = bloodglot.ir.frontend_step_budget(tokens.len())
+    let out = Vec.with_capacity<Tok>(tokens.len())
+    let start: u64 = 0
+    while start < tokens.len() {
+        let stop = start
+        while tokens[stop].kind != .Period && tokens[stop].kind != .Eof { stop += 1 }
+        let colon = scan_top_level(tokens, start, stop, .Colon)
+        if colon == stop {
+            for idx in start..stop { out.push(tokens[idx]) }
+            out.push(tokens[stop])
+        } else {
+            let part = colon + 1
+            while part <= stop {
+                let part_end = scan_top_level(tokens, part, stop, .Comma)
+                if out.len() + (colon - start) + (part_end - part) + 1 > limit { return .None }
+                for idx in start..colon { out.push(tokens[idx]) }
+                for idx in part..part_end { out.push(tokens[idx]) }
+                let terminator = tokens[part_end]
+                if terminator.kind == .Comma { terminator.kind = .Period }
+                out.push(terminator)
+                part = part_end + 1
+            }
+        }
+        start = stop + 1
+    }
+    .Some(out)
+}

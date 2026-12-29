@@ -1,0 +1,15 @@
+-- Measure: Strongest Dimension Value
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR DimensionName = [Strongest Dimension Name]
+RETURN
+SWITCH(
+    DimensionName,
+    "Housing Affordability", [Avg Housing Affordability],
+    "Transit Score", [Avg Transit Score],
+    "Green Space", [Avg Green Space],
+    "Emissions", [Avg Emissions],
+    BLANK()
+)

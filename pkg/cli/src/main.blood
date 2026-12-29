@@ -1,0 +1,366 @@
+/// Native Bloodglot CLI supporting transpile, lineage, fingerprint, batch, languages, version, and help.
+namespace bloodglot.cli
+
+/// Current semantic version of the bloodglot CLI and workspace release.
+priv const VERSION: str = "0.1.0"
+
+/// Parsed options for single-input CLI commands (`transpile`, `lineage`, `fingerprint`).
+priv struct SingleOptions {
+    pub source_lang: str
+    pub target_name: str
+    pub target_explicit: bool
+    pub allow_unverified_target: bool
+    pub mode: str
+    pub rtrim: bool
+    pub strict_collation: bool
+    pub max_input_bytes: u64
+    pub input_text: str
+    pub column_types: Vec<bloodglot.pipeline.ColumnType>
+    pub schemas: Vec<bloodglot.pipeline.TableSchema>
+    pub show_help: bool
+}
+
+/// Writes one UTF-8 line to stdout.
+priv fn write_line(text: view str) -> bool needs { std.sys.Stdio } {
+    let line = "$text\n"
+    try {
+        std.sys.Stdio.write_out(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Reads all UTF-8 text from stdin.
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let chunk = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 { break }
+        buf.push_bytes(chunk.view_of())
+    }
+    buf.to_str() ?? ""
+}
+
+/// Validates and decodes the `--column-types` JSON object CLI argument.
+priv fn parse_column_types_argument(raw_ct: str) -> Result<Vec<bloodglot.pipeline.ColumnType>, str> {
+    let check_cur = std.json.Cursor.new(raw_ct)
+    let valid_obj = try {
+        let k = check_cur.kind()?
+        check_cur.skip_value()?
+        k == .Object && check_cur.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid_obj { return .Err("error: invalid JSON object for --column-types") }
+    let ct_cur = std.json.Cursor.new(raw_ct)
+    let .Ok(parsed_ct) = bloodglot.pipeline.parse_column_types_cursor(mut ct_cur) else {
+        return .Err("error: invalid --column-types mapping")
+    }
+    .Ok(parsed_ct)
+}
+
+/// Validates and decodes the `--schemas` JSON object CLI argument.
+priv fn parse_schemas_argument(text: str) -> Result<Vec<bloodglot.pipeline.TableSchema>, str> {
+    let check = std.json.Cursor.new(text)
+    let is_single_value = try {
+        check.skip_value()?
+        check.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !is_single_value { return .Err("schemas must be one JSON object") }
+    let cursor = std.json.Cursor.new(text)
+    bloodglot.pipeline.parse_schemas_cursor(mut cursor)
+}
+
+/// Formats concise CLI usage documentation for all subcommands and flags.
+pub fn format_help() -> str {
+    let out = std.bytes.Bytes.with_capacity(1600)
+    out.push_str("Bloodglot SQL and legacy expression compiler\n\n")
+    out.push_str("Usage:\n")
+    out.push_str("  bloodglot <command> [options] [input]\n")
+    out.push_str("  bloodglot --help | -h | help\n")
+    out.push_str("  bloodglot --version | -V | version\n\n")
+    out.push_str("Commands:\n")
+    out.push_str("  transpile            Compile SQL or expression input to a target SQL dialect\n")
+    out.push_str("  lineage              Emit structured JSON compilation and column lineage report\n")
+    out.push_str("  fingerprint          Print the canonical SHA-256 structural AST fingerprint\n")
+    out.push_str("  batch                Evaluate JSONL requests from stdin (default; alias: batch-eval)\n")
+    out.push_str("  batch --ipc          Evaluate Arrow IPC stream from stdin and write Arrow IPC\n")
+    out.push_str("  languages [--json]   List all 25 supported languages across the three tiers\n\n")
+    out.push_str("Options:\n")
+    out.push_str("  --from <name>              Source SQL dialect or expression language (alias: --lang)\n")
+    out.push_str("  --to <dialect>             Target SQL dialect (verified targets: databricks, duckdb, spark, snowflake)\n")
+    out.push_str("  --allow-unverified-target  Permit SQL emission to source-only SQL dialects\n")
+    out.push_str("  --expr                     Parse input as an expression fragment instead of a statement\n")
+    out.push_str("  --rtrim                    Normalize trailing-space string comparisons\n")
+    out.push_str("  --strict-collation         Fail closed on case-insensitive to case-sensitive text comparisons\n")
+    out.push_str("  --max-input-bytes <n>      Override maximum input byte budget (hard ceiling 1048576)\n")
+    out.push_str("  --column-types <json>      JSON object mapping column names to SQL type declarations\n")
+    out.push_str("  --schemas <json>           JSON object mapping table names to column lists (lineage command)\n")
+    out.push_str("  --jsonl                    Select JSON Lines framing for batch (default)\n")
+    out.push_str("  --ipc                      Select Arrow IPC stream framing for batch\n")
+    out.push_str("  --table <name>             Arrow IPC output table: outcomes, outputs, statements, stages, diagnostics\n")
+    out.push_str("  --out <path|->             Batch output path or '-' for stdout (default: '-')")
+    out.to_str() ?? ""
+}
+
+/// Appends one language tier section to the plain-text languages catalog.
+priv fn append_tier_section(
+    mut buf: std.bytes.Bytes,
+    catalog: Vec<bloodglot.pipeline.LanguageInfo>,
+    tier: bloodglot.pipeline.LanguageTier,
+    tier_label: view str,
+) {
+    let modes_joined = std.text.join(tier.modes(), ", ")
+    buf.push_str("$tier_label: ${tier.title()} (${tier.direction()}; modes: $modes_joined)")
+    for info in catalog {
+        if info.tier != tier { continue }
+        let aliases_joined = std.text.join(info.aliases, ", ")
+        if tier == .VerifiedSqlTarget {
+            buf.push_str("\n  ${info.name}  aliases: $aliases_joined  [${info.verification}]")
+        } else {
+            buf.push_str("\n  ${info.name}  aliases: $aliases_joined")
+        }
+    }
+}
+
+/// Formats the plain-text three-tier language catalog grouped by role.
+pub fn format_languages_text() -> str {
+    let catalog = bloodglot.pipeline.language_catalog()
+    let out = std.bytes.Bytes.with_capacity(2048)
+    append_tier_section(mut out, catalog, .VerifiedSqlTarget, "Tier 1")
+    out.push_str("\n\n")
+    append_tier_section(mut out, catalog, .SourceOnlySql, "Tier 2")
+    out.push_str("\n\n")
+    append_tier_section(mut out, catalog, .SourceOnlyExpression, "Tier 3")
+    out.to_str() ?? ""
+}
+
+/// Formats the CLI error message when a target dialect argument is not a valid SQL dialect.
+pub fn format_target_dialect_error(target_name: view str) -> str {
+    if bloodglot.pipeline.is_expression_frontend(target_name) {
+        return "error: source-only expression frontend cannot be a target dialect: $target_name"
+    }
+    "error: unsupported target dialect: $target_name"
+}
+
+/// Evaluates help, version, or languages subcommand invocations into an exit status and output text.
+pub fn eval_info_command(args: Vec<str>) -> Option<(u8, str)> {
+    if args.is_empty() { return .None }
+    let cmd = args[0].clone()
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return .Some((0, format_help()))
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return .Some((0, "bloodglot $VERSION"))
+    }
+    if cmd == "languages" {
+        let as_json = false
+        let idx: u64 = 1
+        while idx < args.len() {
+            let flag = args[idx].clone()
+            if flag == "--json" {
+                as_json = true
+            } else if flag == "--help" || flag == "-h" {
+                return .Some((0, format_help()))
+            } else {
+                return .Some((1, "error: unknown flag for languages: $flag"))
+            }
+            idx += 1
+        }
+        let output = if as_json { bloodglot.pipeline.encode_languages_json() } else { format_languages_text() }
+        return .Some((0, output))
+    }
+    .None
+}
+
+/// Parses CLI flags and positional input for `transpile`, `lineage`, and `fingerprint`.
+priv fn parse_single_args(cmd: view str, args: Vec<str>) -> Result<SingleOptions, str> {
+    let opts = SingleOptions {
+        source_lang: "duckdb"
+        target_name: "duckdb"
+        target_explicit: false
+        allow_unverified_target: false
+        mode: "stmt"
+        rtrim: false
+        strict_collation: false
+        max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES
+        input_text: ""
+        column_types: []
+        schemas: []
+        show_help: false
+    }
+    let idx: u64 = 1
+    while idx < args.len() {
+        let arg = args[idx].clone()
+        if arg == "--help" || arg == "-h" {
+            opts.show_help = true
+            return .Ok(opts)
+        } else if (arg == "--from" || arg == "--lang") && idx + 1 < args.len() {
+            opts.source_lang = args[idx + 1].clone()
+            idx += 2
+        } else if arg == "--to" && idx + 1 < args.len() {
+            opts.target_name = args[idx + 1].clone()
+            opts.target_explicit = true
+            idx += 2
+        } else if arg == "--column-types" {
+            if idx + 1 >= args.len() { return .Err("error: missing JSON argument for --column-types") }
+            opts.column_types = parse_column_types_argument(args[idx + 1])?
+            idx += 2
+        } else if arg == "--schemas" && cmd == "lineage" {
+            if idx + 1 >= args.len() { return .Err("error: missing JSON argument for --schemas") }
+            let .Ok(parsed_schemas) = parse_schemas_argument(args[idx + 1]) else {
+                return .Err("error: invalid --schemas mapping")
+            }
+            opts.schemas = parsed_schemas
+            idx += 2
+        } else if arg == "--allow-unverified-target" {
+            opts.allow_unverified_target = true
+            idx += 1
+        } else if arg == "--expr" {
+            opts.mode = "expr"
+            idx += 1
+        } else if arg == "--rtrim" {
+            opts.rtrim = true
+            idx += 1
+        } else if arg == "--strict-collation" {
+            opts.strict_collation = true
+            idx += 1
+        } else if arg == "--max-input-bytes" {
+            if idx + 1 >= args.len() { return .Err("error: missing integer argument for --max-input-bytes") }
+            let parsed_limit: Option<u64> = try {
+                .Some(std.num.parse_u64(args[idx + 1])?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let .Some(limit_val) = parsed_limit else {
+                return .Err("error: invalid integer argument for --max-input-bytes: ${args[idx + 1]}")
+            }
+            opts.max_input_bytes = limit_val
+            idx += 2
+        } else if arg.starts_with("-") {
+            return .Err("error: unknown CLI flag: $arg")
+        } else {
+            opts.input_text = arg
+            idx += 1
+        }
+    }
+    .Ok(opts)
+}
+
+/// Resolves the effective target SQL dialect, defaulting lineage without `--to` to a verified target or DuckDB.
+priv fn resolve_target_dialect(cmd: view str, opts: SingleOptions) -> Result<bloodglot.dialect.Kind, str> {
+    if cmd == "lineage" && !opts.target_explicit {
+        if bloodglot.dialect.Kind.from_name(opts.source_lang) is .Some(src_kind) && src_kind.is_supported_target() {
+            return .Ok(src_kind)
+        }
+        return .Ok(.DuckDb)
+    }
+    let .Some(target_dialect) = bloodglot.dialect.Kind.from_name(opts.target_name) else {
+        return .Err(format_target_dialect_error(opts.target_name))
+    }
+    .Ok(target_dialect)
+}
+
+/// Executes `transpile`, `lineage`, or `fingerprint` and returns the process exit status.
+priv fn run_single_command(cmd: view str, args: Vec<str>, key: std.crypto.SipKey) -> u8 needs { std.sys.Stdio } {
+    let parsed_opts = parse_single_args(cmd, args)
+    let .Ok(opts) = parsed_opts else {
+        let _ = write_line(parsed_opts.err() ?? "error: invalid CLI options")
+        return 1
+    }
+    if opts.show_help {
+        let _ = write_line(format_help())
+        return 0
+    }
+    let target_res = resolve_target_dialect(cmd, opts)
+    let .Ok(target_dialect) = target_res else {
+        let _ = write_line(target_res.err() ?? "error: unsupported target dialect")
+        return 1
+    }
+    let input_text = if opts.input_text.is_empty() { read_stdin_all() } else { opts.input_text.clone() }
+    let req = bloodglot.pipeline.Request {
+        mode: opts.mode.clone()
+        source_lang: opts.source_lang.clone()
+        target_dialect
+        text: input_text
+        rtrim_comparisons: opts.rtrim
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: opts.column_types.clone()
+        schemas: opts.schemas.clone()
+        strict_collation: opts.strict_collation
+        max_input_bytes: opts.max_input_bytes
+        allow_unverified_target: opts.allow_unverified_target
+    }
+    let outcome = bloodglot.pipeline.compile_with_key(req, key)
+
+    if cmd == "transpile" {
+        if outcome.status == .FailedClosed {
+            if outcome.reason_code == .UnsupportedDialect && !outcome.diagnostics.is_empty() {
+                let _ = write_line("error: ${outcome.reason_code.as_str()}: ${outcome.diagnostics[0].message}")
+            } else {
+                let _ = write_line("error: ${outcome.reason_code.as_str()}")
+            }
+            return 1
+        }
+        let _ = write_line(outcome.sql)
+        return 0
+    }
+    if cmd == "fingerprint" {
+        if outcome.fingerprint_sha256.is_empty() {
+            let _ = write_line("error: ${outcome.reason_code.as_str()}")
+            return 1
+        }
+        let _ = write_line(outcome.fingerprint_sha256)
+        return 0
+    }
+    let _ = write_line(bloodglot.pipeline.encode_outcome_json("cli", outcome))
+    if outcome.status != .FailedClosed { return 0 }
+    if !opts.target_explicit && !outcome.fingerprint_sha256.is_empty() { return 0 }
+    1
+}
+
+/// Native CLI entrypoint supporting transpile, lineage, fingerprint, batch, languages, and help.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let key = try {
+            std.crypto.SipKey.random()?
+        } catch {
+            std.os.Errno { .. } => std.crypto.SipKey.from_bytes([
+                0x62, 0x6c, 0x6f, 0x6f, 0x64, 0x67, 0x6c, 0x6f,
+                0x74, 0x5f, 0x63, 0x6c, 0x69, 0x5f, 0x76, 0x31
+            ]),
+        }
+
+        if args.is_empty() {
+            let _ = write_line("usage: bloodglot <transpile|lineage|fingerprint|batch|languages|--help> [options] [sql]")
+            return 1
+        }
+        if eval_info_command(args) is .Some((status, text)) {
+            let _ = write_line(text)
+            return status
+        }
+        let cmd = args[0].clone()
+        if cmd == "batch" || cmd == "batch-eval" {
+            return run_batch_command(args, key)
+        }
+        if cmd == "transpile" || cmd == "lineage" || cmd == "fingerprint" {
+            return run_single_command(cmd, args, key)
+        }
+        let _ = write_line("unknown command: $cmd")
+        1
+    }
+}

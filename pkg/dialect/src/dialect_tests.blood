@@ -1,0 +1,310 @@
+namespace bloodglot.dialect
+
+test "dialect specs expose distinct quoting, escaping, and capability flags" {
+    let tsql: Spec = spec_for(.TSql)
+    let dbx: Spec = spec_for(.Databricks)
+    let duck: Spec = spec_for(.DuckDb)
+    let sap: Spec = spec_for(.SapOpenSql)
+    let snow: Spec = spec_for(.Snowflake)
+
+    assert tsql.ident_open == '[' && tsql.ident_close == ']'
+    assert tsql.bracket_idents && !tsql.backslash_escapes && !tsql.double_quote_strings
+    assert tsql.limit_style == .Top
+    assert tsql.string_pad_mode == .IgnoreTrailingSpaces
+    assert !tsql.supports_qualify
+
+    assert dbx.ident_open == '`' && dbx.ident_close == '`'
+    assert !dbx.bracket_idents && dbx.double_quote_strings && dbx.backslash_escapes
+    assert dbx.supports_qualify && dbx.supports_safe_div
+
+    assert duck.ident_open == '"' && duck.narrow_int_fn_args_i32 && !duck.bracket_idents
+    assert sap.tilde_column_sep
+    assert snow.ident_folding == .FoldUpper && snow.backslash_escapes && !snow.varchar_cast_truncates && !snow.char_cast_pads
+}
+
+test "function and type aliases enforce widths and fail closed on unknown types" {
+    assert resolve_function_alias(.TSql, "ISNULL") == .IsNullOrCoalesce
+    assert resolve_function_alias(.Oracle, "NVL") == .Coalesce
+    assert resolve_function_alias(.Databricks, "IFNULL") == .Coalesce
+    assert resolve_function_alias(.TSql, "IIF") == .IfCase
+    assert resolve_function_alias(.TSql, "LEN") == .TSqlLen
+    assert resolve_function_alias(.DuckDb, "LEN") == .Builtin { func: .Length }
+    assert resolve_function_alias(.TSql, "CHARINDEX") == .CharIndex
+    assert resolve_function_alias(.TSql, "GETDATE") == .Builtin { func: .CurrentTimestamp }
+
+    assert resolve_type_alias(.TSql, "MONEY", .None, .None, false) == .Some(.Money)
+    assert resolve_type_alias(.TSql, "TINYINT", .None, .None, false) == .Some(.TinyIntUnsigned)
+    assert resolve_type_alias(.DuckDb, "TINYINT", .None, .None, false) == .Some(.Int8)
+    assert resolve_type_alias(.DuckDb, "INT8", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.TSql, "UNIQUEIDENTIFIER", .None, .None, false) == .Some(.Uuid)
+    assert resolve_type_alias(.DuckDb, "TIMESTAMP_NS", .None, .None, false) == .Some(.TimestampNs)
+    assert resolve_type_alias(.Snowflake, "NUMBER", .None, .None, false) == .Some(.DecimalBare)
+    assert resolve_type_alias(.Snowflake, "NUMBER", .Some(10), .None, false) == .Some(.Decimal { precision: 10, scale: 0 })
+    assert resolve_type_alias(.Snowflake, "NUMBER", .Some(10), .Some(2), false) == .Some(.Decimal { precision: 10, scale: 2 })
+    assert resolve_type_alias(.Oracle, "NUMBER", .None, .None, false) == .Some(.DecimalBare)
+    assert resolve_type_alias(.Oracle, "NUMBER", .Some(12), .Some(4), false) == .Some(.Decimal { precision: 12, scale: 4 })
+    assert resolve_type_alias(.DuckDb, "NUMBER", .Some(10), .Some(2), false) == .None
+    assert resolve_type_alias(.Databricks, "NUMBER", .Some(10), .Some(2), false) == .None
+    assert resolve_type_alias(.DuckDb, "DECIMAL", .Some(300), .Some(2), false) == .None
+    assert resolve_type_alias(.DuckDb, "VARCHAR", .Some(5_000_000_000), .None, false) == .None
+    assert resolve_type_alias(.DuckDb, "UNKNOWN_CUSTOM_TYPE", .None, .None, false) == .None
+}
+
+test "dialect name parsing roundtrips canonical spellings and rejects unknown names" {
+    assert Kind.from_name("TSQL") == .Some(.TSql)
+    assert Kind.from_name("databricks") == .Some(.Databricks)
+    assert Kind.from_name("DuckDB") == .Some(.DuckDb)
+    assert Kind.from_name("snowflake") == .Some(.Snowflake)
+    assert Kind.from_name("bigquery") == .Some(.BigQuery)
+    assert Kind.from_name("bq") == .Some(.BigQuery)
+    assert Kind.from_name("redshift") == .Some(.Redshift)
+    assert Kind.from_name("db2") == .Some(.Db2)
+    assert Kind.from_name("mysql") == .Some(.MySQL)
+    assert Kind.from_name("mariadb") == .Some(.MySQL)
+    assert Kind.from_name("hive") == .Some(.Hive)
+    assert Kind.from_name("impala") == .Some(.Hive)
+    assert Kind.from_name("unknown_dialect") == .None
+
+    assert Kind.as_str(.BigQuery) == "bigquery"
+    assert Kind.as_str(.Redshift) == "redshift"
+    assert Kind.as_str(.Db2) == "db2"
+    assert Kind.as_str(.MySQL) == "mysql"
+    assert Kind.as_str(.Hive) == "hive"
+}
+
+test "tier 3 dialect specs and dialect-gated flags enforce exact capability matrix" {
+    let bq: Spec = spec_for(.BigQuery)
+    let rs: Spec = spec_for(.Redshift)
+    let db2: Spec = spec_for(.Db2)
+    let mysql: Spec = spec_for(.MySQL)
+    let hive: Spec = spec_for(.Hive)
+    let oracle: Spec = spec_for(.Oracle)
+    let pg: Spec = spec_for(.Postgres)
+    let duck: Spec = spec_for(.DuckDb)
+    let tsql: Spec = spec_for(.TSql)
+    let sap: Spec = spec_for(.SapOpenSql)
+
+    assert bq.ident_open == '`' && bq.double_quote_strings && bq.backslash_escapes && !bq.doubled_quote_escapes && bq.hash_line_comments
+    assert bq.supports_qualify && bq.supports_safe_div && !bq.supports_spaceship_eq && !bq.supports_at_params
+
+    assert rs.ident_open == '"' && rs.ident_folding == .FoldLower && rs.supports_ilike && rs.backslash_escapes && rs.limit_style == .Limit
+    assert !rs.supports_spaceship_eq && !rs.supports_at_params && !rs.hash_line_comments
+
+    assert db2.ident_open == '"' && db2.ident_folding == .FoldUpper && db2.limit_style == .Fetch
+    assert !db2.supports_spaceship_eq && !db2.supports_at_params
+
+    assert mysql.ident_open == '`' && mysql.double_quote_strings && mysql.backslash_escapes && mysql.hash_line_comments
+    assert mysql.supports_spaceship_eq && mysql.supports_at_params && mysql.limit_style == .Limit
+
+    assert hive.ident_open == '`' && hive.double_quote_strings && hive.backslash_escapes && !hive.hash_line_comments
+    assert hive.supports_spaceship_eq && !hive.supports_at_params && hive.limit_style == .Limit
+
+    assert oracle.supports_select_unique && oracle.allow_dollar_hash_ident && !oracle.supports_spaceship_eq
+    assert !pg.supports_spaceship_eq && !pg.supports_at_params
+    assert !duck.supports_spaceship_eq && !duck.supports_at_params
+    assert !tsql.supports_spaceship_eq && tsql.supports_at_params
+    assert sap.supports_at_params && !sap.supports_spaceship_eq
+
+    assert resolve_function_alias(.BigQuery, "SAFE_DIVIDE") == .TryDivide
+    assert resolve_function_alias(.DuckDb, "SAFE_DIVIDE") == .Dynamic
+    assert resolve_function_alias(.Redshift, "NVL2") == .Nvl2
+    assert resolve_function_alias(.Db2, "VALUE") == .Coalesce
+    assert resolve_function_alias(.Postgres, "VALUE") == .Dynamic
+
+    assert resolve_type_alias(.TSql, "BIT", .None, .None, false) == .Some(.Bool)
+    assert resolve_type_alias(.TSql, "BIT", .Some(1), .None, false) == .None
+    assert resolve_type_alias(.Postgres, "BIT", .None, .None, false) == .None
+    assert resolve_type_alias(.Postgres, "BIT", .Some(7), .None, false) == .None
+    assert resolve_type_alias(.DuckDb, "BIT", .None, .None, false) == .None
+    assert resolve_type_alias(.BigQuery, "INT64", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.BigQuery, "FLOAT64", .None, .None, false) == .Some(.Float64)
+    assert resolve_type_alias(.BigQuery, "BOOL", .None, .None, false) == .Some(.Bool)
+    assert resolve_type_alias(.BigQuery, "STRING", .None, .None, false) == .Some(.Varchar { max_len: 0 })
+    assert resolve_type_alias(.BigQuery, "BYTES", .None, .None, false) == .Some(.Varbinary { max_len: 0 })
+    assert resolve_type_alias(.Redshift, "VARCHAR", .None, .None, true) == .Some(.Varchar { max_len: 0 })
+    assert resolve_type_alias(.MySQL, "CHAR", .None, .None, false) == .Some(.Varchar { max_len: 0 })
+    assert resolve_type_alias(.MySQL, "CHAR", .Some(4), .None, false) == .Some(.Char { len: 4 })
+    assert resolve_type_alias(.Hive, "STRING", .None, .None, false) == .Some(.Varchar { max_len: 0 })
+}
+
+test "clickhouse, sqlite, and netezza specs, aliases, and type mappings" {
+    assert Kind.from_name("clickhouse") == .Some(.ClickHouse)
+    assert Kind.from_name("CH") == .Some(.ClickHouse)
+    assert Kind.from_name("sqlite") == .Some(.SQLite)
+    assert Kind.from_name("sqlite3") == .Some(.SQLite)
+    assert Kind.from_name("netezza") == .Some(.Netezza)
+    assert Kind.from_name("nzsql") == .Some(.Netezza)
+    assert Kind.as_str(.ClickHouse) == "clickhouse"
+    assert Kind.as_str(.SQLite) == "sqlite"
+    assert Kind.as_str(.Netezza) == "netezza"
+
+    let ch: Spec = spec_for(.ClickHouse)
+    assert ch.ident_open == '`' && ch.alt_ident_open == '"'
+    assert ch.backslash_escapes && !ch.double_quote_strings
+    assert ch.ident_folding == .PreserveCase && ch.quoted_ident_case_sensitive
+    assert !ch.nulls_low_by_default && ch.nulls_last_in_desc && ch.supports_null_ordering
+    assert ch.int_div_mode == .PromoteToFloat && !ch.cast_to_int_rounds
+    assert ch.concat_null_yields_null && !ch.greatest_least_null_propagates
+    assert ch.supports_ilike && ch.supports_qualify && ch.limit_style == .Limit
+    assert ch.sort_limit_binds_to_set_arm && ch.bare_intersect_except_keeps_duplicates
+
+    let sq: Spec = spec_for(.SQLite)
+    assert sq.ident_open == '"' && sq.alt_ident_open == '`' && sq.bracket_idents
+    assert !sq.backslash_escapes && !sq.double_quote_strings
+    assert sq.ident_folding == .FoldLower && !sq.quoted_ident_case_sensitive
+    assert sq.int_div_mode == .TruncateToInt && !sq.cast_to_int_rounds
+    assert !sq.concat_null_yields_null && sq.greatest_least_null_propagates
+    assert sq.nulls_low_by_default && sq.nulls_last_in_desc && sq.supports_null_ordering && !sq.bare_decimal_fixed
+    assert !sq.substr_zero_is_one && sq.limit_style == .Limit
+
+    let nz: Spec = spec_for(.Netezza)
+    assert nz.ident_open == '"' && !nz.backslash_escapes
+    assert nz.ident_folding == .FoldUpper && nz.nulls_low_by_default && nz.nulls_last_in_desc && nz.supports_null_ordering
+    assert nz.int_div_mode == .TruncateToInt && nz.cast_to_int_rounds
+    assert !nz.supports_ilike && nz.limit_style == .Limit
+
+    assert resolve_function_alias(.ClickHouse, "IFNULL") == .Coalesce
+    assert resolve_function_alias(.ClickHouse, "IF") == .IfCase
+    assert resolve_function_alias(.ClickHouse, "MULTIIF") == .MultiIf
+    assert resolve_function_alias(.ClickHouse, "INTDIV") == .IntDiv
+    assert resolve_function_alias(.ClickHouse, "POSITION") == .Builtin { func: .StrPosition }
+    assert resolve_function_alias(.ClickHouse, "TOINT32") == .CastFn { target_type: .Int32, try_cast: false }
+    assert resolve_function_alias(.ClickHouse, "TOINT64ORNULL") == .CastFn { target_type: .Int64, try_cast: true }
+    assert resolve_function_alias(.ClickHouse, "TOSTRING") == .CastFn { target_type: .Varchar { max_len: 0 }, try_cast: false }
+    assert resolve_function_alias(.ClickHouse, "TODATEORNULL") == .CastFn { target_type: .Date, try_cast: true }
+    assert resolve_function_alias(.ClickHouse, "LENGTH") == .Dynamic
+    assert resolve_function_alias(.ClickHouse, "LENGTHUTF8") == .Builtin { func: .Length }
+    assert resolve_function_alias(.ClickHouse, "CHAR_LENGTH") == .Builtin { func: .Length }
+
+    assert resolve_function_alias(.SQLite, "IFNULL") == .Coalesce
+    assert resolve_function_alias(.SQLite, "IIF") == .IfCase
+    assert resolve_function_alias(.SQLite, "INSTR") == .Builtin { func: .StrPosition }
+    assert resolve_function_alias(.SQLite, "CHAR") == .Builtin { func: .Chr }
+
+    assert resolve_function_alias(.Netezza, "NVL") == .Coalesce
+    assert resolve_function_alias(.Netezza, "NVL2") == .Nvl2
+    assert resolve_function_alias(.Netezza, "DECODE") == .Decode
+    assert resolve_function_alias(.Oracle, "DECODE") == .Decode
+    assert resolve_function_alias(.Postgres, "DECODE") == .Dynamic
+    assert resolve_function_alias(.Netezza, "INSTR") == .Builtin { func: .StrPosition }
+    assert resolve_function_alias(.Netezza, "NOW") == .Builtin { func: .CurrentTimestamp }
+
+    assert resolve_type_alias(.ClickHouse, "INT8", .None, .None, false) == .Some(.Int8)
+    assert resolve_type_alias(.ClickHouse, "INT16", .None, .None, false) == .Some(.Int16)
+    assert resolve_type_alias(.ClickHouse, "INT32", .None, .None, false) == .Some(.Int32)
+    assert resolve_type_alias(.ClickHouse, "INT64", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.ClickHouse, "UINT8", .None, .None, false) == .Some(.TinyIntUnsigned)
+    assert resolve_type_alias(.ClickHouse, "UINT16", .None, .None, false) == .Some(.Int32)
+    assert resolve_type_alias(.ClickHouse, "UINT32", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.ClickHouse, "UINT64", .None, .None, false) == .None
+    assert resolve_type_alias(.ClickHouse, "FIXEDSTRING", .Some(8), .None, false) == .Some(.Char { len: 8 })
+    assert resolve_type_alias(.ClickHouse, "DATE32", .None, .None, false) == .Some(.Date)
+    assert resolve_type_alias(.ClickHouse, "DATETIME", .None, .None, false) == .Some(.Timestamp)
+    assert resolve_type_alias(.ClickHouse, "STRING", .None, .None, false) == .Some(.Varchar { max_len: 0 })
+
+    assert resolve_type_alias(.SQLite, "INTEGER", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.SQLite, "INT", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.SQLite, "TINYINT", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.SQLite, "SMALLINT", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.SQLite, "INT2", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.SQLite, "BIGINT", .None, .None, false) == .Some(.Int64)
+    assert resolve_type_alias(.SQLite, "REAL", .None, .None, false) == .Some(.Float64)
+    assert resolve_type_alias(.SQLite, "TEXT", .None, .None, false) == .Some(.Varchar { max_len: 0 })
+    assert resolve_type_alias(.SQLite, "BLOB", .None, .None, false) == .Some(.Varbinary { max_len: 0 })
+    assert resolve_type_alias(.SQLite, "NUMERIC", .None, .None, false) == .Some(.DecimalBare)
+
+    assert resolve_type_alias(.Netezza, "BYTEINT", .None, .None, false) == .Some(.Int8)
+    assert resolve_type_alias(.Netezza, "NVARCHAR", .Some(20), .None, false) == .Some(.NationalVarchar { max_len: 20 })
+    assert resolve_type_alias(.Netezza, "NCHAR", .Some(4), .None, false) == .Some(.NationalChar { len: 4 })
+}
+
+test "duckdb and trino sort nulls last in both directions" {
+    for kind in [Kind.DuckDb, Kind.Trino] {
+        assert !spec_for(kind).nulls_low_by_default && spec_for(kind).nulls_last_in_desc
+    }
+}
+
+test "dialect specs separate window frame units, named windows, and aggregate filters" {
+    assert spec_for(.DuckDb).window_frames.accepts(.Groups) && spec_for(.SQLite).window_frames.accepts(.Groups)
+    assert spec_for(.TSql).window_frames.accepts(.Range) && !spec_for(.TSql).window_frames.accepts(.Groups)
+    assert spec_for(.Redshift).window_frames.accepts(.Rows) && !spec_for(.Redshift).window_frames.accepts(.Range)
+    assert spec_for(.SapOpenSql).window_frames.accepts(.Default) && !spec_for(.SapOpenSql).window_frames.accepts(.Rows)
+    assert spec_for(.Postgres).named_windows == .Extensible && spec_for(.Spark).named_windows == .NameOnly
+    assert spec_for(.Snowflake).named_windows == .Unsupported && spec_for(.Snowflake).aggregate_filter == .Unsupported
+    assert spec_for(.Databricks).aggregate_filter == .Grouped && spec_for(.DuckDb).aggregate_filter == .Full
+}
+
+test "time types keep an explicit precision within the range of each dialect" {
+    assert resolve_type_alias(.TSql, "DATETIME2", .Some(6), .None, false) == .Some(.TimestampDigits { digits: 6 })
+    assert resolve_type_alias(.TSql, "DATETIME", .None, .None, false) == .Some(.DateTime)
+    assert resolve_type_alias(.TSql, "SMALLDATETIME", .None, .None, false) == .Some(.SmallDateTime)
+    assert resolve_type_alias(.TSql, "DATETIME", .Some(3), .None, false) is .None
+    assert resolve_type_alias(.MySQL, "DATETIME", .None, .None, false) == .Some(.Timestamp)
+    assert resolve_type_alias(.TSql, "DATETIME2", .Some(8), .None, false) == .None
+    assert resolve_type_alias(.TSql, "TIME", .Some(0), .None, false) == .Some(.TimeDigits { digits: 0 })
+    assert resolve_type_alias(.Trino, "TIMESTAMPTZ", .Some(12), .None, false) == .Some(.TimestampTzDigits { digits: 12 })
+    assert resolve_type_alias(.Redshift, "TIMESTAMP", .Some(2), .None, false) == .None
+    assert resolve_type_alias(.TSql, "TIMESTAMP", .None, .None, false) == .None
+    assert resolve_type_alias(.Snowflake, "MONEY", .None, .None, false) == .None
+    assert resolve_type_alias(.BigQuery, "NCHAR", .None, .None, false) == .None
+    assert default_fraction_digits(.TSql) == 7 && default_fraction_digits(.Trino) == 3 && default_fraction_digits(.DuckDb) == 6
+}
+
+test "supported target classification and alias tables stay in sync with from_name" {
+    let all_kinds: Vec<Kind> = Kind.all()
+    assert all_kinds.len() == 18
+
+    let target_count: u64 = 0
+    let source_only_count: u64 = 0
+    let seen_aliases: Set<str> = Set.new()
+
+    for kind in all_kinds {
+        let is_target: bool = kind.is_supported_target()
+        if is_target {
+            target_count += 1
+            assert kind == .Databricks || kind == .DuckDb || kind == .Spark || kind == .Snowflake
+        } else {
+            source_only_count += 1
+            assert kind != .Databricks && kind != .DuckDb && kind != .Spark && kind != .Snowflake
+        }
+
+        let aliases: Vec<str> = kind.aliases()
+        assert !aliases.is_empty()
+        assert aliases[0] == kind.as_str()
+        for alias in aliases {
+            assert seen_aliases.insert(alias.clone())
+            assert Kind.from_name(alias) == .Some(kind)
+        }
+    }
+
+    assert target_count == 4
+    assert source_only_count == 14
+    assert Kind.is_supported_target(.Databricks)
+    assert Kind.is_supported_target(.DuckDb)
+    assert Kind.is_supported_target(.Spark)
+    assert Kind.is_supported_target(.Snowflake)
+    assert !Kind.is_supported_target(.TSql)
+    assert !Kind.is_supported_target(.Oracle)
+    assert !Kind.is_supported_target(.Netezza)
+}
+
+test "spec defaults encode the ANSI SQL baseline and spec_for covers all 18 dialects" {
+    let baseline = Spec { kind: .DuckDb }
+    assert baseline.ident_open == '"' && baseline.ident_close == '"'
+    assert baseline.alt_ident_open == '"' && baseline.alt_ident_close == '"'
+    assert !baseline.bracket_idents && !baseline.double_quote_strings && !baseline.backslash_escapes
+    assert baseline.doubled_quote_escapes && !baseline.hash_line_comments && !baseline.tilde_column_sep
+    assert baseline.ident_folding == .FoldLower && baseline.quoted_ident_case_sensitive
+    assert baseline.supports_null_ordering && baseline.intersect_binds_tighter
+    assert baseline.default_decimal_precision == 18 && baseline.default_decimal_scale == 0
+    assert baseline.int_div_mode == .TruncateToInt && baseline.integer_average == .Fractional
+    assert baseline.string_pad_mode == .ExactBytes && !baseline.narrow_int_fn_args_i32
+    assert baseline.window_frames == .RowsRange && baseline.limit_style == .Limit
+    assert !baseline.supports_select_unique && !baseline.supports_spaceship_eq
+    assert !baseline.supports_at_params && !baseline.allow_dollar_hash_ident
+
+    for kind in Kind.all() {
+        let spec = spec_for(kind)
+        assert spec.kind == kind
+    }
+}

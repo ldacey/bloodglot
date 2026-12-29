@@ -1,0 +1,293 @@
+/// Scalar SQL data type formatting for each target dialect.
+namespace bloodglot.emit
+
+/// Appends a type name with an optional positive width parameter.
+priv fn push_sized_type(mut out: std.bytes.Bytes, name: str, size: u32) {
+    out.push_str(name)
+    if size > 0 {
+        out.push_byte('(')
+        out.push_u64(size.to_u64())
+        out.push_byte(')')
+    }
+}
+
+/// Appends a temporal type name with explicit fractional second digits.
+priv fn push_digits(mut out: std.bytes.Bytes, name: str, digits: u8) {
+    out.push_str(name)
+    out.push_byte('(')
+    out.push_u64(digits.to_u64())
+    out.push_byte(')')
+}
+
+/// Returns the target dialect spelling for a signed or unsigned integer data type.
+priv fn integer_type_name(dtype: bloodglot.ir.DataType, kind: bloodglot.dialect.Kind) -> str {
+    if kind == .BigQuery { return "INT64" }
+    if kind == .MySQL { return "SIGNED" }
+    if kind == .SQLite { return "INTEGER" }
+    if kind == .ClickHouse {
+        return match dtype {
+            .Int8 => "Int8",
+            .TinyIntUnsigned => "UInt8",
+            .Int16 => "Int16",
+            .Int32 => "Int32",
+            _ => "Int64",
+        }
+    }
+    match dtype {
+        .Int8 => match kind {
+            .TSql | .Postgres | .Redshift | .Oracle | .Db2 => "SMALLINT",
+            .Teradata | .Netezza => "BYTEINT",
+            _ => "TINYINT",
+        },
+        .TinyIntUnsigned => if kind == .TSql { "TINYINT" } else { "SMALLINT" },
+        .Int16 => "SMALLINT",
+        .Int32 => "INT",
+        _ => if kind == .Oracle { "NUMBER(19)" } else { "BIGINT" },
+    }
+}
+
+/// Returns the ClickHouse `to*OrNull` function name for a TRY_CAST target type.
+priv fn clickhouse_try_cast_fn(dtype: bloodglot.ir.DataType) -> Option<str> {
+    match dtype {
+        .Int8 => .Some("toInt8OrNull"),
+        .TinyIntUnsigned => .Some("toUInt8OrNull"),
+        .Int16 => .Some("toInt16OrNull"),
+        .Int32 => .Some("toInt32OrNull"),
+        .Int64 => .Some("toInt64OrNull"),
+        .Float32 => .Some("toFloat32OrNull"),
+        .Float64 => .Some("toFloat64OrNull"),
+        .Date => .Some("toDateOrNull"),
+        _ => .None,
+    }
+}
+
+/// Writes Float32 or Float64 in the target dialect's spelling.
+priv fn emit_float_type_into(mut out: std.bytes.Bytes, is_f64: bool, kind: bloodglot.dialect.Kind) {
+    if !is_f64 {
+        if kind == .Postgres {
+            out.push_str("FLOAT4")
+        } else if kind == .BigQuery {
+            out.push_str("FLOAT64")
+        } else if kind == .ClickHouse {
+            out.push_str("Float32")
+        } else if kind == .TSql || kind == .Snowflake || kind == .Oracle || kind == .Redshift || kind == .Db2 || kind == .Trino || kind == .SQLite || kind == .Netezza {
+            out.push_str("REAL")
+        } else {
+            out.push_str("FLOAT")
+        }
+        return
+    }
+    if kind == .TSql {
+        out.push_str("FLOAT")
+    } else if kind == .BigQuery {
+        out.push_str("FLOAT64")
+    } else if kind == .ClickHouse {
+        out.push_str("Float64")
+    } else if kind == .SQLite {
+        out.push_str("REAL")
+    } else if kind == .Postgres || kind == .Oracle || kind == .Redshift || kind == .Db2 || kind == .Teradata || kind == .Netezza {
+        out.push_str("DOUBLE PRECISION")
+    } else {
+        out.push_str("DOUBLE")
+    }
+}
+
+/// Writes character and binary SQL types in the target dialect's spelling.
+priv fn emit_string_type_into(mut out: std.bytes.Bytes, dtype: bloodglot.ir.DataType, kind: bloodglot.dialect.Kind) {
+    match dtype {
+        .Varchar { max_len } => {
+            if max_len == 0 {
+                match kind {
+                    .Databricks | .Spark | .BigQuery | .Hive => { out.push_str("STRING") },
+                    .ClickHouse => { out.push_str("String") },
+                    .SQLite => { out.push_str("TEXT") },
+                    .TSql => { out.push_str("VARCHAR(MAX)") },
+                    .Oracle => { out.push_str("VARCHAR2(4000)") },
+                    .Teradata => { out.push_str("VARCHAR(32000)") },
+                    .MySQL => { out.push_str("CHAR") },
+                    _ => { out.push_str("VARCHAR") },
+                }
+            } else {
+                let name = match kind {
+                    .BigQuery => "STRING",
+                    .MySQL => "CHAR",
+                    _ => "VARCHAR",
+                }
+                push_sized_type(mut out, name, max_len)
+            }
+        },
+        .NationalVarchar { max_len } => {
+            if max_len == 0 {
+                if kind == .TSql { out.push_str("NVARCHAR(MAX)") } else { out.push_str("NVARCHAR") }
+            } else {
+                push_sized_type(mut out, "NVARCHAR", max_len)
+            }
+        },
+        .NationalChar { len } => { push_sized_type(mut out, "NCHAR", len) },
+        .Char { len } => {
+            if kind == .ClickHouse {
+                if len > 0 { push_sized_type(mut out, "FixedString", len) } else { out.push_str("String") }
+            } else {
+                push_sized_type(mut out, if kind == .BigQuery { "STRING" } else { "CHAR" }, len)
+            }
+        },
+        .Varbinary { max_len } => {
+            match kind {
+                .BigQuery => { out.push_str("BYTES") },
+                .Databricks | .Spark | .Hive => { out.push_str("BINARY") },
+                .Postgres => { out.push_str("BYTEA") },
+                .SQLite => { out.push_str("BLOB") },
+                .ClickHouse => { out.push_str("String") },
+                .Trino => { out.push_str("VARBINARY") },
+                .MySQL => { push_sized_type(mut out, "BINARY", max_len) },
+                .TSql => {
+                    if max_len == 0 { out.push_str("VARBINARY(MAX)") } else { push_sized_type(mut out, "VARBINARY", max_len) }
+                },
+                _ => { push_sized_type(mut out, "VARBINARY", max_len) },
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Writes date, time, and timestamp SQL types, failing closed when unsupported.
+priv fn emit_temporal_type_into(
+    mut out: std.bytes.Bytes,
+    dtype: bloodglot.ir.DataType,
+    kind: bloodglot.dialect.Kind,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    match dtype {
+        .Date => { out.push_str("DATE") },
+        .Time => { out.push_str("TIME") },
+        .TimeDigits { digits } => { push_digits(mut out, "TIME", digits) },
+        .TimestampDigits { digits } => {
+            let name = match kind {
+                .TSql => "DATETIME2",
+                .MySQL => "DATETIME",
+                _ => "TIMESTAMP",
+            }
+            push_digits(mut out, name, digits)
+        },
+        .TimestampTzDigits { digits } => {
+            match kind {
+                .TSql => { push_digits(mut out, "DATETIMEOFFSET", digits) },
+                .Snowflake => { push_digits(mut out, "TIMESTAMP_TZ", digits) },
+                .Trino | .Oracle | .Db2 | .Teradata => {
+                    push_digits(mut out, "TIMESTAMP", digits)
+                    out.push_str(" WITH TIME ZONE")
+                },
+                _ => { push_digits(mut out, "TIMESTAMPTZ", digits) },
+            }
+        },
+        .Timestamp => {
+            match kind {
+                .TSql => { out.push_str("DATETIME2") },
+                .BigQuery | .MySQL => { out.push_str("DATETIME") },
+                .ClickHouse => { out.push_str("DateTime") },
+                _ => { out.push_str("TIMESTAMP") },
+            }
+        },
+        .TimestampTz => {
+            match kind {
+                .TSql => { out.push_str("DATETIMEOFFSET") },
+                .Snowflake => { out.push_str("TIMESTAMP_TZ") },
+                .Trino | .Oracle | .Db2 | .Teradata => { out.push_str("TIMESTAMP WITH TIME ZONE") },
+                .Databricks | .Spark | .BigQuery | .Hive => { out.push_str("TIMESTAMP") },
+                .MySQL => {
+                    return .Err(bloodglot.ir.Diagnostic {
+                        code: .TypeUnsupported
+                        span: bloodglot.ir.Span.new(0, 0)
+                        message: "MySQL has no timestamp type with a time zone"
+                    })
+                },
+                _ => { out.push_str("TIMESTAMPTZ") },
+            }
+        },
+        .DateTime | .SmallDateTime => {
+            if kind != .TSql {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .TypeUnsupported
+                    span: bloodglot.ir.Span.new(0, 0)
+                    message: "DATETIME and SMALLDATETIME exist on T-SQL only"
+                })
+            }
+            out.push_str(if dtype == .DateTime { "DATETIME" } else { "SMALLDATETIME" })
+        },
+        .TimestampNs => {
+            match kind {
+                .DuckDb => { out.push_str("TIMESTAMP_NS") },
+                .Trino => { out.push_str("TIMESTAMP(9)") },
+                .TSql => { out.push_str("DATETIME2") },
+                .BigQuery => { out.push_str("DATETIME") },
+                .MySQL => { out.push_str("DATETIME(6)") },
+                _ => { out.push_str("TIMESTAMP") },
+            }
+        },
+        _ => {},
+    }
+    .Ok(())
+}
+
+/// Emits a scalar SQL DataType into out, failing closed on unknown or nested types.
+priv fn emit_type_into(
+    mut out: std.bytes.Bytes,
+    dtype: bloodglot.ir.DataType,
+    spec: bloodglot.dialect.Spec,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    match dtype {
+        .Unknown => {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .TypeUnsupported
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "cannot emit unknown SQL data type"
+            })
+        },
+        .Null => { out.push_str("NULL") },
+        .Bool => {
+            match spec.kind {
+                .TSql => { out.push_str("BIT") },
+                .BigQuery => { out.push_str("BOOL") },
+                .ClickHouse => { out.push_str("Bool") },
+                .MySQL => { out.push_str("SIGNED") },
+                _ => { out.push_str("BOOLEAN") },
+            }
+        },
+        .Int8 | .TinyIntUnsigned | .Int16 | .Int32 | .Int64 => {
+            out.push_str(integer_type_name(dtype, spec.kind))
+        },
+        .Float32 => { emit_float_type_into(mut out, false, spec.kind) },
+        .Float64 => { emit_float_type_into(mut out, true, spec.kind) },
+        .DecimalBare => { out.push_str("DECIMAL") },
+        .Decimal { precision, scale } => {
+            out.push_str("DECIMAL(")
+            out.push_u64(precision.to_u64())
+            out.push_str(", ")
+            out.push_u64(scale.to_u64())
+            out.push_byte(')')
+        },
+        .Money => { out.push_str(if spec.kind == .TSql || spec.kind == .Postgres { "MONEY" } else { "DECIMAL(19, 4)" }) },
+        .SmallMoney => { out.push_str(if spec.kind == .TSql { "SMALLMONEY" } else { "DECIMAL(10, 4)" }) },
+        .Varchar { .. } | .NationalVarchar { .. } | .NationalChar { .. } | .Char { .. } | .Varbinary { .. } => {
+            emit_string_type_into(mut out, dtype, spec.kind)
+        },
+        .Date | .Time | .TimeDigits { .. } | .TimestampDigits { .. } | .TimestampTzDigits { .. }
+        | .Timestamp | .TimestampTz | .DateTime | .SmallDateTime | .TimestampNs => {
+            emit_temporal_type_into(mut out, dtype, spec.kind)?
+        },
+        .Native { .. } | .List { .. } | .FixedList { .. } | .Map { .. } | .Struct { .. } => {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .InternalInvariant
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "nested type reached the scalar type emitter"
+            })
+        },
+        .Uuid => {
+            match spec.kind {
+                .TSql => { out.push_str("UNIQUEIDENTIFIER") },
+                .BigQuery => { out.push_str("STRING") },
+                _ => { out.push_str("UUID") },
+            }
+        },
+    }
+    .Ok(())
+}

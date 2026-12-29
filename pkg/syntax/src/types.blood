@@ -1,0 +1,228 @@
+/// Scalar SQL data type parsing and width, precision, and timezone validation.
+namespace bloodglot.syntax
+
+/// Consumes the closing `)` of a ClickHouse `Nullable(...)` wrapper when active.
+priv fn consume_nullable_close(
+    mut state: State,
+    tokens: Token.SoA,
+    unwrap_nullable: bool,
+) -> bool {
+    if !unwrap_nullable { return true }
+    let close_tok = peek(state, tokens)
+    if close_tok.kind != .RParen {
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .TypeUnsupported
+            span: bloodglot.ir.Span.new(close_tok.start, close_tok.start + close_tok.len)
+            message: "expected closing parenthesis after Nullable inner data type"
+        })
+        return false
+    }
+    state.cursor += 1
+    true
+}
+
+/// Parses optional `(arg1 [, arg2])` or `(MAX)` data type width parameters.
+priv fn parse_type_args(
+    mut state: State,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<(Option<i64>, Option<i64>, bool)> {
+    let arg1: Option<i64> = .None
+    let arg2: Option<i64> = .None
+    let is_max = false
+    if peek(state, tokens).kind != .LParen { return .Some((arg1, arg2, is_max)) }
+
+    state.cursor += 1
+    let first_arg = peek(state, tokens)
+    if token_is_keyword(source, first_arg, "MAX") {
+        state.cursor += 1
+        is_max = true
+    } else if first_arg.kind == .Int {
+        state.cursor += 1
+        let s = first_arg.start.to_u64()
+        let e = s + first_arg.len.to_u64()
+        let .Some(v) = parse_int_bytes(source[s..e]) else {
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .TypeUnsupported
+                span: bloodglot.ir.Span.new(first_arg.start, first_arg.start + first_arg.len)
+                message: "data type width overflows 64-bit integer"
+            })
+            return .None
+        }
+        arg1 = .Some(v)
+        if peek(state, tokens).kind == .Comma {
+            state.cursor += 1
+            let second_arg = peek(state, tokens)
+            if second_arg.kind != .Int {
+                state.diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .TypeUnsupported
+                    span: bloodglot.ir.Span.new(second_arg.start, second_arg.start + second_arg.len)
+                    message: "expected integer scale in data type"
+                })
+                return .None
+            }
+            state.cursor += 1
+            let s2 = second_arg.start.to_u64()
+            let e2 = s2 + second_arg.len.to_u64()
+            let .Some(v2) = parse_int_bytes(source[s2..e2]) else {
+                state.diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .TypeUnsupported
+                    span: bloodglot.ir.Span.new(second_arg.start, second_arg.start + second_arg.len)
+                    message: "data type scale overflows 64-bit integer"
+                })
+                return .None
+            }
+            arg2 = .Some(v2)
+        }
+    } else {
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .TypeUnsupported
+            span: bloodglot.ir.Span.new(first_arg.start, first_arg.start + first_arg.len)
+            message: "invalid data type parameter"
+        })
+        return .None
+    }
+    if peek(state, tokens).kind != .RParen {
+        let err_tok = peek(state, tokens)
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .TypeUnsupported
+            span: bloodglot.ir.Span.new(err_tok.start, err_tok.start + err_tok.len)
+            message: "expected closing parenthesis in data type"
+        })
+        return .None
+    }
+    state.cursor += 1
+    .Some((arg1, arg2, is_max))
+}
+
+/// Parses a `WITH TIME ZONE` or `WITHOUT TIME ZONE` suffix on TIME/TIMESTAMP types.
+priv fn parse_type_timezone(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    tok: Token,
+    upper: view str,
+    arg1: Option<i64>,
+    arg2: Option<i64>,
+    is_max: bool,
+    unwrap_nullable: bool,
+) -> Option<bloodglot.ir.TypeId> {
+    let with_tz = token_is_keyword(source, peek(state, tokens), "WITH")
+    state.cursor += 1
+    if token_is_keyword(source, peek(state, tokens), "TIME") && token_is_keyword(source, peek_offset(state, tokens, 1), "ZONE") {
+        state.cursor += 2
+        let zone_name = if with_tz { "TIMESTAMPTZ" } else { "TIMESTAMP_NTZ" }
+        let zoned = bloodglot.dialect.resolve_type_alias(state.spec.kind, zone_name, arg1, arg2, is_max)
+        if upper == "TIMESTAMP" && zoned is .Some(dtype) {
+            if !consume_nullable_close(mut state, tokens, unwrap_nullable) { return .None }
+            return .Some(store.push_type(dtype))
+        }
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .TypeUnsupported
+            span: bloodglot.ir.Span.new(tok.start, peek(state, tokens).start)
+            message: "this time type with a time zone clause is not yet modeled"
+        })
+        return .None
+    }
+    state.diagnostics.push(bloodglot.ir.Diagnostic {
+        code: .TypeUnsupported
+        span: bloodglot.ir.Span.new(tok.start, peek(state, tokens).start)
+        message: "expected TIME ZONE after WITH/WITHOUT"
+    })
+    .None
+}
+
+/// Normalizes multi-word SQL character type spellings like CHARACTER VARYING and NATIONAL CHAR.
+priv fn normalize_char_type_name(mut state: State, source: [u8], tokens: Token.SoA, initial: view str) -> str {
+    if initial == "NATIONAL" {
+        if token_is_keyword(source, peek(state, tokens), "CHARACTER") || token_is_keyword(source, peek(state, tokens), "CHAR") {
+            state.cursor += 1
+            if token_is_keyword(source, peek(state, tokens), "VARYING") {
+                state.cursor += 1
+                return "NVARCHAR"
+            }
+            return "NCHAR"
+        }
+    } else if (initial == "CHARACTER" || initial == "CHAR") && token_is_keyword(source, peek(state, tokens), "VARYING") {
+        state.cursor += 1
+        return "VARCHAR"
+    }
+    initial.to_owned()
+}
+
+/// Parses a scalar SQL data type name, optional parameters, and timezone modifier.
+priv fn parse_scalar_type(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.TypeId> {
+    if !charge_step(mut state, tokens) { return .None }
+    let tok = peek(state, tokens)
+    if tok.kind != .Ident {
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .ParseUnexpectedToken
+            span: bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+            message: "expected data type name"
+        })
+        return .None
+    }
+    state.cursor += 1
+    let upper = token_upper(source, tok)
+    let unwrap_nullable = false
+    if state.spec.kind == .ClickHouse && upper == "NULLABLE" && peek(state, tokens).kind == .LParen {
+        state.cursor += 1
+        unwrap_nullable = true
+        let inner_tok = peek(state, tokens)
+        if inner_tok.kind != .Ident {
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .TypeUnsupported
+                span: bloodglot.ir.Span.new(inner_tok.start, inner_tok.start + inner_tok.len)
+                message: "expected inner data type inside Nullable(...)"
+            })
+            return .None
+        }
+        state.cursor += 1
+        tok = inner_tok
+        upper = token_upper(source, inner_tok)
+    }
+
+    if upper == "DOUBLE" && token_is_keyword(source, peek(state, tokens), "PRECISION") {
+        state.cursor += 1
+        if !consume_nullable_close(mut state, tokens, unwrap_nullable) { return .None }
+        return .Some(store.push_type(.Float64))
+    }
+
+    upper = normalize_char_type_name(mut state, source, tokens, upper)
+
+    if state.spec.kind == .MySQL && (upper == "SIGNED" || upper == "UNSIGNED") {
+        if token_is_keyword(source, peek(state, tokens), "INTEGER") || token_is_keyword(source, peek(state, tokens), "INT") {
+            state.cursor += 1
+        }
+        if upper == "SIGNED" { return .Some(store.push_type(.Int64)) }
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .TypeUnsupported
+            span: bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+            message: "MySQL UNSIGNED cast is not supported due to unsigned overflow semantics"
+        })
+        return .None
+    }
+
+    let .Some((arg1, arg2, is_max)) = parse_type_args(mut state, source, tokens) else { return .None }
+
+    if (upper == "TIMESTAMP" || upper == "TIME") && (token_is_keyword(source, peek(state, tokens), "WITH") || token_is_keyword(source, peek(state, tokens), "WITHOUT")) {
+        return parse_type_timezone(mut state, mut store, source, tokens, tok, upper, arg1, arg2, is_max, unwrap_nullable)
+    }
+
+    let .Some(dtype) = bloodglot.dialect.resolve_type_alias(state.spec.kind, upper, arg1, arg2, is_max) else {
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .TypeUnsupported
+            span: bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+            message: "unsupported or out-of-range SQL data type"
+        })
+        return .None
+    }
+    if !consume_nullable_close(mut state, tokens, unwrap_nullable) { return .None }
+    .Some(store.push_type(dtype))
+}

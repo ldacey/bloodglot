@@ -1,0 +1,64 @@
+/// Projection grouping analysis helpers for GROUP BY ALL resolution.
+namespace bloodglot.ir
+
+/// Parts of a projected expression that decide how GROUP BY ALL treats it.
+pub struct GroupingItem {
+    pub outside_columns: Vec<ExprId>
+    pub has_aggregate: bool
+    pub is_proven: bool
+}
+
+/// Splits a projected expression into aggregates and the columns outside them.
+pub fn Store.scan_grouping_item(store: Store, root: ExprId) -> GroupingItem {
+    let item = GroupingItem { outside_columns: [], has_aggregate: false, is_proven: true }
+    let expr_count = store.exprs.len()
+    let work: Vec<u64> = [root.index()]
+    while (try work.pop()).ok() is .Some(vertex) {
+        if vertex >= expr_count {
+            item.is_proven = false
+            continue
+        }
+        let id = ExprId { raw: vertex.to_u32() }
+        let .Some(node) = store.expr_at(id) else { continue }
+        match node {
+            .Ident { .. } | .ColumnRef { .. } => { item.outside_columns.push(id) },
+            .BuiltinCall { kind, .. } if kind.is_aggregate() => { item.has_aggregate = true },
+            .StringAgg { .. } | .ArrayAgg { .. } => { item.has_aggregate = true },
+            .AggFilter { .. } => { item.has_aggregate = true },
+            .Window { func, .. } => {
+                item.is_proven = false
+                push_window_children(store, id, func, expr_count, mut work)
+            },
+            .Star { .. } | .DynamicCall { .. } | .VendorCall { .. } | .Error { .. } => {
+                item.is_proven = false
+                push_combined_children(store, vertex, expr_count, mut work)
+            },
+            _ => { push_combined_children(store, vertex, expr_count, mut work) },
+        }
+    }
+    item
+}
+
+/// Pushes child vertices of a window expression while excluding the inner aggregate call itself.
+priv fn push_window_children(
+    store: Store,
+    window: ExprId,
+    func: ExprId,
+    expr_count: u64,
+    mut work: Vec<u64>,
+) {
+    let call = if store.expr_at(func) is .Some(.AggFilter { call: filtered, .. }) { filtered } else { func }
+    let children: Vec<u64> = []
+    push_combined_children(store, window.index(), expr_count, mut children)
+    push_combined_children(store, func.index(), expr_count, mut children)
+    if call != func { push_combined_children(store, call.index(), expr_count, mut children) }
+    for child in children {
+        if child != func.index() && child != call.index() { work.push(child) }
+    }
+}
+
+/// Reports whether a projection input groups with GROUP BY ALL.
+pub fn Store.groups_by_all(store: Store, input: RelId) -> bool {
+    let source = if store.rel_at(input) is .Some(.Windows { input: windowed, .. }) { windowed } else { input }
+    store.rel_at(source) is .Some(.Aggregate { by_all, .. }) && by_all
+}

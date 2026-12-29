@@ -1,0 +1,260 @@
+/// Three-tier language catalog, expression frontend metadata, and JSON encoder.
+namespace bloodglot.pipeline
+
+/// Role tier of a language accepted by Bloodglot.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LanguageTier {
+    VerifiedSqlTarget
+    SourceOnlySql
+    SourceOnlyExpression
+}
+
+/// Returns the canonical snake_case identifier of a language tier.
+pub fn LanguageTier.as_str(tier: LanguageTier) -> str {
+    match tier {
+        .VerifiedSqlTarget => "verified_sql_target",
+        .SourceOnlySql => "source_only_sql",
+        .SourceOnlyExpression => "source_only_expression",
+    }
+}
+
+/// Returns the display title of a language tier.
+pub fn LanguageTier.title(tier: LanguageTier) -> str {
+    match tier {
+        .VerifiedSqlTarget => "Verified SQL Targets and Sources",
+        .SourceOnlySql => "Source-Only SQL Dialects",
+        .SourceOnlyExpression => "Source-Only Legacy Expression Frontends",
+    }
+}
+
+/// Returns the supported compilation direction for a language tier.
+pub fn LanguageTier.direction(tier: LanguageTier) -> str {
+    match tier {
+        .VerifiedSqlTarget => "source_and_target",
+        .SourceOnlySql => "source_only",
+        .SourceOnlyExpression => "source_only",
+    }
+}
+
+/// Returns the valid compilation modes for a language tier.
+pub fn LanguageTier.modes(tier: LanguageTier) -> Vec<str> {
+    match tier {
+        .VerifiedSqlTarget | .SourceOnlySql => ["stmt", "expr"],
+        .SourceOnlyExpression => ["expr"],
+    }
+}
+
+/// Source-only legacy expression frontends supported in expression mode.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExpressionFrontend {
+    DataStage
+    MQuery
+    Atl
+    Informatica
+    Ssis
+    Dax
+    Abap
+}
+
+/// Parses an expression frontend name case-insensitively without fallback.
+pub fn ExpressionFrontend.from_name(name: view str) -> Option<ExpressionFrontend> {
+    match ascii_lower(name) {
+        "datastage" | "ds" => .Some(.DataStage),
+        "m_query" | "m" | "powerquery" => .Some(.MQuery),
+        "atl" | "bods" => .Some(.Atl),
+        "informatica" | "infa" | "powercenter" => .Some(.Informatica),
+        "ssis" | "dtsx" => .Some(.Ssis),
+        "dax" | "powerbi_dax" => .Some(.Dax),
+        "abap" | "bw_abap" | "abap_routine" => .Some(.Abap),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical lowercase name of an expression frontend.
+pub fn ExpressionFrontend.as_str(frontend: ExpressionFrontend) -> str {
+    match frontend {
+        .DataStage => "datastage",
+        .MQuery => "m_query",
+        .Atl => "atl",
+        .Informatica => "informatica",
+        .Ssis => "ssis",
+        .Dax => "dax",
+        .Abap => "abap",
+    }
+}
+
+/// Returns every accepted lowercase name for an expression frontend.
+pub fn ExpressionFrontend.aliases(frontend: ExpressionFrontend) -> Vec<str> {
+    match frontend {
+        .DataStage => ["datastage", "ds"],
+        .MQuery => ["m_query", "m", "powerquery"],
+        .Atl => ["atl", "bods"],
+        .Informatica => ["informatica", "infa", "powercenter"],
+        .Ssis => ["ssis", "dtsx"],
+        .Dax => ["dax", "powerbi_dax"],
+        .Abap => ["abap", "bw_abap", "abap_routine"],
+    }
+}
+
+/// Returns all implemented source-only expression frontends in canonical catalog order.
+pub fn ExpressionFrontend.all() -> Vec<ExpressionFrontend> {
+    [
+        .DataStage,
+        .MQuery,
+        .Atl,
+        .Informatica,
+        .Ssis,
+        .Dax,
+        .Abap,
+    ]
+}
+
+/// Reports whether a language name matches one of the source-only expression frontends.
+pub fn is_expression_frontend(name: view str) -> bool {
+    ExpressionFrontend.from_name(name) is .Some(_)
+}
+
+/// Catalog metadata for one supported SQL dialect or legacy expression frontend.
+@derive(Eq, Show)
+pub struct LanguageInfo {
+    pub name: str
+    pub tier: LanguageTier
+    pub direction: str
+    pub modes: Vec<str>
+    pub aliases: Vec<str>
+    pub verification: str
+}
+
+priv fn sql_verification_summary(kind: bloodglot.dialect.Kind) -> str {
+    match kind {
+        .Databricks => "recorded Databricks SQL 2026.49 + sqlglot",
+        .DuckDb => "live DuckDB in gate",
+        .Spark => "on-demand PySpark 4.3 + sqlglot",
+        .Snowflake => "recorded Snowflake 10.44 + sqlglot",
+        _ => "source reader + sqlglot + DuckDB truth vectors",
+    }
+}
+
+/// Returns all 25 implemented languages ordered across the three explicit tiers.
+pub fn language_catalog() -> Vec<LanguageInfo> {
+    let entries: Vec<LanguageInfo> = []
+    let sql_kinds: Vec<bloodglot.dialect.Kind> = bloodglot.dialect.Kind.all()
+
+    for kind in sql_kinds {
+        if kind.is_supported_target() {
+            let tier: LanguageTier = .VerifiedSqlTarget
+            entries.push(LanguageInfo {
+                name: kind.as_str()
+                tier
+                direction: tier.direction()
+                modes: tier.modes()
+                aliases: kind.aliases()
+                verification: sql_verification_summary(kind)
+            })
+        }
+    }
+
+    for kind in sql_kinds {
+        if !kind.is_supported_target() {
+            let tier: LanguageTier = .SourceOnlySql
+            entries.push(LanguageInfo {
+                name: kind.as_str()
+                tier
+                direction: tier.direction()
+                modes: tier.modes()
+                aliases: kind.aliases()
+                verification: sql_verification_summary(kind)
+            })
+        }
+    }
+
+    for frontend in ExpressionFrontend.all() {
+        let tier: LanguageTier = .SourceOnlyExpression
+        entries.push(LanguageInfo {
+            name: frontend.as_str()
+            tier
+            direction: tier.direction()
+            modes: tier.modes()
+            aliases: frontend.aliases()
+            verification: "source-only expression reader + Python reference evaluator"
+        })
+    }
+
+    entries
+}
+
+@derive(std.Json)
+priv struct LanguagePayload {
+    pub name: str
+    pub tier: str
+    pub direction: str
+    pub modes: Vec<str>
+    pub aliases: Vec<str>
+    pub verification: str
+}
+
+@derive(std.Json)
+priv struct TierPayload {
+    pub id: str
+    pub title: str
+    pub direction: str
+    pub modes: Vec<str>
+    pub languages: Vec<str>
+}
+
+@derive(std.Json)
+priv struct LanguageCatalogPayload {
+    pub languages: Vec<LanguagePayload>
+    pub tiers: Vec<TierPayload>
+}
+
+/// Encodes the three-tier catalog of all 25 supported languages as JSON.
+pub fn encode_languages_json() -> str {
+    let catalog: Vec<LanguageInfo> = language_catalog()
+    let languages: Vec<LanguagePayload> = []
+    let verified_names: Vec<str> = []
+    let source_sql_names: Vec<str> = []
+    let expression_names: Vec<str> = []
+
+    for info in catalog {
+        match info.tier {
+            .VerifiedSqlTarget => verified_names.push(info.name.clone()),
+            .SourceOnlySql => source_sql_names.push(info.name.clone()),
+            .SourceOnlyExpression => expression_names.push(info.name.clone()),
+        }
+        languages.push(LanguagePayload {
+            name: info.name.clone()
+            tier: info.tier.as_str()
+            direction: info.direction.clone()
+            modes: info.modes.clone()
+            aliases: info.aliases.clone()
+            verification: info.verification.clone()
+        })
+    }
+
+    let tiers: Vec<TierPayload> = [
+        TierPayload {
+            id: LanguageTier.VerifiedSqlTarget.as_str()
+            title: LanguageTier.VerifiedSqlTarget.title()
+            direction: LanguageTier.VerifiedSqlTarget.direction()
+            modes: LanguageTier.VerifiedSqlTarget.modes()
+            languages: verified_names
+        },
+        TierPayload {
+            id: LanguageTier.SourceOnlySql.as_str()
+            title: LanguageTier.SourceOnlySql.title()
+            direction: LanguageTier.SourceOnlySql.direction()
+            modes: LanguageTier.SourceOnlySql.modes()
+            languages: source_sql_names
+        },
+        TierPayload {
+            id: LanguageTier.SourceOnlyExpression.as_str()
+            title: LanguageTier.SourceOnlyExpression.title()
+            direction: LanguageTier.SourceOnlyExpression.direction()
+            modes: LanguageTier.SourceOnlyExpression.modes()
+            languages: expression_names
+        },
+    ]
+
+    std.json.encode(LanguageCatalogPayload { languages, tiers })
+}

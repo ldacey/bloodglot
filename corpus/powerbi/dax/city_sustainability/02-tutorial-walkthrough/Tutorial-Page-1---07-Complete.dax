@@ -1,0 +1,88 @@
+-- Measure: Tutorial Page 1 - 07 Complete
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+"
+<div style='
+    background: linear-gradient(135deg, #0A1628 0%, #1a2942 100%);
+    border: 1px solid #4A9B9B;
+    border-radius: 6px;
+    padding: 20px;
+    max-width: 280px;
+    margin: 10px auto;
+    box-shadow: 0 6px 24px rgba(0,0,0,0.3);
+    font-family: Segoe UI, sans-serif;
+    color: #ffffff;
+    position: relative;
+'>
+    <div style='
+        font-size: 9px;
+        font-weight: 600;
+        color: #4A9B9B;
+        letter-spacing: 1px;
+        text-transform: uppercase;
+        margin-bottom: 10px;
+    '>Tutorial · Step 7 of 7</div>
+    
+    <div style='
+        font-size: 17px;
+        font-weight: 700;
+        margin-bottom: 10px;
+        line-height: 1.2;
+        color: #ffffff;
+    '>You're Ready to Explore!</div>
+    
+    <div style='
+        font-size: 12px;
+        line-height: 1.4;
+        color: #b8c5d6;
+        margin-bottom: 12px;
+    '>You now have all the knowledge to navigate and analyze the dashboard.</div>
+    
+    <div style='
+        background: rgba(74, 155, 155, 0.1);
+        border-radius: 4px;
+        padding: 10px;
+        margin-bottom: 12px;
+    '>
+        <div style='font-size: 11px; color: #4A9B9B; font-weight: 600; margin-bottom: 6px;'>✨ Key Takeaways:</div>
+        <div style='font-size: 10px; color: #b8c5d6; line-height: 1.4;'>
+            • Use filters to select scope<br>
+            • Explore KPI cards<br>
+            • Select metrics to dive deeper<br>
+            • Switch Trend/Compare/Ranking<br>
+            • Navigate via left sidebar<br>
+            • Hover for tooltips
+        </div>
+    </div>
+    
+    <div style='
+        height: 28px;
+        margin-bottom: 9px;
+    '></div>
+    
+    <div style='
+        font-size: 9px;
+        color: #8a9ab0;
+        text-align: center;
+        font-style: italic;
+    '>Click Tutorial button anytime to revisit</div>
+    
+    <div style='
+        position: absolute;
+        bottom: 12px;
+        right: 12px;
+        width: 40px;
+        height: 2px;
+        background: rgba(74, 155, 155, 0.2);
+        border-radius: 2px;
+    '>
+        <div style='
+            width: 100%;
+            height: 100%;
+            background: #4A9B9B;
+            border-radius: 2px;
+        '></div>
+    </div>
+</div>
+"

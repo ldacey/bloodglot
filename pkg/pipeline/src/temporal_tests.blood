@@ -1,0 +1,69 @@
+namespace bloodglot.pipeline
+
+priv fn typed_sql(source: str, target: bloodglot.dialect.Kind, text: str) -> str {
+    let request: Request = Request.sql(source, target, text)
+    request.allow_unverified_target = true
+    request.column_types = [
+        ColumnType { name: "d", type_sql: "DATE" },
+        ColumnType { name: "ts", type_sql: if source == "tsql" { "DATETIME2" } else { "TIMESTAMP" } },
+        ColumnType { name: "n", type_sql: "INTEGER" },
+    ]
+    let out: Outcome = compile(request)
+    if out.status == .Compiled { out.sql } else { "failed: ${out.reason_code.as_str()}" }
+}
+
+test "pipeline keeps native interval forms on a round trip" {
+    assert sql_text("duckdb", .DuckDb, "SELECT d + INTERVAL 1 DAY, INTERVAL '90 mins', INTERVAL (n) MONTHS FROM t") == "SELECT d + INTERVAL 1 DAY, INTERVAL '90 MINUTE', INTERVAL (n) MONTH FROM t"
+    assert sql_text("snowflake", .Snowflake, "SELECT d + INTERVAL '3' DAYS, d + INTERVAL '3 days' FROM t") == "SELECT d + INTERVAL '3' DAY, d + INTERVAL '3 DAY' FROM t"
+    assert sql_text("mysql", .MySQL, "SELECT DATE_ADD(d, INTERVAL n + 1 DAY) FROM t") == "SELECT DATE_ADD(d, INTERVAL (n + 1) DAY) FROM t"
+    assert sql_text("postgres", .Postgres, "SELECT (a + b) AT TIME ZONE 'UTC' FROM t") == "SELECT (a + b) AT TIME ZONE 'UTC' FROM t"
+}
+
+test "pipeline casts dates so that shifted values keep the source type" {
+    let query: str = "SELECT d + INTERVAL 5 DAY FROM t"
+    assert typed_sql("duckdb", .Databricks, query) == "SELECT CAST(d AS TIMESTAMP) + INTERVAL '5' DAY FROM t"
+    assert typed_sql("duckdb", .Snowflake, query) == "SELECT CAST(d AS TIMESTAMP) + INTERVAL '5 DAY' FROM t"
+    assert typed_sql("spark", .DuckDb, query) == "SELECT CAST(d + INTERVAL '5' DAY AS DATE) FROM t"
+    assert typed_sql("databricks", .DuckDb, query) == "SELECT CAST(d + INTERVAL '5' DAY AS DATE) FROM t"
+    assert typed_sql("databricks", .Spark, query) == "SELECT d + INTERVAL '5' DAY FROM t"
+    assert typed_sql("spark", .Snowflake, query) == "SELECT d + INTERVAL '5 DAY' FROM t"
+    assert typed_sql("duckdb", .Spark, "SELECT ts - INTERVAL '-1 quarter' FROM t") == "SELECT ts + INTERVAL '3' MONTH FROM t"
+    assert typed_sql("duckdb", .Spark, "SELECT ts - INTERVAL (n + 1) HOUR FROM t") == "SELECT DATEADD(HOUR, -(n + 1), ts) FROM t"
+    assert typed_sql("mysql", .DuckDb, "SELECT d - INTERVAL n DAY FROM t") == "SELECT CAST(d - INTERVAL (n) DAY AS DATE) FROM t"
+}
+
+test "pipeline fails closed on intervals without a proven lowering" {
+    assert typed_sql("trino", .DuckDb, "SELECT d + INTERVAL '5' HOUR FROM t") == "failed: operator_ambiguous"
+    assert typed_sql("duckdb", .Snowflake, "SELECT other + INTERVAL 5 DAY FROM t") == "failed: operator_ambiguous"
+    assert typed_sql("duckdb", .Spark, "SELECT d + INTERVAL '1.5 days' FROM t") == "failed: operator_ambiguous"
+    assert typed_sql("duckdb", .Spark, "SELECT COALESCE((INTERVAL 1 DAY), x) FROM t") == "failed: unsupported_construct"
+    assert typed_sql("duckdb", .Spark, "SELECT 1 FROM t WHERE (INTERVAL 1 DAY)") == "failed: unsupported_construct"
+    assert typed_sql("duckdb", .Spark, "SELECT d + (INTERVAL 1 DAY + INTERVAL 1 HOUR) FROM t") == "failed: unsupported_construct"
+    assert typed_sql("duckdb", .Postgres, "SELECT d + INTERVAL 5 DAY FROM t") == "failed: unsupported_construct"
+    assert typed_sql("duckdb", .Spark, "SELECT ts AT TIME ZONE 'UTC' FROM t") == "failed: unsupported_construct"
+}
+
+test "pipeline moves the current timestamp only where the session zone rule matches" {
+    assert sql_text("duckdb", .Databricks, "SELECT CURRENT_TIMESTAMP - INTERVAL '7 days'") == "SELECT CURRENT_TIMESTAMP - INTERVAL '7' DAY"
+    assert sql_text("duckdb", .Snowflake, "SELECT CURRENT_TIMESTAMP - INTERVAL 1 DAY - INTERVAL 2 HOUR") == "SELECT CURRENT_TIMESTAMP - INTERVAL '1 DAY' - INTERVAL '2 HOUR'"
+    assert sql_text("duckdb", .Spark, "SELECT CURRENT_TIMESTAMP - INTERVAL 48 HOUR") == "failed: unsupported_construct"
+    assert sql_text("bigquery", .Spark, "SELECT CURRENT_TIMESTAMP - INTERVAL 1 DAY") == "failed: unsupported_construct"
+}
+
+test "pipeline lowers postgres time zone conversion to duckdb for typed operands" {
+    assert typed_sql("postgres", .DuckDb, "SELECT ts AT TIME ZONE 'America/Denver' FROM t") == "SELECT ts AT TIME ZONE 'America/Denver' FROM t"
+    assert typed_sql("postgres", .DuckDb, "SELECT d AT TIME ZONE 'America/Denver' FROM t") == "failed: unsupported_construct"
+    assert typed_sql("postgres", .DuckDb, "SELECT ts AT TIME ZONE 'UTC+3' FROM t") == "failed: unsupported_construct"
+    assert typed_sql("postgres", .DuckDb, "SELECT ts AT TIME ZONE z FROM t") == "failed: unsupported_construct"
+}
+
+test "pipeline keeps interval window frames native and rejects them across dialects" {
+    let query: str = "SELECT SUM(x) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 7 DAY PRECEDING AND CURRENT ROW) FROM t"
+    assert typed_sql("duckdb", .DuckDb, query) == query
+    assert typed_sql("duckdb", .Databricks, query) == "failed: unsupported_construct"
+    assert typed_sql("duckdb", .Spark, "SELECT SUM(x) FILTER (WHERE INTERVAL 1 DAY) FROM t") == "failed: unsupported_construct"
+}
+
+test "lineage follows interval amounts and time zones" {
+    assert lineage_text("duckdb", "WITH x AS (SELECT a + INTERVAL (b) DAY AS p, c AT TIME ZONE e AS q FROM t) SELECT p, q FROM x") == "p=derived t.a,t.b; q=derived t.c,t.e"
+}

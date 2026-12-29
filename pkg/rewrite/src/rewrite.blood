@@ -1,0 +1,171 @@
+/// Public configuration and entrypoints for cross-dialect SQL and legacy expression lowering.
+namespace bloodglot.rewrite
+
+/// Target lowering configuration flags and explicit node budget override.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub source_dialect: bloodglot.dialect.Kind
+    pub target_dialect: bloodglot.dialect.Kind
+    pub rtrim_comparisons: bool
+    pub budget_limit: u64
+    pub native_passthrough: bool
+    pub reads_sql: bool
+    pub strict_collation: bool = false
+}
+
+/// Returns default lowering options from a source dialect to a target dialect.
+pub fn Options.for_target(source: bloodglot.dialect.Kind, target: bloodglot.dialect.Kind) -> Options {
+    Options {
+        source_dialect: source
+        target_dialect: target
+        rtrim_comparisons: false
+        budget_limit: 0
+        native_passthrough: false
+        reads_sql: true
+        strict_collation: false
+    }
+}
+
+/// Applies all target lowering passes and collects all independent lowering errors and warnings.
+pub fn rewrite_stmt_collecting(
+    mut store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    options: Options,
+    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
+    mut warnings: Vec<bloodglot.ir.Diagnostic>,
+    mut errors: Vec<bloodglot.ir.Diagnostic>,
+) -> bloodglot.ir.StmtId {
+    let orig_expr_count = store.exprs.len()
+    let orig_rel_count = store.rels.len()
+    let input_nodes = orig_expr_count + orig_rel_count
+    store.budget = if options.budget_limit > 0 {
+        bloodglot.ir.OutputBudget.with_limit(options.budget_limit)
+    } else {
+        bloodglot.ir.OutputBudget.for_input(input_nodes)
+    }
+
+    let .Some(stmt) = store.stmt_at(stmt_id) else { return stmt_id }
+    let span = store.stmt_spans.get_cloned(stmt_id.index()) ?? bloodglot.ir.Span.new(0, 0)
+    let (ctx, unqualify_params, unqualify_func) = init_lower_ctx(store, stmt, options, column_types)
+
+    let stack: Vec<WalkVertex> = []
+    match stmt {
+        .Query { rel } | .TableFragment { rel } | .Write { query: rel, .. } => { stack.push(.Rel { id: rel, post: false }) },
+        .ExprFragment { expr } => { stack.push(.Expr { id: expr, post: false }) },
+        .TypeFragment { dtype } => {
+            let declared_dt = store.type_at(dtype) ?? .Unknown
+            let orig_dt = if ctx.target_spec.kind == .TSql || ctx.target_spec.kind == .Netezza { declared_dt } else { declared_dt.to_plain_character() }
+            match rewrite_data_type(orig_dt, ctx.source_spec, ctx.target_spec, span) {
+                .Ok(new_dt) => {
+                    let new_tid = store.push_type(new_dt)
+                    return store.push_stmt(.TypeFragment { dtype: new_tid }, span)
+                },
+                .Err(diag) => {
+                    errors.push(diag)
+                    return stmt_id
+                },
+            }
+        },
+        .CreateNamespace { spec_idx } => {
+            let .Some(declared) = store.write_spec_at(spec_idx) else { return stmt_id }
+            match lower_namespace(store, declared, options, span) {
+                .Ok(lowered) => { return store.push_namespace(lowered, span) },
+                .Err(diag) => {
+                    errors.push(diag)
+                    return stmt_id
+                },
+            }
+        },
+        .CreateFunction { spec_idx } => {
+            if store.function_spec_at(spec_idx) is .Some(fn_spec) {
+                if !fn_spec.body_query.is_none() {
+                    stack.push(.Rel { id: fn_spec.body_query, post: false })
+                } else if !fn_spec.body_expr.is_none() {
+                    stack.push(.Expr { id: fn_spec.body_expr, post: false })
+                }
+                let p_start = fn_spec.params.start.to_u64()
+                for offset in 0..fn_spec.params.len.to_u64() {
+                    let def_e = store.function_params[p_start + offset].default_expr
+                    if !def_e.is_none() { stack.push(.Expr { id: def_e, post: false }) }
+                }
+            }
+        },
+        .Unsupported { .. } => { return stmt_id },
+    }
+
+    if run_lowering_worklist(mut store, mut ctx, mut stack, orig_expr_count, orig_rel_count, unqualify_params, unqualify_func) is .Err(bdiag) {
+        ctx.errors.push(bdiag)
+    }
+    let result = match finalize_lowered_stmt(mut store, ctx, stmt_id, stmt, span) {
+        .Ok(lowered) => lowered,
+        .Err(fdiag) => {
+            ctx.errors.push(fdiag)
+            stmt_id
+        },
+    }
+    for warning in ctx.warnings { warnings.push(warning.clone()) }
+    for err in ctx.errors { errors.push(err.clone()) }
+    result
+}
+
+/// Applies all target lowering passes with optional column type schema and collects non-fatal semantic warnings.
+pub fn rewrite_stmt_with_warnings(
+    mut store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    options: Options,
+    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
+    mut warnings: Vec<bloodglot.ir.Diagnostic>,
+) -> Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> {
+    let errors: Vec<bloodglot.ir.Diagnostic> = []
+    let lowered = rewrite_stmt_collecting(mut store, stmt_id, options, column_types, mut warnings, mut errors)
+    if !errors.is_empty() { return .Err(errors[0].clone()) }
+    .Ok(lowered)
+}
+
+/// Applies all target lowering passes with optional column type schema in iterative topological post-order.
+pub fn rewrite_stmt_with_schema(
+    mut store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    options: Options,
+    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
+) -> Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> {
+    let warnings: Vec<bloodglot.ir.Diagnostic> = []
+    rewrite_stmt_with_warnings(mut store, stmt_id, options, column_types, mut warnings)
+}
+
+/// Applies all target lowering passes in iterative topological post-order over expressions and nested subqueries while enforcing OutputBudget.
+pub fn rewrite_stmt(
+    mut store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    options: Options,
+) -> Result<bloodglot.ir.StmtId, bloodglot.ir.Diagnostic> {
+    let empty_schema = std.SecureMap.with_key<str, bloodglot.ir.DataType>(store.sip_key())
+    rewrite_stmt_with_schema(mut store, stmt_id, options, empty_schema)
+}
+
+/// Applies all target lowering passes to a standalone expression root (such as a stage key or default expression).
+pub fn rewrite_expr(
+    mut store: bloodglot.ir.Store,
+    root: bloodglot.ir.ExprId,
+    options: Options,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let empty_schema = std.SecureMap.with_key<str, bloodglot.ir.DataType>(store.sip_key())
+    rewrite_expr_with_schema(mut store, root, options, empty_schema)
+}
+
+/// Applies all target lowering passes to a standalone expression root with optional column types.
+pub fn rewrite_expr_with_schema(
+    mut store: bloodglot.ir.Store,
+    root: bloodglot.ir.ExprId,
+    options: Options,
+    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if root.is_none() { return .Ok(root) }
+    let span = store.expr_span_at(root) ?? bloodglot.ir.Span.new(0, 0)
+    let tmp_stmt = store.push_stmt(.ExprFragment { expr: root }, span)
+    let lowered_stmt = rewrite_stmt_with_schema(mut store, tmp_stmt, options, column_types)?
+    match store.stmt_at(lowered_stmt) {
+        .Some(.ExprFragment { expr }) => .Ok(expr),
+        _ => .Ok(root),
+    }
+}

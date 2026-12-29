@@ -1,0 +1,523 @@
+/// Pratt expression parser, literal lowering, and column/variable parsing for SSIS.
+namespace bloodglot.frontend.ssis
+
+/// Mutable parser state tracking cursor, budgets, weights, operand kinds, name tables, and diagnostics.
+priv struct Parser {
+    pub cursor: u64
+    pub steps: u64
+    pub max_steps: u64
+    pub max_depth: u32
+    pub max_output_nodes: u64
+    pub weights: Vec<u64>
+    pub kinds: Vec<ValueKind>
+    pub variable_uses: Map<u32, VariableName>
+    pub lineage_uses: Map<u32, VariableName>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+}
+
+/// Reads the token at idx, returning Eof when out of range.
+priv fn peek_at(tokens: Vec<Tok>, idx: u64) -> Tok {
+    tokens.get_cloned(idx) ?? Tok { kind: .Eof, start: 0, len: 0 }
+}
+
+/// Peeks at the current token without advancing the cursor.
+priv fn peek(parser: Parser, tokens: Vec<Tok>) -> Tok {
+    peek_at(tokens, parser.cursor)
+}
+
+/// Appends a diagnostic at span and returns None.
+priv fn fail_at(
+    mut parser: Parser,
+    code: bloodglot.ir.ReasonCode,
+    span: bloodglot.ir.Span,
+    message: str,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(code, span, message))
+    .None
+}
+
+/// Returns the recorded output-node weight of an expression handle.
+priv fn weight_of(parser: Parser, id: bloodglot.ir.ExprId) -> u64 {
+    parser.weights.get_cloned(id.index()) ?? 1
+}
+
+/// Returns the recorded ValueKind of an expression handle.
+priv fn kind_of(parser: Parser, id: bloodglot.ir.ExprId) -> ValueKind {
+    parser.kinds.get_cloned(id.index()) ?? .Unknown
+}
+
+/// Records weight and ValueKind for an expression handle while checking the output budget.
+priv fn record(
+    mut parser: Parser,
+    id: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+    weight: u64,
+    kind: ValueKind,
+) -> Option<bloodglot.ir.ExprId> {
+    if weight > parser.max_output_nodes {
+        return fail_at(mut parser, .LimitOutputNodes, span, "SSIS expanded expression output node budget exceeded")
+    }
+    while parser.weights.len() <= id.index() {
+        parser.weights.push(1)
+        parser.kinds.push(.Unknown)
+    }
+    parser.weights[id.index()] = weight
+    parser.kinds[id.index()] = kind
+    .Some(id)
+}
+
+/// Pushes an expression node into the store and records its weight and kind.
+priv fn push_node(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    node: bloodglot.ir.ExprNode,
+    span: bloodglot.ir.Span,
+    weight: u64,
+    kind: ValueKind,
+) -> Option<bloodglot.ir.ExprId> {
+    let id = store.push_expr(node, span)
+    record(mut parser, id, span, weight, kind)
+}
+
+/// Pushes a CAST expression node into the store and records its weight and target kind.
+priv fn push_cast(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    operand: bloodglot.ir.ExprId,
+    dtype: bloodglot.ir.DataType,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let target_type = store.push_type(dtype)
+    push_node(mut parser, mut store, .Cast { expr: operand, target_type, try_cast: false }, span, 1 + weight_of(parser, operand), kind_from_data_type(dtype))
+}
+
+/// Pushes a BuiltinCall expression node and records its combined weight and kind.
+priv fn push_builtin(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    builtin: bloodglot.ir.BuiltinFunc,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+    kind: ValueKind,
+) -> Option<bloodglot.ir.ExprId> {
+    let weight: u64 = 1
+    for arg in args { weight += weight_of(parser, arg) }
+    let range = store.push_expr_list(args)
+    push_node(mut parser, mut store, .BuiltinCall { kind: builtin, distinct: false, args: range }, span, weight, kind)
+}
+
+/// Pushes a StringLit expression node with Text kind.
+priv fn push_string(mut parser: Parser, mut store: bloodglot.ir.Store, text: view str, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let sym = store.interner.intern(text)
+    push_node(mut parser, mut store, .StringLit { text: sym, national: false }, span, 1, .Text)
+}
+
+/// Lowers SSIS ternary `cond ? when_true : when_false` preserving NULL condition propagation.
+priv fn build_conditional(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    condition: bloodglot.ir.ExprId,
+    when_true: bloodglot.ir.ExprId,
+    when_false: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !settle(mut parser, mut store, condition, .Boolean) {
+        return fail_at(mut parser, .TypeUnsupported, span, "SSIS conditional requires a Boolean condition")
+    }
+    if !settle_pair(mut parser, mut store, when_true, when_false) {
+        return fail_at(mut parser, .OperatorAmbiguous, span, "SSIS conditional branches have incompatible types")
+    }
+
+    let true_kind = kind_of(parser, when_true)
+    let false_kind = kind_of(parser, when_false)
+    let is_pending = kind_is_open(true_kind) && kind_is_open(false_kind) && true_kind != false_kind
+    let kind: ValueKind = if is_pending { .PendingAdd } else { kind_merge(true_kind, false_kind) }
+    let condition_weight = weight_of(parser, condition)
+    let negated = push_node(mut parser, mut store, .Unary { op: .Not, operand: condition }, span, 1 + condition_weight, .Boolean)?
+    let null_lit = push_node(mut parser, mut store, .NullLit, span, 1, .Unknown)?
+    let branches = store.push_case_branches([
+        bloodglot.ir.CaseBranch { when_expr: condition, then_expr: when_true },
+        bloodglot.ir.CaseBranch { when_expr: negated, then_expr: when_false },
+    ])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: null_lit }, span)
+    record(mut parser, id, span, 3 + condition_weight * 2 + weight_of(parser, when_true) + weight_of(parser, when_false), kind)
+}
+
+/// Wraps a compound boolean expression in a Group node before comparing it.
+priv fn isolate_boolean(mut parser: Parser, mut store: bloodglot.ir.Store, id: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let is_compound = match store.expr_at(id) {
+        .Some(.Binary { .. }) | .Some(.IsNull { .. }) => kind_of(parser, id) == .Boolean,
+        _ => false,
+    }
+    if !is_compound { return .Some(id) }
+    push_node(mut parser, mut store, .Group { inner: id }, span, 1 + weight_of(parser, id), .Boolean)
+}
+
+/// Type-checks and lowers an SSIS binary operator expression.
+priv fn build_binary(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let weight = 1 + weight_of(parser, left) + weight_of(parser, right)
+    if op == .And || op == .Or {
+        if !settle(mut parser, mut store, left, .Boolean) || !settle(mut parser, mut store, right, .Boolean) {
+            return fail_at(mut parser, .TypeUnsupported, span, "SSIS logical operators require Boolean operands")
+        }
+        return push_node(mut parser, mut store, .Binary { op, left, right }, span, weight, .Boolean)
+    }
+    if op == .Add {
+        let left_kind = kind_of(parser, left)
+        let right_kind = kind_of(parser, right)
+        if kind_is_open(left_kind) && kind_is_open(right_kind) {
+            return push_node(mut parser, mut store, .Binary { op: .Add, left, right }, span, weight, .PendingAdd)
+        }
+        let known = kind_merge(left_kind, right_kind)
+        if !settle_pair(mut parser, mut store, left, right) || known == .Boolean || known == .Temporal {
+            return fail_at(mut parser, .OperatorAmbiguous, span, "SSIS '+' operands have incompatible types and need an explicit cast")
+        }
+        let add_op: bloodglot.ir.BinaryOp = if known == .Text { .Concat } else { .Add }
+        return push_node(mut parser, mut store, .Binary { op: add_op, left, right }, span, weight, known)
+    }
+    if op == .Sub || op == .Mul || op == .Div || op == .Mod {
+        if !settle(mut parser, mut store, left, .Numeric) || !settle(mut parser, mut store, right, .Numeric) {
+            return fail_at(mut parser, .OperatorAmbiguous, span, "SSIS arithmetic requires numeric operands")
+        }
+        let merged = kind_merge(kind_of(parser, left), kind_of(parser, right))
+        let kind: ValueKind = if merged == .Unknown { .Numeric } else { merged }
+        if op == .Mod && kind == .Real { return fail_at(mut parser, .TypeUnsupported, span, "SSIS '%' requires integer operands") }
+        if op == .Div && kind == .Numeric {
+            return fail_at(mut parser, .OperatorAmbiguous, span, "SSIS '/' with an untyped operand is ambiguous between integer and fractional division")
+        }
+        let math_op: bloodglot.ir.BinaryOp = if op == .Div && kind == .Integer { .IntDiv } else { op }
+        return push_node(mut parser, mut store, .Binary { op: math_op, left, right }, span, weight, kind)
+    }
+    if !settle_pair(mut parser, mut store, left, right) {
+        return fail_at(mut parser, .OperatorAmbiguous, span, "SSIS comparison operands have incompatible types and need an explicit cast")
+    }
+    let isolated = isolate_boolean(mut parser, mut store, left, span)?
+    push_node(mut parser, mut store, .Binary { op, left: isolated, right }, span, weight + 1, .Boolean)
+}
+
+/// Parses a parenthesized argument list for an SSIS function call.
+priv fn parse_call(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    name: view str,
+    start: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.cursor += 1
+    let args: Vec<bloodglot.ir.ExprId> = []
+    if peek(parser, tokens).kind != .RParen {
+        loop {
+            args.push(parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1)?)
+            if peek(parser, tokens).kind != .Comma { break }
+            parser.cursor += 1
+        }
+    }
+    let close = peek(parser, tokens)
+    if close.kind != .RParen {
+        return fail_at(mut parser, .ParseUnexpectedToken, tok_span(close), "expected ')' closing SSIS function call")
+    }
+    parser.cursor += 1
+    lower_function(mut parser, mut store, bloodglot.ir.ascii_upper(name), args, bloodglot.ir.Span.new(start, close.start + close.len))
+}
+
+/// Parses an SSIS decimal or hexadecimal integer literal with optional L/U suffixes.
+priv fn parse_integer_literal(mut parser: Parser, mut store: bloodglot.ir.Store, source: [u8], tok: Tok) -> Option<bloodglot.ir.ExprId> {
+    let span = tok_span(tok)
+    let start = tok.start.to_u64()
+    let end = start + tok.len.to_u64()
+    let has_long = false
+    let has_unsigned = false
+    loop {
+        let last = source[end - 1]
+        if last == 'l' || last == 'L' { has_long = true } else if last == 'u' || last == 'U' { has_unsigned = true } else { break }
+        end -= 1
+    }
+    if has_long && has_unsigned {
+        return fail_at(mut parser, .TypeUnsupported, span, "unsigned 64-bit SSIS literal has no signed BIGINT equivalent")
+    }
+
+    let is_hex = tok.kind == .Hex
+    let digits = source[(if is_hex { start + 2 } else { start })..end]
+    let limit: i64 = if has_long { std.i64.MAX } else if has_unsigned { 4_294_967_295 } else { 2_147_483_647 }
+    let value = parse_integer(digits, if is_hex { 16 } else { 10 }) ?? -1
+    if value < 0 || value > limit {
+        return fail_at(mut parser, .TypeUnsupported, span, "SSIS integer literal overflows its data type")
+    }
+    let id = push_node(mut parser, mut store, .IntLit { value }, span, 1, .Integer)?
+    if has_long || has_unsigned { return push_cast(mut parser, mut store, id, .Int64, span) }
+    .Some(id)
+}
+
+/// Parses an SSIS floating-point or decimal real literal with optional F/L suffixes.
+priv fn parse_real_literal(mut parser: Parser, mut store: bloodglot.ir.Store, source: [u8], tok: Tok) -> Option<bloodglot.ir.ExprId> {
+    let span = tok_span(tok)
+    let start = tok.start.to_u64()
+    let end = start + tok.len.to_u64()
+    let last = source[end - 1]
+    let is_single = last == 'f' || last == 'F'
+    let is_double = last == 'l' || last == 'L'
+    if is_single || is_double { end -= 1 }
+
+    let text = std.bytes.Bytes.with_capacity(end - start + 2)
+    if source[start] == '.' { text.push_byte('0') }
+    for idx in start..end {
+        text.push_byte(source[idx])
+        if source[idx] == '.' && (idx + 1 >= end || !bloodglot.ir.is_ascii_digit(source[idx + 1])) { text.push_byte('0') }
+    }
+    let sym = store.interner.intern(text.to_str() ?? "")
+    let id = push_node(mut parser, mut store, .DecimalLit { text: sym }, span, 1, .Real)?
+    if is_single { return push_cast(mut parser, mut store, id, .Float32, span) }
+    if is_double { return push_cast(mut parser, mut store, id, .Float64, span) }
+    .Some(id)
+}
+
+/// Emits an unqualified column reference node with its inferred ValueKind.
+priv fn push_column(mut parser: Parser, mut store: bloodglot.ir.Store, bindings: [bloodglot.ir.Binding], name: view str, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if name.is_empty() { return fail_at(mut parser, .ParseUnexpectedToken, span, "empty SSIS column identifier") }
+    let kind = resolve_column_kind(store, bindings, "", name)
+    let sym = store.interner.intern(name)
+    push_node(mut parser, mut store, .Ident { name: sym, quoted: !bloodglot.ir.is_simple_sql_ident(name) }, span, 1, kind)
+}
+
+/// Extracts the inner name of a plain or bracketed SSIS column token.
+priv fn column_tok_name(source: [u8], tok: Tok) -> str {
+    let start = tok.start.to_u64()
+    let end = start + tok.len.to_u64()
+    if tok.kind == .Bracketed { bloodglot.ir.slice_utf8(source, start + 1, end - 1) } else { bloodglot.ir.slice_utf8(source, start, end) }
+}
+
+/// Parses a bare or dot-qualified SSIS column reference.
+priv fn parse_column(mut parser: Parser, mut store: bloodglot.ir.Store, source: [u8], tokens: Vec<Tok>, bindings: [bloodglot.ir.Binding], tok: Tok) -> Option<bloodglot.ir.ExprId> {
+    let first = column_tok_name(source, tok)
+    if peek(parser, tokens).kind != .Dot {
+        return push_column(mut parser, mut store, bindings, first, tok_span(tok))
+    }
+
+    parser.cursor += 1
+    let column_tok = peek(parser, tokens)
+    let second = if column_tok.kind == .Ident || column_tok.kind == .Bracketed { column_tok_name(source, column_tok) } else { "" }
+    if first.is_empty() || second.is_empty() {
+        return fail_at(mut parser, .ParseUnexpectedToken, tok_span(column_tok), "expected SSIS column identifier after '.'")
+    }
+    parser.cursor += 1
+
+    let span = bloodglot.ir.Span.new(tok.start, column_tok.start + column_tok.len)
+    if peek(parser, tokens).kind == .Dot {
+        return fail_at(mut parser, .UnsupportedConstruct, span, "SSIS column reference exceeds two identifier segments")
+    }
+    let kind = resolve_column_kind(store, bindings, first, second)
+    let id = store.push_col_ref(
+        bloodglot.ir.ColumnRefSpec {
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            qualifier: store.interner.intern(first)
+            qualifier_quoted: !bloodglot.ir.is_simple_sql_ident(first)
+            column: store.interner.intern(second)
+            column_quoted: !bloodglot.ir.is_simple_sql_ident(second)
+        },
+        span
+    )
+    record(mut parser, id, span, 1, kind)
+}
+
+/// Extracts the column name from an SSIS `#{...Columns[Col]}` lineage reference.
+priv fn lineage_column_name(raw: [u8]) -> str {
+    if raw.len() < 3 || raw[raw.len() - 2] != ']' { return "" }
+    let end = raw.len() - 2
+    let marker: [u8] = ".Columns["
+    loop (c: u64 = end) {
+        if c < marker.len() { break "" }
+        let start = c - marker.len()
+        let is_match = for idx in 0..marker.len() {
+            if raw[start + idx] != marker[idx] { break false }
+        } else {
+            true
+        }
+        if is_match { break bloodglot.ir.slice_utf8(raw, c, end) }
+        continue(c - 1)
+    }
+}
+
+/// Parses an SSIS lineage identifier token and checks for ambiguous column collisions.
+priv fn parse_lineage(mut parser: Parser, mut store: bloodglot.ir.Store, source: [u8], bindings: [bloodglot.ir.Binding], tok: Tok) -> Option<bloodglot.ir.ExprId> {
+    let span = tok_span(tok)
+    let raw = tok_text(source, tok)
+    let column = lineage_column_name(raw)
+    if column.is_empty() { return fail_at(mut parser, .NameUnresolved, span, "SSIS lineage identifier does not name a column") }
+    let identity = VariableName { namespace_name: raw, base_name: column.clone() }
+    if !claim_name(mut store, mut parser.lineage_uses, column, identity) {
+        return fail_at(mut parser, .NameAmbiguous, span, "two SSIS lineage identifiers share one column name")
+    }
+    push_column(mut parser, mut store, bindings, column, span)
+}
+
+/// Parses an SSIS `@Var`, `@[Scope::Var]`, or `$Scope::Param` reference.
+priv fn parse_variable(mut parser: Parser, mut store: bloodglot.ir.Store, source: [u8], bindings: [bloodglot.ir.Binding], tok: Tok) -> Option<bloodglot.ir.ExprId> {
+    let span = tok_span(tok)
+    let name = split_variable(tok_text(source, tok))
+    if name.base_name.is_empty() { return fail_at(mut parser, .ParseUnexpectedToken, span, "empty SSIS variable name") }
+    let found = resolve_variable(store, bindings, name)
+    if found.is_ambiguous || !claim_name(mut store, mut parser.variable_uses, found.emitted, name) {
+        return fail_at(mut parser, .NameAmbiguous, span, "SSIS variable name matches more than one variable")
+    }
+    let sym = store.interner.intern(found.emitted)
+    let style: bloodglot.ir.ParamStyle = if found.is_secret { .SecretRef } else { .Colon }
+    push_node(mut parser, mut store, .Param { name: sym, style }, span, 1, found.kind)
+}
+
+/// Reports whether the `(` at open_idx introduces an SSIS `(DT_*)` type cast.
+priv fn starts_cast(source: [u8], tokens: Vec<Tok>, open_idx: u64) -> bool {
+    let name_tok = peek_at(tokens, open_idx + 1)
+    if name_tok.kind != .Ident || !bloodglot.ir.ascii_upper(tok_text(source, name_tok)).starts_with("DT_") { return false }
+    let after = peek_at(tokens, open_idx + 2).kind
+    if after == .Comma { return true }
+    if after != .RParen { return false }
+    match peek_at(tokens, open_idx + 3).kind {
+        .Int | .Hex | .Real | .String | .Bracketed | .Variable | .Lineage | .Ident | .LParen | .Bang | .Minus | .Plus => true,
+        _ => false,
+    }
+}
+
+/// Parses a primary, unary, or cast SSIS expression.
+priv fn parse_primary(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let tok = peek(parser, tokens)
+    let span = tok_span(tok)
+    let next_kind = peek_at(tokens, parser.cursor + 1).kind
+
+    match tok.kind {
+        .Int | .Hex => { parser.cursor += 1; parse_integer_literal(mut parser, mut store, source, tok) },
+        .Real => { parser.cursor += 1; parse_real_literal(mut parser, mut store, source, tok) },
+        .String => { parser.cursor += 1; push_string(mut parser, mut store, decode_string(source, tok), span) },
+        .Variable => { parser.cursor += 1; parse_variable(mut parser, mut store, source, bindings, tok) },
+        .Lineage => { parser.cursor += 1; parse_lineage(mut parser, mut store, source, bindings, tok) },
+        .Bang | .Minus | .Plus => {
+            parser.cursor += 1
+            let operand = parse_expr(mut parser, mut store, source, tokens, bindings, 70, depth + 1)?
+            let full = bloodglot.ir.Span.new(tok.start, (store.expr_span_at(operand) ?? span).end)
+            let expected: ValueKind = if tok.kind == .Bang { .Boolean } else { .Numeric }
+            if !settle(mut parser, mut store, operand, expected) {
+                return fail_at(mut parser, .TypeUnsupported, full, "operand type is invalid for SSIS unary operator")
+            }
+            let op: bloodglot.ir.UnaryOp = match tok.kind { .Bang => .Not, .Minus => .Neg, _ => .Pos }
+            let operand_kind = kind_of(parser, operand)
+            let kind = if operand_kind == .Unknown { expected } else { operand_kind }
+            push_node(mut parser, mut store, .Unary { op, operand }, full, 1 + weight_of(parser, operand), kind)
+        },
+        .LParen => {
+            if starts_cast(source, tokens, parser.cursor) {
+                parser.cursor += 1
+                let spec = parse_type_spec(mut parser, source, tokens)?
+                let operand = parse_expr(mut parser, mut store, source, tokens, bindings, 70, depth + 1)?
+                let full = bloodglot.ir.Span.new(tok.start, (store.expr_span_at(operand) ?? span).end)
+                return build_cast(mut parser, mut store, spec, operand, full)
+            }
+            parser.cursor += 1
+            let inner = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1)?
+            let close = peek(parser, tokens)
+            if close.kind != .RParen {
+                return fail_at(mut parser, .ParseUnexpectedToken, tok_span(close), "expected closing ')' in SSIS expression")
+            }
+            parser.cursor += 1
+            push_node(mut parser, mut store, .Group { inner }, bloodglot.ir.Span.new(tok.start, close.start + close.len), 1 + weight_of(parser, inner), kind_of(parser, inner))
+        },
+        .Ident | .Bracketed => {
+            parser.cursor += 1
+            let upper = if tok.kind == .Ident { bloodglot.ir.ascii_upper(tok_text(source, tok)) } else { "" }
+            if upper == "NULL" {
+                if next_kind != .LParen {
+                    return fail_at(mut parser, .ParseUnexpectedToken, span, "SSIS null literals require a data type such as NULL(DT_I4)")
+                }
+                parser.cursor += 1
+                let spec = parse_type_spec(mut parser, source, tokens)?
+                let null_lit = push_node(mut parser, mut store, .NullLit, span, 1, .Unknown)?
+                return push_cast(mut parser, mut store, null_lit, spec.dtype, span)
+            }
+            if next_kind == .LParen {
+                return parse_call(mut parser, mut store, source, tokens, bindings, column_tok_name(source, tok), tok.start, depth)
+            }
+            if (upper == "TRUE" || upper == "FALSE") && next_kind != .Dot {
+                return push_node(mut parser, mut store, .BoolLit { value: upper == "TRUE" }, span, 1, .Boolean)
+            }
+            parse_column(mut parser, mut store, source, tokens, bindings, tok)
+        },
+        .Eof => fail_at(mut parser, .ParseIncomplete, span, "unexpected end of SSIS expression"),
+        _ => fail_at(mut parser, .ParseUnexpectedToken, span, "unexpected token in SSIS expression"),
+    }
+}
+
+/// Returns the Pratt binding power and binary operator for an SSIS infix token.
+priv fn infix_binding(kind: TokKind) -> Option<(u8, bloodglot.ir.BinaryOp)> {
+    match kind {
+        .Or => .Some((10, .Or)),
+        .And => .Some((20, .And)),
+        .Eq => .Some((30, .Eq)),
+        .Neq => .Some((30, .Neq)),
+        .Lt => .Some((40, .Lt)),
+        .Lte => .Some((40, .Lte)),
+        .Gt => .Some((40, .Gt)),
+        .Gte => .Some((40, .Gte)),
+        .Plus => .Some((50, .Add)),
+        .Minus => .Some((50, .Sub)),
+        .Star => .Some((60, .Mul)),
+        .Slash => .Some((60, .Div)),
+        .Percent => .Some((60, .Mod)),
+        _ => .None,
+    }
+}
+
+/// Parses an SSIS expression at or above min_bp using Pratt precedence climbing.
+priv fn parse_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    min_bp: u8,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.steps += 1
+    let first = peek(parser, tokens)
+    if parser.steps > parser.max_steps { return fail_at(mut parser, .LimitSteps, tok_span(first), "SSIS parser step budget exceeded") }
+    if depth > parser.max_depth { return fail_at(mut parser, .LimitDepth, tok_span(first), "SSIS nesting depth limit exceeded") }
+
+    let lhs = parse_primary(mut parser, mut store, source, tokens, bindings, depth)?
+    loop (acc: bloodglot.ir.ExprId = lhs) {
+        let look = peek(parser, tokens)
+        if look.kind == .Question {
+            if min_bp > 5 { break .Some(acc) }
+            parser.cursor += 1
+            let when_true = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1)?
+            let colon = peek(parser, tokens)
+            if colon.kind != .Colon {
+                break fail_at(mut parser, .ParseUnexpectedToken, tok_span(colon), "expected ':' in SSIS conditional expression")
+            }
+            parser.cursor += 1
+            let when_false = parse_expr(mut parser, mut store, source, tokens, bindings, 5, depth + 1)?
+            let cond_span = bloodglot.ir.Span.new(first.start, (store.expr_span_at(when_false) ?? tok_span(look)).end)
+            continue(build_conditional(mut parser, mut store, acc, when_true, when_false, cond_span)?)
+        }
+        let .Some((bp, op)) = infix_binding(look.kind) else { break .Some(acc) }
+        if bp < min_bp { break .Some(acc) }
+        parser.cursor += 1
+        let rhs = parse_expr(mut parser, mut store, source, tokens, bindings, bp + 1, depth + 1)?
+        let op_span = bloodglot.ir.Span.new(first.start, (store.expr_span_at(rhs) ?? tok_span(look)).end)
+        continue(build_binary(mut parser, mut store, op, acc, rhs, op_span)?)
+    }
+}

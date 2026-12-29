@@ -1,0 +1,8 @@
+-- Measure: Rank Context
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR TotalCitiesGlobal = CALCULATE(COUNTROWS('City Lookup'), ALL('City Lookup'))
+RETURN
+"out of " & TotalCitiesGlobal & " cities"

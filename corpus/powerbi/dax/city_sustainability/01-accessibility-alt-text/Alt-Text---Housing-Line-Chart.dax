@@ -1,0 +1,30 @@
+-- Measure: Alt Text - Housing Line Chart
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR CityName = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR TrendValue = [Analysis - Trend Direction (Housing)]
+VAR PctChange = [Analysis - Period Change % (Housing)]
+VAR CurrentValue = CALCULATE([Avg Housing Affordability], 'City Metrics'[Year] = 2024)
+VAR PeakYear = [Analysis - Peak Year (Housing)]
+VAR LowestYear = [Analysis - Lowest Year (Housing)]
+VAR BenchmarkValue = [Page 2 - Avg Global Housing Affordability (All Cities)]
+
+
+VAR TrendInterpretation = 
+    SWITCH(
+        TrendValue,
+        "improving", "declining (improving affordability)",
+        "declining", "increasing (declining affordability)",
+        "stable"
+    )
+
+VAR AltText = 
+    "Line chart showing Housing Affordability trends for " & CityName & " from 2015 to 2024. " &
+    "The trend is " & TrendInterpretation & " with " & FORMAT(ABS(PctChange), "0.0%") & " change over the period. " &
+    "Current 2024 value is " & FORMAT(CurrentValue, "0.0") & " (lower values indicate better affordability). " &
+    "Best affordability year: " & PeakYear & ", Worst affordability year: " & LowestYear & ". " &
+    "Horizontal benchmark line shows all cities average at " & FORMAT(BenchmarkValue, "0.0") & "."
+
+RETURN
+AltText

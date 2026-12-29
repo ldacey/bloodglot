@@ -1,0 +1,213 @@
+/// Portability guards for T-SQL legacy DATETIME/SMALLDATETIME rounding and default text formatting.
+namespace bloodglot.rewrite
+
+/// Returns the shared temporal ValueKind across non-null branch items when all agree.
+priv fn shared_temporal_kind(items: [ValueKind]) -> Option<ValueKind> {
+    let shared = ValueKind.Null
+    for kind in items {
+        if kind == .Null { continue }
+        if !is_temporal_kind(kind) || (shared != .Null && kind != shared) { return .None }
+        shared = kind
+    }
+    if shared == .Null { .None } else { .Some(shared) }
+}
+
+/// Reports whether any expression in items has LegacyTimestamp kind.
+priv fn has_legacy_kind(items: Vec<bloodglot.ir.ExprId>, kinds: Vec<ValueKind>) -> bool {
+    for item in items {
+        if get_kind(kinds, item) == .LegacyTimestamp { return true }
+    }
+    false
+}
+
+/// Iteratively checks whether an expression subtree reads CURRENT_TIMESTAMP.
+priv fn reads_clock(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId) -> bool {
+    let work: Vec<bloodglot.ir.ExprId> = [root]
+    while (try work.pop()).ok() is .Some(current) {
+        if store.expr_at(current) is .Some(.BuiltinCall { kind: .CurrentTimestamp, .. }) { return true }
+        store.collect_child_exprs(current, mut work)
+    }
+    false
+}
+
+/// Reports whether DATETIME stores the time in a text literal without rounding it.
+priv fn keeps_literal_time(text: str, whole_minutes: bool) -> bool {
+    let raw: [u8] = text
+    let colons: u64 = 0
+    let seconds: u64 = 0
+    let digits: u64 = 0
+    let fraction: u64 = 0
+    let in_fraction = false
+    for b in raw {
+        if b == ':' {
+            colons += 1
+        } else if b == '.' && colons > 0 {
+            in_fraction = true
+        } else if b >= '0' && b <= '9' && in_fraction {
+            digits += 1
+            if digits > 3 { return false }
+            fraction = fraction * 10 + (b - '0').to_u64()
+        } else if b >= '0' && b <= '9' && colons == 2 {
+            seconds = seconds * 10 + (b - '0').to_u64()
+        }
+    }
+    if colons > 2 { return false }
+    if whole_minutes { return seconds == 0 && fraction == 0 }
+    let last: u64 = if digits == 3 { fraction % 10 } else { 0 }
+    last == 0 || last == 3 || last == 7
+}
+
+/// Validates casts to or from T-SQL DATETIME/SMALLDATETIME and string formatting casts.
+priv fn check_datetime_cast(
+    store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    kind: ValueKind,
+    dtype: bloodglot.ir.DataType,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.source_dialect == opts.target_dialect { return .Ok(()) }
+    if dtype.is_string() { return check_default_text_cast(kind, dtype, opts, span) }
+    if opts.source_dialect != .TSql || kind == .Null { return .Ok(()) }
+
+    let is_small = dtype == .SmallDateTime
+    if dtype == .DateTime || is_small {
+        if kind == .Date || (reads_clock(store, expr) && !is_small) { return .Ok(()) }
+        if kind == .LegacyTimestamp && !is_small { return .Ok(()) }
+        if literal_text(store, peel_groups(store, expr)) is .Some(text) && keeps_literal_time(text, is_small) { return .Ok(()) }
+        return .Err(rejection(
+            if kind == .Unknown { .OperatorAmbiguous } else { .UnsupportedConstruct },
+            span,
+            "a cast to DATETIME or SMALLDATETIME can round this value; pass the operand type in column_types"
+        ))
+    }
+    if kind != .LegacyTimestamp || dtype == .Date { return .Ok(()) }
+    let is_timestamp = kind_from_data_type(dtype) == .Timestamp || kind_from_data_type(dtype) == .TimestampTz
+    if is_timestamp && reads_clock(store, expr) { return .Ok(()) }
+    .Err(rejection(.UnsupportedConstruct, span, "a cast from DATETIME adds fraction digits or counts days on T-SQL only"))
+}
+
+/// Rejects default temporal-to-text casts whose formatting differs between T-SQL and ISO targets.
+priv fn check_default_text_cast(
+    kind: ValueKind,
+    dtype: bloodglot.ir.DataType,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.source_dialect != .TSql && opts.target_dialect != .TSql { return .Ok(()) }
+    let other = if opts.source_dialect == .TSql { opts.target_dialect } else { opts.source_dialect }
+    let has_iso_text = other == .DuckDb || is_spark_family(other)
+    let width: u32 = match dtype.to_plain_character() {
+        .Varchar { max_len } => max_len,
+        .Char { len } => len,
+        _ => 0,
+    }
+    let same_prefix: u32 = match kind {
+        .Timestamp => 19,
+        .Time => 8,
+        .LegacyTimestamp | .TimestampTz => 0,
+        _ => { return .Ok(()) },
+    }
+    if has_iso_text && width > 0 && width <= same_prefix { return .Ok(()) }
+    .Err(rejection(.UnsupportedConstruct, span, "the default text of this date and time type differs from T-SQL; use a CONVERT style"))
+}
+
+/// Returns child operands of a node that implicitly stringify temporal values in T-SQL.
+priv fn text_operands(store: bloodglot.ir.Store, node: bloodglot.ir.ExprNode) -> Vec<bloodglot.ir.ExprId> {
+    match node {
+        .BuiltinCall { kind, args, .. } => match kind {
+            .Upper | .Lower | .Length | .Left | .Right | .Replace | .RegexpReplace | .Repeat | .Concat | .ConcatWs | .SplitPart | .StrPosition => list_items(store, args),
+            _ => [],
+        },
+        .Substring { args } | .Pad { args, .. } | .VendorCall { args, .. } => list_items(store, args),
+        .Trim { expr, .. } => [expr],
+        .Binary { op: .Concat, left, right } => [left, right],
+        .Like { spec_idx } => if store.like_spec_at(spec_idx) is .Some(like) { [like.expr, like.pattern] } else { [] },
+        _ => [],
+    }
+}
+
+/// Returns child operands compared for equality or ordering by a node.
+priv fn compared_operands(store: bloodglot.ir.Store, node: bloodglot.ir.ExprNode) -> Vec<bloodglot.ir.ExprId> {
+    match node {
+        .Binary { op, left, right } => match op {
+            .Eq | .Neq | .Lt | .Lte | .Gt | .Gte => [left, right],
+            _ => [],
+        },
+        .IsDistinctFrom { left, right, .. } | .NullIf { left, right } => [left, right],
+        .InList { items, .. } | .Between { items, .. } => list_items(store, items),
+        _ => [],
+    }
+}
+
+/// Materializes an IR ListRange of expression ids into a Vec.
+priv fn list_items(store: bloodglot.ir.Store, range: bloodglot.ir.ListRange) -> Vec<bloodglot.ir.ExprId> {
+    let items: Vec<bloodglot.ir.ExprId> = []
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() { items.push(store.expr_lists[start + offset]) }
+    items
+}
+
+/// Reports whether a DATEADD node shifts by millisecond or microsecond units below DATETIME resolution.
+priv fn moves_below_datetime_step(store: bloodglot.ir.Store, node: bloodglot.ir.ExprNode) -> bool {
+    let .BuiltinCall { kind: .DateAdd, args, .. } = node else { return false }
+    if args.len == 0 { return false }
+    match store.expr_at(store.expr_lists[args.start.to_u64()]) {
+        .Some(.DatePartLit { part }) => part == .Millisecond || part == .Microsecond,
+        _ => false,
+    }
+}
+
+/// Rejects T-SQL text, comparison, and arithmetic rules of DATETIME that other dialects do not share.
+priv fn check_tsql_datetime_use(
+    store: bloodglot.ir.Store,
+    node: bloodglot.ir.ExprNode,
+    opts: Options,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    kinds: Vec<ValueKind>,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.source_dialect != .TSql || opts.target_dialect == .TSql { return .Ok(()) }
+    for operand in text_operands(store, node) {
+        match get_kind(kinds, map_expr(expr_map, operand)) {
+            .Timestamp | .LegacyTimestamp | .TimestampTz | .Time => {
+                return .Err(rejection(.UnsupportedConstruct, span, "T-SQL reads this date and time value as text in its default style"))
+            },
+            _ => {},
+        }
+    }
+
+    let compared: Vec<bloodglot.ir.ExprId> = []
+    for operand in compared_operands(store, node) { compared.push(map_expr(expr_map, operand)) }
+    let legacy = false
+    for operand in compared {
+        if get_kind(kinds, operand) == .LegacyTimestamp { legacy = true }
+    }
+    if legacy {
+        for operand in compared {
+            let kind = get_kind(kinds, operand)
+            let is_finer = kind == .Timestamp || kind == .TimestampTz
+            let rounds_text = literal_text(store, peel_groups(store, operand)) is .Some(text) && !keeps_literal_time(text, false)
+            if (is_finer && !compares_with_clock(store, compared)) || rounds_text {
+                return .Err(rejection(.UnsupportedConstruct, span, "T-SQL rounds DATETIME to .000, .003, or .007 seconds before this comparison"))
+            }
+        }
+    }
+
+    if moves_below_datetime_step(store, node) {
+        for operand in list_items(store, match node { .BuiltinCall { args, .. } => args, _ => bloodglot.ir.LIST_EMPTY }) {
+            if get_kind(kinds, map_expr(expr_map, operand)) == .LegacyTimestamp {
+                return .Err(rejection(.UnsupportedConstruct, span, "DATETIME rounds the result of a shift by milliseconds"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Reports whether any compared operand reads CURRENT_TIMESTAMP.
+priv fn compares_with_clock(store: bloodglot.ir.Store, operands: Vec<bloodglot.ir.ExprId>) -> bool {
+    for operand in operands {
+        if reads_clock(store, operand) { return true }
+    }
+    false
+}

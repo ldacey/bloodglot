@@ -1,0 +1,606 @@
+/// Table references, FROM/JOIN clauses, comma-join folding, and GROUP BY elements.
+namespace bloodglot.syntax
+
+/// Parses an explicit `AS alias` or implicit relation alias after a table or subquery.
+priv fn parse_relation_alias(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    missing_as_msg: str,
+) -> Option<(bloodglot.ir.SymId, bool, Option<u32>)> {
+    if token_is_keyword(source, peek(state, tokens), "AS") {
+        state.cursor += 1
+        let .Some((a, q, sp)) = parse_name(mut state, mut store, source, tokens, .Relation) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, missing_as_msg)
+            return .None
+        }
+        return .Some((a, q, .Some(sp.end)))
+    }
+    if !can_be_implicit_alias(source, peek(state, tokens), state.spec) {
+        return .Some((bloodglot.ir.SYM_NONE, false, .None))
+    }
+    let cand_tok = peek(state, tokens)
+    let cand_upper = token_upper(source, cand_tok)
+    let next_upper = token_upper(source, peek_offset(state, tokens, 1))
+    if state.spec.kind == .ClickHouse && cand_tok.kind == .Ident
+        && (cand_upper == "FINAL" || cand_upper == "PREWHERE" || cand_upper == "SETTINGS" || cand_upper == "FORMAT") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ClickHouse table or query modifier is not yet modeled")
+        return .None
+    }
+    if cand_tok.kind == .Ident && is_unsupported_join_modifier(cand_upper) && is_join_start_keyword(next_upper) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported JOIN modifier is not yet modeled")
+        return .None
+    }
+    if parse_name(mut state, mut store, source, tokens, .Relation) is .Some((a, q, sp)) {
+        return .Some((a, q, .Some(sp.end)))
+    }
+    .Some((bloodglot.ir.SYM_NONE, false, .None))
+}
+
+/// Parses a `[LATERAL] (query) [AS alias]` derived table scan in FROM.
+priv fn parse_derived_table(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start: u32,
+    lateral: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    state.cursor += 1
+    let .Some(sub_rel) = parse_query(mut state, mut store, source, tokens, depth + 1) else { return .None }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing derived table")
+        return .None
+    }
+    state.cursor += 1
+    let .Some((alias, alias_quoted, alias_end)) = parse_relation_alias(mut state, mut store, source, tokens, "expected alias name after AS") else { return .None }
+    let end_pos = alias_end ?? (close.start + close.len)
+    let scan = store.push_rel(.SubqueryScan { rel: sub_rel, alias, alias_quoted, lateral }, bloodglot.ir.Span.new(start, end_pos))
+    parse_column_aliases(mut state, mut store, source, tokens, scan, !alias.is_none())
+}
+
+/// Parses a FROM table reference, derived subquery, bare VALUES table, or table function.
+priv fn parse_table_ref(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    if !check_depth(mut state, tokens, depth) { return .None }
+    let start_tok = peek(state, tokens)
+    if is_table_function_start(source, start_tok, peek_offset(state, tokens, 1)) {
+        return parse_prefixed_table_function(mut state, mut store, source, tokens, depth)
+    }
+
+    let lateral = token_is_keyword(source, start_tok, "LATERAL")
+    if lateral {
+        if !bloodglot.dialect.supports_lateral_subquery(state.spec.kind) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect has no LATERAL derived table")
+            return .None
+        }
+        state.cursor += 1
+    }
+    if (state.spec.kind == .Postgres || state.spec.kind == .Redshift) && start_tok.kind == .Ident && token_is_keyword(source, start_tok, "ONLY") {
+        let next_tok = peek_offset(state, tokens, 1)
+        if next_tok.kind == .LParen || can_be_implicit_alias(source, next_tok, state.spec) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ONLY table modifier is not yet modeled")
+            return .None
+        }
+    }
+    if (state.spec.kind == .Databricks || state.spec.kind == .Spark) && start_tok.kind == .Ident && token_is_keyword(source, start_tok, "STREAM") {
+        let next_tok = peek_offset(state, tokens, 1)
+        if next_tok.kind == .LParen || can_be_implicit_alias(source, next_tok, state.spec) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "STREAM table modifier is not yet modeled")
+            return .None
+        }
+    }
+    if lateral || start_tok.kind == .LParen {
+        return parse_derived_table(mut state, mut store, source, tokens, start_tok.start, lateral, depth)
+    }
+    if bloodglot.dialect.has_bare_values_table(state.spec.kind) && starts_values(state, source, tokens) {
+        return parse_bare_values_table(mut state, mut store, source, tokens, depth)
+    }
+    parse_table_scan(mut state, mut store, source, tokens, start_tok, depth)
+}
+
+/// Parses a qualified table scan (or unqualified table function call) in FROM.
+priv fn parse_table_scan(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start_tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    let .Some((p1, q1, s1)) = parse_name(mut state, mut store, source, tokens, .Relation) else {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected table name")
+        return .None
+    }
+
+    let catalog = bloodglot.ir.SYM_NONE
+    let catalog_quoted = false
+    let schema = bloodglot.ir.SYM_NONE
+    let schema_quoted = false
+    let table = p1
+    let table_quoted = q1
+    let end_pos = s1.end
+
+    if peek(state, tokens).kind == .Dot {
+        state.cursor += 1
+        let .Some((p2, q2, s2)) = parse_ident_sym(mut state, mut store, source, tokens, true) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected table name after '.'")
+            return .None
+        }
+        schema = p1
+        schema_quoted = q1
+        table = p2
+        table_quoted = q2
+        end_pos = s2.end
+        if peek(state, tokens).kind == .Dot {
+            state.cursor += 1
+            let .Some((p3, q3, s3)) = parse_ident_sym(mut state, mut store, source, tokens, true) else {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected table name after second '.'")
+                return .None
+            }
+            catalog = p1
+            catalog_quoted = q1
+            schema = p2
+            schema_quoted = q2
+            table = p3
+            table_quoted = q3
+            end_pos = s3.end
+        }
+    } else if state.spec.kind == .BigQuery && q1 {
+        if store.interner.resolve(p1) is .Some(raw_bq) && raw_bq.contains(".") {
+            let parts = raw_bq.to_owned().split(".")
+            let valid_parts = parts.len() == 2 || parts.len() == 3
+            for seg in parts { if seg.is_empty() { valid_parts = false } }
+            if valid_parts {
+                let offset: u64 = if parts.len() == 3 { 1 } else { 0 }
+                if parts.len() == 3 {
+                    catalog = store.interner.intern(parts[0])
+                    catalog_quoted = part_needs_quoting(parts[0])
+                }
+                schema = store.interner.intern(parts[offset])
+                schema_quoted = part_needs_quoting(parts[offset])
+                table = store.interner.intern(parts[offset + 1])
+                table_quoted = part_needs_quoting(parts[offset + 1])
+            }
+        }
+    }
+
+    if peek(state, tokens).kind == .LParen {
+        let path = bloodglot.ir.TableScanSpec {
+            catalog, catalog_quoted, schema, schema_quoted, table, table_quoted
+            alias: bloodglot.ir.SYM_NONE, alias_quoted: false
+        }
+        return parse_table_function(mut state, mut store, source, tokens, path, false, false, start_tok.start, depth)
+    }
+
+    let .Some((alias, alias_quoted, alias_end)) = parse_relation_alias(mut state, mut store, source, tokens, "expected table alias after AS") else { return .None }
+    end_pos = alias_end ?? end_pos
+    let post_tok = peek(state, tokens)
+    if token_is_keyword(source, post_tok, "PIVOT") || token_is_keyword(source, post_tok, "UNPIVOT") || token_is_keyword(source, post_tok, "TABLESAMPLE") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "table modifier clause is not yet modeled")
+        return .None
+    }
+
+    let scan = store.push_table_scan(
+        bloodglot.ir.TableScanSpec { catalog, catalog_quoted, schema, schema_quoted, table, table_quoted, alias, alias_quoted },
+        bloodglot.ir.Span.new(s1.start, end_pos)
+    )
+    parse_column_aliases(mut state, mut store, source, tokens, scan, !alias.is_none())
+}
+
+/// Records the lowercase exposed alias or table name of a relation in FROM.
+priv fn push_relation_name(store: bloodglot.ir.Store, rel: bloodglot.ir.RelId, mut names: Vec<str>) {
+    let symbol = match store.rel_at(rel) {
+        .Some(.TableScan { spec_idx }) => {
+            let .Some(scan) = store.table_scan_at(spec_idx) else { return }
+            if scan.alias.is_none() { scan.table } else { scan.alias }
+        },
+        .Some(.SubqueryScan { alias, .. }) => alias,
+        .Some(.TableFunction { spec_idx }) => {
+            let .Some(called) = store.table_function_at(spec_idx) else { return }
+            called.function.alias
+        },
+        _ => bloodglot.ir.SYM_NONE,
+    }
+    if store.interner.resolve(symbol) is .Some(name) { names.push(ascii_lower(name)) }
+}
+
+/// Preserves backtick quoting on a BigQuery table path shadowed by an earlier relation alias.
+priv fn keep_shadowed_path_quoted(
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    path_tok: Token,
+    rel: bloodglot.ir.RelId,
+    names: Vec<str>,
+    kind: bloodglot.dialect.Kind,
+) -> bloodglot.ir.RelId {
+    if kind != .BigQuery || path_tok.kind != .QuotedIdent { return rel }
+    if !decode_quoted_ident(source, path_tok).contains(".") { return rel }
+    let .Some(.TableScan { spec_idx }) = store.rel_at(rel) else { return rel }
+    let .Some(scan) = store.table_scan_at(spec_idx) else { return rel }
+
+    let head = if scan.catalog.is_none() { scan.schema } else { scan.catalog }
+    let head_name = if store.interner.resolve(head) is .Some(name) { ascii_lower(name) } else { "" }
+    if head_name.is_empty() || !names.contains(head_name) { return rel }
+
+    scan.catalog_quoted = !scan.catalog.is_none()
+    scan.schema_quoted = true
+    scan.table_quoted = true
+    store.push_table_scan(scan, bloodglot.ir.Span.new(path_tok.start, path_tok.start + path_tok.len))
+}
+
+/// Folds one comma-separated join group into the FROM plan respecting ANSI join precedence.
+priv fn fold_comma_group(
+    mut store: bloodglot.ir.Store,
+    preceding: bloodglot.ir.RelId,
+    group_head: bloodglot.ir.RelId,
+    group_joins: Vec<bloodglot.ir.JoinSpec>,
+    kind: bloodglot.dialect.Kind,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.RelId {
+    let comma_binds_equally = kind == .Databricks || kind == .Spark || kind == .Hive || kind == .BigQuery || kind == .SQLite
+    let keeps_group_rows = false
+    for join in group_joins {
+        if join.kind == .Right || join.kind == .Full || join.natural { keeps_group_rows = true }
+    }
+    let nests_group = !preceding.is_none() && keeps_group_rows && !comma_binds_equally
+
+    let plan = group_head
+    if !preceding.is_none() && !nests_group { plan = push_cross_join(mut store, preceding, group_head, span) }
+    for join in group_joins {
+        plan = store.push_join(
+            bloodglot.ir.JoinSpec {
+                left: plan, right: join.right, kind: join.kind, natural: join.natural
+                condition: join.condition, using_cols: join.using_cols
+            },
+            span
+        )
+    }
+    if nests_group { push_cross_join(mut store, preceding, plan, span) } else { plan }
+}
+
+/// Appends a CROSS JOIN relational node between left and right.
+priv fn push_cross_join(
+    mut store: bloodglot.ir.Store,
+    left: bloodglot.ir.RelId,
+    right: bloodglot.ir.RelId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.RelId {
+    store.push_join(
+        bloodglot.ir.JoinSpec {
+            left, right, kind: .Cross, natural: false
+            condition: bloodglot.ir.EXPR_NONE, using_cols: bloodglot.ir.LIST_EMPTY
+        },
+        span
+    )
+}
+
+/// Reports whether tok terminates an element inside GROUP BY.
+priv fn is_grouping_delimiter(source: [u8], tok: Token) -> bool {
+    match tok.kind {
+        .Comma | .RParen | .Semicolon | .Eof => true,
+        .Ident => match token_upper(source, tok) {
+            "HAVING" | "WINDOW" | "QUALIFY" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "UNION" | "INTERSECT" | "EXCEPT" | "INTO" | "FOR" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Parses a `ROLLUP(...)`, `CUBE(...)`, or `GROUPING SETS (...)` combinator body.
+priv fn parse_grouping_combinator(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    kind: bloodglot.ir.GroupingKind,
+    start: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let allow_nested = kind == .Sets
+    let items: Vec<bloodglot.ir.ExprId> = []
+    if peek(state, tokens).kind == .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "grouping set clause requires at least one element")
+        return .None
+    }
+    loop {
+        let .Some(item) = parse_grouping_element(mut state, mut store, source, tokens, allow_nested, allow_nested, depth + 1) else { return .None }
+        items.push(item)
+        if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing grouping set clause")
+        return .None
+    }
+    state.cursor += 1
+    let range = store.push_expr_list(items)
+    .Some(store.push_expr(.GroupingSet { kind, items: range }, bloodglot.ir.Span.new(start, close.start + close.len)))
+}
+
+/// Parses a parenthesized grouping tuple `()`, `(a, b)`, or grouped expression in GROUP BY.
+priv fn parse_paren_grouping_element(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start: u32,
+    allows_ansi: bool,
+    in_sets: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let next = peek_offset(state, tokens, 1)
+    if next.kind == .RParen {
+        if !allows_ansi {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "empty grouping set () is not supported in this dialect")
+            return .None
+        }
+        state.cursor += 2
+        return .Some(store.push_expr(.GroupingSet { kind: .Tuple, items: bloodglot.ir.LIST_EMPTY }, bloodglot.ir.Span.new(start, next.start + next.len)))
+    }
+    state.cursor += 1
+    let .Some(first) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    if peek(state, tokens).kind == .Comma {
+        if !allows_ansi {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "composite grouping set is not supported in this dialect")
+            return .None
+        }
+        let items: Vec<bloodglot.ir.ExprId> = [first]
+        while peek(state, tokens).kind == .Comma {
+            state.cursor += 1
+            let .Some(elem) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            items.push(elem)
+        }
+        let close = peek(state, tokens)
+        if close.kind != .RParen {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing composite grouping set")
+            return .None
+        }
+        state.cursor += 1
+        let range = store.push_expr_list(items)
+        return .Some(store.push_expr(.GroupingSet { kind: .Tuple, items: range }, bloodglot.ir.Span.new(start, close.start + close.len)))
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing grouping expression")
+        return .None
+    }
+    state.cursor += 1
+    let group_span = bloodglot.ir.Span.new(start, close.start + close.len)
+    if in_sets && is_grouping_delimiter(source, peek(state, tokens)) {
+        return .Some(store.push_expr(.GroupingSet { kind: .Tuple, items: store.push_expr_list([first]) }, group_span))
+    }
+    let grouped = store.push_expr(.Group { inner: first }, group_span)
+    parse_expr_infix(mut state, mut store, source, tokens, grouped, 0, depth)
+}
+
+/// Parses one GROUP BY element (ROLLUP, CUBE, GROUPING SETS, tuple, or expression).
+priv fn parse_grouping_element(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    allow_combinators: bool,
+    in_sets: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if !check_depth(mut state, tokens, depth) || !charge_step(mut state, tokens) { return .None }
+    let tok = peek(state, tokens)
+    let start = tok.start
+    let allows_ansi = state.spec.kind != .SQLite && state.spec.kind != .SapOpenSql
+
+    if allow_combinators {
+        if token_is_keyword(source, tok, "ROLLUP") && peek_offset(state, tokens, 1).kind == .LParen {
+            if !allows_ansi {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "GROUP BY ROLLUP is not supported in this dialect")
+                return .None
+            }
+            state.cursor += 2
+            return parse_grouping_combinator(mut state, mut store, source, tokens, .Rollup, start, depth)
+        }
+        if token_is_keyword(source, tok, "CUBE") && peek_offset(state, tokens, 1).kind == .LParen {
+            if !allows_ansi {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "GROUP BY CUBE is not supported in this dialect")
+                return .None
+            }
+            state.cursor += 2
+            return parse_grouping_combinator(mut state, mut store, source, tokens, .Cube, start, depth)
+        }
+        if token_is_keyword(source, tok, "GROUPING") && token_is_keyword(source, peek_offset(state, tokens, 1), "SETS") && peek_offset(state, tokens, 2).kind == .LParen {
+            if !allows_ansi {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "GROUP BY GROUPING SETS is not supported in this dialect")
+                return .None
+            }
+            state.cursor += 3
+            return parse_grouping_combinator(mut state, mut store, source, tokens, .Sets, start, depth)
+        }
+    }
+    if tok.kind == .LParen {
+        let next = peek_offset(state, tokens, 1)
+        let is_subquery = token_is_keyword(source, next, "SELECT") || token_is_keyword(source, next, "WITH") || token_is_keyword(source, next, "VALUES")
+        if !is_subquery {
+            return parse_paren_grouping_element(mut state, mut store, source, tokens, start, allows_ansi, in_sets, depth)
+        }
+    }
+    parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1)
+}
+
+/// Consumes a JOIN keyword sequence (INNER/LEFT/RIGHT/FULL/CROSS/SEMI/ANTI JOIN).
+priv fn parse_join_keyword(mut state: State, source: [u8], tokens: Token.SoA, look: Token) -> Option<bloodglot.ir.JoinKind> {
+    if token_is_keyword(source, look, "JOIN") {
+        state.cursor += 1
+        return .Some(.Inner)
+    }
+    if token_is_keyword(source, look, "SEMI") || token_is_keyword(source, look, "ANTI")
+        || token_is_keyword(source, look, "INNER") || token_is_keyword(source, look, "CROSS") {
+        let word = token_upper(source, look)
+        state.cursor += 1
+        if !token_is_keyword(source, peek(state, tokens), "JOIN") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected JOIN after $word")
+            return .None
+        }
+        state.cursor += 1
+        return match word {
+            "SEMI" => .Some(.LeftSemi),
+            "ANTI" => .Some(.LeftAnti),
+            "CROSS" => .Some(.Cross),
+            _ => .Some(.Inner),
+        }
+    }
+    if token_is_keyword(source, look, "LEFT") {
+        state.cursor += 1
+        if token_is_keyword(source, peek(state, tokens), "SEMI") || token_is_keyword(source, peek(state, tokens), "ANTI") {
+            let sub = token_upper(source, peek(state, tokens))
+            state.cursor += 1
+            if !token_is_keyword(source, peek(state, tokens), "JOIN") {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected JOIN after LEFT $sub")
+                return .None
+            }
+            state.cursor += 1
+            return if sub == "SEMI" { .Some(.LeftSemi) } else { .Some(.LeftAnti) }
+        }
+        if token_is_keyword(source, peek(state, tokens), "OUTER") { state.cursor += 1 }
+        if !token_is_keyword(source, peek(state, tokens), "JOIN") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected JOIN after LEFT")
+            return .None
+        }
+        state.cursor += 1
+        return .Some(.Left)
+    }
+    if token_is_keyword(source, look, "RIGHT") || token_is_keyword(source, look, "FULL") {
+        let is_right = token_is_keyword(source, look, "RIGHT")
+        state.cursor += 1
+        if token_is_keyword(source, peek(state, tokens), "OUTER") { state.cursor += 1 }
+        if !token_is_keyword(source, peek(state, tokens), "JOIN") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, if is_right { "expected JOIN after RIGHT" } else { "expected JOIN after FULL" })
+            return .None
+        }
+        state.cursor += 1
+        return if is_right { .Some(.Right) } else { .Some(.Full) }
+    }
+    .None
+}
+
+/// Parses a `USING (col1, col2, ...)` join column list.
+priv fn parse_join_using_cols(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ListRange> {
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected '(' after USING")
+        return .None
+    }
+    state.cursor += 1
+    let u_items: Vec<bloodglot.ir.ExprId> = []
+    loop {
+        let .Some((usym, uq, usp)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name in USING clause")
+            return .None
+        }
+        u_items.push(store.push_expr(.Ident { name: usym, quoted: uq }, usp))
+        if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+    }
+    if peek(state, tokens).kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing USING clause")
+        return .None
+    }
+    state.cursor += 1
+    .Some(store.push_expr_list(u_items))
+}
+
+/// Parses a FROM clause including comma-joins, NATURAL joins, ON, and USING clauses.
+priv fn parse_from_clause(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    state.cursor += 1
+    let .Some(first_rel) = parse_table_ref(mut state, mut store, source, tokens, depth + 1) else { return .None }
+    let preceding = bloodglot.ir.REL_NONE
+    let group_head = first_rel
+    let group_joins: Vec<bloodglot.ir.JoinSpec> = []
+    let relation_names: Vec<str> = []
+    push_relation_name(store, first_rel, mut relation_names)
+
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let look = peek(state, tokens)
+        if look.kind == .Comma {
+            state.cursor += 1
+            let path_tok = peek(state, tokens)
+            let .Some(parsed_rhs) = parse_table_ref(mut state, mut store, source, tokens, depth + 1) else { return .None }
+            let rhs = keep_shadowed_path_quoted(mut store, source, path_tok, parsed_rhs, relation_names, state.spec.kind)
+            push_relation_name(store, rhs, mut relation_names)
+            preceding = fold_comma_group(mut store, preceding, group_head, group_joins, state.spec.kind, bloodglot.ir.Span.new(start, look.start + look.len))
+            group_head = rhs
+            group_joins.clear()
+            continue
+        }
+
+        let natural = token_is_keyword(source, look, "NATURAL")
+        if natural {
+            if !bloodglot.dialect.supports_natural_join(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect has no NATURAL JOIN")
+                return .None
+            }
+            state.cursor += 1
+            look = peek(state, tokens)
+            if !starts_natural_kind(source, look) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "this NATURAL join form is not modeled")
+                return .None
+            }
+        }
+        if look.kind == .Ident && is_unsupported_join_modifier(token_upper(source, look)) && is_join_start_keyword(token_upper(source, peek_offset(state, tokens, 1))) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported JOIN modifier is not yet modeled")
+            return .None
+        }
+
+        let diag_before = state.diagnostics.len()
+        let .Some(jk) = parse_join_keyword(mut state, source, tokens, look) else {
+            if state.diagnostics.len() > diag_before { return .None }
+            break
+        }
+        let join_path_tok = peek(state, tokens)
+        let .Some(parsed_join_rhs) = parse_table_ref(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        let rhs = keep_shadowed_path_quoted(mut store, source, join_path_tok, parsed_join_rhs, relation_names, state.spec.kind)
+        push_relation_name(store, rhs, mut relation_names)
+        let cond = bloodglot.ir.EXPR_NONE
+        let using_cols = bloodglot.ir.LIST_EMPTY
+        if natural && (token_is_keyword(source, peek(state, tokens), "ON") || token_is_keyword(source, peek(state, tokens), "USING")) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "NATURAL JOIN cannot have an ON or USING clause")
+            return .None
+        }
+        if token_is_keyword(source, peek(state, tokens), "ON") {
+            if jk == .Cross {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "CROSS JOIN cannot have an ON clause")
+                return .None
+            }
+            state.cursor += 1
+            let .Some(c) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            cond = c
+        } else if token_is_keyword(source, peek(state, tokens), "USING") {
+            if jk == .Cross {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "CROSS JOIN cannot have a USING clause")
+                return .None
+            }
+            state.cursor += 1
+            let .Some(cols) = parse_join_using_cols(mut state, mut store, source, tokens) else { return .None }
+            using_cols = cols
+        }
+        group_joins.push(bloodglot.ir.JoinSpec { left: bloodglot.ir.REL_NONE, right: rhs, kind: jk, natural, condition: cond, using_cols })
+    }
+    .Some(fold_comma_group(mut store, preceding, group_head, group_joins, state.spec.kind, bloodglot.ir.Span.new(start, peek(state, tokens).start)))
+}

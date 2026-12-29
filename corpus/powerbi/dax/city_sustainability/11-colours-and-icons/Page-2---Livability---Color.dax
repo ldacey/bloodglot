@@ -1,0 +1,13 @@
+-- Measure: Page 2 - Livability - Color
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR TrendValue = [Analysis - Trend Direction (Livability)]
+RETURN
+    SWITCH(
+        TrendValue,
+        "improving", "#4A9B9B",
+        "declining", "#C75B5B",
+        "#666666"
+    )

@@ -1,0 +1,94 @@
+/// SAP Data Services ATL expression frontend entrypoint, options, and compilation result.
+namespace bloodglot.frontend.atl
+
+/// Configuration options for SAP Data Services ATL expression parsing and variable resolution.
+pub struct Options {
+    pub max_depth: u32
+    pub bindings: Vec<bloodglot.ir.Binding>
+    pub max_input_bytes: u64 = bloodglot.ir.MAX_INPUT_BYTES
+}
+
+/// Returns default SAP Data Services ATL frontend options with depth budget 256.
+pub fn Options.default() -> Options {
+    Options {
+        max_depth: 256
+        bindings: []
+        max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES
+    }
+}
+
+/// Three-state compilation result for an SAP Data Services ATL expression.
+pub struct Result {
+    pub status: bloodglot.ir.FrontendStatus
+    pub expr: Option<bloodglot.ir.ExprId>
+    pub stages: Vec<bloodglot.ir.StageRequirement>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub lex_steps: u64
+    pub parse_steps: u64
+}
+
+/// Builds a FailedClosed result carrying partial expression, stages, diagnostics, and step counts.
+priv fn failed(
+    expr: Option<bloodglot.ir.ExprId>,
+    move stages: Vec<bloodglot.ir.StageRequirement>,
+    move diagnostics: Vec<bloodglot.ir.Diagnostic>,
+    lex_steps: u64,
+    parse_steps: u64,
+) -> Result {
+    Result {
+        status: .FailedClosed
+        expr
+        stages
+        diagnostics
+        lex_steps
+        parse_steps
+    }
+}
+
+/// Compiles an SAP Data Services ATL scalar or filter expression into canonical IR nodes and stage requirements (lowering BODS sysdate() to CURRENT_TIMESTAMP datetime and decode() over ordered boolean condition pairs).
+pub fn compile(source: [u8], options: Options, mut store: bloodglot.ir.Store) -> Result {
+    if bloodglot.ir.check_frontend_input_limit(source.len(), options.max_input_bytes) is .Some(diag) {
+        return failed(.None, [], [diag], 0, 0)
+    }
+
+    let (tokens, lex_diags, lex_steps) = lex_atl(source)
+    if !lex_diags.is_empty() {
+        return failed(.None, [], move lex_diags, lex_steps, 0)
+    }
+
+    let parser = Parser {
+        cursor: 0
+        steps: 0
+        max_steps: bloodglot.ir.frontend_step_budget(tokens.len())
+        max_depth: bloodglot.ir.clamp_frontend_depth(options.max_depth)
+        max_output_nodes: store.budget.limit
+        next_stage_id: 0
+        weights: []
+        stages: []
+        diagnostics: []
+    }
+
+    let parsed = parse_expr(mut parser, mut store, source, tokens, options.bindings, 0, 0)
+    if parsed is .Some(_) {
+        let trailing = peek(parser, tokens)
+        if trailing.kind != .Eof {
+            let span = bloodglot.ir.Span.new(trailing.start, trailing.start + trailing.len)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseIncomplete, span, "unexpected trailing token in ATL expression"))
+            return failed(parsed, move parser.stages, move parser.diagnostics, lex_steps, parser.steps)
+        }
+    }
+
+    if !parser.diagnostics.is_empty() || parsed is .None {
+        return failed(parsed, move parser.stages, move parser.diagnostics, lex_steps, parser.steps)
+    }
+
+    let status: bloodglot.ir.FrontendStatus = if parser.stages.is_empty() { .Compiled } else { .NeedsStage }
+    Result {
+        status
+        expr: parsed
+        stages: parser.stages
+        diagnostics: []
+        lex_steps
+        parse_steps: parser.steps
+    }
+}

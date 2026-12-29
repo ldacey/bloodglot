@@ -1,0 +1,256 @@
+namespace bloodglot.ir
+
+@budget(max_heap_allocs: 0)
+priv fn span_and_index_zero_alloc(start: u32, end: u32) -> u32 {
+    let span: Span = Span.new(start, end)
+    let id: ExprId = ExprId { raw: span.len() }
+    if id.is_none() { 0 } else { id.raw }
+}
+
+test "compact handle and expr node layout assertions" {
+    assert std.mem.size_of<ExprId>() == 4
+    assert std.mem.size_of<RelId>() == 4
+    assert std.mem.size_of<StmtId>() == 4
+    assert std.mem.size_of<TypeId>() == 4
+    assert std.mem.size_of<SymId>() == 4
+    assert std.mem.size_of<Span>() == 8
+    assert std.mem.size_of<ListRange>() == 8
+    assert std.mem.size_of<ExprNode>() == 16
+}
+
+test "budgeted zero-alloc handle helper runs without heap allocation" {
+    assert span_and_index_zero_alloc(10, 42) == 32
+}
+
+test "line index maps byte offsets to one-based line and col" {
+    let source: str = "SELECT a\nFROM t\nWHERE b = 1"
+    let index: LineIndex = LineIndex.build(source)
+    let first: LineCol = index.locate(0)
+    let second: LineCol = index.locate(9)
+    let third: LineCol = index.locate(22)
+    assert first.line == 1 && first.col == 1
+    assert second.line == 2 && second.col == 1
+    assert third.line == 3 && third.col == 7
+}
+
+test "verify_ir accepts valid graph and rejects cycle" {
+    let store: Store = Store.new()
+    let left: ExprId = store.push_expr(.IntLit { value: 1 }, Span.new(0, 1))
+    let right: ExprId = store.push_expr(.IntLit { value: 2 }, Span.new(4, 5))
+    let _sum: ExprId = store.push_expr(.Binary { op: .Add, left, right }, Span.new(0, 5))
+    assert verify_ir(store).is_ok()
+
+    store.exprs[0] = .Group { inner: ExprId { raw: 0 } }
+    assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
+}
+
+test "output budget fails closed with limit_output_nodes" {
+    let store: Store = Store.new()
+    store.budget = OutputBudget.with_limit(2)
+    assert store.push_expr_budgeted(.IntLit { value: 1 }, Span.new(0, 1)).is_ok()
+    assert store.push_expr_budgeted(.IntLit { value: 2 }, Span.new(0, 1)).is_ok()
+    assert store.push_expr_budgeted(.IntLit { value: 3 }, Span.new(0, 1)) is .Err(diag) && diag.code == .LimitOutputNodes
+}
+
+test "drift classifier covers all seven categories" {
+    assert classify_drift(DriftInput { existed_before: false, exists_now: true, old_status: .Error, new_status: .Exact, old_raw_hash: "", new_raw_hash: "r1", old_ast_hash: "", new_ast_hash: "a1" }) == .Some(.Added)
+    assert classify_drift(DriftInput { existed_before: true, exists_now: false, old_status: .Exact, new_status: .Error, old_raw_hash: "r1", new_raw_hash: "", old_ast_hash: "a1", new_ast_hash: "" }) == .Some(.Removed)
+    assert classify_drift(DriftInput { existed_before: true, exists_now: true, old_status: .Unsupported, new_status: .Exact, old_raw_hash: "r1", new_raw_hash: "r1", old_ast_hash: "a1", new_ast_hash: "a2" }) == .Some(.StatusImproved)
+    assert classify_drift(DriftInput { existed_before: true, exists_now: true, old_status: .Exact, new_status: .Partial, old_raw_hash: "r1", new_raw_hash: "r1", old_ast_hash: "a1", new_ast_hash: "a2" }) == .Some(.StatusRegressed)
+    assert classify_drift(DriftInput { existed_before: true, exists_now: true, old_status: .Exact, new_status: .Exact, old_raw_hash: "r1", new_raw_hash: "r2", old_ast_hash: "a1", new_ast_hash: "a1" }) == .Some(.ClientFormattingOnly)
+    assert classify_drift(DriftInput { existed_before: true, exists_now: true, old_status: .Exact, new_status: .Exact, old_raw_hash: "r1", new_raw_hash: "r2", old_ast_hash: "a1", new_ast_hash: "a2" }) == .Some(.ClientSemanticChange)
+    assert classify_drift(DriftInput { existed_before: true, exists_now: true, old_status: .Exact, new_status: .Exact, old_raw_hash: "r1", new_raw_hash: "r1", old_ast_hash: "a1", new_ast_hash: "a2" }) == .Some(.CompilerDrift)
+    assert classify_drift(DriftInput { existed_before: true, exists_now: true, old_status: .Exact, new_status: .Exact, old_raw_hash: "r1", new_raw_hash: "r1", old_ast_hash: "a1", new_ast_hash: "a1" }) == .None
+}
+
+test "verify property canonical fingerprints ignore spans and grouping parens" {
+    verify.property(seed: 494, trials: 120, name: "ir_fingerprint_invariance") { mut tape =>
+        let lhs_val: i64 = tape.int_span(-1000, 1000)
+        let rhs_val: i64 = tape.int_span(-1000, 1000)
+        let shift: u32 = tape.uint_span(0, 500).to_u32()
+
+        let store_a: Store = Store.new()
+        let a_left: ExprId = store_a.push_expr(.IntLit { value: lhs_val }, Span.new(0, 4))
+        let a_right: ExprId = store_a.push_expr(.IntLit { value: rhs_val }, Span.new(7, 11))
+        let a_root: ExprId = store_a.push_expr(.Binary { op: .Add, left: a_left, right: a_right }, Span.new(0, 11))
+
+        let store_b: Store = Store.new()
+        let b_left: ExprId = store_b.push_expr(.IntLit { value: lhs_val }, Span.new(shift, shift + 4))
+        let b_right: ExprId = store_b.push_expr(.IntLit { value: rhs_val }, Span.new(shift + 10, shift + 14))
+        let b_bin: ExprId = store_b.push_expr(.Binary { op: .Add, left: b_left, right: b_right }, Span.new(shift, shift + 14))
+        let b_root: ExprId = store_b.push_expr(.Group { inner: b_bin }, Span.new(shift, shift + 16))
+
+        let b3_ok: bool = fingerprint_expr_blake3(store_a, a_root, .FoldLower) == fingerprint_expr_blake3(store_b, b_root, .FoldLower)
+        let sha_ok: bool = fingerprint_expr_sha256(store_a, a_root, .FoldLower) == fingerprint_expr_sha256(store_b, b_root, .FoldLower)
+        b3_ok && sha_ok
+    }
+}
+
+priv fn push_sample_view(mut store: Store, view: str, or_replace: bool, column: str) -> StmtId {
+    let source_name: TableScanSpec = TableScanSpec {
+        catalog: SYM_NONE
+        catalog_quoted: false
+        schema: SYM_NONE
+        schema_quoted: false
+        table: store.interner.intern("orders")
+        table_quoted: false
+        alias: SYM_NONE
+        alias_quoted: false
+    }
+    let query: RelId = store.push_table_scan(source_name, Span.new(0, 1))
+    let columns: ListRange = if column.is_empty() {
+        LIST_EMPTY
+    } else {
+        let name: SymId = store.interner.intern(column)
+        let item: ExprId = store.push_expr(.Ident { name, quoted: false }, Span.new(0, 1))
+        store.push_expr_list([item])
+    }
+    let view_name: TableScanSpec = TableScanSpec {
+        catalog: SYM_NONE
+        catalog_quoted: false
+        schema: SYM_NONE
+        schema_quoted: false
+        table: store.interner.intern(view)
+        table_quoted: false
+        alias: SYM_NONE
+        alias_quoted: false
+    }
+    let spec: WriteSpec = WriteSpec.for_target(.CreateView, if or_replace { .Replace } else { .Plain }, view_name)
+    spec.columns = columns
+    store.push_write(spec, query, Span.new(0, 1))
+}
+
+test "create view verifies handles and fingerprints name, replace flag and columns" {
+    let store: Store = Store.new()
+    let base: str = fingerprint_stmt_sha256(store, push_sample_view(mut store, "v", true, "a"), .FoldLower)
+    assert verify_ir(store).is_ok()
+    assert base == fingerprint_stmt_sha256(store, push_sample_view(mut store, "V", true, "A"), .FoldLower)
+    assert base != fingerprint_stmt_sha256(store, push_sample_view(mut store, "w", true, "a"), .FoldLower)
+    assert base != fingerprint_stmt_sha256(store, push_sample_view(mut store, "v", false, "a"), .FoldLower)
+    assert base != fingerprint_stmt_sha256(store, push_sample_view(mut store, "v", true, "b"), .FoldLower)
+    assert base != fingerprint_stmt_sha256(store, push_sample_view(mut store, "v", true, ""), .FoldLower)
+
+    let _bad: StmtId = store.push_stmt(.Write { spec_idx: 9999, query: RelId { raw: 0 } }, Span.new(0, 1))
+    assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
+}
+
+priv fn push_sample_function(mut store: Store, style: ArgStyle, lateral: bool, column: str) -> StmtId {
+    let value: ExprId = store.push_expr(.IntLit { value: 1 }, Span.new(0, 1))
+    let alias: ExprId = store.push_expr(.Ident { name: store.interner.intern(column), quoted: false }, Span.new(0, 1))
+    let arg: TableArg = TableArg {
+        style
+        name: if style == .Positional { SYM_NONE } else { store.interner.intern("size") }
+        values: store.push_expr_list([value])
+    }
+    let called: TableFunctionSpec = TableFunctionSpec {
+        function: TableScanSpec {
+            catalog: SYM_NONE
+            catalog_quoted: false
+            schema: SYM_NONE
+            schema_quoted: false
+            table: store.interner.intern("series")
+            table_quoted: false
+            alias: store.interner.intern("s")
+            alias_quoted: false
+        }
+        args: store.push_table_args([arg])
+        wrapped: false
+        lateral
+        numbering: .None
+        offset_name: SYM_NONE
+        offset_quoted: false
+        declared: LIST_EMPTY
+        column_aliases: store.push_expr_list([alias])
+    }
+    let rel: RelId = store.push_table_function(called, Span.new(0, 1))
+    store.push_stmt(.Query { rel }, Span.new(0, 1))
+}
+
+test "table function fingerprints cover arguments, position and aliases" {
+    let store: Store = Store.new()
+    let base: str = fingerprint_stmt_sha256(store, push_sample_function(mut store, .Positional, false, "x"), .FoldLower)
+    assert verify_ir(store).is_ok()
+    assert base == fingerprint_stmt_sha256(store, push_sample_function(mut store, .Positional, false, "X"), .FoldLower)
+    assert base != fingerprint_stmt_sha256(store, push_sample_function(mut store, .Equals, false, "x"), .FoldLower)
+    assert base != fingerprint_stmt_sha256(store, push_sample_function(mut store, .Positional, true, "x"), .FoldLower)
+    assert base != fingerprint_stmt_sha256(store, push_sample_function(mut store, .Positional, false, "y"), .FoldLower)
+
+    let _bad: RelId = store.push_rel(.TableFunction { spec_idx: 9999 }, Span.new(0, 1))
+    assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
+}
+
+test "write options change the fingerprint and reject invalid handles" {
+    let store: Store = Store.new()
+    let plain: StmtId = push_sample_view(mut store, "v", true, "a")
+    let .Some(.Write { spec_idx, query }) = store.stmt_at(plain) else { assert false }
+    let .Some(declared) = store.write_spec_at(spec_idx) else { assert false }
+    let text: ExprId = store.push_expr(.StringLit { text: store.interner.intern("note"), national: false }, Span.new(0, 1))
+
+    let seen: Vec<str> = [fingerprint_stmt_sha256(store, plain, .FoldLower)]
+    let variants: Vec<WriteOption> = [.Comment { text }, .Location { path: text }, .ClusterByAuto, .SchemaBinding]
+    for option in variants {
+        let changed: WriteSpec = declared
+        changed.options = store.push_write_options([option])
+        let digest: str = fingerprint_stmt_sha256(store, store.push_write(changed, query, Span.new(0, 1)), .FoldLower)
+        assert !seen.contains(digest)
+        seen.push(digest)
+    }
+    let as_table: WriteSpec = declared
+    as_table.kind = .CreateTable
+    assert !seen.contains(fingerprint_stmt_sha256(store, store.push_write(as_table, query, Span.new(0, 1)), .FoldLower))
+    let hoisted: WriteSpec = declared
+    hoisted.leading_with = true
+    assert seen[0] == fingerprint_stmt_sha256(store, store.push_write(hoisted, query, Span.new(0, 1)), .FoldLower)
+    assert verify_ir(store).is_ok()
+
+    let broken: WriteSpec = declared
+    broken.options = store.push_write_options([.Comment { text: EXPR_NONE }])
+    let _broken: StmtId = store.push_write(broken, query, Span.new(0, 1))
+    assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
+}
+
+priv fn window_fingerprint(frame: WindowFrame, base: WindowBase) -> str {
+    let store: Store = Store.new()
+    let span: Span = Span.new(0, 1)
+    let column: ExprId = store.push_expr(.Ident { name: store.interner.intern("a"), quoted: false }, span)
+    let spec: WindowSpec = WindowSpec.inline(store.push_expr_list([column]), LIST_EMPTY, frame)
+    spec.base = base
+    if base != .Inline { spec.base_name = store.interner.intern("w") }
+    let window: ExprId = store.push_window(column, spec, span)
+    assert verify_ir(store).is_ok()
+    fingerprint_expr_sha256(store, window, .FoldLower)
+}
+
+test "window fingerprints separate frame units, bounds, and named windows" {
+    let unwritten: WindowFrame = WindowFrame.unwritten()
+    let rows: WindowFrame = unwritten
+    rows.unit = .Rows
+    let range: WindowFrame = unwritten
+    range.unit = .Range
+    let whole: WindowFrame = rows
+    whole.between = true
+    whole.end = .UnboundedFollowing
+
+    let digests: Vec<str> = [
+        window_fingerprint(unwritten, .Inline)
+        window_fingerprint(rows, .Inline)
+        window_fingerprint(range, .Inline)
+        window_fingerprint(whole, .Inline)
+        window_fingerprint(unwritten, .Named)
+        window_fingerprint(unwritten, .Extended)
+    ]
+    for first in 0..digests.len() {
+        for second in (first + 1)..digests.len() {
+            assert digests[first] != digests[second]
+        }
+    }
+}
+
+test "verify_ir rejects window handles that are out of bounds" {
+    let store: Store = Store.new()
+    let _window: u32 = store.push_window_spec(WindowSpec.inline(LIST_EMPTY, LIST_EMPTY, WindowFrame.unwritten()))
+    assert verify_ir(store).is_ok()
+    let name: SymId = store.interner.intern("w")
+    let _defs: ListRange = store.push_window_defs([WindowDef { name, quoted: false, spec_idx: 9 }])
+    assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
+}

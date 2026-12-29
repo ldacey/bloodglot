@@ -1,0 +1,13 @@
+/// Manifest for bloodglot.syntax bounded-depth SQL lexer and Pratt parser.
+Package {
+    name: "bloodglot.syntax"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+        Dep { name: "bloodglot.dialect", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

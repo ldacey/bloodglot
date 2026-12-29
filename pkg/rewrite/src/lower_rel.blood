@@ -1,0 +1,465 @@
+/// Lowering passes for relational operators, QUALIFY rewriting, and derived-scope analysis.
+namespace bloodglot.rewrite
+
+/// Collects normalized output column names from a projection item range and reports if any star is present.
+priv fn collect_projected_names(
+    store: bloodglot.ir.Store,
+    items: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) -> (Vec<str>, bool) {
+    let names: Vec<str> = []
+    let has_star = false
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        let it = store.project_items[start + offset]
+        if store.expr_at(it.expr) is .Some(.Star { .. }) {
+            has_star = true
+            continue
+        }
+        if !it.alias.is_none() {
+            if store.interner.resolve(it.alias) is .Some(a) {
+                names.push(bloodglot.resolve.normalize_ident_for_spec(a, it.quoted, spec))
+            }
+        } else {
+            match store.expr_at(it.expr) {
+                .Some(.Ident { name, quoted }) => {
+                    if store.interner.resolve(name) is .Some(n) {
+                        names.push(bloodglot.resolve.normalize_ident_for_spec(n, quoted, spec))
+                    }
+                },
+                .Some(.ColumnRef { ref_idx }) => {
+                    if store.col_ref_at(ref_idx) is .Some(cr) {
+                        if store.interner.resolve(cr.column) is .Some(c) {
+                            names.push(bloodglot.resolve.normalize_ident_for_spec(c, cr.column_quoted, spec))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    (names, has_star)
+}
+
+/// Reports whether every column referenced by expr appears in projected_names.
+priv fn all_expr_cols_in_names(
+    store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    projected_names: Vec<str>,
+    spec: bloodglot.dialect.Spec,
+) -> bool {
+    let key = store.sip_key()
+    let cols = bloodglot.ir.UniqueStrs.with_key(key)
+    let stars = bloodglot.ir.UniqueStrs.with_key(key)
+    let subs: Vec<bloodglot.ir.RelId> = []
+    bloodglot.resolve.collect_expr_columns_for_spec(store, expr, spec, mut cols, mut stars, mut subs)
+    if !stars.is_empty() { return false }
+    for col in cols.items_view() {
+        let found = if (try col.find(".")).ok() is .Some(dot_idx) {
+            projected_names.contains(col[(dot_idx + 1)..col.len()])
+        } else {
+            projected_names.contains(col)
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Reports whether a QUALIFY predicate references a renamed SELECT alias.
+priv fn uses_projected_alias(
+    store: bloodglot.ir.Store,
+    predicate: bloodglot.ir.ExprId,
+    items: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) -> bool {
+    let uses: Vec<bloodglot.resolve.ColumnUse> = []
+    let stars = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    let subqueries: Vec<bloodglot.ir.RelId> = []
+    bloodglot.resolve.collect_expr_uses(store, predicate, spec, mut uses, mut stars, mut subqueries)
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        let item = store.project_items[start + offset]
+        if item.alias.is_none() { continue }
+        let alias = bloodglot.resolve.normalized_symbol(store, item.alias, item.quoted, spec)
+        let source_column = match store.expr_at(item.expr) {
+            .Some(.Ident { name, quoted }) => bloodglot.resolve.normalized_symbol(store, name, quoted, spec),
+            .Some(.ColumnRef { ref_idx }) => if store.col_ref_at(ref_idx) is .Some(cr) {
+                bloodglot.resolve.normalized_symbol(store, cr.column, cr.column_quoted, spec)
+            } else {
+                ""
+            },
+            _ => "",
+        }
+        if alias == source_column { continue }
+        for column_use in uses {
+            if column_use.qualifier.is_empty() && column_use.column == alias { return true }
+        }
+    }
+    false
+}
+
+/// Rewrites QUALIFY into a derived subquery with a hidden boolean flag column for non-QUALIFY targets.
+priv fn lower_qualify_for_non_qualify_target(
+    mut store: bloodglot.ir.Store,
+    in_new: bloodglot.ir.RelId,
+    pred_new: bloodglot.ir.ExprId,
+    source_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.RelId, bloodglot.ir.Diagnostic> {
+    let has_win = expr_contains_window(store, pred_new)
+    let .Some(.Project { input: proj_in, items, distinct }) = store.rel_at(in_new) else {
+        if has_win {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "QUALIFY with window predicate requires explicit SELECT projection for target dialect" })
+        }
+        return store.push_rel_budgeted(.Filter { input: in_new, predicate: pred_new }, span)
+    }
+
+    let (proj_names, _) = collect_projected_names(store, items, source_spec)
+    if !has_win && all_expr_cols_in_names(store, pred_new, proj_names, source_spec) {
+        return store.push_rel_budgeted(.Filter { input: in_new, predicate: pred_new }, span)
+    }
+    if uses_projected_alias(store, pred_new, items, source_spec) {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "QUALIFY lowering cannot move a SELECT alias into the same SELECT list" })
+    }
+    if store.groups_by_all(proj_in) {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "QUALIFY lowering cannot add an output to a SELECT list with GROUP BY ALL" })
+    }
+
+    let start = items.start.to_u64()
+    let inner_items: Vec<bloodglot.ir.ProjectItem> = []
+    let outer_items: Vec<bloodglot.ir.ProjectItem> = []
+    for offset in 0..items.len.to_u64() {
+        let orig_item = store.project_items[start + offset]
+        if store.expr_at(orig_item.expr) is .Some(.Star { .. }) {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "QUALIFY lowering with SELECT * cannot be safely lowered without catalog schema" })
+        }
+        let out_sym = if !orig_item.alias.is_none() {
+            orig_item.alias
+        } else {
+            match store.expr_at(orig_item.expr) {
+                .Some(.Ident { name, .. }) => name,
+                .Some(.ColumnRef { ref_idx }) => if store.col_ref_at(ref_idx) is .Some(cr) { cr.column } else { bloodglot.ir.SYM_NONE },
+                _ => bloodglot.ir.SYM_NONE,
+            }
+        }
+        if out_sym.is_none() {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "QUALIFY lowering requires named output columns" })
+        }
+        inner_items.push(orig_item)
+        let ref_expr = store.push_expr_budgeted(.Ident { name: out_sym, quoted: orig_item.quoted }, span)?
+        outer_items.push(bloodglot.ir.ProjectItem { expr: ref_expr, alias: bloodglot.ir.SYM_NONE, quoted: false })
+    }
+
+    let flag_sym = store.interner.intern("_bg_qualify")
+    inner_items.push(bloodglot.ir.ProjectItem { expr: pred_new, alias: flag_sym, quoted: false })
+    let inner_proj = store.push_rel_budgeted(.Project { input: proj_in, items: store.push_project_items(inner_items), distinct }, span)?
+    let sub_scan = store.push_rel_budgeted(.SubqueryScan { rel: inner_proj, alias: store.interner.intern("_q"), alias_quoted: false, lateral: false }, span)?
+    let flag_ref = store.push_expr_budgeted(.Ident { name: flag_sym, quoted: false }, span)?
+    let filt = store.push_rel_budgeted(.Filter { input: sub_scan, predicate: flag_ref }, span)?
+    store.push_rel_budgeted(.Project { input: filt, items: store.push_project_items(outer_items), distinct: false }, span)
+}
+
+/// Lowers a Join relation node after validating semi/anti, lateral, natural, and table-function rules.
+priv fn lower_join_rel(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    orig_id: bloodglot.ir.RelId,
+    spec_idx: u32,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.RelId, bloodglot.ir.Diagnostic> {
+    let .Some(js) = store.join_spec_at(spec_idx) else { return .Ok(orig_id) }
+    if (js.kind == .LeftSemi || js.kind == .LeftAnti) && !ctx.target_spec.supports_semi_anti_join {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "SEMI/ANTI JOIN is not supported by target dialect" })
+    }
+    let joined = js
+    joined.right = map_rel(ctx.rel_map, js.right)
+    check_joined_function(store, joined, ctx.opts, span)?
+    check_lateral_join(store, js, ctx.opts, span)?
+    if js.natural { check_natural_join(store, js, ctx.opts, span)? }
+    let using_range = store.push_expr_list(map_list(store, ctx.expr_map, js.using_cols))
+    let cond_mapped = map_expr(ctx.expr_map, js.condition)
+    let cond_new = if cond_mapped.is_none() {
+        cond_mapped
+    } else {
+        coerce_numeric_condition(mut store, cond_mapped, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+    }
+    store.push_join_budgeted(
+        bloodglot.ir.JoinSpec {
+            left: map_rel(ctx.rel_map, js.left)
+            right: map_rel(ctx.rel_map, js.right)
+            kind: js.kind
+            natural: js.natural
+            condition: cond_new
+            using_cols: using_range
+        },
+        span
+    )
+}
+
+/// Lowers a Sort relation node with NULL ordering, OFFSET checks, and post-QUALIFY ORDER BY validation.
+priv fn lower_sort_rel(
+    mut store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    input: bloodglot.ir.RelId,
+    keys: bloodglot.ir.ListRange,
+    limit: bloodglot.ir.ExprId,
+    offset: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.RelId, bloodglot.ir.Diagnostic> {
+    if ctx.opts.target_dialect == .TSql && !offset.is_none() && keys.len == 0 {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "T-SQL OFFSET requires an explicit ORDER BY clause" })
+    }
+    if ctx.target_spec.limit_style == .Top && ctx.opts.target_dialect != .TSql && !offset.is_none() {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect does not support OFFSET pagination" })
+    }
+    let in_new = map_rel(ctx.rel_map, input)
+    let was_lowered_qualify = !ctx.target_spec.supports_qualify && (store.rel_at(input) is .Some(.Qualify { .. }))
+    let mapped: Vec<bloodglot.ir.SortKey> = []
+    let start = keys.start.to_u64()
+    for idx in 0..keys.len.to_u64() {
+        let sk = store.sort_keys[start + idx]
+        let key_new = map_expr(ctx.expr_map, sk.expr)
+        if was_lowered_qualify && expr_contains_window(store, key_new) {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "ORDER BY with a window function changes meaning after QUALIFY lowering" })
+        }
+        if was_lowered_qualify {
+            if store.rel_at(in_new) is .Some(.Project { items: out_items, .. }) {
+                let (out_names, has_star) = collect_projected_names(store, out_items, ctx.source_spec)
+                if !has_star && !all_expr_cols_in_names(store, key_new, out_names, ctx.source_spec) {
+                    return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "ORDER BY references an unprojected column after QUALIFY lowering" })
+                }
+            }
+        }
+        let norder = resolve_null_order(sk.null_order, sk.descending, ctx.source_spec, ctx.target_spec, span)?
+        mapped.push(bloodglot.ir.SortKey { expr: key_new, descending: sk.descending, null_order: norder })
+    }
+    let range = store.push_sort_keys(mapped)
+    store.push_rel_budgeted(.Sort { input: in_new, keys: range, limit: map_expr(ctx.expr_map, limit), offset: map_expr(ctx.expr_map, offset) }, span)
+}
+
+/// Lowers one relational IR node using LowerCtx.
+priv fn lower_rel_node(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    orig_id: bloodglot.ir.RelId,
+    node: bloodglot.ir.RelNode,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.RelId, bloodglot.ir.Diagnostic> {
+    match node {
+        .EmptyScan | .TableScan { .. } | .Values { .. } | .Error { .. } => .Ok(orig_id),
+        .TableFunction { spec_idx } => lower_table_function(mut store, spec_idx, ctx.opts, ctx.source_spec, ctx.expr_map, span),
+        .RenameColumns { input, columns } => lower_column_list(mut store, input, map_rel(ctx.rel_map, input), columns, ctx.opts, span),
+        .SubqueryScan { rel, alias, alias_quoted, lateral } => {
+            if lateral { check_lateral_dialects(ctx.opts, span)? }
+            store.push_rel_budgeted(.SubqueryScan { rel: map_rel(ctx.rel_map, rel), alias, alias_quoted, lateral }, span)
+        },
+        .Project { input, items, distinct } => {
+            if store.groups_by_all(input) { check_group_by_all(store, items, ctx.opts, span)? }
+            let in_new = map_rel(ctx.rel_map, input)
+            check_leading_function(store, in_new, ctx.opts, span)?
+            check_expanded_elements(store, in_new, items, ctx.opts, span)?
+            check_edited_stars(store, input, items, ctx.opts, span)?
+            check_natural_star(store, input, items, ctx.opts, span)?
+            let mapped: Vec<bloodglot.ir.ProjectItem> = []
+            let start = items.start.to_u64()
+            for offset in 0..items.len.to_u64() {
+                let it = store.project_items[start + offset]
+                mapped.push(bloodglot.ir.ProjectItem { expr: map_expr(ctx.expr_map, it.expr), alias: it.alias, quoted: it.quoted })
+            }
+            store.push_rel_budgeted(.Project { input: in_new, items: store.push_project_items(mapped), distinct }, span)
+        },
+        .Filter { input, predicate } => {
+            let pred_new = coerce_numeric_condition(mut store, map_expr(ctx.expr_map, predicate), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+            store.push_rel_budgeted(.Filter { input: map_rel(ctx.rel_map, input), predicate: pred_new }, span)
+        },
+        .Windows { input, defs } => {
+            let in_new = map_rel(ctx.rel_map, input)
+            if ctx.named_windows == .Unsupported { return .Ok(in_new) }
+            let mapped: Vec<bloodglot.ir.WindowDef> = []
+            let start = defs.start.to_u64()
+            let spark_pair = is_spark_family(ctx.source_spec.kind) && is_spark_family(ctx.target_spec.kind)
+            for offset in 0..defs.len.to_u64() {
+                let def = store.window_defs[start + offset]
+                let window = store.window_specs[def.spec_idx.to_u64()]
+                if ctx.source_spec.kind != ctx.target_spec.kind && !spark_pair { check_frame_portable(store, window, ctx.target_spec, span)? }
+                let lowered = lower_window_spec(mut store, ctx, window, true, span)?
+                mapped.push(bloodglot.ir.WindowDef { name: def.name, quoted: def.quoted, spec_idx: store.push_window_spec(lowered) })
+            }
+            store.push_rel_budgeted(.Windows { input: in_new, defs: store.push_window_defs(mapped) }, span)
+        },
+        .Qualify { input, predicate } => {
+            let in_new = map_rel(ctx.rel_map, input)
+            let pred_new = coerce_numeric_condition(mut store, map_expr(ctx.expr_map, predicate), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+            if !ctx.target_spec.supports_qualify {
+                return lower_qualify_for_non_qualify_target(mut store, in_new, pred_new, ctx.source_spec, span)
+            }
+            store.push_rel_budgeted(.Qualify { input: in_new, predicate: pred_new }, span)
+        },
+        .Join { spec_idx } => lower_join_rel(mut store, mut ctx, orig_id, spec_idx, span),
+        .Aggregate { input, group_by, having, by_all } => {
+            let range = store.push_expr_list(map_list(store, ctx.expr_map, group_by))
+            let having_mapped = map_expr(ctx.expr_map, having)
+            let having_new = if having_mapped.is_none() {
+                having_mapped
+            } else {
+                coerce_numeric_condition(mut store, having_mapped, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+            }
+            store.push_rel_budgeted(.Aggregate { input: map_rel(ctx.rel_map, input), group_by: range, having: having_new, by_all }, span)
+        },
+        .Sort { input, keys, limit, offset } => lower_sort_rel(mut store, ctx, input, keys, limit, offset, span),
+        .SetOp { op, left, right, all } => {
+            if all && op != .Union && ctx.opts.source_dialect != ctx.opts.target_dialect && !supports_intersect_except_all(ctx.opts.target_dialect) {
+                return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect has no INTERSECT or EXCEPT that keeps duplicates" })
+            }
+            if ctx.opts.target_dialect == .TSql && (is_unlimited_sort(store, left) || is_unlimited_sort(store, right)) {
+                return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "T-SQL rejects ORDER BY in a set operand without TOP or OFFSET" })
+            }
+            store.push_rel_budgeted(.SetOp { op, left: map_rel(ctx.rel_map, left), right: map_rel(ctx.rel_map, right), all }, span)
+        },
+        .WithCte { ctes, body, recursive } => {
+            let mapped: Vec<bloodglot.ir.CteDef> = []
+            let is_rec = recursive
+            let start = ctes.start.to_u64()
+            for offset in 0..ctes.len.to_u64() {
+                let cte = store.cte_defs[start + offset]
+                if !is_rec && bloodglot.resolve.cte_is_self_recursive(store, cte, ctx.source_spec) { is_rec = true }
+                mapped.push(bloodglot.ir.CteDef { name: cte.name, name_quoted: cte.name_quoted, rel: map_rel(ctx.rel_map, cte.rel) })
+            }
+            store.push_rel_budgeted(.WithCte { ctes: store.push_cte_defs(mapped), body: map_rel(ctx.rel_map, body), recursive: is_rec }, span)
+        },
+    }
+}
+
+/// Marks every expression in a subtree as reading from a derived relation scope.
+priv fn mark_expr_subtree_derived(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.ExprId,
+    mut ident_from_derived: Vec<bool>,
+) {
+    if root.is_none() || root.index() >= ident_from_derived.len() { return }
+    let work: Vec<bloodglot.ir.ExprId> = [root]
+    while (try work.pop()).ok() is .Some(eid) {
+        if eid.is_none() || eid.index() >= ident_from_derived.len() || ident_from_derived[eid.index()] { continue }
+        ident_from_derived[eid.index()] = true
+        store.collect_child_exprs(eid, mut work)
+    }
+}
+
+/// Collects lowercase CTE names and derived relation aliases across all original relation nodes.
+priv fn collect_derived_aliases(
+    store: bloodglot.ir.Store,
+    orig_rel_count: u64,
+) -> (bloodglot.ir.UniqueStrs, bloodglot.ir.UniqueStrs) {
+    let key = store.sip_key()
+    let cte_names = bloodglot.ir.UniqueStrs.with_key(key)
+    let derived_aliases = bloodglot.ir.UniqueStrs.with_key(key)
+    for i in 0..orig_rel_count {
+        match store.rels[i] {
+            .WithCte { ctes, .. } => {
+                let s = ctes.start.to_u64()
+                for off in 0..ctes.len.to_u64() {
+                    if store.interner.resolve(store.cte_defs[s + off].name) is .Some(cn) {
+                        let low = bloodglot.resolve.normalize_ident(cn, .FoldLower)
+                        let _ = cte_names.push(low)
+                        let _ = derived_aliases.push(low)
+                    }
+                }
+            },
+            .TableFunction { spec_idx } => {
+                if store.table_function_at(spec_idx) is .Some(called) && store.interner.resolve(called.function.alias) is .Some(name) {
+                    let _ = derived_aliases.push(bloodglot.resolve.normalize_ident(name, .FoldLower))
+                }
+            },
+            .SubqueryScan { alias, .. } => {
+                if !alias.is_none() && store.interner.resolve(alias) is .Some(an) {
+                    let _ = derived_aliases.push(bloodglot.resolve.normalize_ident(an, .FoldLower))
+                }
+            },
+            .RenameColumns { input, .. } => {
+                if store.rel_at(input) is .Some(.TableScan { spec_idx }) {
+                    let renamed = if store.table_scan_at(spec_idx) is .Some(ts) { ts.alias } else { bloodglot.ir.SYM_NONE }
+                    if store.interner.resolve(renamed) is .Some(an) { let _ = derived_aliases.push(bloodglot.resolve.normalize_ident(an, .FoldLower)) }
+                }
+            },
+            _ => {},
+        }
+    }
+    for i in 0..orig_rel_count {
+        if store.rels[i] is .TableScan { spec_idx } && store.table_scan_at(spec_idx) is .Some(ts) {
+            if ts.catalog.is_none() && ts.schema.is_none() && !ts.alias.is_none() {
+                if store.interner.resolve(ts.table) is .Some(tn) && cte_names.contains(bloodglot.resolve.normalize_ident(tn, .FoldLower)) {
+                    if store.interner.resolve(ts.alias) is .Some(an) { let _ = derived_aliases.push(bloodglot.resolve.normalize_ident(an, .FoldLower)) }
+                }
+            }
+        }
+    }
+    (cte_names, derived_aliases)
+}
+
+/// Identifies derived aliases and expressions whose unqualified identifiers read from derived relations.
+priv fn analyze_derived_scopes(
+    store: bloodglot.ir.Store,
+    orig_rel_count: u64,
+    orig_expr_count: u64,
+) -> (Vec<str>, Vec<bool>) {
+    let (cte_names, derived_aliases) = collect_derived_aliases(store, orig_rel_count)
+    let rel_is_derived = Vec.with_capacity<bool>(orig_rel_count)
+    for _ in 0..orig_rel_count { rel_is_derived.push(false) }
+
+    for i in 0..orig_rel_count {
+        rel_is_derived[i] = match store.rels[i] {
+            .TableFunction { .. } | .SubqueryScan { .. } | .SetOp { .. } | .WithCte { .. } | .Values { .. } | .RenameColumns { .. } => true,
+            .TableScan { spec_idx } => if store.table_scan_at(spec_idx) is .Some(ts) && ts.catalog.is_none() && ts.schema.is_none() {
+                if store.interner.resolve(ts.table) is .Some(tn) { cte_names.contains(bloodglot.resolve.normalize_ident(tn, .FoldLower)) } else { false }
+            } else {
+                false
+            },
+            .Project { input, .. } | .Filter { input, .. } | .Aggregate { input, .. } | .Windows { input, .. } | .Qualify { input, .. } | .Sort { input, .. } => {
+                !input.is_none() && input.index() < orig_rel_count && rel_is_derived[input.index()]
+            },
+            .Join { spec_idx } => if store.join_spec_at(spec_idx) is .Some(js) {
+                (!js.left.is_none() && js.left.index() < orig_rel_count && rel_is_derived[js.left.index()])
+                    || (!js.right.is_none() && js.right.index() < orig_rel_count && rel_is_derived[js.right.index()])
+            } else {
+                false
+            },
+            _ => false,
+        }
+    }
+
+    let ident_from_derived = Vec.with_capacity<bool>(orig_expr_count)
+    for _ in 0..orig_expr_count { ident_from_derived.push(false) }
+    for i in 0..orig_rel_count {
+        if !rel_is_derived[i] { continue }
+        match store.rels[i] {
+            .Project { items, .. } => {
+                let s = items.start.to_u64()
+                for off in 0..items.len.to_u64() { mark_expr_subtree_derived(store, store.project_items[s + off].expr, mut ident_from_derived) }
+            },
+            .Filter { predicate, .. } | .Qualify { predicate, .. } => { mark_expr_subtree_derived(store, predicate, mut ident_from_derived) },
+            .Aggregate { group_by, having, .. } => {
+                let s = group_by.start.to_u64()
+                for off in 0..group_by.len.to_u64() { mark_expr_subtree_derived(store, store.expr_lists[s + off], mut ident_from_derived) }
+                if !having.is_none() { mark_expr_subtree_derived(store, having, mut ident_from_derived) }
+            },
+            .Windows { defs, .. } => {
+                let window_exprs: Vec<bloodglot.ir.ExprId> = []
+                store.collect_window_def_exprs(defs, mut window_exprs)
+                for expr in window_exprs { mark_expr_subtree_derived(store, expr, mut ident_from_derived) }
+            },
+            .Sort { keys, limit, offset, .. } => {
+                let s = keys.start.to_u64()
+                for off in 0..keys.len.to_u64() { mark_expr_subtree_derived(store, store.sort_keys[s + off].expr, mut ident_from_derived) }
+                if !limit.is_none() { mark_expr_subtree_derived(store, limit, mut ident_from_derived) }
+                if !offset.is_none() { mark_expr_subtree_derived(store, offset, mut ident_from_derived) }
+            },
+            .Join { spec_idx } => {
+                if store.join_spec_at(spec_idx) is .Some(js) && !js.condition.is_none() {
+                    mark_expr_subtree_derived(store, js.condition, mut ident_from_derived)
+                }
+            },
+            _ => {},
+        }
+    }
+    (derived_aliases.into_vec(), ident_from_derived)
+}

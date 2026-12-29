@@ -1,0 +1,75 @@
+namespace bloodglot.syntax
+
+priv fn parse_kind(kind: bloodglot.dialect.Kind, sql: str, mut store: bloodglot.ir.Store) -> ParseOutput {
+    parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut store)
+}
+
+test "parser models bulk rowsets with declared columns" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let sql: str = "SELECT r.a FROM OPENROWSET(BULK ('p/*', 'q/*'), DATA_SOURCE = 'lake', FORMAT = 'CSV', HEADER_ROW = TRUE) WITH ([a] varchar(20) COLLATE Latin1_General_BIN2 2, b nvarchar(max) '$.b', c decimal(18, 2)) AS r"
+    let out: ParseOutput = parse_kind(.TSql, sql, mut store)
+    assert out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+
+    let .Some(called) = store.table_function_at(0) else { assert false }
+    assert called.args.len == 4 && called.declared.len == 3 && !called.lateral && !called.wrapped
+    assert store.table_args[0].style == .Keyword && store.table_args[0].values.len == 2
+    assert store.table_args[3].style == .Equals
+    let types: Vec<str> = []
+    for column in store.declared_columns {
+        if store.interner.resolve(column.type_text) is .Some(text) { types.push(text.to_owned()) }
+    }
+    assert types == ["VARCHAR(20)", "NVARCHAR(MAX)", "DECIMAL(18, 2)"]
+    assert store.expr_at(store.declared_columns[0].source) == .Some(.IntLit { value: 2 })
+    assert store.declared_columns[2].source.is_none() && store.declared_columns[2].collation.is_none()
+}
+
+test "parser reads table function arguments, numbering and aliases" {
+    let cases: Vec<(bloodglot.dialect.Kind, str, u32, u32)> = [
+        (.DuckDb, "SELECT x FROM t, UNNEST(t.items) AS u(x)", 1, 1),
+        (.DuckDb, "SELECT * FROM read_csv('a.csv', header = true, delim := '|') c", 3, 0),
+        (.DuckDb, "SELECT * FROM range(1, 5) AS r(a)", 2, 1),
+        (.Databricks, "SELECT * FROM read_files('p', format => 'csv')", 2, 0),
+        (.Databricks, "SELECT x FROM t LEFT JOIN LATERAL explode(t.items) AS u(x) ON TRUE", 1, 1),
+        (.Spark, "SELECT * FROM explode(a) AS (x)", 1, 1),
+        (.Snowflake, "SELECT f.value FROM t, TABLE(FLATTEN(INPUT => t.c, OUTER => TRUE)) f", 2, 0),
+        (.Postgres, "SELECT * FROM t, LATERAL unnest(t.a) WITH ORDINALITY AS u(x, n)", 1, 2),
+        (.BigQuery, "SELECT x, n FROM t, UNNEST(t.a) AS x WITH OFFSET AS n", 1, 0),
+        (.DuckDb, "SELECT * FROM duckdb_functions()", 0, 0),
+        (.ClickHouse, "SELECT * FROM file('p', Parquet)", 2, 0),
+    ]
+    for (kind, sql, arg_count, alias_count) in cases {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: ParseOutput = parse_kind(kind, sql, mut store)
+        assert out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+        let .Some(called) = store.table_function_at(0) else { assert false }
+        assert called.args.len == arg_count && called.column_aliases.len == alias_count
+    }
+}
+
+test "parser fails closed on table functions that hide a table or a clause" {
+    let cases: Vec<(bloodglot.dialect.Kind, str)> = [
+        (.TSql, "SELECT * FROM dbo.t (NOLOCK)"),
+        (.TSql, "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=x;', 'SELECT 1') AS a"),
+        (.TSql, "SELECT * FROM OPENROWSET(BULK 'p', FORMAT = 'CSV', BULK 'q') AS a"),
+        (.TSql, "SELECT * FROM OPENROWSET(BULK 'p', FORMAT = kind) AS a"),
+        (.TSql, "SELECT * FROM OPENROWSET() AS a"),
+        (.TSql, "SELECT * FROM OPENROWSET(BULK 'p', FORMAT = 'CSV') WITH (a INT NOT NULL) AS a"),
+        (.TSql, "SELECT * FROM OPENROWSET(BULK 'p', FORMAT = 'CSV') WITH () AS a"),
+        (.TSql, "SELECT * FROM LATERAL f(1) AS a"),
+        (.Databricks, "SELECT * FROM IDENTIFIER('t')"),
+        (.Snowflake, "SELECT * FROM TABLE('T1')"),
+        (.DuckDb, "SELECT * FROM TABLE(f(1))"),
+        (.Postgres, "SELECT * FROM json_to_recordset(z) AS y(a INT)"),
+        (.Oracle, "SELECT * FROM JSON_TABLE(a, '$' COLUMNS (b PATH '$.b'))"),
+        (.BigQuery, "SELECT * FROM ML.PREDICT(MODEL d.m, TABLE d.t)"),
+        (.ClickHouse, "SELECT * FROM numbers(10) SETTINGS a = 1"),
+        (.ClickHouse, "SELECT * FROM cluster('c', system.parts)"),
+        (.BigQuery, "SELECT * FROM t, LATERAL (SELECT 1) AS u"),
+        (.DuckDb, "SELECT * FROM f(1, ) AS u"),
+        (.DuckDb, "SELECT * FROM f(1"),
+    ]
+    for (kind, sql) in cases {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        assert !parse_kind(kind, sql, mut store).diagnostics.is_empty()
+    }
+}

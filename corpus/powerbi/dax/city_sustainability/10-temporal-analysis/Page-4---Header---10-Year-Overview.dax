@@ -1,0 +1,32 @@
+-- Measure: Page 4 - Header - 10-Year Overview
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR SelectedCity = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR YearRange = "2015-2024"
+
+RETURN
+"<div style='
+    font-family: Segoe UI, sans-serif;
+    padding: 0px;
+    line-height: 1;
+'>
+    <div style='
+        font-size: 22px;
+        font-weight: 600;
+        color: #0A1628;
+        margin-bottom: 8px;
+    '>10-Year Overview</div>
+    <div style='
+        font-size: 12px;
+        color: #64748B;
+        font-weight: 400;
+    '>
+        <span style='color: #64748B;'>City:</span> 
+        <span style='font-weight: 600; color: #0A1628;'>" & SelectedCity & "</span>
+        <span style='margin: 0 8px; color: #CBD5E1;'>•</span>
+        <span style='color: #64748B;'>Period:</span> 
+        <span style='font-weight: 600; color: #0A1628;'>" & YearRange & "</span>
+    </div>
+</div>"

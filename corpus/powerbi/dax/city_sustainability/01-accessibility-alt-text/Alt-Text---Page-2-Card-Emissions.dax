@@ -1,0 +1,28 @@
+-- Measure: Alt Text - Page 2 Card Emissions
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR SelectedYear = SELECTEDVALUE('City Metrics'[Year], 2024)
+
+VAR CurrentValue = [Avg Emissions]
+VAR PrevYear = SelectedYear - 1
+VAR PrevValue = CALCULATE([Avg Emissions], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = PrevYear)
+VAR YoYChange = CurrentValue - PrevValue
+VAR YoYDirection = IF(YoYChange >= 0, "increased", "decreased")
+
+VAR Value2015 = CALCULATE([Avg Emissions], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = 2015)
+VAR TenYearChange = CurrentValue - Value2015
+VAR TenYearDirection = IF(TenYearChange >= 0, "increase", "reduction")
+
+VAR AltText = 
+    "Card showing Emissions Index for " & CurrentCity & " in " & SelectedYear & ". " &
+    "Current index is " & FORMAT(CurrentValue, "0.0") & ", measuring air quality and carbon emissions levels. " &
+    "Year-over-year change is " & FORMAT(ABS(YoYChange), "0.0") & " points (" & YoYDirection & " from " & FORMAT(PrevValue, "0.0") & " in " & PrevYear & "). " &
+    "Over the 10-year period from 2015 to 2024, emissions have shown " & FORMAT(ABS(TenYearChange), "0.0") & " points " & TenYearDirection & " from " & FORMAT(Value2015, "0.0") & ". " &
+    "The card includes a sparkline showing the historical trend from 2015 to 2024. " &
+    "A leaf icon represents environmental emissions. Lower values indicate better air quality and emissions control."
+
+RETURN
+AltText

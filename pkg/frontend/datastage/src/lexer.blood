@@ -1,0 +1,214 @@
+/// Lexer, token definitions, and literal decoding for IBM DataStage derivations.
+namespace bloodglot.frontend.datastage
+
+/// Token kind produced by the DataStage derivation lexer.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum TokKind {
+    Int
+    Number
+    String
+    Ident
+    Hash
+    Dot
+    Colon
+    Comma
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Plus
+    Minus
+    Star
+    Slash
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    Invalid
+    Eof
+}
+
+/// Compact token record stored in the token vector.
+@derive(Copy, Eq, Show)
+priv struct Tok {
+    pub kind: TokKind
+    pub start: u32
+    pub len: u32
+}
+
+/// Reports whether a byte can start a DataStage identifier or system variable.
+priv fn is_ident_start(b: u8) -> bool {
+    bloodglot.ir.is_ascii_ident_start(b) || b == '@'
+}
+
+/// Reports whether a byte can continue a DataStage identifier.
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || bloodglot.ir.is_ascii_digit(b) || b == '$'
+}
+
+/// Scans a single- or double-quoted string literal, returning the end offset or None if unterminated.
+priv fn scan_string_end(source: [u8], pos: u64, quote: u8) -> Option<u64> {
+    let total = source.len()
+    loop (c: u64 = pos + 1) {
+        if c >= total { return .None }
+        if source[c] == quote {
+            if c + 1 < total && source[c + 1] == quote { continue(c + 2) }
+            return .Some(c + 1)
+        }
+        continue(c + 1)
+    }
+}
+
+/// Scans an integer or fractional decimal number starting at pos.
+priv fn scan_number(source: [u8], pos: u64) -> (TokKind, u64) {
+    let total = source.len()
+    let int_end = loop (c: u64 = pos + 1) {
+        if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+        continue(c + 1)
+    }
+    if int_end + 1 < total && source[int_end] == '.' && bloodglot.ir.is_ascii_digit(source[int_end + 1]) {
+        let frac_end = loop (c: u64 = int_end + 2) {
+            if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+            continue(c + 1)
+        }
+        return (.Number, frac_end)
+    }
+    (.Int, int_end)
+}
+
+/// Matches a two-character DataStage comparison operator at pos.
+priv fn match_two_char(source: [u8], pos: u64) -> Option<TokKind> {
+    if pos + 1 >= source.len() { return .None }
+    let a = source[pos]
+    let b = source[pos + 1]
+    if (a == '<' && b == '>') || (a == '!' && b == '=') { return .Some(.Neq) }
+    if a == '<' && b == '=' { return .Some(.Lte) }
+    if a == '>' && b == '=' { return .Some(.Gte) }
+    .None
+}
+
+/// Maps a single punctuation or operator byte to its token kind.
+priv fn single_char_kind(b: u8) -> TokKind {
+    match b {
+        '#' => .Hash,
+        '.' => .Dot,
+        ':' => .Colon,
+        ',' => .Comma,
+        '(' => .LParen,
+        ')' => .RParen,
+        '[' => .LBracket,
+        ']' => .RBracket,
+        '+' => .Plus,
+        '-' => .Minus,
+        '*' => .Star,
+        '/' => .Slash,
+        '=' => .Eq,
+        '<' => .Lt,
+        '>' => .Gt,
+        _ => .Invalid,
+    }
+}
+
+/// Tokenizes a DataStage derivation into a token vector with linear byte progression.
+priv fn lex_datastage(source: [u8]) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let tokens = Vec.with_capacity<Tok>(source.len() / 2 + 2)
+    let diags: Vec<bloodglot.ir.Diagnostic> = []
+    let total = source.len()
+    let steps: u64 = 0
+
+    loop (pos: u64 = 0) {
+        if pos >= total {
+            steps += 1
+            tokens.push(Tok { kind: .Eof, start: total.to_u32(), len: 0 })
+            break
+        }
+        let b = source[pos]
+        if bloodglot.ir.is_ascii_space(b) {
+            let end = loop (c: u64 = pos + 1) {
+                if c >= total || !bloodglot.ir.is_ascii_space(source[c]) { break c }
+                continue(c + 1)
+            }
+            steps += (end - pos)
+            continue(end)
+        }
+        if b == '\'' || b == '"' {
+            let .Some(end) = scan_string_end(source, pos, b) else {
+                steps += (total - pos)
+                let span = bloodglot.ir.Span.new(pos.to_u32(), total.to_u32())
+                diags.push(bloodglot.ir.Diagnostic.new(.LexUnterminated, span, "unterminated string literal in DataStage expression"))
+                tokens.push(Tok { kind: .Eof, start: total.to_u32(), len: 0 })
+                return (tokens, diags, steps)
+            }
+            steps += (end - pos)
+            tokens.push(Tok { kind: .String, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if bloodglot.ir.is_ascii_digit(b) {
+            let (kind, end) = scan_number(source, pos)
+            steps += (end - pos)
+            tokens.push(Tok { kind, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if is_ident_start(b) {
+            let end = loop (c: u64 = pos + 1) {
+                if c >= total || !is_ident_continue(source[c]) { break c }
+                continue(c + 1)
+            }
+            steps += (end - pos)
+            tokens.push(Tok { kind: .Ident, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if match_two_char(source, pos) is .Some(kind) {
+            steps += 2
+            tokens.push(Tok { kind, start: pos.to_u32(), len: 2 })
+            continue(pos + 2)
+        }
+
+        steps += 1
+        let kind = single_char_kind(b)
+        if kind == .Invalid {
+            let span = bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32())
+            diags.push(bloodglot.ir.Diagnostic.new(.LexInvalidChar, span, "unexpected character in DataStage expression"))
+        }
+        tokens.push(Tok { kind, start: pos.to_u32(), len: 1 })
+        continue(pos + 1)
+    }
+
+    (tokens, diags, steps)
+}
+
+/// Extracts the raw UTF-8 slice corresponding to a token.
+priv fn tok_text(source: [u8], tok: Tok) -> str {
+    let s = tok.start.to_u64()
+    bloodglot.ir.slice_utf8(source, s, s + tok.len.to_u64())
+}
+
+/// Decodes a quoted DataStage string literal with doubled-quote unescaping.
+priv fn decode_string(source: [u8], tok: Tok) -> str {
+    let s = tok.start.to_u64()
+    let l = tok.len.to_u64()
+    if l < 2 || s + l > source.len() { return "" }
+    let quote = source[s]
+    let end = s + l - 1
+    let out = std.bytes.Bytes.with_capacity(l)
+    loop (c: u64 = s + 1) {
+        if c >= end { break }
+        if source[c] == quote && c + 1 < end && source[c + 1] == quote {
+            out.push_byte(quote)
+            continue(c + 2)
+        }
+        out.push_byte(source[c])
+        continue(c + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses an integer token into a non-negative i64 when within range.
+priv fn parse_i64(source: [u8], tok: Tok) -> Option<i64> {
+    let s = tok.start.to_u64()
+    let e = s + tok.len.to_u64()
+    if e > source.len() { return .None }
+    bloodglot.ir.parse_decimal_i64(source[s..e])
+}

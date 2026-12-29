@@ -1,0 +1,503 @@
+/// Pratt expression parser and `:LKP` unconnected lookup staging for Informatica PowerCenter.
+namespace bloodglot.frontend.informatica
+
+/// Coarse expression type tracked during parsing for IIF and 1-argument TRUNC disambiguation.
+@derive(Copy, Eq, Show)
+priv enum ExprKind {
+    Unknown
+    Null
+    Bool
+    Numeric
+    String
+    Temporal
+}
+
+/// Single identifier segment inside a dotted Informatica port or column reference.
+@derive(Copy)
+priv struct IdentPart {
+    pub sym: bloodglot.ir.SymId
+    pub end_pos: u32
+}
+
+/// Mutable parser state tracking cursor, budgets, weights, inferred kinds, stages, and diagnostics.
+priv struct Parser {
+    pub cursor: u64
+    pub steps: u64
+    pub max_steps: u64
+    pub max_depth: u32
+    pub max_output_nodes: u64
+    pub next_stage_id: u32
+    pub weights: Vec<u64>
+    pub kinds: Vec<ExprKind>
+    pub stages: Vec<bloodglot.ir.StageRequirement>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+}
+
+/// Reads the token at idx, returning Eof when out of range.
+priv fn peek_at(tokens: Vec<Tok>, idx: u64) -> Tok {
+    tokens.get_cloned(idx) ?? Tok { kind: .Eof, start: 0, len: 0 }
+}
+
+/// Peeks at the current token without advancing the cursor.
+priv fn peek(parser: Parser, tokens: Vec<Tok>) -> Tok {
+    peek_at(tokens, parser.cursor)
+}
+
+/// Returns the recorded output-node weight of an expression handle.
+priv fn get_weight(parser: Parser, id: bloodglot.ir.ExprId) -> u64 {
+    if id.is_none() { return 0 }
+    parser.weights.get_cloned(id.index()) ?? 1
+}
+
+/// Returns the recorded expression kind of an expression handle.
+priv fn get_kind(parser: Parser, id: bloodglot.ir.ExprId) -> ExprKind {
+    if id.is_none() { return .Unknown }
+    parser.kinds.get_cloned(id.index()) ?? .Unknown
+}
+
+/// Merges multiple branch expression kinds, ignoring NULLs and widening mismatches to Unknown.
+priv fn merge_kinds(items: [ExprKind]) -> ExprKind {
+    let resolved: ExprKind = .Null
+    for k in items {
+        if k == .Null { continue }
+        if k == .Unknown { return .Unknown }
+        if resolved == .Null { resolved = k } else if resolved != k { return .Unknown }
+    }
+    resolved
+}
+
+/// Records an expression's output-node weight and kind, enforcing the output node budget.
+priv fn record_node(
+    mut parser: Parser,
+    id: bloodglot.ir.ExprId,
+    weight: u64,
+    kind: ExprKind,
+    span: bloodglot.ir.Span,
+) -> bool {
+    if weight > parser.max_output_nodes {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, span, "Informatica expanded expression output node budget exceeded"))
+        return false
+    }
+    while parser.weights.len() <= id.index() { parser.weights.push(1) }
+    while parser.kinds.len() <= id.index() { parser.kinds.push(.Unknown) }
+    parser.weights[id.index()] = weight
+    parser.kinds[id.index()] = kind
+    true
+}
+
+/// Reports whether any secret binding matches stripped_upper after stripping leading '$' characters.
+priv fn is_secret_binding(
+    store: bloodglot.ir.Store,
+    bindings: [bloodglot.ir.Binding],
+    stripped_upper: view str,
+) -> bool {
+    for binding in bindings {
+        if binding.secrecy == .Secret {
+            if store.interner.resolve(binding.name) is .Some(btext) {
+                if bloodglot.ir.ascii_upper(strip_leading_dollars(btext)) == stripped_upper { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Parses a parenthesized comma-separated argument list and returns `(args, close_tok)`.
+priv fn parse_call_args(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    close_msg: str,
+    depth: u32,
+) -> Option<(Vec<bloodglot.ir.ExprId>, Tok)> {
+    let args: Vec<bloodglot.ir.ExprId> = []
+    if peek(parser, tokens).kind != .RParen {
+        loop {
+            let .Some(arg) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+            args.push(arg)
+            if peek(parser, tokens).kind == .Comma { parser.cursor += 1 } else { break }
+        }
+    }
+    let close = peek(parser, tokens)
+    if close.kind != .RParen {
+        let span = bloodglot.ir.Span.new(close.start, close.start + close.len)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, span, close_msg))
+        return .None
+    }
+    parser.cursor += 1
+    .Some((args, close))
+}
+
+/// Parses an unconnected `:LKP.<name>(key, ...)` lookup into a LookupJoin stage requirement.
+priv fn parse_unconnected_lookup(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    colon_tok: Tok,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let lkp_kw = peek(parser, tokens)
+    if lkp_kw.kind != .Ident || !bloodglot.ir.eq_ignore_ascii_case(tok_text(source, lkp_kw), "LKP") {
+        let span = bloodglot.ir.Span.new(colon_tok.start, lkp_kw.start + lkp_kw.len)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, span, "expected ':LKP.<name>(...)' unconnected lookup syntax in Informatica expression"))
+        return .None
+    }
+    parser.cursor += 1
+
+    let dot_tok = peek(parser, tokens)
+    if dot_tok.kind != .Dot {
+        let span = bloodglot.ir.Span.new(dot_tok.start, dot_tok.start + dot_tok.len)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, span, "expected '.' after ':LKP' in Informatica unconnected lookup"))
+        return .None
+    }
+    parser.cursor += 1
+
+    let name_tok = peek(parser, tokens)
+    if name_tok.kind != .Ident {
+        let span = bloodglot.ir.Span.new(name_tok.start, name_tok.start + name_tok.len)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, span, "expected lookup transformation name after ':LKP.'"))
+        return .None
+    }
+    let lkp_name = tok_text(source, name_tok)
+    parser.cursor += 1
+
+    let open_p = peek(parser, tokens)
+    if open_p.kind != .LParen {
+        let span = bloodglot.ir.Span.new(open_p.start, open_p.start + open_p.len)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, span, "expected '(' after ':LKP.$lkp_name'"))
+        return .None
+    }
+    parser.cursor += 1
+
+    let .Some((args, close_p)) = parse_call_args(mut parser, mut store, source, tokens, bindings, "expected ')' closing Informatica ':LKP.$lkp_name' call", depth) else {
+        return .None
+    }
+    let call_span = bloodglot.ir.Span.new(colon_tok.start, close_p.start + close_p.len)
+    if args.is_empty() {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Informatica unconnected lookup ':LKP.$lkp_name' requires at least 1 key argument"))
+        return .None
+    }
+
+    let key_expr = args[0]
+    if args.len() > 1 {
+        let sep_sym = store.interner.intern(", ")
+        for idx in 1..args.len() {
+            let sep_lit = store.push_expr(.StringLit { text: sep_sym, national: false }, call_span)
+            let with_sep = store.push_expr(.Binary { op: .Concat, left: key_expr, right: sep_lit }, call_span)
+            key_expr = store.push_expr(.Binary { op: .Concat, left: with_sep, right: args[idx] }, call_span)
+        }
+    }
+
+    let stage_id = parser.next_stage_id
+    parser.next_stage_id += 1
+    parser.stages.push(.LookupJoin { stage_id, relation: store.interner.intern(lkp_name), key_expr, default_expr: bloodglot.ir.EXPR_NONE, return_expr: bloodglot.ir.EXPR_NONE, span: call_span })
+    let hole_id = store.push_vendor(.StageHole { stage_id }, bloodglot.ir.LIST_EMPTY, call_span)
+    if !record_node(mut parser, hole_id, 1, .Unknown, call_span) { return .None }
+    .Some(hole_id)
+}
+
+/// Parses a function call or 1- to 3-segment column reference starting at first_tok.
+priv fn parse_ident_chain_or_call(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    first_tok: Tok,
+    first_name: str,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let first_sym = store.interner.intern(first_name)
+    let parts: Vec<IdentPart> = [IdentPart { sym: first_sym, end_pos: first_tok.start + first_tok.len }]
+    while peek(parser, tokens).kind == .Dot {
+        parser.cursor += 1
+        let seg_tok = peek(parser, tokens)
+        if seg_tok.kind != .Ident {
+            let span = bloodglot.ir.Span.new(seg_tok.start, seg_tok.start + seg_tok.len)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, span, "expected identifier after '.' in Informatica expression"))
+            return .None
+        }
+        parser.cursor += 1
+        parts.push(IdentPart { sym: store.interner.intern(tok_text(source, seg_tok)), end_pos: seg_tok.start + seg_tok.len })
+    }
+
+    if peek(parser, tokens).kind == .LParen {
+        parser.cursor += 1
+        let .Some((args, close)) = parse_call_args(mut parser, mut store, source, tokens, bindings, "expected ')' closing Informatica function call", depth) else {
+            return .None
+        }
+        let call_span = bloodglot.ir.Span.new(first_tok.start, close.start + close.len)
+        if parts.len() > 1 {
+            let full = ""
+            for p_idx in 0..parts.len() {
+                if p_idx > 0 { full.push(".") }
+                if store.interner.resolve(parts[p_idx].sym) is .Some(seg) { full.push(seg) }
+            }
+            push_unsupported(mut parser, call_span, "unsupported qualified Informatica function: $full")
+            let args_w: u64 = 1
+            for a in args { args_w += get_weight(parser, a) }
+            let callee = store.interner.intern(full)
+            let id = store.push_dynamic_call(
+                bloodglot.ir.DynamicCallSpec {
+                    catalog: bloodglot.ir.SYM_NONE
+                    catalog_quoted: false
+                    schema: bloodglot.ir.SYM_NONE
+                    schema_quoted: false
+                    callee
+                    callee_quoted: false
+                    distinct: false
+                    args: store.push_expr_list(args)
+                },
+                call_span
+            )
+            if !record_node(mut parser, id, args_w, .Unknown, call_span) { return .None }
+            return .Some(id)
+        }
+        return lower_infa_function(mut parser, mut store, bloodglot.ir.ascii_upper(first_name), args, call_span)
+    }
+
+    let full_span = bloodglot.ir.Span.new(first_tok.start, parts[parts.len() - 1].end_pos)
+    if parts.len() == 1 {
+        let id = store.push_expr(.Ident { name: first_sym, quoted: false }, full_span)
+        if !record_node(mut parser, id, 1, .Unknown, full_span) { return .None }
+        return .Some(id)
+    }
+    if parts.len() == 2 || parts.len() == 3 {
+        let is_three = parts.len() == 3
+        let spec = bloodglot.ir.ColumnRefSpec {
+            schema: if is_three { parts[0].sym } else { bloodglot.ir.SYM_NONE }
+            schema_quoted: false
+            qualifier: parts[if is_three { 1 } else { 0 }].sym
+            qualifier_quoted: false
+            column: parts[if is_three { 2 } else { 1 }].sym
+            column_quoted: false
+        }
+        let id = store.push_col_ref(spec, full_span)
+        if !record_node(mut parser, id, 1, .Unknown, full_span) { return .None }
+        return .Some(id)
+    }
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, full_span, "Informatica identifier reference exceeds 3 segments"))
+    .None
+}
+
+/// Parses an identifier or keyword primary expression in Informatica.
+priv fn parse_ident_primary(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    tok: Tok,
+    span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let raw = tok_text(source, tok)
+    let upper = bloodglot.ir.ascii_upper(raw)
+    let next_kind = peek_at(tokens, parser.cursor + 1).kind
+    if next_kind != .Dot && next_kind != .LParen {
+        if upper == "NULL" || upper == "TRUE" || upper == "FALSE" {
+            parser.cursor += 1
+            let (node, kind): (bloodglot.ir.ExprNode, ExprKind) = match upper {
+                "TRUE" => (.BoolLit { value: true }, .Bool),
+                "FALSE" => (.BoolLit { value: false }, .Bool),
+                _ => (.NullLit, .Null),
+            }
+            let id = store.push_expr(node, span)
+            if !record_node(mut parser, id, 1, kind, span) { return .None }
+            return .Some(id)
+        }
+        if upper == "SYSDATE" || upper == "SYSTIMESTAMP" {
+            parser.cursor += 1
+            let id = store.push_expr(.BuiltinCall { kind: .CurrentTimestamp, distinct: false, args: bloodglot.ir.LIST_EMPTY }, span)
+            if !record_node(mut parser, id, 1, .Temporal, span) { return .None }
+            return .Some(id)
+        }
+    }
+    if upper == "NOT" && next_kind != .Dot {
+        parser.cursor += 1
+        let .Some(op) = parse_expr(mut parser, mut store, source, tokens, bindings, 25, depth + 1) else { return .None }
+        let .Some(coerced) = coerce_condition(mut parser, mut store, op) else { return .None }
+        let op_span = store.expr_span_at(op) ?? span
+        let out_span = bloodglot.ir.Span.new(span.start, op_span.end)
+        let id = store.push_expr(.Unary { op: .Not, operand: coerced }, out_span)
+        if !record_node(mut parser, id, 1 + get_weight(parser, coerced), .Bool, out_span) { return .None }
+        return .Some(id)
+    }
+    parser.cursor += 1
+    parse_ident_chain_or_call(mut parser, mut store, source, tokens, bindings, tok, raw, depth)
+}
+
+/// Parses a primary or prefix Informatica expression.
+priv fn parse_primary(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let tok = peek(parser, tokens)
+    let span = bloodglot.ir.Span.new(tok.start, tok.start + tok.len)
+    match tok.kind {
+        .Int => {
+            parser.cursor += 1
+            let id = if parse_i64(source, tok) is .Some(val) {
+                store.push_expr(.IntLit { value: val }, span)
+            } else {
+                store.push_expr(.DecimalLit { text: store.interner.intern(tok_text(source, tok)) }, span)
+            }
+            if !record_node(mut parser, id, 1, .Numeric, span) { return .None }
+            .Some(id)
+        },
+        .Number => {
+            parser.cursor += 1
+            let id = store.push_expr(.DecimalLit { text: store.interner.intern(tok_text(source, tok)) }, span)
+            if !record_node(mut parser, id, 1, .Numeric, span) { return .None }
+            .Some(id)
+        },
+        .String => {
+            parser.cursor += 1
+            let id = store.push_expr(.StringLit { text: store.interner.intern(decode_string(source, tok)), national: false }, span)
+            if !record_node(mut parser, id, 1, .String, span) { return .None }
+            .Some(id)
+        },
+        .Param => {
+            parser.cursor += 1
+            let stripped = strip_leading_dollars(tok_text(source, tok))
+            let style: bloodglot.ir.ParamStyle = if is_secret_binding(store, bindings, bloodglot.ir.ascii_upper(stripped)) { .SecretRef } else { .Colon }
+            let id = store.push_expr(.Param { name: store.interner.intern(stripped), style }, span)
+            if !record_node(mut parser, id, 1, .Unknown, span) { return .None }
+            .Some(id)
+        },
+        .Colon => {
+            parser.cursor += 1
+            parse_unconnected_lookup(mut parser, mut store, source, tokens, bindings, tok, depth)
+        },
+        .Minus | .Plus => {
+            let op: bloodglot.ir.UnaryOp = if tok.kind == .Minus { .Neg } else { .Pos }
+            parser.cursor += 1
+            let .Some(operand) = parse_expr(mut parser, mut store, source, tokens, bindings, 70, depth + 1) else { return .None }
+            let op_span = store.expr_span_at(operand) ?? span
+            let out_span = bloodglot.ir.Span.new(span.start, op_span.end)
+            let id = store.push_expr(.Unary { op, operand }, out_span)
+            if !record_node(mut parser, id, 1 + get_weight(parser, operand), .Numeric, out_span) { return .None }
+            .Some(id)
+        },
+        .LParen => {
+            parser.cursor += 1
+            let .Some(inner) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+            let close = peek(parser, tokens)
+            if close.kind != .RParen {
+                let err_span = bloodglot.ir.Span.new(close.start, close.start + close.len)
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "expected closing ')' in Informatica expression"))
+                return .None
+            }
+            parser.cursor += 1
+            let out_span = bloodglot.ir.Span.new(tok.start, close.start + close.len)
+            let id = store.push_expr(.Group { inner }, out_span)
+            if !record_node(mut parser, id, 1 + get_weight(parser, inner), get_kind(parser, inner), out_span) { return .None }
+            .Some(id)
+        },
+        .Ident => parse_ident_primary(mut parser, mut store, source, tokens, bindings, tok, span, depth),
+        _ => {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, span, "unexpected token in Informatica expression"))
+            .None
+        },
+    }
+}
+
+/// Returns the Pratt binding powers and operator for an Informatica infix token.
+priv fn infix_binding(source: [u8], look: Tok) -> Option<(u8, u8, bloodglot.ir.BinaryOp)> {
+    match look.kind {
+        .Plus => .Some((50, 51, .Add)),
+        .Minus => .Some((50, 51, .Sub)),
+        .Star => .Some((60, 61, .Mul)),
+        .Slash => .Some((60, 61, .Div)),
+        .Percent => .Some((60, 61, .Mod)),
+        .Eq => .Some((30, 31, .Eq)),
+        .Neq => .Some((30, 31, .Neq)),
+        .Lt => .Some((30, 31, .Lt)),
+        .Lte => .Some((30, 31, .Lte)),
+        .Gt => .Some((30, 31, .Gt)),
+        .Gte => .Some((30, 31, .Gte)),
+        .Ident => match bloodglot.ir.ascii_upper(tok_text(source, look)) {
+            "OR" => .Some((10, 11, .Or)),
+            "AND" => .Some((20, 21, .And)),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Parses an Informatica expression at or above min_bp using Pratt precedence climbing.
+priv fn parse_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    min_bp: u8,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.steps += 1
+    if parser.steps > parser.max_steps {
+        let tok = peek(parser, tokens)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitSteps, bloodglot.ir.Span.new(tok.start, tok.start + tok.len), "Informatica parser step budget exceeded"))
+        return .None
+    }
+    if depth > parser.max_depth {
+        let tok = peek(parser, tokens)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitDepth, bloodglot.ir.Span.new(tok.start, tok.start + tok.len), "Informatica nesting depth limit exceeded"))
+        return .None
+    }
+
+    let .Some(lhs) = parse_primary(mut parser, mut store, source, tokens, bindings, depth) else { return .None }
+
+    loop (acc: bloodglot.ir.ExprId = lhs) {
+        parser.steps += 1
+        if parser.steps > parser.max_steps {
+            let err_tok = peek(parser, tokens)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitSteps, bloodglot.ir.Span.new(err_tok.start, err_tok.start + err_tok.len), "Informatica parser step budget exceeded"))
+            break .None
+        }
+        let look = peek(parser, tokens)
+        let left_span = store.expr_span_at(acc) ?? bloodglot.ir.Span.new(0, 0)
+        if look.kind == .Concat && 40 >= min_bp {
+            let parts: Vec<bloodglot.ir.ExprId> = [acc]
+            let end_pos = left_span.end
+            while peek(parser, tokens).kind == .Concat {
+                parser.cursor += 1
+                let .Some(rhs_part) = parse_expr(mut parser, mut store, source, tokens, bindings, 41, depth + 1) else { return .None }
+                end_pos = (store.expr_span_at(rhs_part) ?? left_span).end
+                parts.push(rhs_part)
+            }
+            let .Some(combined_concat) = build_infa_concat_many(mut parser, mut store, parts, bloodglot.ir.Span.new(left_span.start, end_pos)) else { break .None }
+            continue(combined_concat)
+        }
+        let .Some((lbp, rbp, op)) = infix_binding(source, look) else { break .Some(acc) }
+        if lbp < min_bp { break .Some(acc) }
+        parser.cursor += 1
+        let .Some(rhs) = parse_expr(mut parser, mut store, source, tokens, bindings, rbp, depth + 1) else { break .None }
+        let out_span = bloodglot.ir.Span.new(left_span.start, (store.expr_span_at(rhs) ?? left_span).end)
+        let is_logical = op == .And || op == .Or
+        let left_op = if is_logical {
+            let .Some(c) = coerce_condition(mut parser, mut store, acc) else { break .None }
+            c
+        } else {
+            acc
+        }
+        let right_op = if is_logical {
+            let .Some(c) = coerce_condition(mut parser, mut store, rhs) else { break .None }
+            c
+        } else {
+            rhs
+        }
+        let out_kind: ExprKind = match op { .Add | .Sub | .Mul | .Div | .Mod => .Numeric, _ => .Bool }
+        let combined = store.push_expr(.Binary { op, left: left_op, right: right_op }, out_span)
+        if !record_node(mut parser, combined, 1 + get_weight(parser, left_op) + get_weight(parser, right_op), out_kind, out_span) { break .None }
+        continue(combined)
+    }
+}

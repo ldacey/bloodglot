@@ -1,0 +1,30 @@
+namespace bloodglot.rewrite
+
+priv fn average_rule(kind: ValueKind, source: bloodglot.dialect.Kind, target: bloodglot.dialect.Kind, in_window: bool) -> str {
+    let source_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(source)
+    let target_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(target)
+    match average_truncates(kind, source_spec, target_spec, in_window, bloodglot.ir.Span.new(0, 1)) {
+        .Ok(truncates) => if truncates { "truncate" } else { "native" },
+        .Err(diag) => diag.code.as_str(),
+    }
+}
+
+test "integer averages truncate only from a dialect that documents truncation" {
+    assert average_rule(.Int, .TSql, .DuckDb, false) == "truncate"
+    assert average_rule(.Int, .Redshift, .Snowflake, false) == "truncate"
+    assert average_rule(.Int, .Redshift, .Snowflake, true) == "unsupported_construct"
+    assert average_rule(.Int, .TSql, .TSql, false) == "native"
+    for source in [bloodglot.dialect.Kind.Postgres, bloodglot.dialect.Kind.Trino, bloodglot.dialect.Kind.Teradata, bloodglot.dialect.Kind.SQLite] {
+        assert average_rule(.Int, source, .DuckDb, false) == "native"
+        assert average_rule(.Unknown, source, .DuckDb, false) == "native"
+    }
+}
+
+test "averages fail closed when the integer result differs or is not confirmed" {
+    assert average_rule(.Int, .Db2, .DuckDb, false) == "unsupported_construct"
+    assert average_rule(.Int, .DuckDb, .TSql, false) == "unsupported_construct"
+    assert average_rule(.Unknown, .Db2, .DuckDb, false) == "operator_ambiguous"
+    assert average_rule(.Unknown, .DuckDb, .Redshift, false) == "operator_ambiguous"
+    assert average_rule(.Decimal, .Db2, .DuckDb, false) == "native"
+    assert average_rule(.Float, .DuckDb, .TSql, false) == "native"
+}

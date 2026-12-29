@@ -1,0 +1,72 @@
+-- Measure: Page 4 - Affordability Peak Card
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City])
+
+VAR PeakYear = CALCULATE(MAXX(VALUES('City Metrics'[Year]), 'City Metrics'[Year]), TOPN(1, VALUES('City Metrics'[Year]), [Avg Housing Affordability], DESC))
+VAR PeakValue = CALCULATE([Avg Housing Affordability], 'City Metrics'[Year] = PeakYear)
+VAR LowYear = CALCULATE(MAXX(VALUES('City Metrics'[Year]), 'City Metrics'[Year]), TOPN(1, VALUES('City Metrics'[Year]), [Avg Housing Affordability], ASC))
+VAR LowValue = CALCULATE([Avg Housing Affordability], 'City Metrics'[Year] = LowYear)
+VAR Range = PeakValue - LowValue
+VAR CurrentValue = CALCULATE([Avg Housing Affordability], 'City Metrics'[Year] = 2024)
+VAR IsImproving = CurrentValue >= PeakValue * 0.95
+VAR ActionPlan = IF(IsImproving, "Support housing initiatives & monitor rent ratios.", "Critical: rent control, subsidized housing, wage-gap fix.")
+
+VAR HTMLCard = 
+"<div style='font-family:Segoe UI,sans-serif;background:#0A1628;border-radius:8px;padding:12px;height:100%;box-sizing:border-box;position:relative;overflow:hidden;cursor:pointer;'>" &
+
+  "<style>" &
+    ".card-content-p4-aff { transition: transform 0.4s cubic-bezier(0.165, 0.84, 0.44, 1); }" &
+    ".card-container-p4-aff:hover .card-content-p4-aff { transform: translateY(-100%); }" &
+    ".tooltip-overlay-p4-aff { " &
+        "position: absolute; top: 100%; left: 0; width: 100%; height: 100%; " &
+        "background: #0A1628; color: white; padding: 12px; " &
+        "transition: transform 0.4s cubic-bezier(0.165, 0.84, 0.44, 1); " &
+        "display: flex; flex-direction: column; justify-content: center; box-sizing: border-box;" &
+    "}" &
+    ".card-container-p4-aff:hover .tooltip-overlay-p4-aff { transform: translateY(-100%); }" &
+  "</style>" &
+
+  "<div class='card-container-p4-aff' style='position:relative;width:100%;height:100%;overflow:hidden;'>" &
+    
+    "<div class='card-content-p4-aff' style='height:100%;'>" &
+      "<div style='display:flex;align-items:center;gap:6px;margin-bottom:8px;'>" &
+        "<svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='#4A9B9B' stroke-width='2'><path d='M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'></path><polyline points='9 22 9 12 15 12 15 22'></polyline></svg>" &
+        "<div style='font-size:10px;font-weight:600;color:#8BA3B8;text-transform:uppercase;'>Affordability</div>" &
+      "</div>" &
+      "<div style='margin-bottom:6px;'>" &
+        "<div style='font-size:8px;color:#7D92A8;'>⭐ Peak</div>" &
+        "<div style='font-size:18px;font-weight:700;color:#FFFFFF;line-height:1;'>" & PeakYear & ": " & FORMAT(PeakValue, "0.0") & "</div>" &
+      "</div>" &
+      "<div style='margin-bottom:6px;'>" &
+        "<div style='font-size:8px;color:#7D92A8;'>▼ Low</div>" &
+        "<div style='font-size:13px;font-weight:600;color:#C5D3E0;line-height:1;'>" & LowYear & ": " & FORMAT(LowValue, "0.0") & "</div>" &
+      "</div>" &
+      "<div style='display:flex;justify-content:space-between;padding:6px 0;border-top:1px solid rgba(255,255,255,0.1);border-bottom:1px solid rgba(255,255,255,0.1);margin-bottom:8px;'>" &
+        "<div style='font-size:8px;font-weight:600;color:#7D92A8;text-transform:uppercase;'>RANGE</div>" &
+        "<div style='font-size:13px;font-weight:700;color:#FFFFFF;'>" & FORMAT(Range, "0.0") & "</div>" &
+      "</div>" &
+      "<div style='background:rgba(74,155,155,0.12);border-radius:4px;padding:8px;border-left:2px solid #4A9B9B;'>" &
+        "<div style='font-size:7px;font-weight:600;color:#4A9B9B;margin-bottom:3px;text-transform:uppercase;letter-spacing:0.5px;'>Action</div>" &
+        "<div style='font-size:8px;line-height:1.35;color:#B8C9D9;'>" & ActionPlan & "</div>" &
+      "</div>" &
+    "</div>" &
+
+    "<div class='tooltip-overlay-p4-aff'>" &
+      "<div style='font-size:10px;font-weight:700;margin-bottom:6px;border-bottom:1px solid rgba(255,255,255,0.3);padding-bottom:4px;'>10-Year Analysis</div>" &
+      "<p style='font-size:8px;line-height:1.4;margin:0;font-weight:400;'>" &
+        "Peaked in <strong>" & PeakYear & "</strong> at <strong>" & FORMAT(PeakValue, "0.0") & " pts</strong>. " &
+        "The <strong>" & FORMAT(Range, "0.0") & " pt range</strong> shows " &
+        IF(Range > 5, "high volatility", "moderate variation") & " in housing costs." &
+      "</p>" &
+      "<div style='margin-top:8px;font-size:8px;opacity:0.9;'>" &
+        "<strong>Trend:</strong> " & IF(IsImproving, "Stabilizing", "Declining affordability") &
+      "</div>" &
+    "</div>" &
+
+  "</div>" &
+"</div>"
+
+RETURN IF(NOT(ISBLANK(CurrentCity)), HTMLCard, BLANK())

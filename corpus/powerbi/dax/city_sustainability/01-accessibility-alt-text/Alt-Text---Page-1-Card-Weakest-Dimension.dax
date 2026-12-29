@@ -1,0 +1,35 @@
+-- Measure: Alt Text - Page 1 Card Weakest Dimension
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR SelectedYear = SELECTEDVALUE('City Metrics'[Year], 2024)
+VAR DimName = [Weakest Dimension Name]
+VAR DimValue = [Weakest Dimension Value]
+VAR GapText = [Weakest Dimension Gap]
+
+VAR RawGapText = [Weakest Dimension Gap]
+VAR GapValue = IFERROR(VALUE(PATHITEM(SUBSTITUTE(RawGapText, " ", "|"), 1)), 0)
+
+VAR IsGood = 
+    SWITCH(TRUE(),
+        ISBLANK(RawGapText), 1,
+        (DimName = "Housing Affordability" || DimName = "Emissions") && GapValue <= 0, 1,
+        (DimName = "Housing Affordability" || DimName = "Emissions") && GapValue > 0, 0,
+        GapValue >= 0, 1, 
+        0
+    )
+
+VAR PerformanceDescription = IF(IsGood = 1, "relative weakness", "primary development opportunity")
+
+VAR AltText = 
+    "Card showing Weakest Dimension for " & CurrentCity & " in " & SelectedYear & ". " &
+    "The weakest performing dimension is " & IF(ISBLANK(DimName), "not available", DimName) & ". " &
+    "Dimension value is " & IF(ISBLANK(DimValue), "not available", DimValue) & ". " &
+    "Gap versus All Cities average is " & IF(ISBLANK(GapText), "not available", GapText) & ", representing this city's " & PerformanceDescription & ". " &
+    "A home icon represents the area requiring most attention. The card includes a hover tooltip with context-specific improvement recommendations. " &
+    "This metric identifies the dimension with the greatest gap below benchmark, highlighting the primary opportunity for strategic intervention and improvement."
+
+RETURN
+AltText

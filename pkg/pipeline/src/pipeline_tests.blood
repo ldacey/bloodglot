@@ -1,0 +1,761 @@
+namespace bloodglot.pipeline
+
+test "pipeline transpiles tsql top isnull iif and money to duckdb" {
+    let req: Request = Request.sql(
+        "tsql",
+        .DuckDb,
+        "SELECT TOP (5) ISNULL([a], 0) AS a_val, IIF(b > 0, CAST(c AS MONEY), 0) AS amt FROM sales.orders WHERE status = 'open'"
+    )
+    let out: Outcome = compile(req)
+    assert out.status == .Compiled
+    assert out.physical_tables.len() == 1 && out.physical_tables[0] == "sales.orders"
+    assert out.row_columns.contains("status")
+    assert out.sql.contains("COALESCE(")
+    assert out.sql.contains("DECIMAL(19, 4)")
+    assert out.sql.contains("LIMIT 5")
+}
+
+test "pipeline compiles all statements in a multi-statement batch" {
+    let req: Request = Request.sql("duckdb", .DuckDb, "SELECT 1 AS a; SELECT 2 AS b")
+    let out: Outcome = compile(req)
+    assert out.status == .Compiled
+    assert out.sql == "SELECT 1 AS a;\nSELECT 2 AS b"
+}
+
+test "pipeline rejects unknown source dialect without fallback" {
+    let req: Request = Request.sql("unknown_dialect", .DuckDb, "SELECT 1")
+    let out: Outcome = compile(req)
+    assert out.status == .FailedClosed
+    assert out.reason_code == .UnsupportedDialect
+}
+
+test "pipeline keeps identical sha256 fingerprint across formatting-only edits" {
+    let r1: Request = Request.sql("duckdb", .DuckDb, "SELECT a + b FROM t WHERE c = 1")
+    let r2: Request = Request.sql("duckdb", .DuckDb, "select  (A + B) -- comment\nfrom T\nwhere C = 1")
+    let o1: Outcome = compile(r1)
+    let o2: Outcome = compile(r2)
+    assert o1.status == .Compiled && o2.status == .Compiled
+    assert o1.fingerprint_sha256 == o2.fingerprint_sha256
+    assert o1.fingerprint_blake3 == o2.fingerprint_blake3
+}
+
+test "pipeline lowers datastage trim, secret params, lookup stages, and m query semantics" {
+    let ds_req: Request = Request {
+        mode: "expr"
+        source_lang: "datastage"
+        target_dialect: .DuckDb
+        text: "Trim(s)"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: []
+    }
+    let ds_out: Outcome = compile(ds_req)
+    assert ds_out.status == .Compiled
+    assert ds_out.sql.contains("REGEXP_REPLACE(")
+
+    let sec_req: Request = Request {
+        mode: "expr"
+        source_lang: "datastage"
+        target_dialect: .DuckDb
+        text: "#DB_PASSWORD#"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: ["DB_PASSWORD"]
+        column_types: []
+    }
+    let sec_out: Outcome = compile(sec_req)
+    assert sec_out.status == .Compiled
+    assert sec_out.sql == "SECRET('DB_PASSWORD')"
+
+    let lkp_req: Request = Request {
+        mode: "expr"
+        source_lang: "datastage"
+        target_dialect: .DuckDb
+        text: "Lookup(dim_prod, src.sku, 'missing')"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: []
+    }
+    let lkp_out: Outcome = compile(lkp_req)
+    assert lkp_out.status == .NeedsStage
+    assert lkp_out.stages.len() == 1
+    assert lkp_out.stages[0].relation == "dim_prod"
+    assert lkp_out.used_columns.contains("src.sku")
+
+    let m_req: Request = Request {
+        mode: "expr"
+        source_lang: "m_query"
+        target_dialect: .DuckDb
+        text: "Number.Round([val], 0)"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: []
+    }
+    let m_out: Outcome = compile(m_req)
+    assert m_out.status == .Compiled
+    assert m_out.sql.contains("round_even(")
+}
+
+priv fn expr_request(source_lang: str, target_dialect: bloodglot.dialect.Kind, text: str) -> Request {
+    let req: Request = Request.sql(source_lang, target_dialect, text)
+    req.mode = "expr"
+    req.allow_unverified_target = true
+    req
+}
+
+test "pipeline lowers datastage conditions, slices, and trims for databricks" {
+    let len_out: Outcome = compile(expr_request("datastage", .Databricks, "If Len(Trim(x)) Then y Else z"))
+    assert len_out.sql == "CASE WHEN LENGTH(REGEXP_REPLACE(TRIM(BOTH ' \\t' FROM x), '[ \\\\t]+', ' ')) <> 0 THEN y ELSE z END"
+    assert compile(expr_request("datastage", .Databricks, "TrimB(x)")).sql == "TRIM(TRAILING ' \\t' FROM x)"
+    assert compile(expr_request("datastage", .Databricks, "Trim(x, '.')")).sql == "REGEXP_REPLACE(TRIM(BOTH '.' FROM x), '\\\\.+', '.')"
+    assert compile(expr_request("datastage", .Databricks, "DSLink1.code[0, 4]")).sql == "SUBSTRING(DSLink1.code, 1, 4)"
+    assert compile(expr_request("datastage", .Databricks, "x[n, 4]")).sql == "SUBSTRING(x, CASE WHEN n < 1 THEN 1 ELSE n END, 4)"
+    assert compile(expr_request("datastage", .Databricks, "Cats(a, b)")).sql == "CONCAT(COALESCE(CAST(a AS STRING), ''), COALESCE(CAST(b AS STRING), ''))"
+}
+
+test "pipeline fails closed on exponential dynamic slice nesting" {
+    let nested: str = "n"
+    for _ in 0..30 {
+        nested = "x[$nested, 1]"
+    }
+    let out: Outcome = compile(expr_request("datastage", .DuckDb, nested))
+    assert out.status == .FailedClosed && out.reason_code == .LimitOutputNodes
+}
+
+test "pipeline transpiles tsql views and excludes the view name from physical tables" {
+    let sql: str = "CREATE OR ALTER VIEW dbo.v (a, b) AS WITH c AS (SELECT TOP (5) ISNULL(x, 0) AS x, y FROM src.t) SELECT x, y FROM c"
+    let dbx: Outcome = compile(Request.sql("tsql", .Databricks, sql))
+    assert dbx.status == .Compiled
+    assert dbx.sql == "CREATE OR REPLACE VIEW dbo.v (a, b) AS WITH c AS (SELECT COALESCE(x, 0) AS x, y FROM src.t LIMIT 5) SELECT x, y FROM c"
+    assert dbx.physical_tables == ["src.t"]
+    assert !dbx.used_columns.contains("a")
+
+    let same_req: Request = Request.sql("tsql", .TSql, sql)
+    same_req.allow_unverified_target = true
+    let same: Outcome = compile(same_req)
+    assert same.sql.starts_with("CREATE OR ALTER VIEW dbo.v (a, b) AS WITH c AS (SELECT TOP (5) ")
+    let plain: Outcome = compile(Request.sql("tsql", .Databricks, "CREATE VIEW dbo.v AS SELECT x FROM src.t"))
+    assert plain.sql == "CREATE VIEW dbo.v AS SELECT x FROM src.t"
+}
+
+test "pipeline lowers bods atl decode substr secret params and lookup_ext stages" {
+    let atl_req: Request = Request {
+        mode: "expr"
+        source_lang: "atl"
+        target_dialect: .DuckDb
+        text: "decode(Query.QTY > 0, substr(Query.CODE, 0, 3), $$G_SECRET)"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: ["G_SECRET"]
+        column_types: []
+    }
+    let atl_out: Outcome = compile(atl_req)
+    assert atl_out.status == .Compiled
+    assert atl_out.sql.contains("CASE WHEN")
+    assert atl_out.sql.contains("SECRET('G_SECRET')")
+    assert !atl_out.sql.contains("$$G_SECRET")
+
+    let lkp_req: Request = Request {
+        mode: "expr"
+        source_lang: "bods"
+        target_dialect: .DuckDb
+        text: "lookup_ext(dim_region, Query.REGION_ID, 'UNMAPPED')"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: []
+    }
+    let lkp_out: Outcome = compile(lkp_req)
+    assert lkp_out.status == .NeedsStage
+    assert lkp_out.reason_code == .NeedsLookup
+    assert lkp_out.stages.len() == 1
+    assert lkp_out.stages[0].kind == "bods_lookup_ext"
+    assert lkp_out.stages[0].relation == "dim_region"
+    assert lkp_out.used_columns.contains("query.region_id")
+}
+
+test "pipeline lowers informatica decode iif secrets and unconnected lookups" {
+    let infa_req: Request = Request {
+        mode: "expr"
+        source_lang: "informatica"
+        target_dialect: .DuckDb
+        text: "IIF(flag_port, DECODE(status_cd, NULL, 'missing', 'A', 'active', 'other'), $$$$API_KEY)"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: ["$$$$API_KEY"]
+        column_types: []
+    }
+    let infa_out: Outcome = compile(infa_req)
+    assert infa_out.status == .Compiled
+    assert infa_out.sql.contains("flag_port <> 0")
+    assert infa_out.sql.contains("IS NOT DISTINCT FROM")
+    assert infa_out.sql.contains("SECRET('API_KEY')")
+    assert !infa_out.sql.contains("$$$$API_KEY")
+
+    let lkp_req: Request = expr_request("infa", .Databricks, "NVL(:LKP.LKP_RATE(CURR_CD), 1.0)")
+    let lkp_out: Outcome = compile(lkp_req)
+    assert lkp_out.status == .NeedsStage
+    assert lkp_out.reason_code == .NeedsLookup
+    assert lkp_out.stages.len() == 1
+    assert lkp_out.stages[0].kind == "lookup_join"
+    assert lkp_out.stages[0].relation == "LKP_RATE"
+    assert lkp_out.used_columns.contains("curr_cd")
+
+    let pc_out: Outcome = compile(expr_request("powercenter", .Snowflake, "DECODE(TRUE, ISNULL(x), 'none', x ^= 0, 'ok', 'zero')"))
+    assert pc_out.status == .Compiled
+    assert pc_out.sql.contains("CASE WHEN x IS NULL THEN 'none' WHEN x <> 0 THEN 'ok' ELSE 'zero' END")
+
+    let coll_req: Request = Request {
+        mode: "expr"
+        source_lang: "informatica"
+        target_dialect: .DuckDb
+        text: "IIF(ISNULL(REGION), $$$$REGION, REGION)"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: ["$$$$REGION"]
+        secret_param_names: []
+        column_types: []
+    }
+    let coll_out: Outcome = compile(coll_req)
+    assert coll_out.status == .Compiled
+    assert coll_out.sql == "CASE WHEN REGION IS NULL THEN :REGION ELSE REGION END"
+}
+
+test "pipeline lowers ssis conditionals, truncating casts, and concatenation on every target" {
+    let conditional: str = "[Qty] > 0 ? (DT_WSTR, 3)[Code] + \"-\" : NULL(DT_WSTR, 10)"
+    assert compile(expr_request("ssis", .DuckDb, conditional)).sql == "CASE WHEN Qty > 0 THEN LEFT(CAST(Code AS VARCHAR), CAST(3 AS BIGINT)) || '-' WHEN NOT Qty > 0 THEN CAST(NULL AS VARCHAR) ELSE NULL END"
+    let spark_sql: str = "CASE WHEN Qty > 0 THEN LEFT(CAST(Code AS STRING), 3) || '-' WHEN NOT Qty > 0 THEN CAST(NULL AS STRING) ELSE NULL END"
+    assert compile(expr_request("dtsx", .Databricks, conditional)).sql == spark_sql
+    assert compile(expr_request("SSIS", .Spark, conditional)).sql == spark_sql
+    assert compile(expr_request("ssis", .Snowflake, conditional)).sql == "CASE WHEN Qty > 0 THEN LEFT(CAST(Code AS VARCHAR), 3) || '-' WHEN NOT Qty > 0 THEN CAST(NULL AS VARCHAR) ELSE NULL END"
+}
+
+test "pipeline binds ssis variables, secrets, and column types" {
+    let req: Request = expr_request("ssis", .Databricks, "[Customer Name] + @[$$Project::ApiKey] + @[User::Suffix]")
+    req.secret_param_names = ["ApiKey"]
+    let out: Outcome = compile(req)
+    assert out.reason_code == .OperatorAmbiguous
+
+    req.column_types = [ColumnType { name: "Customer Name", type_sql: "VARCHAR" }]
+    let typed: Outcome = compile(req)
+    assert typed.status == .Compiled
+    assert typed.sql == "`Customer Name` || SECRET('ApiKey') || :User_Suffix"
+    assert typed.used_columns == ["customer name"]
+
+    let division: Request = expr_request("ssis", .Snowflake, "@[User::Total] / 2")
+    assert compile(division).reason_code == .OperatorAmbiguous
+    division.column_types = [ColumnType { name: "User::Total", type_sql: "INT" }]
+    assert compile(division).sql == "TRUNC(:User_Total / 2)"
+    division.column_types = [ColumnType { name: "User::Total", type_sql: "NOT_A_TYPE" }]
+    assert compile(division).reason_code == .TypeUnsupported
+}
+
+test "pipeline lowers ssis seconds, integer casts, and powers on every target" {
+    let targets: Vec<bloodglot.dialect.Kind> = [.DuckDb, .Databricks, .Spark, .Snowflake]
+    for target in targets {
+        for part in ["ss", "s"] {
+            let seconds: Outcome = compile(expr_request("ssis", target, "DATEPART(\"$part\", [d])"))
+            assert seconds.sql == "CAST(FLOOR(EXTRACT(SECOND FROM d)) AS INT)"
+        }
+        assert compile(expr_request("ssis", target, "DATEPART(\"mi\", [d])")).sql == "EXTRACT(MINUTE FROM d)"
+
+        let cubed: Outcome = compile(expr_request("ssis", target, "POWER([x], 3)"))
+        assert cubed.sql == "CAST(x AS DOUBLE) * CAST(x AS DOUBLE) * CAST(x AS DOUBLE)"
+        for exponent in ["0.5", "9", "[n]"] {
+            let power: Outcome = compile(expr_request("ssis", target, "POWER([x], $exponent)"))
+            assert power.status == .FailedClosed && power.reason_code == .FunctionUnsupported
+        }
+    }
+
+    let truncated: str = "CASE WHEN 3.7 >= 0 THEN FLOOR(3.7) ELSE CEIL(3.7) END"
+    assert compile(expr_request("ssis", .DuckDb, "(DT_I4)3.7")).sql == "CAST($truncated AS INT)"
+    assert compile(expr_request("ssis", .Snowflake, "(DT_I4)3.7")).sql == "CAST($truncated AS INT)"
+    assert compile(expr_request("ssis", .Databricks, "(DT_I4)3.7")).sql == "CAST(ROUND($truncated, 0) AS INT)"
+    assert compile(expr_request("ssis", .Spark, "(DT_I4)3.7")).sql == "CAST(ROUND($truncated, 0) AS INT)"
+}
+
+test "pipeline keeps one ssis fingerprint across brackets, comments, and case" {
+    let plain: Outcome = compile(expr_request("ssis", .DuckDb, "ISNULL(Code) ? 0 : LEN(Code)"))
+    let noisy: Outcome = compile(expr_request("ssis", .DuckDb, "/* rule */ isnull( [Code] ) ? 0 : Len([code]) // tail"))
+    assert plain.status == .Compiled && noisy.status == .Compiled
+    assert plain.fingerprint_sha256 == noisy.fingerprint_sha256
+}
+
+test "pipeline lowers abap field routines on every target" {
+    let slice: str = "SOURCE_FIELDS-matnr+2(4)"
+    assert compile(expr_request("abap", .DuckDb, slice)).sql == "SUBSTRING(CAST(source_fields.matnr AS VARCHAR), CAST(3 AS BIGINT), CAST(4 AS BIGINT))"
+    assert compile(expr_request("bw_abap", .Databricks, slice)).sql == "SUBSTRING(CAST(source_fields.matnr AS STRING), 3, 4)"
+    assert compile(expr_request("ABAP_ROUTINE", .Spark, slice)).sql == "SUBSTRING(CAST(source_fields.matnr AS STRING), 3, 4)"
+    assert compile(expr_request("abap", .Snowflake, slice)).sql == "SUBSTRING(CAST(source_fields.matnr AS VARCHAR), 3, 4)"
+
+    let routine: str = "IF SOURCE_FIELDS-bukrs IS INITIAL. RESULT = 'NONE'. ELSEIF SOURCE_FIELDS-bukrs <> '1000'. RESULT = SOURCE_FIELDS-bukrs && '-X'. ENDIF."
+    let routine_out: Outcome = compile(expr_request("abap", .Databricks, routine))
+    assert routine_out.status == .Compiled
+    assert routine_out.sql == "CASE WHEN source_fields.bukrs IS NULL OR RTRIM(CAST(source_fields.bukrs AS STRING)) = '' THEN 'NONE' WHEN source_fields.bukrs IS NULL OR source_fields.bukrs <> '1000' THEN COALESCE(CAST(source_fields.bukrs AS STRING), '') || '-X' ELSE NULL END"
+    assert routine_out.used_columns == ["source_fields.bukrs"]
+
+    let output_exit: str = "CALL FUNCTION 'CONVERSION_EXIT_ALPHA_OUTPUT' EXPORTING input = SOURCE_FIELDS-kunnr IMPORTING output = RESULT."
+    assert compile(expr_request("abap", .DuckDb, output_exit)).sql == "LTRIM(CAST(source_fields.kunnr AS VARCHAR), '0')"
+    assert compile(expr_request("abap", .Databricks, output_exit)).sql == "TRIM(LEADING '0' FROM CAST(source_fields.kunnr AS STRING))"
+}
+
+test "pipeline takes the abap alpha input width from the declared result type" {
+    let req: Request = expr_request("abap", .Databricks, "CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT' EXPORTING input = SOURCE_FIELDS-kunnr IMPORTING output = RESULT.")
+    let unknown: Outcome = compile(req)
+    assert unknown.status == .FailedClosed && unknown.reason_code == .ConversionExitUnsupported
+
+    for type_sql in ["CHAR(10)", "VARCHAR(10)"] {
+        req.column_types = [ColumnType { name: "RESULT", type_sql: type_sql.clone() }]
+        let padded: Outcome = compile(req)
+        assert padded.status == .Compiled
+        assert padded.sql.contains("LPAD(") && padded.sql.contains(", 10, '0')")
+    }
+    req.column_types = [ColumnType { name: "RESULT", type_sql: "NOT_A_TYPE" }]
+    assert compile(req).reason_code == .TypeUnsupported
+}
+
+test "pipeline reports abap select single as a lookup stage and hides secrets" {
+    let req: Request = expr_request("abap", .Snowflake, "RESULT = gv_key. SELECT SINGLE name1 FROM kna1 INTO RESULT WHERE kunnr = SOURCE_FIELDS-kunnr.")
+    req.secret_param_names = ["GV_KEY"]
+    let out: Outcome = compile(req)
+    assert out.status == .NeedsStage && out.reason_code == .NeedsLookup
+    assert out.sql == "__stage_0(kna1.name1)"
+    assert out.stages.len() == 1
+    assert out.stages[0].kind == "lookup_join" && out.stages[0].relation == "kna1"
+    assert out.stages[0].key_sql == "kna1.kunnr = source_fields.kunnr"
+    assert out.stages[0].default_sql == "SECRET('GV_KEY')"
+    assert out.used_columns == ["kna1.kunnr", "kna1.name1", "source_fields.kunnr"]
+}
+
+test "pipeline keeps one abap fingerprint across comments, case, and layout" {
+    let plain: Outcome = compile(expr_request("abap", .DuckDb, "RESULT = SOURCE_FIELDS-matnr. CONDENSE RESULT."))
+    let noisy: Outcome = compile(expr_request("abap", .DuckDb, "* rule\nresult = source_fields-MATNR. \" copy\n  condense   result ."))
+    assert plain.status == .Compiled && noisy.status == .Compiled
+    assert plain.fingerprint_sha256 == noisy.fingerprint_sha256
+}
+
+test "pipeline emits the native string position function and argument order on every target" {
+    let instr_targets: Vec<bloodglot.dialect.Kind> = [.Databricks, .Spark, .MySQL, .Hive, .Oracle, .Teradata, .SapOpenSql]
+    let strpos_targets: Vec<bloodglot.dialect.Kind> = [.DuckDb, .Postgres, .Trino, .BigQuery, .Redshift]
+    let reversed_targets: Vec<(bloodglot.dialect.Kind, str)> = [(.TSql, "CHARINDEX"), (.Snowflake, "CHARINDEX"), (.Db2, "LOCATE")]
+
+    let text: str = "INSTR(hay, needle)"
+    for target in instr_targets {
+        assert compile(expr_request("oracle", target, text)).sql == "INSTR(hay, needle)"
+    }
+    for target in strpos_targets {
+        let sql: str = compile(expr_request("oracle", target, text)).sql
+        assert sql.starts_with("STRPOS(") && sql.ends_with(", needle)")
+    }
+    for item in reversed_targets {
+        let (target, name) = item
+        assert compile(expr_request("oracle", target, text)).sql == "$name(needle, hay)"
+    }
+    assert compile(expr_request("tsql", .TSql, "CHARINDEX('~', 'ABCD~1234')")).sql == "CHARINDEX('~', 'ABCD~1234')"
+}
+
+test "pipeline clamps caller depth limits to 256 on every source language" {
+    let nested: str = "1"
+    for _ in 0..300 { nested = "($nested)" }
+    let shallow: str = "1"
+    for _ in 0..100 { shallow = "($shallow)" }
+
+    let limits: Vec<u32> = [0, 256, 100_000, 4_294_967_295]
+    for lang in ["duckdb", "tsql", "datastage", "m_query", "atl", "informatica", "ssis", "dax", "abap"] {
+        for limit in limits {
+            let deep: Request = expr_request(lang, .DuckDb, nested)
+            deep.max_depth = limit
+            let rejected: Outcome = compile(deep)
+            assert rejected.status == .FailedClosed && rejected.reason_code == .LimitDepth
+
+            let accepted: Request = expr_request(lang, .DuckDb, shallow)
+            accepted.max_depth = limit
+            assert compile(accepted).status == .Compiled
+        }
+    }
+}
+
+priv fn sql_text(source: str, target: bloodglot.dialect.Kind, text: str) -> str {
+    let req: Request = Request.sql(source, target, text)
+    req.allow_unverified_target = true
+    let out: Outcome = compile(req)
+    if out.status == .Compiled { out.sql } else { "failed: ${out.reason_code.as_str()}" }
+}
+
+test "pipeline emits native date arithmetic per target and fails closed without an equivalent" {
+    let added: str = "SELECT DATEADD(month, 3, d)"
+    assert sql_text("snowflake", .Trino, added) == "SELECT DATE_ADD('month', 3, d)"
+    assert sql_text("snowflake", .MySQL, added) == "SELECT DATE_ADD(d, INTERVAL 3 MONTH)"
+    assert sql_text("snowflake", .BigQuery, added) == "SELECT DATE_ADD(d, INTERVAL 3 MONTH)"
+    assert sql_text("snowflake", .Postgres, added) == "SELECT (d + 3 * INTERVAL '1 MONTH')"
+    assert sql_text("snowflake", .Db2, added) == "SELECT (d + (3) MONTHS)"
+    assert sql_text("snowflake", .Hive, added) == "SELECT ADD_MONTHS(d, 3)"
+    assert sql_text("snowflake", .Oracle, added) == "failed: function_unsupported"
+
+    let elapsed: str = "SELECT DATEDIFF(day, a, b)"
+    assert sql_text("snowflake", .Trino, elapsed) == "SELECT DATE_DIFF('day', DATE_TRUNC('day', a), DATE_TRUNC('day', b))"
+    assert sql_text("snowflake", .MySQL, elapsed) == "SELECT DATEDIFF(b, a)"
+    assert sql_text("snowflake", .Postgres, elapsed) == "SELECT (CAST(b AS DATE) - CAST(a AS DATE))"
+    assert sql_text("snowflake", .MySQL, "SELECT DATEDIFF(month, a, b)") == "failed: function_unsupported"
+    assert sql_text("trino", .Trino, "SELECT DATE_DIFF('month', a, b)") == "SELECT DATE_DIFF('month', a, b)"
+    assert sql_text("mysql", .MySQL, "SELECT DATEDIFF(x, y)") == "SELECT DATEDIFF(x, y)"
+}
+
+test "pipeline keeps tsql functions and types native on a tsql round trip" {
+    let cases: Vec<(str, str)> = [
+        ("SELECT DATEPART(month, d)", "SELECT DATEPART(MONTH, d)"),
+        ("SELECT LEN(s)", "SELECT LEN(s)"),
+        ("SELECT REPLICATE(s, 3), EOMONTH(d)", "SELECT REPLICATE(s, 3), EOMONTH(d)"),
+        ("SELECT CAST(s AS VARCHAR(MAX)), CAST(s AS VARCHAR)", "SELECT CAST(s AS VARCHAR(MAX)), CAST(s AS VARCHAR(30))"),
+        ("SELECT CAST(s AS NVARCHAR(MAX)), CAST(s AS NCHAR(4))", "SELECT CAST(s AS NVARCHAR(MAX)), CAST(s AS NCHAR(4))"),
+        ("SELECT CAST(s AS BIT), CAST(s AS DATETIME2)", "SELECT CAST(s AS BIT), CAST(s AS DATETIME2)"),
+    ]
+    for item in cases {
+        let (text, expected) = item
+        assert sql_text("tsql", .TSql, text) == expected
+    }
+    assert sql_text("tsql", .Snowflake, "SELECT CAST(s AS NVARCHAR(5))") == "SELECT LEFT(CAST(s AS VARCHAR), 5)"
+    assert sql_text("tsql", .Snowflake, "SELECT CAST(s AS CHAR(3))") == "SELECT RPAD(LEFT(CAST(s AS VARCHAR), 3), 3, ' ')"
+    assert sql_text("snowflake", .DuckDb, "SELECT CAST('ab' AS CHAR(4))") == "SELECT CAST('ab' AS VARCHAR)"
+    assert sql_text("snowflake", .DuckDb, "SELECT CAST('abcdef' AS VARCHAR(3))") == "failed: unsupported_construct"
+    assert sql_text("snowflake", .DuckDb, "SELECT CAST(s AS VARCHAR(3)) FROM t") == "failed: unsupported_construct"
+    assert sql_text("snowflake", .Snowflake, "SELECT CAST('abcdef' AS VARCHAR(3))") == "SELECT CAST('abcdef' AS VARCHAR(3))"
+    assert sql_text("snowflake", .TSql, "SELECT LENGTH(s)") == "SELECT (LEN(CAST(s AS NVARCHAR(MAX)) + '.') - 1)"
+}
+
+test "pipeline separates zoned and naive timestamps" {
+    let bigquery: str = "SELECT CAST(CAST(x AS DATETIME) AS TIMESTAMP)"
+    assert sql_text("bigquery", .BigQuery, bigquery) == bigquery
+    assert sql_text("bigquery", .DuckDb, bigquery) == "SELECT CAST(CAST(x AS TIMESTAMP) AS TIMESTAMPTZ)"
+    assert sql_text("mysql", .MySQL, "SELECT CAST(x AS DATETIME), CAST(x AS CHAR)") == "SELECT CAST(x AS DATETIME), CAST(x AS CHAR)"
+
+    for zone in ["+2", "-2", "UTC", "America/Sao_Paulo"] {
+        let out: str = sql_text("trino", .Trino, "SELECT TIMESTAMP '2012-10-31 01:00 $zone'")
+        assert out == "SELECT CAST('2012-10-31 01:00 $zone' AS TIMESTAMP(0) WITH TIME ZONE)"
+    }
+    assert sql_text("trino", .Trino, "SELECT TIMESTAMP '2012-10-31 01:00'") == "SELECT CAST('2012-10-31 01:00' AS TIMESTAMP(0))"
+    assert sql_text("trino", .Trino, "SELECT TIMESTAMP '2026-03-01 00:00:00.123456'") == "SELECT CAST('2026-03-01 00:00:00.123456' AS TIMESTAMP(6))"
+    assert sql_text("trino", .DuckDb, "SELECT TIMESTAMP '2026-03-01 00:00:00.123456'") == "SELECT CAST('2026-03-01 00:00:00.123456' AS TIMESTAMP)"
+    assert sql_text("oracle", .Oracle, "SELECT DATE '2024-02-29'") == "SELECT DATE '2024-02-29'"
+}
+
+test "pipeline keeps join, predicate, and path binding of the source dialect" {
+    assert sql_text("mysql", .MySQL, "SELECT * FROM a, b RIGHT JOIN c ON b.y = c.z") == "SELECT * FROM a CROSS JOIN (b RIGHT JOIN c ON b.y = c.z)"
+    assert sql_text("mysql", .MySQL, "SELECT * FROM a, b LEFT JOIN c ON b.y = c.z") == "SELECT * FROM a CROSS JOIN b LEFT JOIN c ON b.y = c.z"
+    assert sql_text("spark", .Spark, "SELECT * FROM a, b RIGHT JOIN c ON b.y = c.z") == "SELECT * FROM a CROSS JOIN b RIGHT JOIN c ON b.y = c.z"
+
+    assert sql_text("redshift", .Postgres, "SELECT a = b IS NULL") == "SELECT a = (b IS NULL)"
+    assert sql_text("postgres", .Postgres, "SELECT a = b IS NULL") == "SELECT (a = b) IS NULL"
+    assert sql_text("postgres", .Postgres, "SELECT a IS NULL = b") == "SELECT (a IS NULL) = b"
+    assert sql_text("hive", .Spark, "SELECT a IS DISTINCT FROM b = c") == "SELECT (a IS DISTINCT FROM b) = c"
+    assert sql_text("hive", .Spark, "SELECT a IS DISTINCT FROM b < c") == "SELECT a IS DISTINCT FROM (b < c)"
+    assert sql_text("spark", .Spark, "SELECT a IS DISTINCT FROM b = c") == "SELECT a IS DISTINCT FROM (b = c)"
+
+    assert sql_text("bigquery", .BigQuery, "SELECT r FROM t, `t.pos` AS r") == "SELECT r FROM t CROSS JOIN `t.pos` AS r"
+    assert sql_text("bigquery", .BigQuery, "SELECT r FROM t, t.pos AS r") == "SELECT r FROM t CROSS JOIN t.pos AS r"
+}
+
+test "pipeline passes native duckdb calls through and guards converted ones" {
+    assert sql_text("duckdb", .DuckDb, "SELECT LENGTH(items), LEFT(s, -1)") == "SELECT LENGTH(items), LEFT(s, -1)"
+    assert compile(expr_request("datastage", .DuckDb, "Len(x)")).sql == "LENGTH(CAST(x AS VARCHAR))"
+    assert sql_text("duckdb", .Databricks, "SELECT TRUNC(x)") == "SELECT CASE WHEN x >= 0 THEN FLOOR(x) ELSE CEIL(x) END"
+    assert sql_text("oracle", .Databricks, "SELECT TRUNC(x)") == "failed: operator_ambiguous"
+    assert sql_text("snowflake", .Postgres, "SELECT TRY_CAST(x AS INT)") == "failed: function_unsupported"
+    assert sql_text("postgres", .Oracle, "SELECT x % 10") == "SELECT MOD(x, 10)"
+    assert sql_text("duckdb", .Spark, "SELECT 'it''s'") == "SELECT 'it\\'s'"
+}
+
+test "pipeline lowers power bi dax operators, functions, secrets, and stages across targets" {
+    let eq_out: Outcome = compile(expr_request("dax", .DuckDb, "NOT([x] = 5) && [y] == BLANK()"))
+    assert eq_out.status == .Compiled
+    assert eq_out.sql == "NOT COALESCE(x, 0) = 5 AND y IS NOT DISTINCT FROM NULL"
+
+    let dbx_eq: Outcome = compile(expr_request("powerbi_dax", .Databricks, "[y] == BLANK()"))
+    assert dbx_eq.status == .Compiled
+    assert dbx_eq.sql == "y <=> NULL"
+
+    let concat_out: Outcome = compile(expr_request("dax", .Databricks, "\"Hello \" & [Name] & BLANK()"))
+    assert concat_out.status == .Compiled
+    assert concat_out.sql == "'Hello ' || COALESCE(CAST(Name AS STRING), '') || ''"
+
+    let trim_out: Outcome = compile(expr_request("dax", .Snowflake, "TRIM('Customer'[Full Name])"))
+    assert trim_out.status == .Compiled
+    assert trim_out.sql == "REGEXP_REPLACE(TRIM(Customer.\"Full Name\", ' '), ' +', ' ')"
+
+    let sec_req: Request = expr_request("dax", .DuckDb, "[ApiSecret]")
+    sec_req.secret_param_names = ["ApiSecret"]
+    let sec_out: Outcome = compile(sec_req)
+    assert sec_out.status == .Compiled
+    assert sec_out.sql == "SECRET('ApiSecret')"
+
+    let rel_out: Outcome = compile(expr_request("dax", .DuckDb, "RELATED('Dim'[Col])"))
+    assert rel_out.status == .NeedsStage
+    assert rel_out.reason_code == .NeedsLookup
+    assert rel_out.stages.len() == 1
+    assert rel_out.stages[0].kind == "lookup_join"
+    assert rel_out.stages[0].relation == "Dim"
+    assert rel_out.stages[0].key_sql == "Dim.Col"
+    assert rel_out.used_columns == ["dim.col"]
+
+    let calc_out: Outcome = compile(expr_request("powerbi_dax", .DuckDb, "CALCULATE(SUM('Sales'[Amount]), 'Date'[Year] = 2024)"))
+    assert calc_out.status == .NeedsStage
+    assert calc_out.reason_code == .NeedsLookup
+    assert calc_out.stages.len() == 1
+    assert calc_out.stages[0].kind == "filtered_measure"
+    assert calc_out.stages[0].relation == "SUM(Sales.Amount)"
+    assert calc_out.stages[0].key_sql == "COALESCE(Date.Year, 0) = 2024"
+    assert calc_out.used_columns.contains("sales.amount")
+    assert calc_out.used_columns.contains("date.year")
+}
+
+priv fn lineage_text(source: str, text: str) -> str {
+    let outcome: Outcome = compile(Request.sql(source, .DuckDb, text))
+    if outcome.status == .FailedClosed { return "failed: ${outcome.reason_code.as_str()}" }
+    let parts: Vec<str> = []
+    for output in outcome.outputs {
+        let line: str = "${output.name}=${output.kind}"
+        if !output.inputs.is_empty() { line.push(" ${std.text.join(output.inputs, ",")}") }
+        if !output.unresolved.is_empty() { line.push(" ?${std.text.join(output.unresolved, ",")}") }
+        parts.push(line)
+    }
+    std.text.join(parts, "; ")
+}
+
+test "lineage follows renames and expressions through ctes and derived tables" {
+    assert lineage_text("duckdb", "WITH a AS (SELECT x AS y, z FROM t) SELECT y, z + 1 AS w FROM a") == "y=exact t.x; w=derived t.z"
+    assert lineage_text("duckdb", "WITH a AS (SELECT p + q AS s FROM t), b AS (SELECT s AS r FROM a) SELECT b.r FROM b") == "r=derived t.p,t.q"
+    assert lineage_text("duckdb", "SELECT d.v FROM (SELECT u.k AS v FROM s.u AS u) AS d") == "v=exact s.u.k"
+    assert lineage_text("duckdb", "WITH a AS (SELECT * FROM t) SELECT id FROM a") == "id=exact t.id"
+    assert lineage_text("duckdb", "WITH a AS (SELECT *, x AS y FROM t) SELECT y, k FROM a") == "y=exact t.x; k=exact t.k"
+    assert lineage_text("duckdb", "WITH t AS (SELECT x AS id FROM t) SELECT id FROM t") == "id=exact t.x"
+    assert lineage_text("duckdb", "WITH a AS (SELECT 1 AS n, x FROM t) SELECT n, x FROM a") == "n=no_columns; x=exact t.x"
+    assert lineage_text("duckdb", "WITH a AS (SELECT x, y FROM t) SELECT * FROM a") == "x=exact t.x; y=exact t.y"
+}
+
+test "lineage resolves joins, using columns, and correlated subqueries" {
+    assert lineage_text("duckdb", "WITH a AS (SELECT k, x FROM t), b AS (SELECT k, y FROM u) SELECT x, y, a.k FROM a JOIN b ON a.k = b.k") == "x=exact t.x; y=exact u.y; k=exact t.k"
+    assert lineage_text("duckdb", "SELECT k, t.x FROM t JOIN u USING (k)") == "k=derived t.k,u.k; x=exact t.x"
+    assert lineage_text("duckdb", "SELECT x FROM t JOIN u ON t.k = u.k") == "x=ambiguous ?t.x,u.x"
+    assert lineage_text("duckdb", "SELECT x + t.y AS s FROM t JOIN u ON t.k = u.k") == "s=partial t.y ?t.x,u.x"
+    assert lineage_text("duckdb", "WITH a AS (SELECT x FROM t) SELECT x, m FROM a CROSS JOIN u") == "x=exact t.x; m=exact u.m"
+    assert lineage_text("duckdb", "SELECT (SELECT MAX(u.v) FROM u WHERE u.k = t.k) AS m FROM t") == "m=derived u.v"
+    assert lineage_text("duckdb", "SELECT (SELECT t.a + u.v FROM u) AS m FROM t") == "m=derived t.a,u.v"
+}
+
+test "lineage merges union branches by position and reports what it cannot align" {
+    assert lineage_text("duckdb", "SELECT a AS x FROM t UNION ALL SELECT b FROM u") == "x=derived t.a,u.b"
+    assert lineage_text("duckdb", "SELECT a AS x FROM t EXCEPT SELECT b FROM u") == "x=exact t.a"
+    assert lineage_text("duckdb", "WITH a AS (SELECT * FROM t WHERE p UNION ALL SELECT * FROM t WHERE q) SELECT x FROM a") == "x=exact t.x"
+    assert lineage_text("duckdb", "WITH a AS (SELECT * FROM t UNION ALL SELECT * FROM u) SELECT x FROM a") == "x=ambiguous ?t.x,u.x"
+    assert lineage_text("duckdb", "SELECT a, b FROM t UNION ALL SELECT * FROM u") == "a=partial t.a ?u.*; b=partial t.b ?u.*"
+    assert lineage_text("duckdb", "SELECT * FROM t") == "*=star ?t.*"
+}
+
+test "lineage reaches a fixpoint on recursive ctes" {
+    let query: str = "WITH RECURSIVE r AS (SELECT a AS x, b AS y FROM t UNION ALL SELECT r.y, u.c FROM r JOIN u ON r.x = u.k) SELECT x, y FROM r"
+    assert lineage_text("duckdb", query) == "x=derived t.a,t.b,u.c; y=derived t.b,u.c"
+}
+
+test "lineage keeps lateral aliases apart from base columns" {
+    assert lineage_text("duckdb", "WITH a AS (SELECT p, q FROM t) SELECT p + q AS s, s * 2 AS d FROM a") == "s=derived t.p,t.q; d=derived t.p,t.q"
+    assert lineage_text("duckdb", "SELECT CAST(d AS DATE) AS d, YEAR(d) AS y FROM t") == "d=derived t.d; y=derived t.d"
+    assert lineage_text("duckdb", "SELECT p + q AS s, s * 2 AS d FROM t") == "s=derived t.p,t.q; d=partial ?t.p,t.q,t.s"
+    assert lineage_text("tsql", "SELECT p * q AS s, s * 2 AS d FROM t") == "s=derived t.p,t.q; d=derived t.s"
+}
+
+test "pipeline keeps collations on the operand that they bind to" {
+    assert sql_text("databricks", .Databricks, "SELECT a || b COLLATE utf8_lcase AS k FROM t") == "SELECT a || b COLLATE utf8_lcase AS k FROM t"
+    assert sql_text("databricks", .Databricks, "SELECT (a || b) COLLATE utf8_binary = c FROM t") == "SELECT (a || b) COLLATE utf8_binary = c FROM t"
+    assert sql_text("databricks", .Spark, "SELECT x FROM t ORDER BY x COLLATE utf8_lcase DESC") == "SELECT x FROM t ORDER BY x COLLATE utf8_lcase DESC"
+    assert sql_text("tsql", .TSql, "SELECT a FROM t WHERE a COLLATE Latin1_General_BIN2 = b") == "SELECT a FROM t WHERE a COLLATE Latin1_General_BIN2 = b"
+    assert sql_text("databricks", .DuckDb, "SELECT a COLLATE utf8_lcase FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .Databricks, "SELECT a COLLATE FROM t") == "failed: parse_unexpected_token"
+    let plain: Outcome = compile(Request.sql("databricks", .Databricks, "SELECT a FROM t"))
+    let lower: Outcome = compile(Request.sql("databricks", .Databricks, "SELECT a COLLATE utf8_lcase AS a FROM t"))
+    let binary: Outcome = compile(Request.sql("databricks", .Databricks, "SELECT a COLLATE utf8_binary AS a FROM t"))
+    assert plain.fingerprint_sha256 != lower.fingerprint_sha256 && lower.fingerprint_sha256 != binary.fingerprint_sha256
+}
+
+test "pipeline keeps schema functions native and fails closed across dialects" {
+    let query: str = "SELECT c.s.parse_code(CAST(a AS STRING), 1) AS k, s.`Clean It`(b) AS n FROM t"
+    assert sql_text("databricks", .Databricks, query) == query
+    assert sql_text("databricks", .DuckDb, "SELECT s.f(a) FROM t") == "failed: function_unsupported"
+    assert sql_text("databricks", .Databricks, "SELECT s.f(a) OVER (ORDER BY b) FROM t") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .DuckDb, "SELECT a.f(b) FROM a").starts_with("failed: ")
+    assert sql_text("databricks", .Databricks, "SELECT s.upper(a) FROM t") == "SELECT s.upper(a) FROM t"
+    let first: Outcome = compile(Request.sql("databricks", .Databricks, "SELECT s.f(a) AS x FROM t"))
+    let second: Outcome = compile(Request.sql("databricks", .Databricks, "SELECT f(a) AS x FROM t"))
+    assert first.fingerprint_sha256 != second.fingerprint_sha256
+}
+
+test "pipeline keeps json arrows native and apart from arrow lambdas" {
+    let query: str = "SELECT j ->> '$.a' = '1' AS e, p || j ->> 'b' AS c, (p || (j ->> 'b')) AS d, j -> 'x' -> 0 ->> 'y' AS n FROM t"
+    assert sql_text("duckdb", .DuckDb, query) == query
+    assert sql_text("postgres", .Postgres, "SELECT j -> k ->> 0 FROM t") == "SELECT j -> k ->> 0 FROM t"
+    assert sql_text("duckdb", .Databricks, "SELECT j ->> 'a' FROM t") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .DuckDb, "SELECT json_extract(l, x -> x + 1) FROM t") == "failed: unsupported_construct"
+    let built_key: str = "SELECT p.j -> ('$.' || p.k) AS a, p.j -> 'x' -> p.k AS b, CAST(j AS JSON) -> k AS c FROM t AS p"
+    assert sql_text("duckdb", .DuckDb, built_key) == built_key
+    assert sql_text("databricks", .Databricks, "SELECT j -> 'x' FROM t").starts_with("failed: ")
+    assert sql_text("duckdb", .DuckDb, "SELECT a FROM t --> note") == "SELECT a FROM t"
+}
+
+test "lineage follows collations, schema functions, and json arrows" {
+    assert lineage_text("duckdb", "WITH x AS (SELECT j -> 'a' AS o FROM t) SELECT o ->> 'b' AS v FROM x") == "v=derived t.j"
+    assert lineage_text("duckdb", "SELECT p.j -> ('$.' || p.k) AS v FROM t AS p") == "v=derived t.j,t.k"
+    let outcome: Outcome = compile(Request.sql("databricks", .Databricks, "WITH x AS (SELECT a COLLATE utf8_lcase AS k, s.f(b, c) AS n FROM t) SELECT k, n FROM x"))
+    assert outcome.outputs.len() == 2
+    assert outcome.outputs[0].inputs == ["t.a"] && outcome.outputs[1].inputs == ["t.b", "t.c"]
+}
+
+test "pipeline keeps window frames as written" {
+    let query: str = "SELECT SUM(v) OVER (ORDER BY d ROWS UNBOUNDED PRECEDING), SUM(v) OVER (PARTITION BY k ORDER BY d ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING), COUNT(*) OVER (ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t"
+    assert sql_text("tsql", .TSql, query) == query
+    assert sql_text("duckdb", .DuckDb, query) == query
+    assert sql_text("tsql", .Databricks, query) == query
+    assert sql_text("duckdb", .Redshift, query) == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Postgres, "SELECT SUM(v) OVER (ORDER BY d GROUPS 1 PRECEDING) FROM t") == "SELECT SUM(v) OVER (ORDER BY d GROUPS 1 PRECEDING) FROM t"
+    assert sql_text("duckdb", .Snowflake, "SELECT SUM(v) OVER (ORDER BY d GROUPS 1 PRECEDING) FROM t") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Postgres, "SELECT SUM(v) OVER (ORDER BY d RANGE 1 PRECEDING) FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .Spark, "SELECT SUM(v) OVER (ORDER BY d RANGE 1 PRECEDING) FROM t") == "SELECT SUM(v) OVER (ORDER BY d RANGE 1 PRECEDING) FROM t"
+    assert sql_text("duckdb", .Postgres, "SELECT SUM(v) OVER (ORDER BY d ROWS n PRECEDING) FROM t") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Postgres, "SELECT RANK() OVER (ORDER BY d ROWS 1 PRECEDING) FROM t") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Teradata, "SELECT SUM(v) OVER (ORDER BY d DESC) FROM t") == "failed: unsupported_construct"
+    assert sql_text("postgres", .ClickHouse, "SELECT SUM(v) OVER (ORDER BY d ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM t") == "failed: unsupported_construct"
+}
+
+test "pipeline states the null order that duckdb applies to descending keys" {
+    assert sql_text("duckdb", .Postgres, "SELECT a FROM t ORDER BY a DESC") == "SELECT a FROM t ORDER BY a DESC NULLS LAST"
+    assert sql_text("postgres", .DuckDb, "SELECT a FROM t ORDER BY a DESC") == "SELECT a FROM t ORDER BY a DESC NULLS FIRST"
+    assert sql_text("duckdb", .TSql, "SELECT SUM(a) OVER (ORDER BY d DESC) FROM t") == "SELECT SUM(a) OVER (ORDER BY d DESC) FROM t"
+}
+
+test "pipeline keeps, renames, or inlines named windows per target" {
+    let query: str = "SELECT SUM(v) OVER w, COUNT(*) OVER (w ORDER BY d ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY k)"
+    assert sql_text("postgres", .DuckDb, query) == query
+    assert sql_text("postgres", .Snowflake, query) == "SELECT SUM(v) OVER (PARTITION BY k), COUNT(*) OVER (PARTITION BY k ORDER BY d ROWS 1 PRECEDING) FROM t"
+    assert sql_text("postgres", .Databricks, query) == "SELECT SUM(v) OVER w, COUNT(*) OVER (PARTITION BY k ORDER BY d NULLS LAST ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY k)"
+    assert sql_text("postgres", .DuckDb, "SELECT k FROM t WINDOW w AS (PARTITION BY k) ORDER BY SUM(v) OVER w") == "SELECT k FROM t WINDOW w AS (PARTITION BY k) ORDER BY SUM(v) OVER (PARTITION BY k)"
+    assert sql_text("duckdb", .Postgres, "SELECT SUM(v) OVER (w PARTITION BY k) FROM t WINDOW w AS (ORDER BY d)") == "SELECT SUM(v) OVER (PARTITION BY k ORDER BY d) FROM t WINDOW w AS (ORDER BY d)"
+    assert sql_text("bigquery", .BigQuery, "SELECT SUM(v) OVER (y) FROM t WINDOW x AS (ORDER BY d ROWS 1 PRECEDING), y AS (x)") == "SELECT SUM(v) OVER y FROM t WINDOW x AS (ORDER BY d ROWS 1 PRECEDING), y AS x"
+}
+
+test "pipeline checks frames in window definitions like inline frames" {
+    let query: str = "SELECT SUM(v) OVER w FROM t WINDOW w AS (ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)"
+    assert sql_text("databricks", .Spark, query) == query
+    assert sql_text("databricks", .DuckDb, query) == "failed: unsupported_construct"
+}
+
+test "pipeline orders window and qualify clauses per target" {
+    let query: str = "SELECT a FROM t WINDOW w AS (PARTITION BY k ORDER BY d) QUALIFY ROW_NUMBER() OVER w = 1"
+    assert sql_text("duckdb", .DuckDb, query) == query
+    assert sql_text("duckdb", .BigQuery, query) == "SELECT a FROM t QUALIFY ROW_NUMBER() OVER w = 1 WINDOW w AS (PARTITION BY k ORDER BY d NULLS LAST)"
+    assert sql_text("duckdb", .Databricks, query) == "SELECT a FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY d NULLS LAST) = 1"
+    assert sql_text("duckdb", .Postgres, query) == "SELECT a FROM (SELECT a, ROW_NUMBER() OVER (PARTITION BY k ORDER BY d) = 1 AS _bg_qualify FROM t) AS _q WHERE _bg_qualify"
+    assert sql_text("duckdb", .Postgres, "SELECT a FROM t QUALIFY ROW_NUMBER() OVER (ORDER BY d) = 1 ORDER BY SUM(a) OVER (ORDER BY a)") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Postgres, "SELECT -a AS b FROM t QUALIFY ROW_NUMBER() OVER (ORDER BY b) = 1") == "failed: unsupported_construct"
+}
+
+test "pipeline lowers aggregate filters only where a case argument is exact" {
+    assert sql_text("duckdb", .Databricks, "SELECT SUM(x) FILTER (WHERE a > 1) FROM t") == "SELECT SUM(x) FILTER (WHERE a > 1) FROM t"
+    assert sql_text("duckdb", .Databricks, "SELECT SUM(x) FILTER (WHERE a > 1) OVER (PARTITION BY k) FROM t") == "SELECT SUM(CASE WHEN a > 1 THEN x END) OVER (PARTITION BY k) FROM t"
+    assert sql_text("duckdb", .TSql, "SELECT COUNT(*) FILTER (WHERE a > 1), COUNT(DISTINCT x) FILTER (WHERE a > 1) FROM t") == "SELECT COUNT(CASE WHEN a > 1 THEN 1 END), COUNT(DISTINCT CASE WHEN a > 1 THEN x END) FROM t"
+    assert sql_text("duckdb", .ClickHouse, "SELECT SUM(x) FILTER (WHERE a > 1), COUNT(x) FILTER (WHERE a > 1) FROM t") == "SELECT SUM(CASE WHEN a > 1 THEN x END), COUNT(x) FILTER (WHERE a > 1) FROM t"
+    assert sql_text("duckdb", .DuckDb, "SELECT list(x) FILTER (a > 1) FROM t") == "SELECT list(x) FILTER (WHERE a > 1) FROM t"
+    assert sql_text("duckdb", .Snowflake, "SELECT list(x) FILTER (WHERE a > 1) FROM t") == "failed: function_unsupported"
+    assert sql_text("duckdb", .Snowflake, "SELECT COUNT(t.*) FILTER (WHERE a > 1) FROM t") == "failed: arity_invalid"
+    assert sql_text("duckdb", .TSql, "SELECT SUM(x) FILTER (WHERE a IN (SELECT b FROM u)) FROM t") == "failed: unsupported_construct"
+    assert sql_text("clickhouse", .DuckDb, "SELECT SUM(x) FILTER (WHERE a > 1) FROM t") == "failed: unsupported_construct"
+}
+
+test "lineage follows frames, named windows, and aggregate filters" {
+    assert lineage_text("duckdb", "SELECT SUM(v) FILTER (WHERE p) OVER (w ORDER BY d) AS s FROM t WINDOW w AS (PARTITION BY k)") == "s=derived t.d,t.k,t.p,t.v"
+    assert lineage_text("duckdb", "SELECT SUM(v) OVER (ORDER BY d ROWS BETWEEN n PRECEDING AND CURRENT ROW) AS s FROM t") == "s=derived t.d,t.n,t.v"
+    let outcome: Outcome = compile(Request.sql("duckdb", .DuckDb, "SELECT v FROM t WINDOW w AS (PARTITION BY k)"))
+    assert outcome.used_columns == ["k", "v"] && outcome.physical_tables == ["t"]
+}
+
+test "pipeline enforces max_input_bytes and hard 1 MiB ceiling across sql, frontends, and json" {
+    let long_expr: str = "1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1"
+    assert long_expr.len() > 64
+
+    let sql_req: Request = Request {
+        mode: "expr"
+        source_lang: "duckdb"
+        target_dialect: .DuckDb
+        text: long_expr.clone()
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: []
+        max_input_bytes: 64
+    }
+    let sql_out: Outcome = compile(sql_req)
+    assert sql_out.status == .FailedClosed && sql_out.reason_code == .LimitInput
+
+    for lang in ["datastage", "m_query", "atl", "informatica", "ssis", "dax", "abap"] {
+        let req: Request = Request {
+            mode: "expr"
+            source_lang: lang.clone()
+            target_dialect: .DuckDb
+            text: long_expr.clone()
+            rtrim_comparisons: false
+            collapse_tabs: true
+            max_depth: 256
+            param_names: []
+            secret_param_names: []
+            column_types: []
+            max_input_bytes: 64
+        }
+        let out: Outcome = compile(req)
+        assert out.status == .FailedClosed && out.reason_code == .LimitInput
+    }
+
+    let json_resp: str = eval_json_request("{\"id\":\"lim\",\"mode\":\"expr\",\"source_lang\":\"duckdb\",\"target_dialect\":\"duckdb\",\"text\":\"$long_expr\",\"max_input_bytes\":64}")
+    assert json_resp.contains("\"status\":\"failed_closed\"")
+    assert json_resp.contains("\"reason_code\":\"limit_input\"")
+
+    let big_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bloodglot.ir.MAX_INPUT_BYTES + 16)
+    big_buf.push_str("SELECT '")
+    for _ in 0..bloodglot.ir.MAX_INPUT_BYTES {
+        big_buf.push_byte('x')
+    }
+    big_buf.push_str("'")
+    let big_sql: str = big_buf.to_str() ?? ""
+    assert big_sql.len() > bloodglot.ir.MAX_INPUT_BYTES
+    let huge_req: Request = Request {
+        mode: "stmt"
+        source_lang: "duckdb"
+        target_dialect: .DuckDb
+        text: big_sql
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: []
+        max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES + 999
+    }
+    let huge_out: Outcome = compile(huge_req)
+    assert huge_out.status == .FailedClosed && huge_out.reason_code == .LimitInput
+}

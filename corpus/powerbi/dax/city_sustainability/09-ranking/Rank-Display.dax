@@ -1,0 +1,12 @@
+-- Measure: Rank Display
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR RankValue = [City Rank]
+RETURN
+IF(
+    NOT(ISBLANK(RankValue)),
+    "#" & RankValue,
+    BLANK()
+)

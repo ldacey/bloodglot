@@ -1,0 +1,392 @@
+/// Wildcard star expansion, join USING/NATURAL slot merging, and EXCEPT/REPLACE star edits.
+namespace bloodglot.lineage
+
+/// Expands a qualified or unqualified star across matching bindings in a frame.
+priv fn tracer_expand_star(
+    tracer: Tracer,
+    qualifier: str,
+    frame: u64,
+    mut shape: Shape,
+    mut fuel: Fuel,
+) {
+    let merged_positions = std.SecureMap.with_key<str, u64>(tracer.sip_key)
+    let matched = false
+    for binding in tracer.frames[frame].bindings {
+        if !qualifier.is_empty() && binding.alias != qualifier { continue }
+        matched = true
+        let .Some(source) = tracer.shapes.get_view(binding.key) else {
+            shape_push_open(mut shape, [])
+            continue
+        }
+        fuel_burn(mut fuel, shape_size(source))
+        if fuel.left == 0 { return }
+        for slot in source.slots {
+            let is_merged = qualifier.is_empty() && !slot.open && binding.merged_columns.contains(slot.name)
+            if is_merged && merged_positions.get_cloned_str(slot.name) is .Some(position) {
+                trace_absorb(mut shape.slots[position].trace, slot.trace)
+                shape.slots[position].trace.direct = false
+                continue
+            }
+            if is_merged { merged_positions.insert(slot.name.clone(), shape.slots.len()) }
+            shape_push_slot(mut shape, slot)
+        }
+    }
+    if !matched { shape_push_open(mut shape, []) }
+}
+
+/// Finds the first or last named slot position matching a USING/NATURAL merge column.
+priv fn find_merge_position(slots: Vec<Slot>, name: str, takes_first: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for position in 0..slots.len() {
+        if slots[position].open || slots[position].name != name { continue }
+        found = .Some(position)
+        if takes_first { return found }
+    }
+    found
+}
+
+/// Extracts the provenance trace for a merged column from one join side.
+priv fn trace_of_side(slots: Vec<Slot>, position: Option<u64>, name: str, key: std.crypto.SipKey) -> Option<Trace> {
+    if position is .Some(at) { return .Some(slots[at].trace.clone()) }
+    let trace = new_trace()
+    let tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let has_open = false
+    for slot in slots {
+        if !slot.open { continue }
+        if find_edit(slot.edits, name) is .Some(at) {
+            if slot.edits[at].trace is .Some(replacement) { return .Some(replacement.clone()) }
+            continue
+        }
+        has_open = true
+        trace_absorb(mut trace, slot.trace)
+        tables.extend(slot.tables)
+    }
+    if !has_open { return .None }
+    let table_list = tables.into_vec()
+    if table_list.len() == 1 {
+        trace_add_origin(mut trace, table_list[0], name)
+    } else {
+        for table in table_list { trace_add_unresolved(mut trace, "$table.$name") }
+    }
+    .Some(trace)
+}
+
+/// Merges two join-side slot lists in dialect-specific order for USING or NATURAL joins.
+priv fn merge_sides(
+    left: Vec<Slot>,
+    right: Vec<Slot>,
+    names: Vec<str>,
+    order: MergedOrder,
+    takes_first: bool,
+    key: std.crypto.SipKey,
+) -> Option<Vec<Slot>> {
+    let in_place = Map.new<u64, Slot>()
+    let in_front = Vec.with_capacity<Slot>(0)
+    let dropped = Set.new<u64>()
+    let ranks = Vec.with_capacity<u64>(0)
+    for name in names {
+        let left_position = find_merge_position(left, name, takes_first)
+        let right_position = find_merge_position(right, name, true)
+        let .Some(trace) = trace_of_side(left, left_position, name, key) else { return .None }
+        let .Some(right_trace) = trace_of_side(right, right_position, name, key) else { return .None }
+        trace_absorb(mut trace, right_trace)
+        trace.direct = false
+        trace.parameter = ""
+        let merged = Slot { name: name.clone(), trace, open: false, tables: [], edits: [] }
+        if right_position is .Some(at) { let _ = dropped.insert(at) }
+        in_front.push(merged.clone())
+        if left_position is .Some(at) {
+            in_place.insert(at, merged)
+            ranks.push(at)
+        }
+    }
+
+    let combined = Vec.with_capacity<Slot>(left.len() + right.len())
+    if order == .LeftFirst && ranks.len() == names.len() {
+        ranks.sort()
+        for at in ranks {
+            if in_place.lookup(at) is .Some(slot) { combined.push(slot) }
+        }
+    } else if order != .InPlace {
+        for slot in in_front { combined.push(slot.clone()) }
+    }
+    for position in 0..left.len() {
+        if in_place.lookup(position) is .Some(slot) {
+            if order == .InPlace { combined.push(slot) }
+        } else {
+            combined.push(left[position].clone())
+        }
+    }
+    for position in 0..right.len() {
+        if !dropped.contains(position) { combined.push(right[position].clone()) }
+    }
+    .Some(combined)
+}
+
+/// Computes the ordered intersection of closed slot names between two join sides.
+priv fn shared_names(left: Vec<Slot>, right: Vec<Slot>, key: std.crypto.SipKey) -> Option<Vec<str>> {
+    let right_names = std.SecureMap.with_key<str, bool>(key)
+    for slot in right {
+        if slot.open { return .None }
+        right_names.insert(slot.name.clone(), true)
+    }
+    let shared = Vec.with_capacity<str>(0)
+    let seen = std.SecureMap.with_key<str, bool>(key)
+    for slot in left {
+        if slot.open { return .None }
+        if right_names.contains_str(slot.name) && !seen.contains_str(slot.name) {
+            seen.insert(slot.name.clone(), true)
+            shared.push(slot.name.clone())
+        }
+    }
+    .Some(shared)
+}
+
+/// Reports whether a join chain contains a comma cross join along its left spine.
+priv fn joins_by_comma(store: bloodglot.ir.Store, rel: bloodglot.ir.RelId) -> bool {
+    let current = rel
+    while store.rel_at(current) is .Some(.Join { spec_idx }) {
+        let .Some(join) = store.join_spec_at(spec_idx) else { return false }
+        if join.kind == .Cross { return true }
+        current = join.left
+    }
+    false
+}
+
+/// Worklist step for bottom-up SELECT * slot expansion across a join tree.
+@derive(Copy)
+priv enum StarWork {
+    Visit { rel: bloodglot.ir.RelId }
+    Merge { spec_idx: u32 }
+}
+
+/// Lists the columns of SELECT * in the order of the dialect, or nothing when that order is not proven.
+priv fn tracer_star_slots(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    input: bloodglot.ir.RelId,
+    frame: u64,
+    spec: bloodglot.dialect.Spec,
+    mut fuel: Fuel,
+) -> Option<Vec<Slot>> {
+    let order = merged_order(spec.kind)
+    let sides = Vec.with_capacity<Vec<Slot>>(0)
+    let next_binding = 0u64
+    let work: Vec<StarWork> = [.Visit { rel: input }]
+    while (try work.pop()).ok() is .Some(item) {
+        fuel_burn(mut fuel, 1)
+        if fuel.left == 0 { return .None }
+        match item {
+            .Visit { rel } => {
+                let .Some(node) = store.rel_at(rel) else { return .None }
+                match node {
+                    .Join { spec_idx } => {
+                        let .Some(join) = store.join_spec_at(spec_idx) else { return .None }
+                        if join.kind != .LeftSemi && join.kind != .LeftAnti {
+                            work.push(.Merge { spec_idx })
+                            work.push(.Visit { rel: join.right })
+                        }
+                        work.push(.Visit { rel: join.left })
+                    },
+                    .Filter { input: inner, .. } | .Aggregate { input: inner, .. } | .Windows { input: inner, .. } | .Sort { input: inner, .. } | .Qualify { input: inner, .. } => {
+                        work.push(.Visit { rel: inner })
+                    },
+                    _ => {
+                        if next_binding >= tracer.frames[frame].bindings.len() { return .None }
+                        let key = tracer.frames[frame].bindings[next_binding].key
+                        next_binding += 1
+                        if tracer.shapes.get_view(key) is .Some(source) {
+                            fuel_burn(mut fuel, shape_size(source))
+                            sides.push(source.slots.clone())
+                        } else {
+                            sides.push([Slot { name: "", trace: new_trace(), open: true, tables: [], edits: [] }])
+                        }
+                    },
+                }
+            },
+            .Merge { spec_idx } => {
+                let .Some(join) = store.join_spec_at(spec_idx) else { return .None }
+                let .Some(right) = (try sides.pop()).ok() else { return .None }
+                let .Some(left) = (try sides.pop()).ok() else { return .None }
+                fuel_burn(mut fuel, (left.len() + right.len()) * (join.using_cols.len.to_u64() + 1))
+                let names_set = bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+                let first = join.using_cols.start.to_u64()
+                for offset in 0..join.using_cols.len.to_u64() {
+                    if store.expr_at(store.expr_lists[first + offset]) is .Some(.Ident { name, quoted }) {
+                        let _ = names_set.push(bloodglot.resolve.normalized_symbol(store, name, quoted, spec))
+                    }
+                }
+                let names = names_set.into_vec()
+                if join.natural {
+                    let .Some(shared) = shared_names(left, right, tracer.sip_key) else { return .None }
+                    names = shared
+                }
+                let hides_comma = !names.is_empty() && order != .InPlace && !comma_binds_like_join(spec.kind)
+                if hides_comma && joins_by_comma(store, join.left) { return .None }
+                let .Some(merged) = merge_sides(left, right, names, order, spec.kind == .SQLite, tracer.sip_key) else { return .None }
+                sides.push(merged)
+            },
+        }
+    }
+    if sides.len() != 1 || next_binding != tracer.frames[frame].bindings.len() { return .None }
+    (try sides.pop()).ok()
+}
+
+/// Expands SELECT * using catalog-aware join ordering, falling back to an open wildcard slot.
+priv fn tracer_expand_listed_star(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    input: bloodglot.ir.RelId,
+    frame: u64,
+    spec: bloodglot.dialect.Spec,
+    mut shape: Shape,
+    mut fuel: Fuel,
+) {
+    if tracer_star_slots(tracer, store, input, frame, spec, mut fuel) is .Some(slots) {
+        for slot in slots { shape_push_slot(mut shape, slot) }
+        return
+    }
+    let tables = bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+    for binding in tracer.frames[frame].bindings {
+        let .Some(source) = tracer.shapes.get_view(binding.key) else { continue }
+        fuel_burn(mut fuel, shape_size(source))
+        for slot in source.slots {
+            tables.extend(slot.tables)
+            for origin in slot.trace.origins { let _ = tables.push(origin.table) }
+        }
+    }
+    shape_push_open(mut shape, tables.into_vec())
+}
+
+/// Computes the fuel weight of a list of star edits.
+priv fn edits_size(edits: Vec<ColumnEdit>) -> u64 {
+    let total = 0u64
+    for edit in edits { total += if edit.trace is .Some(trace) { trace_size(trace) } else { 1 } }
+    total
+}
+
+/// Finds the index of a column edit by normalized column name.
+priv fn find_edit(edits: Vec<ColumnEdit>, column: str) -> Option<u64> {
+    for position in 0..edits.len() {
+        if edits[position].name == column { return .Some(position) }
+    }
+    .None
+}
+
+/// Returns the sorted names excluded or replaced by a star slot's edits.
+priv fn edited_names(edits: Vec<ColumnEdit>) -> Vec<str> {
+    let names = Vec.with_capacity<str>(edits.len())
+    for edit in edits { names.push(edit.name.clone()) }
+    names.sort()
+    names
+}
+
+/// Absorbs replacement traces from star edits into a trace.
+priv fn absorb_edits(edits: Vec<ColumnEdit>, mut found: Trace) {
+    for edit in edits {
+        if edit.trace is .Some(trace) { trace_absorb(mut found, trace) }
+    }
+}
+
+/// Absorbs replacement traces from star edits as unresolved doubts.
+priv fn absorb_edits_as_unresolved(edits: Vec<ColumnEdit>, mut found: Trace) {
+    for edit in edits {
+        if edit.trace is .Some(trace) { trace_absorb_as_unresolved(mut found, trace) }
+    }
+}
+
+/// Collects unresolved wildcard doubts implied by an open slot.
+priv fn slot_doubts(slot: Slot) -> Vec<str> {
+    if !slot.open { return [] }
+    let doubts = new_trace()
+    trace_absorb_as_unresolved(mut doubts, slot.trace)
+    absorb_edits_as_unresolved(slot.edits, mut doubts)
+    for table in slot.tables { trace_add_unresolved(mut doubts, "$table.*") }
+    if doubts.unresolved.is_empty() { trace_add_unresolved(mut doubts, "*") }
+    doubts.unresolved.clone()
+}
+
+/// Copies star edits while attaching additional unresolved doubts to each replacement trace.
+priv fn doubted_edits(edits: Vec<ColumnEdit>, doubts: Vec<str>) -> Vec<ColumnEdit> {
+    let doubted = Vec.with_capacity<ColumnEdit>(edits.len())
+    for edit in edits {
+        let trace = edit.trace.clone()
+        if trace is .Some(replacement) {
+            let changed = replacement.clone()
+            for doubt in doubts { trace_add_unresolved(mut changed, doubt) }
+            changed.direct = false
+            changed.parameter = ""
+            trace = .Some(changed)
+        }
+        doubted.push(ColumnEdit { name: edit.name.clone(), trace })
+    }
+    doubted
+}
+
+/// Appends public OutputColumn entries for all REPLACE edits attached to an open star slot.
+priv fn push_replaced_outputs(edits: Vec<ColumnEdit>, mut outputs: Vec<OutputColumn>, key: std.crypto.SipKey) {
+    for edit in edits {
+        if edit.trace is .Some(trace) {
+            outputs.push(OutputColumn { name: edit.name.clone(), provenance: provenance_of(trace, key), excluded: [] })
+        }
+    }
+}
+
+/// Applies EXCEPT and REPLACE star edits onto an expanded shape.
+priv fn push_edited_slots(mut shape: Shape, whole: Shape, changes: Vec<ColumnEdit>, key: std.crypto.SipKey) {
+    let placed = std.SecureMap.with_key<str, bool>(key)
+    for slot in whole.slots {
+        if !slot.open { placed.insert(slot.name.clone(), true) }
+    }
+    for slot in whole.slots {
+        if !slot.open {
+            if find_edit(changes, slot.name) is .Some(position) {
+                if changes[position].trace is .Some(trace) { shape_push_named(mut shape, slot.name, trace) }
+            } else {
+                shape_push_slot(mut shape, slot)
+            }
+            continue
+        }
+
+        let edited = slot.clone()
+        for change in changes {
+            let is_first = !placed.contains_str(change.name)
+            placed.insert(change.name.clone(), true)
+            let trace: Option<Trace> = if is_first { change.trace.clone() } else { .None }
+            if find_edit(edited.edits, change.name) is .Some(position) {
+                edited.edits[position].trace = trace
+            } else {
+                edited.edits.push(ColumnEdit { name: change.name.clone(), trace })
+            }
+        }
+        shape_push_slot(mut shape, edited)
+    }
+}
+
+/// Traces all EXCEPT and REPLACE edit expressions attached to a star node.
+priv fn tracer_trace_star_edits(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    index: u32,
+    spec: bloodglot.dialect.Spec,
+    frame: u64,
+    aliases: std.SecureMap<str, AliasDef>,
+    mut base_names: std.SecureMap<str, bool>,
+    mut fuel: Fuel,
+) -> Vec<ColumnEdit> {
+    let changes = Vec.with_capacity<ColumnEdit>(0)
+    let .Some(edits) = store.star_edits.get_cloned(index.to_u64()) else { return changes }
+    let first_name = edits.excluded.start.to_u64()
+    for offset in 0..edits.excluded.len.to_u64() {
+        if store.expr_at(store.expr_lists[first_name + offset]) is .Some(.Ident { name, quoted }) {
+            changes.push(ColumnEdit { name: bloodglot.resolve.normalized_symbol(store, name, quoted, spec), trace: .None })
+        }
+    }
+    let first_value = edits.replaced.start.to_u64()
+    for offset in 0..edits.replaced.len.to_u64() {
+        let item = store.project_items[first_value + offset]
+        let trace = tracer_trace_expr(tracer, store, item.expr, spec, frame, aliases, mut base_names, mut fuel)
+        changes.push(ColumnEdit { name: bloodglot.resolve.normalized_symbol(store, item.alias, item.quoted, spec), trace: .Some(trace) })
+    }
+    changes
+}

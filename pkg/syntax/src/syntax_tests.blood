@@ -1,0 +1,532 @@
+namespace bloodglot.syntax
+
+@budget(max_heap_allocs: 0)
+priv fn count_tokens_zero_alloc(source: [u8], spec: bloodglot.dialect.Spec) -> u64 {
+    let lexer: Lexer = Lexer.new()
+    loop (count: u64 = 0) {
+        let tok: Token = lexer.next_token(source, spec)
+        if tok.kind == .Eof { break count }
+        continue(count + 1)
+    }
+}
+
+test "lexer runs zero-alloc on hot path" {
+    let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.DuckDb)
+    let count: u64 = count_tokens_zero_alloc("SELECT a + b FROM t -- comment\n", spec)
+    assert count > 0
+}
+
+test "lexer scales linearly on unterminated quotes and comments at n 2n 4n 8n" {
+    let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.TSql)
+    let sizes: [u64; 4] = [256, 512, 1024, 2048]
+    for size in sizes {
+        let quote_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size + 2)
+        quote_buf.push_byte('\'')
+        for _ in 0..size {
+            quote_buf.push_byte('a')
+        }
+        let trivia_a: bloodglot.ir.TriviaStore = bloodglot.ir.TriviaStore.new()
+        let out_a: LexOutput = tokenize(quote_buf, spec, mut trivia_a)
+        assert out_a.diagnostics.len() == 1
+        assert out_a.diagnostics[0].code == .LexUnterminated
+        assert out_a.steps <= quote_buf.len() + 1
+
+        let comment_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size + 4)
+        comment_buf.push_str("/*")
+        for _ in 0..size {
+            comment_buf.push_byte('x')
+        }
+        let trivia_b: bloodglot.ir.TriviaStore = bloodglot.ir.TriviaStore.new()
+        let out_b: LexOutput = tokenize(comment_buf, spec, mut trivia_b)
+        assert out_b.diagnostics.len() == 1
+        assert out_b.diagnostics[0].code == .LexUnterminated
+        assert out_b.steps <= comment_buf.len() + 1
+
+        let esc_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size * 2 + 2)
+        esc_buf.push_byte('\'')
+        for _ in 0..size {
+            esc_buf.push_str("''")
+        }
+        esc_buf.push_byte('\'')
+        let trivia_c: bloodglot.ir.TriviaStore = bloodglot.ir.TriviaStore.new()
+        let out_c: LexOutput = tokenize(esc_buf, spec, mut trivia_c)
+        assert out_c.diagnostics.is_empty()
+        assert out_c.steps <= esc_buf.len() + 1
+    }
+}
+
+test "parser rejects depth 257 without stack overflow" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(600)
+    for _ in 0..257 {
+        buf.push_byte('(')
+    }
+    buf.push_byte('1')
+    for _ in 0..257 {
+        buf.push_byte(')')
+    }
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.DuckDb)
+    let out: ParseOutput = parse(buf, spec, ParseOptions.for_target(.Expr), mut store)
+    assert out.stmts.is_empty()
+    assert !out.diagnostics.is_empty()
+    assert out.diagnostics[0].code == .LimitDepth
+}
+
+test "parser handles fragment targets and strict unsupported statements" {
+    let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.TSql)
+
+    let store_dt: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_dt: ParseOutput = parse("DECIMAL(18, 4)", spec, ParseOptions.for_target(.DataType), mut store_dt)
+    assert out_dt.diagnostics.is_empty() && out_dt.stmts.len() == 1
+
+    let store_tbl: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_tbl: ParseOutput = parse("sales.dbo.[OrderItems] AS oi", spec, ParseOptions.for_target(.Table), mut store_tbl)
+    assert out_tbl.diagnostics.is_empty() && out_tbl.stmts.len() == 1
+
+    let store_col: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_col: ParseOutput = parse("oi.[UnitPrice]", spec, ParseOptions.for_target(.Column), mut store_col)
+    assert out_col.diagnostics.is_empty() && out_col.stmts.len() == 1
+
+    let store_cmd: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_cmd: ParseOutput = parse("EXEC dbo.run_job", spec, ParseOptions.default(), mut store_cmd)
+    assert !out_cmd.diagnostics.is_empty()
+    assert out_cmd.diagnostics[0].code == .UnsupportedStatement
+
+    let store_sap: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_sap: ParseOutput = parse("SELECT a~matnr FROM mara AS a", bloodglot.dialect.spec_for(.SapOpenSql), ParseOptions.default(), mut store_sap)
+    assert out_sap.diagnostics.is_empty() && out_sap.stmts.len() == 1
+    assert bloodglot.ir.verify_ir(store_sap).is_ok()
+}
+
+test "parser handles multi-dialect queries with cte qualify top and set ops" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let sql: str = "WITH ranked AS (SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY amt DESC) AS rn FROM sales.orders WHERE amt > 0) SELECT id FROM ranked QUALIFY rn = 1 UNION ALL SELECT id FROM archive.orders LIMIT 10"
+    let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(.Snowflake), ParseOptions.default(), mut store)
+    assert out.diagnostics.is_empty()
+    assert out.stmts.len() == 1
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "verify property arbitrary bytes terminate linearly with valid spans" {
+    verify.property(seed: 707, trials: 320, name: "syntax_arbitrary_bytes_linear") { mut tape =>
+        let raw: Vec<u8> = tape.bytes(128)
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.DuckDb)
+        let out: ParseOutput = parse(raw, spec, ParseOptions.default(), mut store)
+        let lex_ok: bool = out.lex_steps <= raw.len() + 2
+        let spans_ok: bool = true
+        for diag in out.diagnostics {
+            if diag.span.start > diag.span.end || diag.span.end.to_u64() > raw.len() {
+                spans_ok = false
+            }
+        }
+        lex_ok && spans_ok
+    }
+}
+
+test "parser models create view with replace flag, columns, and batch separators" {
+    let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.TSql)
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let sql: str = "\u{FEFF}CREATE OR ALTER VIEW db.[dbo].v (a, [b c]) AS SELECT x, y FROM dbo.t\r\nGO\r\nCREATE VIEW w AS SELECT 1 AS n\nGO"
+    let out: ParseOutput = parse(sql, spec, ParseOptions.default(), mut store)
+    assert out.diagnostics.is_empty() && out.stmts.len() == 2
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    let .Some(.Write { spec_idx, .. }) = store.stmt_at(out.stmts[0]) else { assert false }
+    let .Some(written) = store.write_spec_at(spec_idx) else { assert false }
+    assert written.kind == .CreateView && written.mode == .Replace && written.columns.len == 2
+    let name: bloodglot.ir.TableScanSpec = written.target
+    assert store.interner.resolve(name.catalog) == .Some("db")
+    assert store.interner.resolve(name.schema) == .Some("dbo") && name.schema_quoted
+    assert store.interner.resolve(name.table) == .Some("v")
+    let .Some(.Write { spec_idx: plain_idx, .. }) = store.stmt_at(out.stmts[1]) else { assert false }
+    assert store.write_spec_at(plain_idx) is .Some(plain) && plain.mode == .Plain
+}
+
+test "parser fails closed on unmodeled create view clauses" {
+    let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.TSql)
+    let cases: Vec<str> = [
+        "CREATE VIEW v WITH ENCRYPTION AS SELECT 1 AS a",
+        "CREATE VIEW v WITH SCHEMABINDING, ENCRYPTION AS SELECT 1 AS a",
+        "CREATE OR REPLACE VIEW v AS SELECT 1 AS a",
+        "CREATE VIEW v (a INT) AS SELECT 1 AS a",
+        "CREATE VIEW a.b.c.d AS SELECT 1 AS a",
+        "CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS a",
+        "CREATE VIEW v AS SELECT a FROM t WITH CHECK OPTION",
+        "CREATE VIEW v AS",
+        "CREATE TEMP VIEW v AS SELECT 1 AS a",
+        "SELECT a FROM t\nGO 5",
+    ]
+    for sql in cases {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: ParseOutput = parse(sql, spec, ParseOptions.default(), mut store)
+        assert !out.diagnostics.is_empty()
+    }
+}
+
+test "parser fixes oracle unique, offset fetch, keyword substring, table modifiers, and cross join on" {
+    let oracle_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Oracle)
+    let store_uniq: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_uniq: ParseOutput = parse("SELECT UNIQUE col1, col2 FROM tbl", oracle_spec, ParseOptions.default(), mut store_uniq)
+    assert out_uniq.diagnostics.is_empty() && out_uniq.stmts.len() == 1
+    let .Some(.Query { rel: uniq_rel }) = store_uniq.stmt_at(out_uniq.stmts[0]) else { assert false }
+    assert store_uniq.rel_at(uniq_rel) is .Some(.Project { distinct: true, .. })
+
+    let store_off: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_off: ParseOutput = parse("SELECT * FROM T ORDER BY I OFFSET NVL(:v1, 10) ROWS FETCH NEXT NVL(:v2, 10) ROWS ONLY", oracle_spec, ParseOptions.default(), mut store_off)
+    assert out_off.diagnostics.is_empty() && out_off.stmts.len() == 1
+    let .Some(.Query { rel: off_rel }) = store_off.stmt_at(out_off.stmts[0]) else { assert false }
+    let .Some(.Sort { limit: off_lim, offset: off_expr, .. }) = store_off.rel_at(off_rel) else { assert false }
+    assert !off_lim.is_none() && !off_expr.is_none()
+
+    let duck_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.DuckDb)
+    let store_sub1: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_sub1: ParseOutput = parse("SUBSTRING('Thomas' FOR 3 FROM 2)", duck_spec, ParseOptions.for_target(.Expr), mut store_sub1)
+    assert out_sub1.diagnostics.is_empty() && out_sub1.stmts.len() == 1
+    let .Some(.ExprFragment { expr: sub1_id }) = store_sub1.stmt_at(out_sub1.stmts[0]) else { assert false }
+    let .Some(.Substring { args: sub1_args }) = store_sub1.expr_at(sub1_id) else { assert false }
+    assert sub1_args.len == 3
+    let sub1_start: u64 = sub1_args.start.to_u64()
+    assert store_sub1.expr_at(store_sub1.expr_lists[sub1_start + 1]) == .Some(.IntLit { value: 2 })
+    assert store_sub1.expr_at(store_sub1.expr_lists[sub1_start + 2]) == .Some(.IntLit { value: 3 })
+
+    let store_sub2: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_sub2: ParseOutput = parse("SUBSTRING('afafa' FOR 1)", duck_spec, ParseOptions.for_target(.Expr), mut store_sub2)
+    assert out_sub2.diagnostics.is_empty() && out_sub2.stmts.len() == 1
+    let .Some(.ExprFragment { expr: sub2_id }) = store_sub2.stmt_at(out_sub2.stmts[0]) else { assert false }
+    let .Some(.Substring { args: sub2_args }) = store_sub2.expr_at(sub2_id) else { assert false }
+    assert sub2_args.len == 3
+    let sub2_start: u64 = sub2_args.start.to_u64()
+    assert store_sub2.expr_at(store_sub2.expr_lists[sub2_start + 1]) == .Some(.IntLit { value: 1 })
+    assert store_sub2.expr_at(store_sub2.expr_lists[sub2_start + 2]) == .Some(.IntLit { value: 1 })
+
+    let pg_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Postgres)
+    let store_only: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_only: ParseOutput = parse("SELECT * FROM ONLY t1", pg_spec, ParseOptions.default(), mut store_only)
+    assert !out_only.diagnostics.is_empty() && out_only.diagnostics[0].code == .UnsupportedConstruct
+
+    let store_only_paren: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_only_paren: ParseOutput = parse("SELECT * FROM ONLY (t1)", pg_spec, ParseOptions.default(), mut store_only_paren)
+    assert !out_only_paren.diagnostics.is_empty() && out_only_paren.diagnostics[0].code == .UnsupportedConstruct
+
+    let dbx_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Databricks)
+    let store_stream: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_stream: ParseOutput = parse("SELECT * FROM STREAM t", dbx_spec, ParseOptions.default(), mut store_stream)
+    assert !out_stream.diagnostics.is_empty() && out_stream.diagnostics[0].code == .UnsupportedConstruct
+
+    let store_cross: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_cross: ParseOutput = parse("SELECT * FROM a CROSS JOIN b ON a.id = b.id", duck_spec, ParseOptions.default(), mut store_cross)
+    assert !out_cross.diagnostics.is_empty() && out_cross.diagnostics[0].code == .UnsupportedConstruct
+}
+
+test "lexer and parser enforce dialect-gated spaceship, at-params, bit types, oracle hash idents, and tier 3 syntax" {
+    let pg_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Postgres)
+    let duck_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.DuckDb)
+    let oracle_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Oracle)
+    let bq_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.BigQuery)
+    let mysql_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.MySQL)
+    let hive_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Hive)
+
+    let store_pg_ship: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_pg_ship: ParseOutput = parse("SELECT embedding <=> '[3,1,2]' FROM items", pg_spec, ParseOptions.default(), mut store_pg_ship)
+    assert !out_pg_ship.diagnostics.is_empty() && out_pg_ship.diagnostics[0].code == .LexInvalidChar
+
+    let store_duck_at: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_duck_at: ParseOutput = parse("SELECT @col FROM t", duck_spec, ParseOptions.default(), mut store_duck_at)
+    assert !out_duck_at.diagnostics.is_empty() && out_duck_at.diagnostics[0].code == .LexInvalidChar
+
+    let store_pg_bit: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_pg_bit: ParseOutput = parse("CAST('0110010' AS BIT)", pg_spec, ParseOptions.for_target(.Expr), mut store_pg_bit)
+    assert !out_pg_bit.diagnostics.is_empty() && out_pg_bit.diagnostics[0].code == .TypeUnsupported
+
+    let store_ora_id: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_ora_id: ParseOutput = parse("SELECT a$$x#b FROM tbl", oracle_spec, ParseOptions.default(), mut store_ora_id)
+    assert out_ora_id.diagnostics.is_empty() && out_ora_id.stmts.len() == 1
+    let .Some(.Query { rel: ora_rel }) = store_ora_id.stmt_at(out_ora_id.stmts[0]) else { assert false }
+    let .Some(.Project { items: ora_items, .. }) = store_ora_id.rel_at(ora_rel) else { assert false }
+    assert ora_items.len == 1
+    let ora_item: bloodglot.ir.ProjectItem = store_ora_id.project_items[ora_items.start.to_u64()]
+    assert ora_item.alias.is_none()
+    let .Some(.Ident { name: ora_sym, .. }) = store_ora_id.expr_at(ora_item.expr) else { assert false }
+    assert store_ora_id.interner.resolve(ora_sym) == .Some("a$$x#b")
+
+    let store_bq: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_bq: ParseOutput = parse("# bq comment\nSELECT SAFE_CAST(x AS INT64), SAFE_DIVIDE(a, b) FROM `proj.ds.tbl`", bq_spec, ParseOptions.default(), mut store_bq)
+    assert out_bq.diagnostics.is_empty() && out_bq.stmts.len() == 1
+    assert bloodglot.ir.verify_ir(store_bq).is_ok()
+
+    let store_mysql: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_mysql: ParseOutput = parse("# mysql comment\nSELECT CAST(x AS SIGNED INTEGER), a <=> b, @p1 FROM `t`", mysql_spec, ParseOptions.default(), mut store_mysql)
+    assert out_mysql.diagnostics.is_empty() && out_mysql.stmts.len() == 1
+    assert bloodglot.ir.verify_ir(store_mysql).is_ok()
+
+    let store_mysql_u: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_mysql_u: ParseOutput = parse("CAST(x AS UNSIGNED)", mysql_spec, ParseOptions.for_target(.Expr), mut store_mysql_u)
+    assert !out_mysql_u.diagnostics.is_empty() && out_mysql_u.diagnostics[0].code == .TypeUnsupported
+
+    let store_hive: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_hive: ParseOutput = parse("SELECT NVL(a, 0), IF(a <=> b, \"yes\", \"no\") FROM `t`", hive_spec, ParseOptions.default(), mut store_hive)
+    assert out_hive.diagnostics.is_empty() && out_hive.stmts.len() == 1
+    assert bloodglot.ir.verify_ir(store_hive).is_ok()
+}
+
+test "parser enforces sap host params, mysql or/char/modifiers, bq quotes, db2 current/fetch/for, redshift only, duckdb spaceship, and regex substring" {
+    let sap_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.SapOpenSql)
+    let store_sap: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_sap: ParseOutput = parse("SELECT carrid FROM scarr WHERE carrid = @lv_carrid", sap_spec, ParseOptions.default(), mut store_sap)
+    assert out_sap.diagnostics.is_empty() && out_sap.stmts.len() == 1
+    assert bloodglot.ir.verify_ir(store_sap).is_ok()
+
+    let mysql_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.MySQL)
+    let store_my_or: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_my_or: ParseOutput = parse("a = 1 || b = 2", mysql_spec, ParseOptions.for_target(.Expr), mut store_my_or)
+    assert out_my_or.diagnostics.is_empty() && out_my_or.stmts.len() == 1
+    let .Some(.ExprFragment { expr: or_id }) = store_my_or.stmt_at(out_my_or.stmts[0]) else { assert false }
+    assert store_my_or.expr_at(or_id) is .Some(.Binary { op: .Or, .. })
+
+    let store_my_mod1: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_my_mod1: ParseOutput = parse("SELECT STRAIGHT_JOIN a FROM t", mysql_spec, ParseOptions.default(), mut store_my_mod1)
+    assert !out_my_mod1.diagnostics.is_empty() && out_my_mod1.diagnostics[0].code == .UnsupportedConstruct
+
+    let store_my_mod2: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_my_mod2: ParseOutput = parse("SELECT SQL_CALC_FOUND_ROWS a FROM t", mysql_spec, ParseOptions.default(), mut store_my_mod2)
+    assert !out_my_mod2.diagnostics.is_empty() && out_my_mod2.diagnostics[0].code == .UnsupportedConstruct
+
+    let bq_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.BigQuery)
+    let store_bq_triple: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_bq_triple: ParseOutput = parse("'''it's ok'''", bq_spec, ParseOptions.for_target(.Expr), mut store_bq_triple)
+    assert out_bq_triple.diagnostics.is_empty() && out_bq_triple.stmts.len() == 1
+    let .Some(.ExprFragment { expr: bq_str_id }) = store_bq_triple.stmt_at(out_bq_triple.stmts[0]) else { assert false }
+    let .Some(.StringLit { text: bq_str_sym, .. }) = store_bq_triple.expr_at(bq_str_id) else { assert false }
+    assert store_bq_triple.interner.resolve(bq_str_sym) == .Some("it's ok")
+
+    let store_bq_double: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_bq_double: ParseOutput = parse("SELECT 'a''b'", bq_spec, ParseOptions.default(), mut store_bq_double)
+    assert !out_bq_double.diagnostics.is_empty()
+
+    let db2_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Db2)
+    let store_db2_cur: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_db2_cur: ParseOutput = parse("SELECT CURRENT DATE, CURRENT TIMESTAMP FROM t", db2_spec, ParseOptions.default(), mut store_db2_cur)
+    assert out_db2_cur.diagnostics.is_empty() && out_db2_cur.stmts.len() == 1
+
+    let store_db2_time: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_db2_time: ParseOutput = parse("SELECT CURRENT TIME FROM t", db2_spec, ParseOptions.default(), mut store_db2_time)
+    assert !out_db2_time.diagnostics.is_empty() && out_db2_time.diagnostics[0].code == .UnsupportedConstruct
+
+    let store_db2_for: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_db2_for: ParseOutput = parse("SELECT a FROM t FOR FETCH ONLY", db2_spec, ParseOptions.default(), mut store_db2_for)
+    assert !out_db2_for.diagnostics.is_empty() && out_db2_for.diagnostics[0].code == .UnsupportedConstruct
+
+    let store_db2_fetch_bad: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_db2_fetch_bad: ParseOutput = parse("SELECT a FROM t FETCH 5 ROWS ONLY", db2_spec, ParseOptions.default(), mut store_db2_fetch_bad)
+    assert !out_db2_fetch_bad.diagnostics.is_empty() && out_db2_fetch_bad.diagnostics[0].code == .ParseUnexpectedToken
+
+    let duck_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.DuckDb)
+    let store_duck_ship: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_duck_ship: ParseOutput = parse("SELECT a <=> b FROM t", duck_spec, ParseOptions.default(), mut store_duck_ship)
+    assert !out_duck_ship.diagnostics.is_empty() && out_duck_ship.diagnostics[0].code == .LexInvalidChar
+
+    let rs_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Redshift)
+    let store_rs_only: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_rs_only: ParseOutput = parse("SELECT * FROM ONLY t1", rs_spec, ParseOptions.default(), mut store_rs_only)
+    assert !out_rs_only.diagnostics.is_empty() && out_rs_only.diagnostics[0].code == .UnsupportedConstruct
+
+    let pg_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Postgres)
+    let store_pg_regex_sub: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_pg_regex_sub: ParseOutput = parse("SELECT SUBSTRING('foobar' FROM 'o.b')", pg_spec, ParseOptions.default(), mut store_pg_regex_sub)
+    assert !out_pg_regex_sub.diagnostics.is_empty() && out_pg_regex_sub.diagnostics[0].code == .UnsupportedConstruct
+}
+
+test "clickhouse binds trailing clauses to one set arm and keeps duplicates by default" {
+    let ch_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.ClickHouse)
+    let duck_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.DuckDb)
+    let query: str = "SELECT a FROM t INTERSECT SELECT a FROM u ORDER BY a LIMIT 1"
+
+    let store_ch: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_ch: ParseOutput = parse(query, ch_spec, ParseOptions.default(), mut store_ch)
+    assert out_ch.diagnostics.is_empty() && out_ch.stmts.len() == 1
+    let ch_binds_to_arm: bool = false
+    for node in store_ch.rels {
+        if node is .SetOp { op: .Intersect, right, all: true, .. } {
+            ch_binds_to_arm = store_ch.rel_at(right) is .Some(.Sort { .. })
+        }
+    }
+    assert ch_binds_to_arm
+
+    let store_duck: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_duck: ParseOutput = parse(query, duck_spec, ParseOptions.default(), mut store_duck)
+    assert out_duck.diagnostics.is_empty() && out_duck.stmts.len() == 1
+    let duck_binds_to_whole: bool = false
+    for node in store_duck.rels {
+        if node is .Sort { input, .. } {
+            duck_binds_to_whole = store_duck.rel_at(input) is .Some(.SetOp { op: .Intersect, all: false, .. })
+        }
+    }
+    assert duck_binds_to_whole
+
+    for text in ["(SELECT 1 AS x) LIMIT 1", "SELECT 2 AS x UNION ALL (SELECT 1 AS x) ORDER BY x"] {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: ParseOutput = parse(text, ch_spec, ParseOptions.default(), mut store)
+        assert !out.diagnostics.is_empty() && out.diagnostics[0].code == .ParseIncomplete
+    }
+}
+
+test "clickhouse, sqlite, and netezza dialect syntax parses and fails closed accurately" {
+    let ch_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.ClickHouse)
+    let store_ch: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_ch: ParseOutput = parse(
+        "SELECT CAST(x AS Nullable(Int32)), multiIf(a == 1, 10, a == 2, 20, 30), intDiv(a, b), toInt64OrNull(s), position(s, 'k') FROM t",
+        ch_spec,
+        ParseOptions.default(),
+        mut store_ch
+    )
+    assert out_ch.diagnostics.is_empty() && out_ch.stmts.len() == 1
+
+    let store_ch_u64: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_ch_u64: ParseOutput = parse("SELECT CAST(x AS UInt64) FROM t", ch_spec, ParseOptions.default(), mut store_ch_u64)
+    assert !out_ch_u64.diagnostics.is_empty() && out_ch_u64.diagnostics[0].code == .TypeUnsupported
+
+    let store_ch_even_multi: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_ch_even_multi: ParseOutput = parse("SELECT multiIf(a = 1, 10, a = 2, 20) FROM t", ch_spec, ParseOptions.default(), mut store_ch_even_multi)
+    assert !out_ch_even_multi.diagnostics.is_empty() && out_ch_even_multi.diagnostics[0].code == .ArityInvalid
+
+    let sq_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.SQLite)
+    let store_sq: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_sq: ParseOutput = parse(
+        "SELECT [a], `b`, \"c\", IIF(x == 1, 'yes'), MAX(x, y), MIN(x, y), MAX(x) FROM t",
+        sq_spec,
+        ParseOptions.default(),
+        mut store_sq
+    )
+    assert out_sq.diagnostics.is_empty() && out_sq.stmts.len() == 1
+    let found_greatest: bool = false
+    let found_least: bool = false
+    let found_agg_max: bool = false
+    for node in store_sq.exprs {
+        if node is .BuiltinCall { kind: .Greatest, .. } { found_greatest = true }
+        if node is .BuiltinCall { kind: .Least, .. } { found_least = true }
+        if node is .BuiltinCall { kind: .Max, .. } { found_agg_max = true }
+    }
+    assert found_greatest && found_least && found_agg_max
+
+    let nz_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Netezza)
+    let store_nz: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_nz: ParseOutput = parse(
+        "SELECT CAST(x AS BYTEINT), CAST(s AS NATIONAL CHARACTER VARYING(12)), DECODE(c, NULL, 'none', 'A', 'alpha', 'other'), NVL2(c, 1, 0) FROM t",
+        nz_spec,
+        ParseOptions.default(),
+        mut store_nz
+    )
+    assert out_nz.diagnostics.is_empty() && out_nz.stmts.len() == 1
+    let found_is_not_distinct: bool = false
+    for node in store_nz.exprs {
+        if node is .IsDistinctFrom { negated: true, .. } { found_is_not_distinct = true }
+    }
+    assert found_is_not_distinct
+
+    let ora_spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.Oracle)
+    let store_ora: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_ora: ParseOutput = parse("SELECT DECODE(a, NULL, 0, 1, 10, 99) FROM t", ora_spec, ParseOptions.default(), mut store_ora)
+    assert out_ora.diagnostics.is_empty() && out_ora.stmts.len() == 1
+}
+
+priv fn window_reason(sql: str, kind: bloodglot.dialect.Kind) -> str {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut store)
+    assert bloodglot.ir.verify_ir(store).is_ok()
+    if out.diagnostics.is_empty() { "ok" } else { out.diagnostics[0].code.as_str() }
+}
+
+test "parser merges a named window into every reference" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let sql: str = "SELECT SUM(v) OVER w, SUM(v) OVER (w ORDER BY d ROWS 2 PRECEDING) FROM t WINDOW w AS (PARTITION BY k)"
+    let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(.DuckDb), ParseOptions.default(), mut store)
+    assert out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+    assert store.window_defs.len() == 1 && store.window_specs.len() == 3
+
+    let named: bloodglot.ir.WindowSpec = store.window_specs[0]
+    let extended: bloodglot.ir.WindowSpec = store.window_specs[1]
+    let definition: bloodglot.ir.WindowSpec = store.window_specs[2]
+    assert named.base == .Named && named.partition_by == definition.partition_by
+    assert extended.base == .Extended && extended.partition_by == definition.partition_by
+    assert extended.own_order && !extended.own_partition && extended.order_by.len == 1
+    assert extended.frame.unit == .Rows && extended.frame.start == .Preceding && !extended.frame.between
+}
+
+test "parser accepts valid window frames and rejects invalid ones" {
+    assert window_reason("SELECT SUM(v) OVER (ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t", .TSql) == "ok"
+    assert window_reason("SELECT SUM(v) OVER (ORDER BY d GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM t", .Postgres) == "ok"
+    assert window_reason("SELECT SUM(v) OVER (ORDER BY d ROWS 1 FOLLOWING) FROM t", .DuckDb) == "unsupported_construct"
+    assert window_reason("SELECT SUM(v) OVER (ORDER BY d ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM t", .DuckDb) == "unsupported_construct"
+    assert window_reason("SELECT SUM(v) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING) FROM t", .DuckDb) == "unsupported_construct"
+    assert window_reason("SELECT SUM(v) OVER (ORDER BY d ROWS CURRENT ROW EXCLUDE TIES) FROM t", .SQLite) == "unsupported_construct"
+    assert window_reason("SELECT SUM(v) OVER (ORDER BY d ROWS BETWEEN 1 PRECEDING) FROM t", .DuckDb) == "parse_unexpected_token"
+}
+
+test "parser scopes window names to one select and rejects conflicting reuse" {
+    assert window_reason("SELECT SUM(v) OVER w FROM t", .DuckDb) == "name_unresolved"
+    assert window_reason("SELECT (SELECT MAX(z) OVER w FROM u) FROM t WINDOW w AS (PARTITION BY a)", .DuckDb) == "name_unresolved"
+    assert window_reason("SELECT a FROM t UNION SELECT b FROM t WINDOW w AS (PARTITION BY b) ORDER BY SUM(b) OVER w", .Postgres) == "name_unresolved"
+    assert window_reason("SELECT SUM(v) OVER y FROM t WINDOW y AS (x ORDER BY b), x AS (PARTITION BY a)", .DuckDb) == "name_unresolved"
+    assert window_reason("SELECT a FROM t WINDOW w AS (PARTITION BY a), W AS (PARTITION BY b)", .DuckDb) == "unsupported_construct"
+    assert window_reason("SELECT SUM(v) OVER (w PARTITION BY b) FROM t WINDOW w AS (PARTITION BY a)", .DuckDb) == "unsupported_construct"
+    assert window_reason("SELECT SUM(v) OVER (w ORDER BY b) FROM t WINDOW w AS (ORDER BY a)", .DuckDb) == "unsupported_construct"
+    assert window_reason("SELECT SUM(v) OVER (w) FROM t WINDOW w AS (ORDER BY a ROWS 1 PRECEDING)", .DuckDb) == "unsupported_construct"
+    assert window_reason("SELECT SUM(v) OVER (w) FROM t WINDOW w AS (ORDER BY a ROWS 1 PRECEDING)", .BigQuery) == "ok"
+}
+
+test "parser charges the expansion of named windows against the step budget" {
+    let query: str = "SELECT MAX(z) FROM u"
+    for _ in 0..12 {
+        query = "SELECT SUM(a) OVER w + SUM(b) OVER w FROM t WINDOW w AS (PARTITION BY ($query))"
+    }
+    assert window_reason(query, .DuckDb) == "limit_steps"
+}
+
+test "parser accepts aggregate filters only on aggregate calls" {
+    assert window_reason("SELECT SUM(x) FILTER (WHERE y > 1) FROM t", .Postgres) == "ok"
+    assert window_reason("SELECT SUM(x) FILTER (y > 1) FROM t", .DuckDb) == "ok"
+    assert window_reason("SELECT SUM(x) FILTER (y > 1) FROM t", .Postgres) == "parse_unexpected_token"
+    assert window_reason("SELECT SUM(x) filter FROM t", .DuckDb) == "ok"
+    assert window_reason("SELECT UPPER(x) FILTER (WHERE y > 1) FROM t", .DuckDb) == "unsupported_construct"
+    assert window_reason("SELECT ROW_NUMBER() FILTER (WHERE y > 1) OVER () FROM t", .DuckDb) == "unsupported_construct"
+}
+
+test "parser enforces max_input_bytes and hard 1 MiB ceiling before lexing" {
+    assert bloodglot.ir.effective_max_input_bytes(0) == bloodglot.ir.MAX_INPUT_BYTES
+    assert bloodglot.ir.effective_max_input_bytes(bloodglot.ir.MAX_INPUT_BYTES + 1) == bloodglot.ir.MAX_INPUT_BYTES
+    assert bloodglot.ir.effective_max_input_bytes(64) == 64
+
+    let spec: bloodglot.dialect.Spec = bloodglot.dialect.spec_for(.DuckDb)
+    let small_opts: ParseOptions = ParseOptions {
+        target: .Stmt
+        max_depth: 256
+        max_input_bytes: 64
+    }
+    let store_small: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let long_sql: str = "SELECT 1234567890, 1234567890, 1234567890, 1234567890, 1234567890 FROM t"
+    assert long_sql.len() > 64
+    let out_small: ParseOutput = parse(long_sql, spec, small_opts, mut store_small)
+    assert out_small.stmts.is_empty()
+    assert out_small.lex_steps == 0
+    assert out_small.parse_steps == 0
+    assert !out_small.diagnostics.is_empty() && out_small.diagnostics[0].code == .LimitInput
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bloodglot.ir.MAX_INPUT_BYTES + 16)
+    buf.push_str("SELECT '")
+    for _ in 0..bloodglot.ir.MAX_INPUT_BYTES {
+        buf.push_byte('a')
+    }
+    buf.push_str("'")
+    let huge_opts: ParseOptions = ParseOptions {
+        target: .Stmt
+        max_depth: 256
+        max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES + 1024
+    }
+    let store_huge: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_huge: ParseOutput = parse(buf.view_of(), spec, huge_opts, mut store_huge)
+    assert out_huge.stmts.is_empty()
+    assert out_huge.lex_steps == 0
+    assert out_huge.parse_steps == 0
+    assert !out_huge.diagnostics.is_empty() && out_huge.diagnostics[0].code == .LimitInput
+}

@@ -1,0 +1,91 @@
+-- Measure: Page 1 - Ranking Display Sparkline
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City])
+VAR SelectedYear = SELECTEDVALUE('City Metrics'[Year])
+VAR HasYearFilter = NOT(ISBLANK(SelectedYear))
+
+VAR XMinYear = 2015
+VAR XMaxYear = 2024
+
+VAR SparklineTable = 
+    ADDCOLUMNS(
+        CALCULATETABLE(
+            FILTER(
+                ALL('City Metrics'[Year]),
+                'City Metrics'[Year] >= 2015 && 'City Metrics'[Year] <= 2024
+            )
+        ),
+        "@Year", 'City Metrics'[Year],
+        "@Value", CALCULATE([Selected Metric], 'City Lookup'[City] = CurrentCity),
+        "@X", 5 + INT(74 * DIVIDE('City Metrics'[Year] - XMinYear, XMaxYear - XMinYear))
+    )
+
+VAR YMinValue = MINX(SparklineTable, [@Value])
+VAR YMaxValue = MAXX(SparklineTable, [@Value])
+VAR YRange = YMaxValue - YMinValue
+VAR SafeRange = IF(YRange = 0, 1, YRange)
+
+VAR SparklineTableWithY = 
+    ADDCOLUMNS(
+        SparklineTable,
+        "@Y", 3 + INT(16 * DIVIDE([@Value] - YMinValue, SafeRange))
+    )
+
+VAR Points = 
+    CONCATENATEX(
+        SparklineTableWithY,
+        [@X] & "," & (22 - [@Y]),
+        " ",
+        [@Year],
+        ASC
+    )
+
+VAR ValCurrent = IF(HasYearFilter, CALCULATE([Selected Metric], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = SelectedYear), BLANK())
+VAR ValPrev = IF(HasYearFilter, CALCULATE([Selected Metric], 'City Lookup'[City] = CurrentCity, 'City Metrics'[Year] = SelectedYear - 1), BLANK())
+VAR Diff = ValCurrent - ValPrev
+VAR BulletColor = IF(Diff >= 0, "%230066CC", "%23C75B5B")
+
+VAR SelectedX = IF(HasYearFilter, 5 + INT(74 * DIVIDE(SelectedYear - XMinYear, XMaxYear - XMinYear)), BLANK())
+VAR SelectedY = IF(HasYearFilter, 22 - (3 + INT(16 * DIVIDE(ValCurrent - YMinValue, SafeRange))), BLANK())
+
+
+VAR DotMarker = 
+    IF(
+        HasYearFilter,
+        "<circle cx='" & SelectedX & "' cy='" & SelectedY & "' r='3' fill='" & BulletColor & "' stroke='white' stroke-width='1'>" &
+        "<animate attributeName='opacity' from='0' to='1' dur='0.5s' begin='1s' fill='freeze' />" &
+        "</circle>",
+        ""
+    )
+
+VAR Defs = 
+    "<defs>" &
+    "<linearGradient id='grad" & SUBSTITUTE(CurrentCity, " ", "") & "' x1='0' y1='0' x2='0' y2='22' gradientUnits='userSpaceOnUse'>" &
+    "<stop stop-color='%230066CC' offset='0' />" &
+    "<stop stop-color='transparent' offset='1' />" &
+    "</linearGradient>" &
+    "</defs>"
+
+VAR LineColor = "%23BDBDBD" 
+
+
+VAR SVGImageURL = 
+    IF(
+        NOT(ISBLANK(CurrentCity)),
+        "data:image/svg+xml;utf8," &
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 84 22'>" & 
+        Defs &
+        "<polyline fill='url(%23grad" & SUBSTITUTE(CurrentCity, " ", "") & ")' fill-opacity='0.2' stroke='" & LineColor & "' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round' " &
+        "points='0 22 " & Points & " 84 22' stroke-dasharray='500' stroke-dashoffset='500'>" & 
+        "<animate attributeName='stroke-dashoffset' from='500' to='0' dur='1.2s' begin='0s' fill='freeze' />" &
+        "<animate attributeName='fill-opacity' from='0' to='0.2' dur='0.5s' begin='1s' fill='freeze' />" &
+        "</polyline>" &
+        DotMarker &
+        "</svg>",
+        BLANK()
+    )
+
+RETURN SVGImageURL

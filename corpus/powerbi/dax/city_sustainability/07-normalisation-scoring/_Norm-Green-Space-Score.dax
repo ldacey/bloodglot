@@ -1,0 +1,18 @@
+-- Measure: _Norm Green Space Score
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+// Normalise Green Space % (higher is better)
+// Range: 27.73 a 55.05
+VAR CurrentValue = AVERAGE('City Metrics'[GreenSpacePct])
+VAR MinValue = 27.73
+VAR MaxValue = 55.05
+
+VAR NormalizedScore = 
+    DIVIDE(
+        CurrentValue - MinValue,
+        MaxValue - MinValue,
+        0
+    ) * 100
+
+RETURN NormalizedScore

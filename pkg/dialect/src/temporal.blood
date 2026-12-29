@@ -1,0 +1,155 @@
+/// Dialect rules for INTERVAL syntax, time zones, and date-interval arithmetic.
+namespace bloodglot.dialect
+
+/// Amounts that a dialect accepts after the INTERVAL keyword, from none to any expression.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IntervalAmount {
+    Unsupported
+    Text
+    Number
+    Parenthesized
+    Expression
+}
+
+/// INTERVAL grammar of one dialect.
+@derive(Copy, Eq, Show)
+pub struct IntervalSyntax {
+    pub amount: IntervalAmount
+    pub leading_sign: bool
+    pub unit_in_text: bool
+    pub text_defaults_to_seconds: bool
+}
+
+/// Proven result type of a DATE plus or minus an interval.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DateShift {
+    KeepsDate
+    BecomesTimestamp
+    Unproven
+}
+
+/// Returns the INTERVAL forms that a dialect accepts.
+pub fn interval_syntax(kind: Kind) -> IntervalSyntax {
+    IntervalSyntax {
+        amount: match kind {
+            .TSql | .SQLite | .SapOpenSql | .Db2 => .Unsupported,
+            .Snowflake | .Postgres | .Redshift | .Netezza | .Trino | .Oracle | .Teradata => .Text,
+            .Databricks | .Spark => .Number,
+            .DuckDb | .Hive => .Parenthesized,
+            .BigQuery | .MySQL | .ClickHouse => .Expression,
+        }
+        leading_sign: kind == .Databricks || kind == .Spark || kind == .Trino || kind == .Teradata
+        unit_in_text: match kind {
+            .DuckDb | .Databricks | .Spark | .Snowflake | .Postgres | .Redshift | .Netezza | .ClickHouse => true,
+            _ => false,
+        }
+        text_defaults_to_seconds: match kind {
+            .DuckDb | .Snowflake | .Postgres | .Redshift | .Netezza => true,
+            _ => false,
+        }
+    }
+}
+
+/// Resolves full singular or plural interval unit keywords.
+priv fn full_interval_unit(upper_name: view str) -> Option<bloodglot.ir.DatePart> {
+    match upper_name {
+        "YEAR" | "YEARS" => .Some(.Year),
+        "QUARTER" | "QUARTERS" => .Some(.Quarter),
+        "MONTH" | "MONTHS" => .Some(.Month),
+        "WEEK" | "WEEKS" => .Some(.Week),
+        "DAY" | "DAYS" => .Some(.Day),
+        "HOUR" | "HOURS" => .Some(.Hour),
+        "MINUTE" | "MINUTES" => .Some(.Minute),
+        "SECOND" | "SECONDS" => .Some(.Second),
+        "MILLISECOND" | "MILLISECONDS" => .Some(.Millisecond),
+        "MICROSECOND" | "MICROSECONDS" => .Some(.Microsecond),
+        _ => .None,
+    }
+}
+
+/// Resolves abbreviated interval unit names accepted inside text literals.
+priv fn short_interval_unit(upper_name: view str) -> Option<bloodglot.ir.DatePart> {
+    match upper_name {
+        "Y" | "YR" | "YRS" => .Some(.Year),
+        "MON" | "MONS" => .Some(.Month),
+        "W" => .Some(.Week),
+        "D" => .Some(.Day),
+        "H" | "HR" | "HRS" => .Some(.Hour),
+        "M" | "MIN" | "MINS" => .Some(.Minute),
+        "S" | "SEC" | "SECS" => .Some(.Second),
+        "MS" | "MSEC" => .Some(.Millisecond),
+        "US" | "USEC" => .Some(.Microsecond),
+        _ => .None,
+    }
+}
+
+/// Reports whether a dialect follows PostgreSQL interval unit rules.
+priv fn reads_postgres_intervals(kind: Kind) -> bool {
+    kind == .Postgres || kind == .Redshift || kind == .Netezza
+}
+
+/// Maps the uppercase unit keyword that follows an interval amount to its temporal unit.
+pub fn resolve_interval_keyword(kind: Kind, upper_name: view str) -> Option<bloodglot.ir.DatePart> {
+    if reads_postgres_intervals(kind) {
+        match upper_name {
+            "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" => {},
+            _ => { return .None },
+        }
+    }
+    let unit = full_interval_unit(upper_name)
+    if unit is .Some(.Quarter) && (kind == .Databricks || kind == .Spark) { return .None }
+    unit
+}
+
+/// Maps an uppercase unit name inside interval text to its temporal unit.
+pub fn resolve_interval_text_unit(kind: Kind, upper_name: view str) -> Option<bloodglot.ir.DatePart> {
+    let unit = full_interval_unit(upper_name)
+    if unit.is_none() && (kind == .DuckDb || kind == .Snowflake || reads_postgres_intervals(kind)) {
+        unit = short_interval_unit(upper_name)
+    }
+    let lacks_quarter = reads_postgres_intervals(kind) || kind == .Databricks || kind == .Spark
+    if unit is .Some(.Quarter) && lacks_quarter { return .None }
+    unit
+}
+
+/// Reports whether a dialect has the AT TIME ZONE operator.
+pub fn has_at_time_zone(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .Redshift | .Trino | .TSql | .Oracle | .Teradata => true,
+        _ => false,
+    }
+}
+
+/// Reports whether AT TIME ZONE turns a zoned timestamp into a naive one, and the reverse.
+pub fn at_time_zone_swaps_type(kind: Kind) -> bool {
+    kind == .DuckDb || kind == .Postgres || kind == .Redshift
+}
+
+/// Reports whether the interval arithmetic of a source dialect is documented well enough to lower.
+pub fn has_proven_interval_math(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Databricks | .Spark | .Snowflake | .Postgres | .Trino | .MySQL | .BigQuery => true,
+        _ => false,
+    }
+}
+
+/// Returns the proven result type of a DATE shifted by one interval unit.
+pub fn date_shift_result(kind: Kind, unit: bloodglot.ir.DatePart, unit_in_text: bool) -> DateShift {
+    let is_calendar = unit == .Year || unit == .Quarter || unit == .Month
+    let is_subday = !is_calendar && unit != .Week && unit != .Day
+    match kind {
+        .DuckDb | .Postgres | .BigQuery => .BecomesTimestamp,
+        .Databricks | .Spark | .MySQL => if is_subday { .BecomesTimestamp } else { .KeepsDate },
+        .Trino => if is_subday { .Unproven } else { .KeepsDate },
+        .Snowflake => if is_subday {
+            .BecomesTimestamp
+        } else if unit_in_text || unit == .Year || unit == .Month {
+            .KeepsDate
+        } else if unit == .Day {
+            .BecomesTimestamp
+        } else {
+            .Unproven
+        },
+        _ => .Unproven,
+    }
+}

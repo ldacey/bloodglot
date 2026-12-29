@@ -1,0 +1,148 @@
+/// Dialect rules for DDL and DML statement forms, options, and function macros.
+namespace bloodglot.dialect
+
+/// Reports whether a dialect has a statement that writes a query in this form.
+pub fn supports_write_kind(kind: Kind, write: bloodglot.ir.WriteKind) -> bool {
+    match write {
+        .CreateView | .InsertInto => kind != .SapOpenSql,
+        .CreateTable => match kind {
+            .TSql | .Teradata | .SapOpenSql | .Db2 | .ClickHouse => false,
+            _ => true,
+        },
+        .InsertOverwrite => match kind {
+            .Databricks | .Spark | .Hive | .Snowflake => true,
+            _ => false,
+        },
+        .CreateSchema => match kind {
+            .Databricks | .Spark | .Hive | .DuckDb | .Snowflake | .BigQuery | .Trino | .MySQL | .Postgres | .Redshift | .TSql => true,
+            _ => false,
+        },
+        .CreateDatabase => match kind {
+            .Databricks | .Spark | .Hive | .Snowflake | .ClickHouse | .MySQL | .Postgres | .Redshift | .TSql => true,
+            _ => false,
+        },
+    }
+}
+
+/// Reports whether CREATE DATABASE creates the object that directly holds tables.
+pub fn database_holds_tables(kind: Kind) -> bool {
+    match kind {
+        .Databricks | .Spark | .Hive | .MySQL | .ClickHouse => true,
+        _ => false,
+    }
+}
+
+/// Returns how many name parts a dialect accepts on CREATE SCHEMA or CREATE DATABASE.
+pub fn namespace_name_parts(kind: Kind, write: bloodglot.ir.WriteKind) -> u32 {
+    match kind {
+        .Databricks | .Spark => 2,
+        .DuckDb | .Snowflake | .BigQuery | .Trino => if write == .CreateSchema { 2 } else { 1 },
+        _ => 1,
+    }
+}
+
+/// Reports whether a dialect accepts more than one row after VALUES in an INSERT statement.
+pub fn supports_many_value_rows(kind: Kind) -> bool {
+    kind != .Oracle && kind != .Teradata && kind != .Netezza
+}
+
+/// Reports whether a dialect accepts a creation rule on a CREATE statement.
+pub fn supports_create_mode(kind: Kind, write: bloodglot.ir.WriteKind, mode: bloodglot.ir.CreateMode) -> bool {
+    if mode == .Plain { return true }
+    match write {
+        .CreateView => if mode == .Replace {
+            kind != .SQLite
+        } else {
+            match kind {
+                .Databricks | .Spark | .Hive | .DuckDb | .Snowflake | .BigQuery | .ClickHouse | .SQLite => true,
+                _ => false,
+            }
+        },
+        .CreateTable => match kind {
+            .Databricks | .Spark | .DuckDb | .Snowflake | .BigQuery | .Trino => true,
+            .Hive | .Postgres | .MySQL | .SQLite => mode == .IfNotExists,
+            _ => false,
+        },
+        .InsertInto | .InsertOverwrite => false,
+        .CreateSchema | .CreateDatabase => if mode == .Replace {
+            kind == .Snowflake
+        } else {
+            match kind {
+                .TSql => false,
+                .Postgres | .Redshift => write == .CreateSchema,
+                _ => true,
+            }
+        },
+    }
+}
+
+/// Reports whether a dialect accepts an option before AS with the meaning modeled in the IR.
+pub fn supports_write_option(kind: Kind, write: bloodglot.ir.WriteKind, option: bloodglot.ir.WriteOption) -> bool {
+    let is_lakehouse = kind == .Databricks || kind == .Spark
+    if write == .CreateSchema || write == .CreateDatabase {
+        return match option {
+            .Comment { .. } => is_lakehouse || kind == .Hive || kind == .Snowflake || kind == .ClickHouse,
+            .Location { .. } => is_lakehouse || kind == .Hive,
+            _ => false,
+        }
+    }
+    if write != .CreateView && write != .CreateTable { return false }
+    match option {
+        .Comment { .. } => is_lakehouse || kind == .Hive || kind == .Snowflake || kind == .Trino,
+        .Properties { .. } => is_lakehouse,
+        .Using { .. } | .PartitionedBy { .. } | .ClusterBy { .. } | .Location { .. } => is_lakehouse && write == .CreateTable,
+        .ClusterByAuto => kind == .Databricks && write == .CreateTable,
+        .SchemaBinding => kind == .TSql && write == .CreateView,
+    }
+}
+
+/// Reports whether a dialect accepts COMMENT on the columns of a view.
+pub fn supports_view_column_comments(kind: Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .Hive || kind == .Snowflake
+}
+
+/// Reports whether a dialect accepts WITH in front of INSERT.
+pub fn accepts_with_before_insert(kind: Kind) -> bool {
+    match kind {
+        .TSql | .Postgres | .Redshift | .DuckDb | .SQLite | .Spark | .Databricks | .Hive => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect accepts WITH between the INSERT target and its SELECT.
+pub fn accepts_with_after_insert(kind: Kind) -> bool {
+    kind != .TSql && kind != .Hive && kind != .Teradata
+}
+
+/// Reports whether a dialect supports pure SQL CREATE FUNCTION or CREATE MACRO statements.
+pub fn supports_create_function(kind: Kind) -> bool {
+    match kind {
+        .Databricks | .Spark | .BigQuery | .Trino | .DuckDb => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect uses CREATE MACRO with untyped parameters.
+pub fn create_function_uses_macro(kind: Kind) -> bool {
+    kind == .DuckDb
+}
+
+/// Reports whether a dialect supports SQL table-valued functions in CREATE FUNCTION / MACRO.
+pub fn supports_table_function_ddl(kind: Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .DuckDb
+}
+
+/// Reports whether a dialect supports a creation mode on CREATE FUNCTION / MACRO.
+pub fn supports_function_create_mode(kind: Kind, mode: bloodglot.ir.CreateMode) -> bool {
+    if mode == .Plain { return true }
+    if mode == .Replace {
+        return match kind {
+            .Databricks | .Spark | .BigQuery | .DuckDb | .Trino => true,
+            _ => false,
+        }
+    }
+    match kind {
+        .Databricks | .Spark | .BigQuery | .DuckDb => true,
+        _ => false,
+    }
+}

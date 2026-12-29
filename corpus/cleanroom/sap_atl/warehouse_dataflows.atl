@@ -1,0 +1,92 @@
+#__AW_Repository_Version '14.2.0.0000';
+#__AW_Product_Version '14.2.0.0000';
+#__AW_ATL_Locale 'eng_us.utf-8';
+
+CREATE PLAN JOB_LOAD_WAREHOUSE::'00000000-0000-4000-8000-000000000001'(  )
+DECLARE
+ $G_START_DATE DATETIME;
+ $G_LOAD_MODE VARCHAR(10);
+ $G_API_SECRET VARCHAR(64);
+BEGIN
+ $G_START_DATE = nvl($G_START_DATE, cast('2024.01.01', 'datetime'));
+ $G_LOAD_MODE = ifthenelse($G_LOAD_MODE IS NULL, 'DELTA', upper($G_LOAD_MODE));
+ CALL DATAFLOW DF_MATERIAL_DIMENSION(  );
+ CALL DATAFLOW DF_ORDER_FACT(  );
+END
+SET ("job_type" = 'batch', "enable_recovery" = 'no');
+
+ALGUICOMMENT ( ActaName_1 = 'RDate_created', ActaValue_1 = '2024-01-01', x = '100', y = '-100' )
+CREATE DATAFLOW DF_MATERIAL_DIMENSION::'00000000-0000-4000-8000-000000000002'(  )
+BEGIN
+ READ TABLE DS_SOURCE.ERP.MATERIAL_MASTER
+ OUTPUT(MATERIAL_MASTER) SET ("array_fetch" = '1000', "cache" = 'no');
+
+ CREATE VIEW Query_Material (
+   MATERIAL_CODE VARCHAR(18) ,
+   MATERIAL_CLASS VARCHAR(4) ,
+   MATERIAL_NAME VARCHAR(80) ,
+   MATERIAL_TYPE VARCHAR(20) ,
+   BASE_UNIT VARCHAR(3) ,
+   NET_WEIGHT DECIMAL(15, 3) ,
+   SOURCE_LABEL VARCHAR(40) ) AS
+ SELECT ltrim(MATERIAL_MASTER.MATNR, '0'),
+        substr(MATERIAL_MASTER.MATNR, 0, 4),
+        rtrim_blanks(ltrim_blanks(MATERIAL_MASTER.MAKTX)),
+        decode(MATERIAL_MASTER.MTART = 'FERT', 'Finished', MATERIAL_MASTER.MTART = 'ROH', 'Raw', 'Other'),
+        nvl(MATERIAL_MASTER.MEINS, 'EA'),
+        ifthenelse(MATERIAL_MASTER.GEWEI = 'G', MATERIAL_MASTER.NTGEW / 1000, MATERIAL_MASTER.NTGEW),
+        'it''s ' || lower(MATERIAL_MASTER.MTART)
+ FROM MATERIAL_MASTER
+ WHERE MATERIAL_MASTER.LVORM IS NULL AND MATERIAL_MASTER.ERSDA >= $G_START_DATE
+ SET ("run_as_separate_process" = 'no', "distinct" = 'no');
+
+ LOAD TABLE DS_TARGET.DW.DIM_MATERIAL
+ INPUT (Query_Material) SET ("bulk_loader" = 'no', "delete_before_load" = 'yes');
+END
+SET ("cache_type" = 'pageable', "Degree_of_parallelism" = '1');
+
+ALGUICOMMENT ( ActaName_1 = 'RDate_created', ActaValue_1 = '2024-01-01', x = '100', y = '-300' )
+CREATE DATAFLOW DF_ORDER_FACT::'00000000-0000-4000-8000-000000000003'(  )
+BEGIN
+ READ TABLE DS_SOURCE.ERP.ORDER_HEADER
+ OUTPUT(ORDER_HEADER) SET ("array_fetch" = '1000', "cache" = 'no');
+ READ TABLE DS_SOURCE.ERP.ORDER_ITEM
+ OUTPUT(ORDER_ITEM) SET ("array_fetch" = '1000', "cache" = 'no');
+
+ CREATE VIEW Query_Join (
+   ORDER_ID VARCHAR(10) ,
+   PLANT_CODE VARCHAR(4) ,
+   CUSTOMER_ID VARCHAR(10) ,
+   ORDER_QTY DECIMAL(15, 3) ,
+   UNIT_PRICE DECIMAL(15, 2) ) AS
+ SELECT ORDER_HEADER.VBELN,
+        lpad(ORDER_ITEM.WERKS, 4, '0'),
+        ORDER_HEADER.KUNNR,
+        nvl(ORDER_ITEM.KWMENG, 0),
+        ORDER_ITEM.NETPR
+ FROM ORDER_HEADER INNER JOIN ORDER_ITEM ON (ORDER_HEADER.VBELN = ORDER_ITEM.VBELN)
+ WHERE ORDER_ITEM.ABGRU IS NULL
+ SET ("run_as_separate_process" = 'no');
+
+ CREATE VIEW Query_Lookup (
+   ORDER_ID VARCHAR(10) ,
+   PLANT_NAME VARCHAR(40) ,
+   CUSTOMER_NAME VARCHAR(80) ,
+   NET_AMOUNT DECIMAL(17, 2) ,
+   SIZE_BAND VARCHAR(10) ,
+   REGION_CODE VARCHAR(10) ,
+   REQUEST_TOKEN VARCHAR(100) ) AS
+ SELECT Query_Join.ORDER_ID,
+        lookup_ext([DS_TARGET.DW.DIM_PLANT, 'PRE_LOAD_CACHE', 'MAX'], [PLANT_NAME], ['UNKNOWN'], [PLANT_CODE, '=', Query_Join.PLANT_CODE]) SET ("run_as_separate_process" = 'no'),
+        lookup_ext([DS_TARGET.DW.DIM_CUSTOMER, 'NO_CACHE', 'MIN'], [CUSTOMER_NAME], [NULL], [CUSTOMER_ID, '=', Query_Join.CUSTOMER_ID]),
+        round(Query_Join.ORDER_QTY * Query_Join.UNIT_PRICE, 2),
+        decode(Query_Join.ORDER_QTY >= 1000, 'LARGE', Query_Join.ORDER_QTY >= 100, 'MEDIUM', 'SMALL'),
+        word_ext(replace_substr(Query_Join.CUSTOMER_ID, '_', '-'), 1, '-'),
+        $G_API_SECRET || ':' || Query_Join.ORDER_ID
+ FROM Query_Join
+ SET ("run_as_separate_process" = 'no');
+
+ LOAD TABLE DS_TARGET.DW.FACT_ORDER
+ INPUT (Query_Lookup) SET ("bulk_loader" = 'no', "delete_before_load" = 'no');
+END
+SET ("cache_type" = 'pageable', "Degree_of_parallelism" = '1');

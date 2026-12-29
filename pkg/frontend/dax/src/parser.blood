@@ -1,0 +1,629 @@
+/// Pratt expression parser, VAR/RETURN scoping, and IN-list parsing for Power BI DAX.
+namespace bloodglot.frontend.dax
+
+/// Single lexical VAR binding storing its evaluated expression handle and metadata.
+@derive(Copy)
+priv struct VarSlot {
+    pub name_upper: bloodglot.ir.SymId
+    pub value: bloodglot.ir.ExprId
+    pub weight: u64
+    pub kind: ExprKind
+    pub non_null: bool
+}
+
+/// Lexical scope frame for one DAX `VAR ... RETURN` block.
+priv struct VarScope {
+    pub parent: u64
+    pub slots: Vec<u64>
+}
+
+/// Mutable parser state tracking cursor, budgets, metadata, VAR scopes, stages, and diagnostics.
+priv struct Parser {
+    pub cursor: u64
+    pub steps: u64
+    pub max_steps: u64
+    pub max_depth: u32
+    pub max_output_nodes: u64
+    pub next_stage_id: u32
+    pub weights: Vec<u64>
+    pub kinds: Vec<ExprKind>
+    pub non_null: Vec<bool>
+    pub var_slots: Vec<VarSlot>
+    pub var_scopes: Vec<VarScope>
+    pub current_scope: u64
+    pub defining_vars: Vec<bloodglot.ir.SymId>
+    pub expansion: bloodglot.ir.OutputBudget
+    pub stages: Vec<bloodglot.ir.StageRequirement>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+}
+
+/// Reads the token at idx, returning Eof when out of range.
+priv fn peek_at(tokens: Vec<Tok>, idx: u64) -> Tok {
+    tokens.get_cloned(idx) ?? Tok { kind: .Eof, start: 0, len: 0 }
+}
+
+/// Peeks at the current token without advancing the cursor.
+priv fn peek(parser: Parser, tokens: Vec<Tok>) -> Tok {
+    peek_at(tokens, parser.cursor)
+}
+
+/// Appends a diagnostic at span and returns None.
+priv fn fail_at(mut parser: Parser, code: bloodglot.ir.ReasonCode, span: bloodglot.ir.Span, message: str) -> Option<bloodglot.ir.ExprId> {
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(code, span, message))
+    .None
+}
+
+/// Returns the recorded output-node weight of an expression handle.
+priv fn weight_of(parser: Parser, id: bloodglot.ir.ExprId) -> u64 {
+    if id.is_none() { return 0 }
+    parser.weights.get_cloned(id.index()) ?? 1
+}
+
+/// Returns the recorded ExprKind of an expression handle.
+priv fn kind_of(parser: Parser, id: bloodglot.ir.ExprId) -> ExprKind {
+    if id.is_none() { return .Unknown }
+    parser.kinds.get_cloned(id.index()) ?? .Unknown
+}
+
+/// Reports whether an expression handle is proven non-null.
+priv fn is_non_null(parser: Parser, id: bloodglot.ir.ExprId) -> bool {
+    if id.is_none() { return false }
+    parser.non_null.get_cloned(id.index()) ?? false
+}
+
+/// Merges multiple branch expression kinds, ignoring NULLs and widening mismatches to Unknown.
+priv fn merge_kinds(items: [ExprKind]) -> ExprKind {
+    let resolved: ExprKind = .Null
+    for k in items {
+        if k == .Null { continue }
+        if k == .Unknown { return .Unknown }
+        if resolved == .Null { resolved = k } else if resolved != k { return .Unknown }
+    }
+    resolved
+}
+
+/// Records weight, kind, and non-nullness for an expression handle while checking the output budget.
+priv fn record_meta(mut parser: Parser, id: bloodglot.ir.ExprId, span: bloodglot.ir.Span, weight: u64, kind: ExprKind, non_null: bool) -> Option<bloodglot.ir.ExprId> {
+    if weight > parser.max_output_nodes {
+        return fail_at(mut parser, .LimitOutputNodes, span, "DAX expanded expression output node budget exceeded")
+    }
+    while parser.weights.len() <= id.index() {
+        parser.weights.push(1)
+        parser.kinds.push(.Unknown)
+        parser.non_null.push(false)
+    }
+    parser.weights[id.index()] = weight
+    parser.kinds[id.index()] = kind
+    parser.non_null[id.index()] = non_null
+    .Some(id)
+}
+
+/// Pushes an expression node into the store and records its metadata.
+priv fn push_node(mut parser: Parser, mut store: bloodglot.ir.Store, node: bloodglot.ir.ExprNode, span: bloodglot.ir.Span, weight: u64, kind: ExprKind, non_null: bool) -> Option<bloodglot.ir.ExprId> {
+    let id = store.push_expr(node, span)
+    record_meta(mut parser, id, span, weight, kind, non_null)
+}
+
+/// Increments parser steps and enforces the step budget.
+priv fn charge_step(mut parser: Parser, tokens: Vec<Tok>) -> bool {
+    parser.steps += 1
+    if parser.steps > parser.max_steps {
+        let tok = peek(parser, tokens)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitSteps, tok_span(tok), "DAX parser step budget exceeded"))
+        return false
+    }
+    true
+}
+
+/// Looks up a DAX VAR binding by uppercase symbol across enclosing scopes.
+priv fn find_var_slot(parser: Parser, name_upper: bloodglot.ir.SymId) -> Option<u64> {
+    loop (scope_id: u64 = parser.current_scope) {
+        if scope_id == 0 { break .None }
+        let .Some(scope) = parser.var_scopes.get_view(scope_id - 1) else { break .None }
+        for slot_idx in scope.slots.view_of() {
+            if parser.var_slots[slot_idx].name_upper == name_upper { return .Some(slot_idx) }
+        }
+        continue(scope.parent)
+    }
+}
+
+/// Skips balanced parentheses of an unsupported DAX function call to compute its full span.
+priv fn skip_balanced_call_args(mut parser: Parser, tokens: Vec<Tok>, depth: u32) -> Option<u32> {
+    loop (paren_depth: u32 = 1) {
+        if !charge_step(mut parser, tokens) { return .None }
+        if depth + paren_depth > parser.max_depth {
+            let tok = peek(parser, tokens)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitDepth, tok_span(tok), "DAX nesting depth limit exceeded"))
+            return .None
+        }
+        let tok = peek(parser, tokens)
+        if tok.kind == .Eof {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(tok), "expected ')' closing DAX function call"))
+            return .None
+        }
+        parser.cursor += 1
+        if tok.kind == .LParen { continue(paren_depth + 1) }
+        if tok.kind == .RParen {
+            if paren_depth == 1 { break .Some(tok.start + tok.len) }
+            continue(paren_depth - 1)
+        }
+        continue(paren_depth)
+    }
+}
+
+/// Parses a `DATEDIFF(d1, d2, INTERVAL)` call whose third argument is an unquoted interval keyword.
+priv fn parse_datediff_call(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    start_pos: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let .Some(d1) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+    if peek(parser, tokens).kind != .Comma { return fail_at(mut parser, .ArityInvalid, tok_span(peek(parser, tokens)), "DAX DATEDIFF requires 3 arguments") }
+    parser.cursor += 1
+    let .Some(d2) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+    if peek(parser, tokens).kind != .Comma { return fail_at(mut parser, .ArityInvalid, tok_span(peek(parser, tokens)), "DAX DATEDIFF requires 3 arguments") }
+    parser.cursor += 1
+    let unit_tok = peek(parser, tokens)
+    if unit_tok.kind != .Ident { return fail_at(mut parser, .UnsupportedConstruct, tok_span(unit_tok), "DAX DATEDIFF requires an interval keyword as 3rd argument") }
+    let unit_upper = bloodglot.ir.ascii_upper(tok_text(source, unit_tok))
+    parser.cursor += 1
+    let close_tok = peek(parser, tokens)
+    if close_tok.kind != .RParen { return fail_at(mut parser, .ArityInvalid, tok_span(close_tok), "DAX DATEDIFF requires exactly 3 arguments") }
+    parser.cursor += 1
+    let call_span = bloodglot.ir.Span.new(start_pos, close_tok.start + close_tok.len)
+    let .Some(part) = parse_dax_datediff_unit(unit_upper) else {
+        return fail_at(mut parser, .UnsupportedConstruct, call_span, "unsupported DAX DATEDIFF interval: $unit_upper")
+    }
+    let part_lit = store.push_expr(.DatePartLit { part }, tok_span(unit_tok))
+    let range = store.push_expr_list([part_lit, d1, d2])
+    push_node(mut parser, mut store, .BuiltinCall { kind: .DateDiff, distinct: false, args: range }, call_span, add_weight(2, add_weight(weight_of(parser, d1), weight_of(parser, d2))), .Numeric, false)
+}
+
+/// Parses a `VAR x = ... [VAR y = ...] RETURN body` DAX block in a nested lexical scope.
+priv fn parse_var_block(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let outer_scope = parser.current_scope
+    let scope_id = parser.var_scopes.len() + 1
+    parser.var_scopes.push(VarScope { parent: outer_scope, slots: [] })
+    parser.current_scope = scope_id
+    let frame_syms: Vec<bloodglot.ir.SymId> = []
+
+    loop {
+        if !charge_step(mut parser, tokens) { parser.current_scope = outer_scope; return .None }
+        let name_tok = peek(parser, tokens)
+        if name_tok.kind != .Ident {
+            parser.current_scope = outer_scope
+            return fail_at(mut parser, .ParseUnexpectedToken, tok_span(name_tok), "expected variable name after VAR in DAX expression")
+        }
+        let name_upper_str = bloodglot.ir.ascii_upper(tok_text(source, name_tok))
+        if name_upper_str == "VAR" || name_upper_str == "RETURN" {
+            parser.current_scope = outer_scope
+            return fail_at(mut parser, .ParseUnexpectedToken, tok_span(name_tok), "reserved keyword cannot be used as DAX VAR name")
+        }
+        let name_sym = store.interner.intern(name_upper_str)
+        if frame_syms.contains(name_sym) {
+            parser.current_scope = outer_scope
+            return fail_at(mut parser, .NameAmbiguous, tok_span(name_tok), "duplicate VAR binding name in DAX expression")
+        }
+        frame_syms.push(name_sym)
+        parser.cursor += 1
+        let eq_tok = peek(parser, tokens)
+        if eq_tok.kind != .Eq {
+            parser.current_scope = outer_scope
+            return fail_at(mut parser, .ParseUnexpectedToken, tok_span(eq_tok), "expected '=' after DAX VAR name")
+        }
+        parser.cursor += 1
+        parser.defining_vars.push(name_sym)
+        let val_opt = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1)
+        let popped = parser.defining_vars.pop() catch { NotFound { .. } => bloodglot.ir.SYM_NONE }
+        if popped.is_none() { parser.current_scope = outer_scope; return .None }
+        let .Some(val_id) = val_opt else { parser.current_scope = outer_scope; return .None }
+
+        let slot_idx = parser.var_slots.len()
+        parser.var_slots.push(VarSlot { name_upper: name_sym, value: val_id, weight: weight_of(parser, val_id), kind: kind_of(parser, val_id), non_null: is_non_null(parser, val_id) })
+        parser.var_scopes[scope_id - 1].slots.push(slot_idx)
+
+        let next_tok = peek(parser, tokens)
+        if next_tok.kind == .Ident && bloodglot.ir.eq_ignore_ascii_case(tok_text(source, next_tok), "VAR") {
+            parser.cursor += 1
+            continue
+        }
+        break
+    }
+
+    let ret_tok = peek(parser, tokens)
+    if ret_tok.kind != .Ident || !bloodglot.ir.eq_ignore_ascii_case(tok_text(source, ret_tok), "RETURN") {
+        parser.current_scope = outer_scope
+        return fail_at(mut parser, .ParseUnexpectedToken, tok_span(ret_tok), "expected RETURN after DAX VAR bindings")
+    }
+    parser.cursor += 1
+    let body_opt = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1)
+    parser.current_scope = outer_scope
+    body_opt
+}
+
+/// Emits a table-qualified `Table[Column]` column reference with its inferred ExprKind.
+priv fn emit_table_col_ref(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    bindings: [bloodglot.ir.Binding],
+    table_name: view str,
+    col_name: view str,
+    full_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let col_kind = lookup_column_kind(store, bindings, table_name, col_name)
+    let id = store.push_col_ref(
+        bloodglot.ir.ColumnRefSpec {
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            qualifier: store.interner.intern(table_name)
+            qualifier_quoted: !bloodglot.ir.is_simple_sql_ident(table_name)
+            column: store.interner.intern(col_name)
+            column_quoted: !bloodglot.ir.is_simple_sql_ident(col_name)
+        },
+        full_span
+    )
+    record_meta(mut parser, id, full_span, 1, col_kind, false)
+}
+
+/// Parses arguments of an unsupported DAX call best-effort into a DynamicCall while recording FunctionUnsupported.
+priv fn parse_unsupported_dax_call(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    start_pos: u32,
+    fn_upper: view str,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let args_start = parser.cursor
+    let diag_idx = parser.diagnostics.len()
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, bloodglot.ir.Span.new(start_pos, start_pos), "unsupported DAX function: $fn_upper"))
+    let args: Vec<bloodglot.ir.ExprId> = []
+    let parsed_ok = true
+    if peek(parser, tokens).kind != .RParen {
+        loop {
+            if parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) is .Some(arg) {
+                args.push(arg)
+            } else {
+                parsed_ok = false
+                break
+            }
+            if peek(parser, tokens).kind == .Comma { parser.cursor += 1 } else { break }
+        }
+    }
+    let end_pos: u32 = if parsed_ok && peek(parser, tokens).kind == .RParen {
+        let close = peek(parser, tokens)
+        parser.cursor += 1
+        close.start + close.len
+    } else {
+        parser.cursor = args_start
+        parser.diagnostics = parser.diagnostics.slice(0, diag_idx + 1)
+        let .Some(skipped_end) = skip_balanced_call_args(mut parser, tokens, depth) else { return .None }
+        args.clear()
+        skipped_end
+    }
+    parser.diagnostics = parser.diagnostics.slice(0, diag_idx + 1)
+    let call_span = bloodglot.ir.Span.new(start_pos, end_pos)
+    parser.diagnostics[diag_idx].span = call_span
+    let weight: u64 = 1
+    for a in args { weight = add_weight(weight, weight_of(parser, a)) }
+    let callee = store.interner.intern(fn_upper)
+    let id = store.push_dynamic_call(
+        bloodglot.ir.DynamicCallSpec {
+            catalog: bloodglot.ir.SYM_NONE
+            catalog_quoted: false
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            callee
+            callee_quoted: false
+            distinct: false
+            args: store.push_expr_list(args)
+        },
+        call_span
+    )
+    record_meta(mut parser, id, call_span, weight, .Unknown, false)
+}
+
+/// Parses a dotted or plain DAX function call starting after the leading identifier.
+priv fn parse_dax_call(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    tok: Tok,
+    upper: view str,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let fn_upper = upper.to_owned()
+    while peek(parser, tokens).kind == .Dot {
+        parser.cursor += 1
+        let part_tok = peek(parser, tokens)
+        if part_tok.kind != .Ident {
+            return fail_at(mut parser, .ParseUnexpectedToken, tok_span(part_tok), "expected identifier after '.' in DAX function name")
+        }
+        parser.cursor += 1
+        fn_upper.push(".")
+        fn_upper.push(bloodglot.ir.ascii_upper(tok_text(source, part_tok)))
+    }
+    if peek(parser, tokens).kind != .LParen {
+        return fail_at(mut parser, .ParseUnexpectedToken, tok_span(peek(parser, tokens)), "expected '(' after dotted DAX function name")
+    }
+    parser.cursor += 1
+    if fn_upper == "DATEDIFF" {
+        return parse_datediff_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if !is_supported_dax_function(fn_upper) {
+        return parse_unsupported_dax_call(mut parser, mut store, source, tokens, bindings, tok.start, fn_upper, depth)
+    }
+    let args: Vec<bloodglot.ir.ExprId> = []
+    if peek(parser, tokens).kind != .RParen {
+        loop {
+            let .Some(arg) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+            args.push(arg)
+            if peek(parser, tokens).kind == .Comma { parser.cursor += 1 } else { break }
+        }
+    }
+    let close = peek(parser, tokens)
+    if close.kind != .RParen { return fail_at(mut parser, .ParseUnexpectedToken, tok_span(close), "expected ')' closing DAX function call") }
+    parser.cursor += 1
+    lower_dax_function(mut parser, mut store, fn_upper, args, bloodglot.ir.Span.new(tok.start, close.start + close.len))
+}
+
+/// Parses an identifier primary (VAR, NOT, `Table[Col]`, function call, BOOL, VAR ref, or binding).
+priv fn parse_ident_primary(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    tok: Tok,
+    span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let raw_text = tok_text(source, tok)
+    let upper = bloodglot.ir.ascii_upper(raw_text)
+    parser.cursor += 1
+
+    if upper == "VAR" { return parse_var_block(mut parser, mut store, source, tokens, bindings, depth) }
+    if upper == "NOT" && peek(parser, tokens).kind != .LParen {
+        let .Some(op) = parse_expr(mut parser, mut store, source, tokens, bindings, 25, depth + 1) else { return .None }
+        return build_dax_not(mut parser, mut store, op, bloodglot.ir.Span.new(span.start, (store.expr_span_at(op) ?? span).end))
+    }
+    if !is_dax_reserved_keyword(upper) && peek(parser, tokens).kind == .BracketIdent {
+        let col_tok = peek(parser, tokens)
+        parser.cursor += 1
+        return emit_table_col_ref(mut parser, mut store, bindings, raw_text, decode_bracket_ident(source, col_tok), bloodglot.ir.Span.new(tok.start, col_tok.start + col_tok.len))
+    }
+    if peek(parser, tokens).kind == .LParen || (peek(parser, tokens).kind == .Dot && peek_at(tokens, parser.cursor + 1).kind == .Ident) {
+        return parse_dax_call(mut parser, mut store, source, tokens, bindings, tok, upper, depth)
+    }
+    if upper == "TRUE" || upper == "FALSE" {
+        return push_node(mut parser, mut store, .BoolLit { value: upper == "TRUE" }, span, 1, .Bool, true)
+    }
+
+    let upper_sym = store.interner.intern(upper)
+    if find_var_slot(parser, upper_sym) is .Some(slot_idx) {
+        let slot = parser.var_slots[slot_idx]
+        if !parser.expansion.charge(slot.weight) {
+            return fail_at(mut parser, .LimitOutputNodes, span, "expanded DAX VAR bindings exceed the output node budget")
+        }
+        return .Some(slot.value)
+    }
+    if parser.defining_vars.contains(upper_sym) {
+        return fail_at(mut parser, .DependencyCycle, span, "cyclic self-reference detected in DAX VAR binding")
+    }
+    if lookup_binding(store, bindings, upper) is .Some(binding) {
+        let kind = kind_from_data_type(binding.data_type)
+        if binding.secrecy == .Secret {
+            return push_node(mut parser, mut store, .Param { name: binding.name, style: .SecretRef }, span, 1, kind, false)
+        }
+        if binding.kind == .JobParameter {
+            return push_node(mut parser, mut store, .Param { name: binding.name, style: .Colon }, span, 1, kind, false)
+        }
+        let sym = store.interner.intern(raw_text)
+        return push_node(mut parser, mut store, .Ident { name: sym, quoted: !bloodglot.ir.is_simple_sql_ident(raw_text) }, span, 1, kind, false)
+    }
+    fail_at(mut parser, .NameUnresolved, span, "unresolved bare identifier in DAX expression: $raw_text")
+}
+
+/// Parses a primary or prefix Power BI DAX expression.
+priv fn parse_primary(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let tok = peek(parser, tokens)
+    let span = tok_span(tok)
+    if !parser.expansion.charge(1) {
+        return fail_at(mut parser, .LimitOutputNodes, span, "DAX expanded expression output node budget exceeded")
+    }
+
+    match tok.kind {
+        .Int => {
+            parser.cursor += 1
+            if parse_i64(source, tok) is .Some(val) {
+                return push_node(mut parser, mut store, .IntLit { value: val }, span, 1, .Numeric, true)
+            }
+            let sym = store.interner.intern(tok_text(source, tok))
+            push_node(mut parser, mut store, .DecimalLit { text: sym }, span, 1, .Numeric, true)
+        },
+        .Number => {
+            parser.cursor += 1
+            let sym = store.interner.intern(tok_text(source, tok))
+            push_node(mut parser, mut store, .DecimalLit { text: sym }, span, 1, .Numeric, true)
+        },
+        .String => {
+            parser.cursor += 1
+            let sym = store.interner.intern(decode_dax_string(source, tok))
+            push_node(mut parser, mut store, .StringLit { text: sym, national: false }, span, 1, .String, true)
+        },
+        .QuotedTable => {
+            parser.cursor += 1
+            let col_tok = peek(parser, tokens)
+            if col_tok.kind != .BracketIdent {
+                return fail_at(mut parser, .UnsupportedConstruct, span, "bare table reference without column bracket is not supported in scalar DAX")
+            }
+            parser.cursor += 1
+            emit_table_col_ref(mut parser, mut store, bindings, decode_quoted_table(source, tok), decode_bracket_ident(source, col_tok), bloodglot.ir.Span.new(tok.start, col_tok.start + col_tok.len))
+        },
+        .BracketIdent => {
+            parser.cursor += 1
+            let col_name = decode_bracket_ident(source, tok)
+            if lookup_binding(store, bindings, bloodglot.ir.ascii_upper(col_name)) is .Some(binding) {
+                let kind = kind_from_data_type(binding.data_type)
+                if binding.secrecy == .Secret {
+                    return push_node(mut parser, mut store, .Param { name: binding.name, style: .SecretRef }, span, 1, kind, false)
+                }
+                let col_sym = store.interner.intern(col_name)
+                return push_node(mut parser, mut store, .Ident { name: col_sym, quoted: !bloodglot.ir.is_simple_sql_ident(col_name) }, span, 1, kind, false)
+            }
+            let col_sym = store.interner.intern(col_name)
+            push_node(mut parser, mut store, .Ident { name: col_sym, quoted: !bloodglot.ir.is_simple_sql_ident(col_name) }, span, 1, .Unknown, false)
+        },
+        .Minus | .Plus => {
+            let op: bloodglot.ir.UnaryOp = if tok.kind == .Minus { .Neg } else { .Pos }
+            parser.cursor += 1
+            let .Some(operand) = parse_expr(mut parser, mut store, source, tokens, bindings, 70, depth + 1) else { return .None }
+            let full_span = bloodglot.ir.Span.new(span.start, (store.expr_span_at(operand) ?? span).end)
+            push_node(mut parser, mut store, .Unary { op, operand }, full_span, add_weight(1, weight_of(parser, operand)), .Numeric, is_non_null(parser, operand))
+        },
+        .LParen => {
+            parser.cursor += 1
+            let .Some(inner) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+            let close = peek(parser, tokens)
+            if close.kind != .RParen { return fail_at(mut parser, .ParseUnexpectedToken, tok_span(close), "expected ')' in DAX expression") }
+            parser.cursor += 1
+            push_node(mut parser, mut store, .Group { inner }, bloodglot.ir.Span.new(tok.start, close.start + close.len), add_weight(1, weight_of(parser, inner)), kind_of(parser, inner), is_non_null(parser, inner))
+        },
+        .Ident => parse_ident_primary(mut parser, mut store, source, tokens, bindings, tok, span, depth),
+        _ => fail_at(mut parser, .ParseUnexpectedToken, span, "unexpected token in DAX expression"),
+    }
+}
+
+/// Parses a postfix `IN { ... }` or `IN ({ ... })` DAX membership expression.
+priv fn parse_in_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    acc: bloodglot.ir.ExprId,
+    fallback_span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.cursor += 1
+    let wrapped_paren = false
+    if peek(parser, tokens).kind == .LParen { wrapped_paren = true; parser.cursor += 1 }
+    let lbrace = peek(parser, tokens)
+    if lbrace.kind != .LBrace { return fail_at(mut parser, .ParseUnexpectedToken, tok_span(lbrace), "expected '{' after DAX IN operator") }
+    parser.cursor += 1
+    let items: Vec<bloodglot.ir.ExprId> = []
+    if peek(parser, tokens).kind != .RBrace {
+        loop {
+            let .Some(item) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+            items.push(item)
+            if peek(parser, tokens).kind == .Comma { parser.cursor += 1 } else { break }
+        }
+    }
+    let rbrace = peek(parser, tokens)
+    if rbrace.kind != .RBrace { return fail_at(mut parser, .ParseUnexpectedToken, tok_span(rbrace), "expected '}' closing DAX IN table constructor") }
+    parser.cursor += 1
+    let end_pos = rbrace.start + rbrace.len
+    if wrapped_paren {
+        let rparen = peek(parser, tokens)
+        if rparen.kind != .RParen { return fail_at(mut parser, .ParseUnexpectedToken, tok_span(rparen), "expected ')' closing parenthesized DAX IN list") }
+        parser.cursor += 1
+        end_pos = rparen.start + rparen.len
+    }
+    let ls = store.expr_span_at(acc) ?? fallback_span
+    build_dax_in_list(mut parser, mut store, acc, items, bloodglot.ir.Span.new(ls.start, end_pos))
+}
+
+/// Dispatches an infix operator token to its DAX semantic builder.
+priv fn apply_infix_op(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    kind: TokKind,
+    acc: bloodglot.ir.ExprId,
+    rhs: bloodglot.ir.ExprId,
+    full_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match kind {
+        .OrOr => build_dax_logical(mut parser, mut store, .Or, acc, rhs, full_span),
+        .AndAnd => build_dax_logical(mut parser, mut store, .And, acc, rhs, full_span),
+        .StrictEq => build_dax_strict_eq(mut parser, mut store, acc, rhs, full_span),
+        .Eq => build_dax_eq(mut parser, mut store, acc, rhs, false, full_span),
+        .Neq => build_dax_eq(mut parser, mut store, acc, rhs, true, full_span),
+        .Lt => build_dax_order(mut parser, mut store, .Lt, acc, rhs, full_span),
+        .Lte => build_dax_order(mut parser, mut store, .Lte, acc, rhs, full_span),
+        .Gt => build_dax_order(mut parser, mut store, .Gt, acc, rhs, full_span),
+        .Gte => build_dax_order(mut parser, mut store, .Gte, acc, rhs, full_span),
+        .Amp => build_dax_concat(mut parser, mut store, acc, rhs, full_span),
+        .Plus => build_dax_add_sub(mut parser, mut store, .Add, acc, rhs, full_span),
+        .Minus => build_dax_add_sub(mut parser, mut store, .Sub, acc, rhs, full_span),
+        .Star => push_node(mut parser, mut store, .Binary { op: .Mul, left: acc, right: rhs }, full_span, add_weight(add_weight(1, weight_of(parser, acc)), weight_of(parser, rhs)), .Numeric, is_non_null(parser, acc) && is_non_null(parser, rhs)),
+        .Slash => push_node(mut parser, mut store, .Binary { op: .Div, left: acc, right: rhs }, full_span, add_weight(add_weight(1, weight_of(parser, acc)), weight_of(parser, rhs)), .Numeric, false),
+        .Caret => fail_at(mut parser, .UnsupportedConstruct, full_span, "DAX exponentiation operator '^' is not supported across SQL targets"),
+        _ => .None,
+    }
+}
+
+/// Parses a Power BI DAX expression at or above min_bp using Pratt precedence climbing.
+priv fn parse_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    min_bp: u8,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if !charge_step(mut parser, tokens) { return .None }
+    if depth > parser.max_depth { return fail_at(mut parser, .LimitDepth, tok_span(peek(parser, tokens)), "DAX nesting depth limit exceeded") }
+    let span = tok_span(peek(parser, tokens))
+    let .Some(lhs) = parse_primary(mut parser, mut store, source, tokens, bindings, depth) else { return .None }
+
+    loop (acc: bloodglot.ir.ExprId = lhs) {
+        if !charge_step(mut parser, tokens) { break .None }
+        let look = peek(parser, tokens)
+        if look.kind == .Ident && bloodglot.ir.eq_ignore_ascii_case(tok_text(source, look), "IN") {
+            if 30 < min_bp { break .Some(acc) }
+            let .Some(in_id) = parse_in_expr(mut parser, mut store, source, tokens, bindings, acc, span, depth) else { break .None }
+            continue(in_id)
+        }
+        let bp_opt: Option<(u8, u8)> = match look.kind {
+            .OrOr => .Some((10, 11)),
+            .AndAnd => .Some((20, 21)),
+            .Eq | .StrictEq | .Neq | .Lt | .Lte | .Gt | .Gte => .Some((30, 31)),
+            .Amp => .Some((40, 41)),
+            .Plus | .Minus => .Some((50, 51)),
+            .Star | .Slash => .Some((60, 61)),
+            .Caret => .Some((80, 80)),
+            _ => .None,
+        }
+        let .Some((lbp, rbp)) = bp_opt else { break .Some(acc) }
+        if lbp < min_bp { break .Some(acc) }
+        parser.cursor += 1
+        let .Some(rhs) = parse_expr(mut parser, mut store, source, tokens, bindings, rbp, depth + 1) else { break .None }
+        let ls = store.expr_span_at(acc) ?? span
+        let full_span = bloodglot.ir.Span.new(ls.start, (store.expr_span_at(rhs) ?? ls).end)
+        let .Some(combined) = apply_infix_op(mut parser, mut store, look.kind, acc, rhs, full_span) else { break .None }
+        continue(combined)
+    }
+}

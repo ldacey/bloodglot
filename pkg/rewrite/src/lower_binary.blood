@@ -1,0 +1,310 @@
+/// Lowering passes for unary and binary operators including dialect division, addition, and comparison rules.
+namespace bloodglot.rewrite
+
+/// Lowers a unary expression node, coercing numeric conditions for NOT when needed.
+priv fn lower_unary_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    op: bloodglot.ir.UnaryOp,
+    operand: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let op_mapped = map_expr(ctx.expr_map, operand)
+    let op_new = if op == .Not {
+        coerce_numeric_condition(mut store, op_mapped, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+    } else {
+        op_mapped
+    }
+    if op == .Pos && ctx.opts.source_dialect == .ClickHouse && ctx.opts.target_dialect != .ClickHouse {
+        return .Ok(op_new)
+    }
+    let w = 1 + get_weight(ctx.weights, op_new)
+    charge_tree_weight(mut store, w, span)?
+    let id = store.push_expr_budgeted(.Unary { op, operand: op_new }, span)?
+    set_weight(mut ctx.weights, id, w)
+    let child_k = get_kind(ctx.kinds, op_new)
+    let k = if op == .Not { ValueKind.Bool } else if is_numeric_kind(child_k) { child_k } else { ValueKind.Numeric }
+    set_kind(mut ctx.kinds, id, k)
+    set_scale(mut ctx.scales, id, if op == .Not { .None } else { get_scale(ctx.scales, op_new) })
+    .Ok(id)
+}
+
+/// Lowers T-SQL '+' across dialects, disambiguating string concatenation from numeric addition.
+priv fn lower_tsql_add(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    l_new: bloodglot.ir.ExprId,
+    r_new: bloodglot.ir.ExprId,
+    lk: ValueKind,
+    rk: ValueKind,
+    in_num_ctx: bool,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if (lk == .String && is_numeric_kind(rk)) || (rk == .String && is_numeric_kind(lk)) {
+        let pair = describe_operand_pair(store, l_new, r_new)
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .OperatorAmbiguous
+            span
+            message: "T-SQL '+' between numeric and string operands$pair requires explicit CAST"
+        })
+    }
+    if lk == .String || rk == .String {
+        let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.Binary { op: .Concat, left: l_new, right: r_new }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .String)
+        return .Ok(.Some(id))
+    }
+    if lk == .Unknown && rk == .Unknown && !in_num_ctx {
+        let pair = describe_operand_pair(store, l_new, r_new)
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .OperatorAmbiguous
+            span
+            message: "T-SQL '+' between untyped operands$pair is ambiguous between addition and string concatenation"
+        })
+    }
+    .Ok(.None)
+}
+
+/// Lowers ClickHouse integer division across dialects for both integer and fractional operands.
+priv fn lower_clickhouse_int_div(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    l_new: bloodglot.ir.ExprId,
+    r_new: bloodglot.ir.ExprId,
+    lk: ValueKind,
+    rk: ValueKind,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if lk == .Int && rk == .Int {
+        let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.Binary { op: .IntDiv, left: l_new, right: r_new }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Int)
+        return .Ok(id)
+    }
+    let has_frac = lk == .Float || lk == .Decimal || lk == .Money || rk == .Float || rk == .Decimal || rk == .Money
+    if !has_frac {
+        let pair = describe_operand_pair(store, l_new, r_new)
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .OperatorAmbiguous
+            span
+            message: "integer division with untyped operand$pair is ambiguous between integer and float truncation across dialects"
+        })
+    }
+    let quot = store.push_expr_budgeted(.Binary { op: .Div, left: l_new, right: r_new }, span)?
+    set_weight(mut ctx.weights, quot, 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new))
+    set_kind(mut ctx.kinds, quot, .Float)
+    let truncated = if ctx.opts.target_dialect == .Databricks || ctx.opts.target_dialect == .Spark || ctx.opts.target_dialect == .Hive {
+        lower_numeric_trunc(mut store, mut ctx, [quot], span)?
+    } else if ctx.opts.target_dialect == .SQLite {
+        quot
+    } else {
+        let trunc_range = store.push_expr_list([quot])
+        store.push_expr_budgeted(.BuiltinCall { kind: .Trunc, distinct: false, args: trunc_range }, span)?
+    }
+    let i64_tid = store.push_type(.Int64)
+    let w = 3 + get_weight(ctx.weights, truncated)
+    charge_tree_weight(mut store, w, span)?
+    let id = store.push_expr_budgeted(.Cast { expr: truncated, target_type: i64_tid, try_cast: false }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Int)
+    .Ok(id)
+}
+
+/// Lowers '/' from truncating-integer-division dialects (such as T-SQL) to fractional-division targets.
+priv fn lower_truncating_div(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    l_new: bloodglot.ir.ExprId,
+    r_new: bloodglot.ir.ExprId,
+    lk: ValueKind,
+    rk: ValueKind,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if lk == .Float || lk == .Decimal || lk == .Money || rk == .Float || rk == .Decimal || rk == .Money {
+        let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.Binary { op: .Div, left: l_new, right: r_new }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, if lk == .Float || rk == .Float { .Float } else { .Decimal })
+        return .Ok(id)
+    }
+    if lk == .Int && rk == .Int {
+        let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.Binary { op: .IntDiv, left: l_new, right: r_new }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Int)
+        return .Ok(id)
+    }
+    let pair = describe_operand_pair(store, l_new, r_new)
+    .Err(bloodglot.ir.Diagnostic {
+        code: .OperatorAmbiguous
+        span
+        message: "T-SQL '/' with untyped operand$pair is ambiguous between integer and float division"
+    })
+}
+
+/// Infers the output ValueKind of a standard lowered binary expression.
+priv fn infer_binary_kind(op: bloodglot.ir.BinaryOp, lk: ValueKind, rk: ValueKind, in_num_ctx: bool) -> ValueKind {
+    match op {
+        .Concat | .JsonGetText => .String,
+        .JsonGet => .Unknown,
+        .IntDiv => .Int,
+        .Sub | .Mul | .Mod => if lk == .Float || rk == .Float {
+            .Float
+        } else if lk == .Decimal || rk == .Decimal || lk == .Money || rk == .Money {
+            .Decimal
+        } else if lk == .Int && rk == .Int {
+            .Int
+        } else {
+            .Numeric
+        },
+        .Add => if lk == .Float || rk == .Float {
+            .Float
+        } else if lk == .Decimal || rk == .Decimal || lk == .Money || rk == .Money {
+            .Decimal
+        } else if lk == .Int && rk == .Int {
+            .Int
+        } else if is_numeric_kind(lk) || is_numeric_kind(rk) || in_num_ctx {
+            .Numeric
+        } else {
+            .Unknown
+        },
+        .Div | .SafeDiv => if lk == .Float || rk == .Float {
+            .Float
+        } else if lk == .Decimal || rk == .Decimal || lk == .Money || rk == .Money {
+            .Decimal
+        } else {
+            .Numeric
+        },
+        _ => .Bool,
+    }
+}
+
+/// Checks cross-dialect operator restrictions and applies special-case binary operator lowerings.
+priv fn lower_special_binary(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    op: bloodglot.ir.BinaryOp,
+    l_new: bloodglot.ir.ExprId,
+    r_new: bloodglot.ir.ExprId,
+    lk: ValueKind,
+    rk: ValueKind,
+    in_num_ctx: bool,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if op == .Concat && ctx.opts.source_dialect == .Oracle && ctx.opts.target_dialect != .Oracle {
+        return .Ok(.Some(lower_oracle_concat(mut store, l_new, r_new, span, mut ctx.weights, mut ctx.kinds)?))
+    }
+    if (op == .Add || op == .Sub || op == .Mul || op == .Div) && (lk == .Interval || rk == .Interval) {
+        return .Ok(.Some(lower_interval_arithmetic(mut store, op, l_new, r_new, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?))
+    }
+    if op == .RegexMatch || op == .NotRegexMatch {
+        let id = lower_regex_match(mut store, l_new, r_new, op == .NotRegexMatch, ctx.opts, span, mut ctx.weights)?
+        let w = 4 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+        charge_tree_weight(mut store, w, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Bool)
+        return .Ok(.Some(id))
+    }
+    if op == .InList && ctx.opts.source_dialect != ctx.opts.target_dialect {
+        return .Err(nested_unsupported(span, "IN over a list value"))
+    }
+    if (op == .JsonGet || op == .JsonGetText) && ctx.opts.source_dialect != ctx.opts.target_dialect {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "JSON arrow operators cannot be transpiled across dialects" })
+    }
+    if (op == .Add || op == .Sub) && ctx.opts.source_dialect == .TSql && ctx.opts.target_dialect != .TSql && (is_temporal_kind(lk) || is_temporal_kind(rk)) {
+        let pair = describe_operand_pair(store, l_new, r_new)
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "T-SQL date or timestamp arithmetic with '+' or '-'$pair requires explicit DATEADD/DATEDIFF" })
+    }
+    if op == .Add && ctx.opts.source_dialect == .TSql && ctx.opts.target_dialect != .TSql {
+        if lower_tsql_add(mut store, mut ctx, l_new, r_new, lk, rk, in_num_ctx, span)? is .Some(id) { return .Ok(.Some(id)) }
+    }
+    if op == .IntDiv && ctx.opts.reads_sql && ctx.opts.source_dialect == .DuckDb && ctx.opts.target_dialect != .DuckDb && !(lk == .Int && rk == .Int) {
+        let pair = describe_operand_pair(store, l_new, r_new)
+        return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "DuckDB '//' keeps fractions for non-integer operands$pair, so both operands need a proven integer type" })
+    }
+    if op == .IntDiv && ctx.opts.source_dialect == .ClickHouse && ctx.opts.target_dialect != .ClickHouse {
+        return .Ok(.Some(lower_clickhouse_int_div(mut store, mut ctx, l_new, r_new, lk, rk, span)?))
+    }
+    if op == .Div && ctx.source_spec.int_div_mode == .TruncateToInt && ctx.target_spec.int_div_mode != .TruncateToInt {
+        return .Ok(.Some(lower_truncating_div(mut store, mut ctx, l_new, r_new, lk, rk, span)?))
+    }
+    .Ok(.None)
+}
+
+/// Lowers any binary expression node with dialect division, scale, collation, and rtrim rules.
+priv fn lower_binary_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    op: bloodglot.ir.BinaryOp,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    in_num_ctx: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let l_new = map_expr(ctx.expr_map, left)
+    let r_raw = map_expr(ctx.expr_map, right)
+    let r_new = guard_zero_divisor(mut store, op, r_raw, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+    if op == .And || op == .Or {
+        l_new = coerce_numeric_condition(mut store, l_new, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+        r_new = coerce_numeric_condition(mut store, r_new, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+    }
+    let lk = get_kind(ctx.kinds, l_new)
+    let rk = get_kind(ctx.kinds, r_new)
+    let ls = get_scale(ctx.scales, l_new)
+    let rs = get_scale(ctx.scales, r_new)
+
+    if lower_special_binary(mut store, mut ctx, op, l_new, r_new, lk, rk, in_num_ctx, span)? is .Some(id) {
+        return .Ok(id)
+    }
+
+    if op == .Div {
+        if div_target_decimal_scale(lk, rk, ls, rs, ctx.opts) is .Some(target_scale) {
+            let div_left = if lk == .Int && rk == .Int && ctx.target_spec.int_div_mode == .TruncateToInt {
+                ensure_cast(mut store, l_new, .Float64, span, mut ctx.weights)?
+            } else {
+                l_new
+            }
+            let div_expr = push_binary(mut store, .Div, div_left, r_new, span, mut ctx.weights)?
+            set_kind(mut ctx.kinds, div_expr, .Decimal)
+            return wrap_decimal_scale(mut store, div_expr, target_scale, span, mut ctx.weights, mut ctx.kinds, mut ctx.scales)
+        }
+    }
+
+    if op == .SafeDiv && !ctx.target_spec.supports_safe_div {
+        let zero = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
+        let denom = store.push_expr_budgeted(.NullIf { left: r_new, right: zero }, span)?
+        let w = 3 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.Binary { op: .Div, left: l_new, right: denom }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Float)
+        return .Ok(id)
+    }
+
+    let is_cmp_op = op == .Eq || op == .Neq || op == .Lt || op == .Lte || op == .Gt || op == .Gte
+    if is_cmp_op { check_text_collation_drift([l_new, r_new], ctx.opts, ctx.kinds, span, mut ctx.warnings)? }
+    if ctx.opts.rtrim_comparisons && is_cmp_op && !is_non_string_literal(store, l_new) && !is_non_string_literal(store, r_new) {
+        let lt = ensure_rtrim(mut store, l_new, span, mut ctx.weights)?
+        let rt = ensure_rtrim(mut store, r_new, span, mut ctx.weights)?
+        let w = 1 + get_weight(ctx.weights, lt) + get_weight(ctx.weights, rt)
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.Binary { op, left: lt, right: rt }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Bool)
+        return .Ok(id)
+    }
+
+    let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+    charge_tree_weight(mut store, w, span)?
+    let id = store.push_expr_budgeted(.Binary { op, left: l_new, right: r_new }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, infer_binary_kind(op, lk, rk, in_num_ctx))
+    set_scale(mut ctx.scales, id, propagate_binary_scale(op, ls, rs))
+    .Ok(id)
+}

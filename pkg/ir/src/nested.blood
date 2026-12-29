@@ -1,0 +1,116 @@
+/// Nested data type, struct field, and subscript storage, verification, and serialization helpers.
+namespace bloodglot.ir
+
+/// Commits a slice of struct fields into the contiguous field pool.
+pub fn Store.push_struct_fields(mut store: Store, items: [StructField]) -> ListRange {
+    let start = store.struct_fields.len().to_u32()
+    for item in items {
+        store.struct_fields.push(item)
+    }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Pushes an element or slice access and its out-of-line specification.
+pub fn Store.push_subscript(mut store: Store, spec: SubscriptSpec, span: Span) -> ExprId {
+    let spec_idx = store.subscript_specs.len().to_u32()
+    store.subscript_specs.push(spec)
+    store.push_expr(.Subscript { spec_idx }, span)
+}
+
+/// Reads an element or slice access specification by index.
+pub fn Store.subscript_at(store: Store, idx: u32) -> Option<SubscriptSpec> {
+    store.subscript_specs.get_cloned(idx.to_u64())
+}
+
+/// Collects the operand and the written bounds of an element or slice access.
+pub fn Store.collect_subscript_exprs(store: Store, idx: u32, mut out: Vec<ExprId>) {
+    let .Some(spec) = store.subscript_at(idx) else { return }
+    out.push(spec.expr)
+    for bound in [spec.lower, spec.upper, spec.step] {
+        if !bound.is_none() { out.push(bound) }
+    }
+}
+
+/// Pushes direct child type handles of a compound data type onto out.
+priv fn push_type_children(store: Store, dtype: DataType, mut out: Vec<TypeId>) {
+    match dtype {
+        .List { element } | .FixedList { element, .. } => { out.push(element) },
+        .Map { key, value } => {
+            out.push(key)
+            out.push(value)
+        },
+        .Struct { fields } => {
+            let start = fields.start.to_u64()
+            for offset in 0..fields.len.to_u64() { out.push(store.struct_fields[start + offset].dtype) }
+        },
+        _ => {},
+    }
+}
+
+/// Verifies bounds and topological ordering for nested data types and struct fields.
+priv fn check_nested_types(store: Store) -> Result<(), Diagnostic> {
+    let sym_count = store.interner.len()
+    let type_count = store.types.len()
+    for field in store.struct_fields {
+        if !sym_id_ok(field.name, sym_count, false) || !type_id_ok(field.dtype, type_count, false) {
+            return invariant_err("struct field handle out of bounds")
+        }
+    }
+
+    let children: Vec<TypeId> = []
+    for index in 0..type_count {
+        let dtype = store.types[index]
+        if dtype is .Native { name } && !sym_id_ok(name, sym_count, false) {
+            return invariant_err("native type name out of bounds")
+        }
+        if dtype is .Struct { fields } && !range_in_bounds(fields, store.struct_fields.len()) {
+            return invariant_err("struct type fields out of bounds")
+        }
+        children.clear()
+        push_type_children(store, dtype, mut children)
+        for child in children {
+            if child.index() >= index { return invariant_err("nested type must follow its element types") }
+        }
+    }
+    .Ok(())
+}
+
+/// Iteratively serializes a canonical data type tree into a fingerprint byte buffer.
+priv fn append_type_tree(
+    mut buf: std.bytes.Bytes,
+    store: Store,
+    root: TypeId,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+) {
+    let work: Vec<TypeId> = [root]
+    let children: Vec<TypeId> = []
+    while (try work.pop()).ok() is .Some(id) {
+        let .Some(dtype) = store.type_at(id) else { continue }
+        match dtype {
+            .Native { name } => {
+                append_u32_le(mut buf, 40)
+                append_raw_symbol(mut buf, store.interner, name)
+            },
+            .List { .. } => { append_u32_le(mut buf, 41) },
+            .FixedList { size, .. } => {
+                append_u32_le(mut buf, 42)
+                append_u32_le(mut buf, size)
+            },
+            .Map { .. } => { append_u32_le(mut buf, 43) },
+            .Struct { fields } => {
+                append_u32_le(mut buf, 44)
+                append_u32_le(mut buf, fields.len)
+                let start = fields.start.to_u64()
+                for offset in 0..fields.len.to_u64() {
+                    let field = store.struct_fields[start + offset]
+                    append_symbol(mut buf, store.interner, field.name, field.quoted, folding, quoted_case_sensitive)
+                }
+            },
+            _ => { append_type(mut buf, dtype) },
+        }
+        children.clear()
+        push_type_children(store, dtype, mut children)
+        while (try children.pop()).ok() is .Some(child) { work.push(child) }
+    }
+}

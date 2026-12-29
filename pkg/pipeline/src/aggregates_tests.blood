@@ -1,0 +1,26 @@
+namespace bloodglot.pipeline
+
+test "pipeline keeps the fraction of integer averages unless the source truncates" {
+    let query: str = "SELECT AVG(n) FROM t"
+    assert typed_sql("postgres", .DuckDb, query) == query
+    assert typed_sql("trino", .Databricks, query) == query
+    assert typed_sql("teradata", .Snowflake, query) == query
+    assert typed_sql("tsql", .DuckDb, query) == "SELECT CAST(TRUNC(AVG(n)) AS BIGINT) FROM t"
+    assert typed_sql("redshift", .Spark, query) == "SELECT CAST(AVG(n) AS BIGINT) FROM t"
+    assert typed_sql("tsql", .DuckDb, "SELECT AVG(n) OVER (PARTITION BY d) FROM t") == "SELECT CAST(TRUNC(AVG(n) OVER (PARTITION BY d)) AS BIGINT) FROM t"
+    assert typed_sql("redshift", .DuckDb, "SELECT AVG(n) OVER (PARTITION BY d) FROM t") == "failed: unsupported_construct"
+    assert typed_sql("db2", .DuckDb, query) == "failed: unsupported_construct"
+    assert sql_text("postgres", .DuckDb, "SELECT AVG(x) FROM t") == "SELECT AVG(x) FROM t"
+    assert sql_text("duckdb", .TSql, "SELECT AVG(x) FROM t") == "failed: operator_ambiguous"
+}
+
+test "pipeline writes the teradata default frame for ordered window aggregates" {
+    let framed: str = "SELECT SUM(x) OVER (PARTITION BY p ORDER BY d NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t"
+    let query: str = "SELECT SUM(x) OVER (PARTITION BY p ORDER BY d) FROM t"
+    assert sql_text("teradata", .DuckDb, query) == framed
+    assert sql_text("teradata", .Snowflake, query) == framed
+    assert sql_text("teradata", .Teradata, query) == query
+    assert sql_text("duckdb", .Teradata, query) == "failed: unsupported_construct"
+    assert sql_text("teradata", .Databricks, "SELECT RANK() OVER (ORDER BY d), SUM(x) OVER (PARTITION BY p) FROM t") == "SELECT RANK() OVER (ORDER BY d), SUM(x) OVER (PARTITION BY p) FROM t"
+    assert sql_text("teradata", .DuckDb, "SELECT COUNT(*) OVER (ORDER BY d ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM t") == "failed: unsupported_construct"
+}

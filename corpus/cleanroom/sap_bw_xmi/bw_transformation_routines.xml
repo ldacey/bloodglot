@@ -1,0 +1,285 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<XMI xmi.version="1.2" timestamp="2024-01-01T00:00:00" xmlns:CWM="org.omg.CWM1.1" xmlns:CWMOLAP="org.omg.CWM1.1/Olap" xmlns:CWMTFM="org.omg.CWM1.1/Transformation">
+  <XMI.header>
+    <XMI.documentation>
+      <XMI.exporter>bloodglot clean-room fixture</XMI.exporter>
+      <XMI.exporterVersion>1</XMI.exporterVersion>
+    </XMI.documentation>
+    <XMI.metamodel xmi.name="CWM" xmi.version="1.1"/>
+  </XMI.header>
+  <XMI.content>
+    <CWM:Package xmi.id="PKG_SOURCE" name="DataSources">
+      <CWM:Namespace.ownedElement>
+        <CWM:Class xmi.id="DS_MOVEMENTS" name="ZDS_GOODS_MOVEMENTS">
+          <CWM:Classifier.feature>
+            <CWM:Attribute xmi.id="SRC_MATNR" name="matnr">
+              <CWM:ModelElement.taggedValue>
+                <CWM:TaggedValue tag="SAPBW.DATA_TYPE" value="CHAR 18"/>
+              </CWM:ModelElement.taggedValue>
+            </CWM:Attribute>
+            <CWM:Attribute xmi.id="SRC_WERKS" name="werks">
+              <CWM:ModelElement.taggedValue>
+                <CWM:TaggedValue tag="SAPBW.DATA_TYPE" value="CHAR 4"/>
+              </CWM:ModelElement.taggedValue>
+            </CWM:Attribute>
+            <CWM:Attribute xmi.id="SRC_KUNNR" name="kunnr">
+              <CWM:ModelElement.taggedValue>
+                <CWM:TaggedValue tag="SAPBW.DATA_TYPE" value="CHAR 10"/>
+              </CWM:ModelElement.taggedValue>
+            </CWM:Attribute>
+            <CWM:Attribute xmi.id="SRC_BUDAT" name="budat">
+              <CWM:ModelElement.taggedValue>
+                <CWM:TaggedValue tag="SAPBW.DATA_TYPE" value="DATS 8"/>
+              </CWM:ModelElement.taggedValue>
+            </CWM:Attribute>
+            <CWM:Attribute xmi.id="SRC_MENGE" name="menge">
+              <CWM:ModelElement.taggedValue>
+                <CWM:TaggedValue tag="SAPBW.DATA_TYPE" value="QUAN 17,3"/>
+              </CWM:ModelElement.taggedValue>
+            </CWM:Attribute>
+            <CWM:Attribute xmi.id="SRC_WAERS" name="waers">
+              <CWM:ModelElement.taggedValue>
+                <CWM:TaggedValue tag="SAPBW.DATA_TYPE" value="CUKY 5"/>
+              </CWM:ModelElement.taggedValue>
+            </CWM:Attribute>
+            <CWM:Attribute xmi.id="SRC_SHKZG" name="shkzg">
+              <CWM:ModelElement.taggedValue>
+                <CWM:TaggedValue tag="SAPBW.DATA_TYPE" value="CHAR 1"/>
+              </CWM:ModelElement.taggedValue>
+            </CWM:Attribute>
+          </CWM:Classifier.feature>
+        </CWM:Class>
+      </CWM:Namespace.ownedElement>
+    </CWM:Package>
+    <CWMOLAP:Schema xmi.id="SCHEMA_INFOPROVIDER" name="ZDSO_MOVEMENTS">
+      <CWMOLAP:Schema.dimension>
+        <CWMOLAP:Dimension xmi.id="IO_MATERIAL" name="0MATERIAL"/>
+        <CWMOLAP:Dimension xmi.id="IO_MATL_GROUP" name="0MATL_GROUP"/>
+        <CWMOLAP:Dimension xmi.id="IO_PLANT" name="0PLANT"/>
+        <CWMOLAP:Dimension xmi.id="IO_CUSTOMER" name="0CUSTOMER"/>
+        <CWMOLAP:Dimension xmi.id="IO_CUST_LABEL" name="ZCUSTLBL"/>
+        <CWMOLAP:Dimension xmi.id="IO_CALMONTH" name="0CALMONTH"/>
+        <CWMOLAP:Dimension xmi.id="IO_FISCYEAR" name="0FISCYEAR"/>
+        <CWMOLAP:Dimension xmi.id="IO_QUANTITY" name="0QUANTITY"/>
+        <CWMOLAP:Dimension xmi.id="IO_LOC_CURRCY" name="0LOC_CURRCY"/>
+        <CWMOLAP:Dimension xmi.id="IO_MATL_CLASS" name="ZMATCLASS"/>
+        <CWMOLAP:Dimension xmi.id="IO_REGION" name="0REGION"/>
+      </CWMOLAP:Schema.dimension>
+    </CWMOLAP:Schema>
+    <CWMTFM:TransformationMap xmi.id="TRFN_MOVEMENTS" name="ZDS_GOODS_MOVEMENTS_TO_ZDSO_MOVEMENTS">
+      <CWM:Namespace.ownedElement>
+        <CWMTFM:ClassifierMap xmi.id="CMAP_MOVEMENTS" name="STANDARD_GROUP">
+          <CWMTFM:ClassifierMap.featureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_01" name="RULE_01">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="DIRECT"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_WERKS"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_PLANT"/>
+            </CWMTFM:FeatureMap.target>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_02" name="RULE_02">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="DIRECT"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_WAERS"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_LOC_CURRCY"/>
+            </CWMTFM:FeatureMap.target>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_03" name="RULE_03">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="ROUTINE"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_MATNR"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_MATERIAL"/>
+            </CWMTFM:FeatureMap.target>
+            <CWMTFM:FeatureMap.function>
+              <CWM:ProcedureExpression language="ABAP">
+                <CWM:Expression.body><![CDATA[
+* Internal format with leading zeros
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+      EXPORTING
+        input  = SOURCE_FIELDS-matnr
+      IMPORTING
+        output = RESULT.
+]]></CWM:Expression.body>
+              </CWM:ProcedureExpression>
+            </CWMTFM:FeatureMap.function>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_04" name="RULE_04">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="ROUTINE"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_KUNNR"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_CUST_LABEL"/>
+            </CWMTFM:FeatureMap.target>
+            <CWMTFM:FeatureMap.function>
+              <CWM:ProcedureExpression language="ABAP">
+                <CWM:Expression.body><![CDATA[
+    DATA lv_customer TYPE c LENGTH 10.
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_OUTPUT'
+      EXPORTING
+        input  = SOURCE_FIELDS-kunnr
+      IMPORTING
+        output = lv_customer.
+    RESULT = |C-{ lv_customer }|.
+]]></CWM:Expression.body>
+              </CWM:ProcedureExpression>
+            </CWMTFM:FeatureMap.function>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_05" name="RULE_05">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="ROUTINE"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_MATNR"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_MATL_CLASS"/>
+            </CWMTFM:FeatureMap.target>
+            <CWMTFM:FeatureMap.function>
+              <CWM:ProcedureExpression language="ABAP">
+                <CWM:Expression.body><![CDATA[
+    RESULT = SOURCE_FIELDS-matnr+2(4). "offset 2 is the third character
+]]></CWM:Expression.body>
+              </CWM:ProcedureExpression>
+            </CWMTFM:FeatureMap.function>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_06" name="RULE_06">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="ROUTINE"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_BUDAT"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_CALMONTH"/>
+            </CWMTFM:FeatureMap.target>
+            <CWMTFM:FeatureMap.function>
+              <CWM:ProcedureExpression language="ABAP">
+                <CWM:Expression.body><![CDATA[
+    RESULT = SOURCE_FIELDS-budat(6).
+]]></CWM:Expression.body>
+              </CWM:ProcedureExpression>
+            </CWMTFM:FeatureMap.function>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_07" name="RULE_07">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="ROUTINE"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_BUDAT"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_FISCYEAR"/>
+            </CWMTFM:FeatureMap.target>
+            <CWMTFM:FeatureMap.function>
+              <CWM:ProcedureExpression language="ABAP">
+                <CWM:Expression.body><![CDATA[
+    IF SOURCE_FIELDS-budat+4(2) >= '10'.
+      RESULT = SOURCE_FIELDS-budat(4) + 1.
+    ELSE.
+      RESULT = SOURCE_FIELDS-budat(4).
+    ENDIF.
+]]></CWM:Expression.body>
+              </CWM:ProcedureExpression>
+            </CWMTFM:FeatureMap.function>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_08" name="RULE_08">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="ROUTINE"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_MENGE"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_QUANTITY"/>
+            </CWMTFM:FeatureMap.target>
+            <CWMTFM:FeatureMap.function>
+              <CWM:ProcedureExpression language="ABAP">
+                <CWM:Expression.body><![CDATA[
+    IF SOURCE_FIELDS-shkzg = 'H'.
+      RESULT = SOURCE_FIELDS-menge * -1.
+    ELSE.
+      RESULT = SOURCE_FIELDS-menge.
+    ENDIF.
+]]></CWM:Expression.body>
+              </CWM:ProcedureExpression>
+            </CWMTFM:FeatureMap.function>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_09" name="RULE_09">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="ROUTINE"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_MATNR"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_MATL_GROUP"/>
+            </CWMTFM:FeatureMap.target>
+            <CWMTFM:FeatureMap.function>
+              <CWM:ProcedureExpression language="ABAP">
+                <CWM:Expression.body><![CDATA[
+    SELECT SINGLE matl_group
+      FROM /bi0/pmaterial
+      INTO RESULT
+      WHERE material = SOURCE_FIELDS-matnr
+        AND objvers  = 'A'.
+    IF sy-subrc <> 0.
+      CLEAR RESULT.
+    ENDIF.
+]]></CWM:Expression.body>
+              </CWM:ProcedureExpression>
+            </CWMTFM:FeatureMap.function>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_10" name="RULE_10">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="ROUTINE"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_KUNNR"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_REGION"/>
+            </CWMTFM:FeatureMap.target>
+            <CWMTFM:FeatureMap.function>
+              <CWM:ProcedureExpression language="ABAP">
+                <CWM:Expression.body><![CDATA[
+    DATA lv_region TYPE c LENGTH 3.
+    SELECT SINGLE region FROM /bi0/pcustomer
+      INTO lv_region
+      WHERE customer = SOURCE_FIELDS-kunnr AND objvers = 'A'.
+    RESULT = lv_region.
+]]></CWM:Expression.body>
+              </CWM:ProcedureExpression>
+            </CWMTFM:FeatureMap.function>
+          </CWMTFM:FeatureMap>
+          <CWMTFM:FeatureMap xmi.id="RULE_11" name="RULE_11">
+            <CWM:ModelElement.taggedValue>
+              <CWM:TaggedValue tag="SAPBW.RULE_TYPE" value="DIRECT"/>
+            </CWM:ModelElement.taggedValue>
+            <CWMTFM:FeatureMap.source>
+              <CWM:Attribute xmi.idref="SRC_KUNNR"/>
+            </CWMTFM:FeatureMap.source>
+            <CWMTFM:FeatureMap.target>
+              <CWMOLAP:Dimension xmi.idref="IO_CUSTOMER"/>
+            </CWMTFM:FeatureMap.target>
+          </CWMTFM:FeatureMap>
+          </CWMTFM:ClassifierMap.featureMap>
+        </CWMTFM:ClassifierMap>
+      </CWM:Namespace.ownedElement>
+    </CWMTFM:TransformationMap>
+  </XMI.content>
+</XMI>

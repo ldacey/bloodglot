@@ -1,0 +1,113 @@
+/// Lowering and summarization for relational and stateful frontend stage requirements.
+namespace bloodglot.pipeline
+
+/// Lowers and emits one optional stage expression, recording any error diagnostic instead of aborting.
+priv fn lower_and_emit_stage_expr(
+    mut store: bloodglot.ir.Store,
+    expr_id: bloodglot.ir.ExprId,
+    rewrite_opts: bloodglot.rewrite.Options,
+    col_schema: std.SecureMap<str, bloodglot.ir.DataType>,
+    target_spec: bloodglot.dialect.Spec,
+    fallback_msg: str,
+    mut errors: Vec<bloodglot.ir.Diagnostic>,
+) -> str {
+    if expr_id.is_none() { return "" }
+    let lowered_res = bloodglot.rewrite.rewrite_expr_with_schema(mut store, expr_id, rewrite_opts, col_schema)
+    let .Ok(lowered) = lowered_res else {
+        let diag = lowered_res.err() ?? bloodglot.ir.Diagnostic {
+            code: .LimitOutputNodes
+            span: store.expr_span_at(expr_id) ?? bloodglot.ir.Span.new(0, 0)
+            message: fallback_msg.clone()
+        }
+        errors.push(diag)
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(32)
+    if bloodglot.emit.emit_expr_into(store, lowered, target_spec, mut buf) is .Err(ediag) {
+        errors.push(ediag)
+        return ""
+    }
+    buf.to_str() ?? ""
+}
+
+/// Normalizes a dotted lookup relation name into lowercase physical table form.
+priv fn normalize_lookup_relation(name: view str) -> str {
+    ascii_lower(name.trim())
+}
+
+/// Lowers all stage requirements, populates lookup physical tables and column uses, and collects stage errors.
+priv fn summarize_stages(
+    mut store: bloodglot.ir.Store,
+    raw_stages: Vec<bloodglot.ir.StageRequirement>,
+    is_atl: bool,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    rewrite_opts: bloodglot.rewrite.Options,
+    col_schema: std.SecureMap<str, bloodglot.ir.DataType>,
+    skip_lowering: bool,
+    mut physical_tables: bloodglot.ir.UniqueStrs,
+    mut used_columns: bloodglot.ir.UniqueStrs,
+    mut stage_errors: Vec<bloodglot.ir.Diagnostic>,
+) -> Vec<StageSummary> {
+    let stages = Vec.with_capacity<StageSummary>(raw_stages.len())
+    let stage_stars = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    let stage_subs = Vec.with_capacity<bloodglot.ir.RelId>(0)
+
+    for st in raw_stages {
+        match st {
+            .LookupJoin { stage_id, relation, key_expr, default_expr, return_expr, span } => {
+                bloodglot.resolve.collect_expr_columns_for_spec(store, key_expr, source_spec, mut used_columns, mut stage_stars, mut stage_subs)
+                bloodglot.resolve.collect_expr_columns_for_spec(store, default_expr, source_spec, mut used_columns, mut stage_stars, mut stage_subs)
+                bloodglot.resolve.collect_expr_columns_for_spec(store, return_expr, source_spec, mut used_columns, mut stage_stars, mut stage_subs)
+                let rel_name = if store.interner.resolve(relation) is .Some(r) { r.to_owned() } else { "" }
+                let norm_rel = normalize_lookup_relation(rel_name)
+                if !norm_rel.is_empty() { let _ = physical_tables.push(norm_rel) }
+
+                let key_sql = if skip_lowering { "" } else { lower_and_emit_stage_expr(mut store, key_expr, rewrite_opts, col_schema, target_spec, "stage key lowering failed", mut stage_errors) }
+                let default_sql = if skip_lowering { "" } else { lower_and_emit_stage_expr(mut store, default_expr, rewrite_opts, col_schema, target_spec, "stage default lowering failed", mut stage_errors) }
+                let return_sql = if skip_lowering { "" } else { lower_and_emit_stage_expr(mut store, return_expr, rewrite_opts, col_schema, target_spec, "stage return lowering failed", mut stage_errors) }
+                stages.push(StageSummary {
+                    stage_id
+                    kind: if is_atl { "bods_lookup_ext" } else { "lookup_join" }
+                    relation: rel_name
+                    key_sql
+                    default_sql
+                    return_sql
+                    span_start: span.start
+                    span_end: span.end
+                })
+            },
+            .OrderedState { stage_id, variable, span } => {
+                let vname = if store.interner.resolve(variable) is .Some(v) { v.to_owned() } else { "" }
+                stages.push(StageSummary {
+                    stage_id
+                    kind: "ordered_state"
+                    relation: vname
+                    key_sql: ""
+                    default_sql: ""
+                    return_sql: ""
+                    span_start: span.start
+                    span_end: span.end
+                })
+            },
+            .FilteredMeasure { stage_id, base, predicate, span } => {
+                if !predicate.is_none() {
+                    bloodglot.resolve.collect_expr_columns_for_spec(store, predicate, source_spec, mut used_columns, mut stage_stars, mut stage_subs)
+                }
+                let pred_sql = if skip_lowering { "" } else { lower_and_emit_stage_expr(mut store, predicate, rewrite_opts, col_schema, target_spec, "stage predicate lowering failed", mut stage_errors) }
+                let bname = if store.interner.resolve(base) is .Some(b) { b.to_owned() } else { "" }
+                stages.push(StageSummary {
+                    stage_id
+                    kind: "filtered_measure"
+                    relation: bname
+                    key_sql: pred_sql
+                    default_sql: ""
+                    return_sql: ""
+                    span_start: span.start
+                    span_end: span.end
+                })
+            },
+        }
+    }
+    stages
+}

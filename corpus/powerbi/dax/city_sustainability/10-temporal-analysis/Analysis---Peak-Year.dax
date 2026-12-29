@@ -1,0 +1,14 @@
+-- Measure: Analysis - Peak Year
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MaxValue = MAXX(ALL('City Metrics'[Year]), [Selected City Metric])
+VAR PeakYear = 
+    CALCULATE(
+        SELECTEDVALUE('City Metrics'[Year]),
+        FILTER(ALL('City Metrics'[Year]), [Selected City Metric] = MaxValue)
+    )
+
+RETURN
+PeakYear

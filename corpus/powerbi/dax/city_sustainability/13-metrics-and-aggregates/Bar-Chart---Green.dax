@@ -1,0 +1,12 @@
+-- Measure: Bar Chart - Green
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CidadeNoEixo = SELECTEDVALUE('City Slicer'[City])
+RETURN
+CALCULATE(
+    [Avg Green Space], 
+    REMOVEFILTERS('City Lookup'[City]),
+    'City Lookup'[City] = CidadeNoEixo
+)

@@ -1,0 +1,256 @@
+namespace bloodglot.frontend.informatica
+
+test "informatica parses parameters, session variables, secrets, comments, and port collisions" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let secret_sym: bloodglot.ir.SymId = store.interner.intern("$$$$API_SECRET")
+    let region_sym: bloodglot.ir.SymId = store.interner.intern("$$$$REGION")
+    let pwd_sym: bloodglot.ir.SymId = store.interner.intern("$$$$PASSWORD")
+    let opts: Options = Options {
+        max_depth: 256
+        bindings: [
+            bloodglot.ir.Binding {
+                name: secret_sym
+                kind: .JobParameter
+                data_type: .Unknown
+                secrecy: .Secret
+            },
+            bloodglot.ir.Binding {
+                name: region_sym
+                kind: .JobParameter
+                data_type: .Unknown
+                secrecy: .Public
+            },
+            bloodglot.ir.Binding {
+                name: pwd_sym
+                kind: .JobParameter
+                data_type: .Unknown
+                secrecy: .Secret
+            },
+        ]
+    }
+    let expr_text: str = """
+        -- line comment
+        // slash comment
+        /* block comment */
+        IIF(in_AMOUNT ^= 0 AND flag_port, $$$$LOAD_TAG || '_' || $$PMWorkflowName || '_' || $$$$API_SECRET, 'it''s_zero')
+    """
+    let out: Result = compile(expr_text, opts, mut store)
+    assert out.status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    let found_secret: bool = false
+    let found_param: bool = false
+    let found_pm: bool = false
+    for node in store.exprs {
+        match node {
+            .Param { name, style: .SecretRef } => {
+                if store.interner.resolve(name) == .Some("API_SECRET") {
+                    found_secret = true
+                }
+            },
+            .Param { name, style: .Colon } => {
+                if store.interner.resolve(name) == .Some("LOAD_TAG") {
+                    found_param = true
+                }
+                if store.interner.resolve(name) == .Some("PMWorkflowName") {
+                    found_pm = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert found_secret && found_param && found_pm
+
+    let col_out: Result = compile(
+        "IIF(ISNULL(REGION), $$$$REGION, REGION) || IIF(ISNULL(PASSWORD), $$$$PASSWORD, PASSWORD)",
+        opts,
+        mut store
+    )
+    assert col_out.status == .Compiled
+    let found_region_ident: bool = false
+    let found_region_param: bool = false
+    let found_pwd_ident: bool = false
+    let found_pwd_secret: bool = false
+    for node in store.exprs {
+        match node {
+            .Ident { name, .. } => {
+                if store.interner.resolve(name) == .Some("REGION") { found_region_ident = true }
+                if store.interner.resolve(name) == .Some("PASSWORD") { found_pwd_ident = true }
+            },
+            .Param { name, style: .Colon } => {
+                if store.interner.resolve(name) == .Some("REGION") { found_region_param = true }
+            },
+            .Param { name, style: .SecretRef } => {
+                if store.interner.resolve(name) == .Some("PASSWORD") { found_pwd_secret = true }
+            },
+            _ => {},
+        }
+    }
+    assert found_region_ident && found_region_param && found_pwd_ident && found_pwd_secret
+}
+
+test "informatica lowers decode true, general null-safe decode, and typed 2-arg iif defaults" {
+    let store_true: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_true: Result = compile(
+        "DECODE(TRUE, ISNULL(CUST_ID), 'missing', AMOUNT > 100, 'high', 'normal')",
+        Options.default(),
+        mut store_true
+    )
+    assert out_true.status == .Compiled
+    let .Some(root_true) = out_true.expr else { assert false }
+    let .Some(.Case { spec_idx }) = store_true.expr_at(root_true) else { assert false }
+    let .Some(cs_true) = store_true.case_spec_at(spec_idx) else { assert false }
+    assert cs_true.operand.is_none()
+    assert cs_true.branches.len == 2
+    assert !cs_true.else_expr.is_none()
+
+    let store_val: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_val: Result = compile(
+        "DECODE(STATUS_CD, NULL, 'missing', 'A', 'active', 'other')",
+        Options.default(),
+        mut store_val
+    )
+    assert out_val.status == .Compiled
+    let found_is_not_distinct: bool = false
+    for node in store_val.exprs {
+        if node is .IsDistinctFrom { negated: true, .. } {
+            found_is_not_distinct = true
+        }
+    }
+    assert found_is_not_distinct
+
+    let store_str: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_str: Result = compile("IIF(active_flag, 'Y')", Options.default(), mut store_str)
+    assert out_str.status == .Compiled
+    let .Some(str_root) = out_str.expr else { assert false }
+    let .Some(.Case { spec_idx: str_idx }) = store_str.expr_at(str_root) else { assert false }
+    let .Some(str_spec) = store_str.case_spec_at(str_idx) else { assert false }
+    let .Some(.StringLit { text: empty_sym, .. }) = store_str.expr_at(str_spec.else_expr) else { assert false }
+    assert store_str.interner.resolve(empty_sym) == .Some("")
+
+    let store_num: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_num: Result = compile("IIF(active_flag, 42)", Options.default(), mut store_num)
+    assert out_num.status == .Compiled
+    let .Some(num_root) = out_num.expr else { assert false }
+    let .Some(.Case { spec_idx: num_idx }) = store_num.expr_at(num_root) else { assert false }
+    let .Some(num_spec) = store_num.case_spec_at(num_idx) else { assert false }
+    assert store_num.expr_at(num_spec.else_expr) == .Some(.IntLit { value: 0 })
+
+    let store_dt: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_dt: Result = compile("IIF(active_flag, SYSDATE)", Options.default(), mut store_dt)
+    assert out_dt.status == .Compiled
+    let .Some(dt_root) = out_dt.expr else { assert false }
+    let .Some(.Case { spec_idx: dt_idx }) = store_dt.expr_at(dt_root) else { assert false }
+    let .Some(dt_spec) = store_dt.case_spec_at(dt_idx) else { assert false }
+    assert store_dt.expr_at(dt_spec.else_expr) == .Some(.NullLit)
+}
+
+test "informatica lowers string, numeric, conversion, temporal, trunc, and unconnected lookups" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let expr_text: str = """
+        IIF(
+            IS_SPACES(LTRIM(RTRIM(CODE, '0'))) OR NOT ISNULL(ALT_CODE),
+            LPAD(RPAD(UPPER(LOWER(SUBSTR(REPLACESTR(1, RAW_TXT, '"', NULL), 0, dyn_len))), 6), 8, '0'),
+            CONCAT(TO_CHAR(TO_INTEGER(NVL(AMT, 0.0), 1) + TO_INTEGER(NVL2(BONUS, TO_DECIMAL(BONUS, 2), TO_FLOAT(0)))), TO_CHAR(INSTR(RAW_TXT, 'a')))
+        )
+    """
+    let out: Result = compile(expr_text, Options.default(), mut store)
+    assert out.status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    let store_time: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_time: Result = compile(
+        "ADD_TO_DATE(TRUNC(TO_DATE(DT_STR, 'YYYY-MM-DD')), 'DD', GET_DATE_PART(TRUNC(SYSDATE, 'MM'), 'DD'))",
+        Options.default(),
+        mut store_time
+    )
+    assert out_time.status == .Compiled
+    assert bloodglot.ir.verify_ir(store_time).is_ok()
+
+    let store_trunc: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_trunc: Result = compile("TRUNC(12.349, 2) + TRUNC(TO_FLOAT(x))", Options.default(), mut store_trunc)
+    assert out_trunc.status == .Compiled
+    for node in store_trunc.exprs {
+        if node is .BuiltinCall { kind: .Trunc, .. } {
+            assert false
+        }
+    }
+
+    let store_lkp: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_lkp: Result = compile(
+        "NVL(:LKP.LKP_CURRENCY(CURR_CD, TXN_DT), 1.0)",
+        Options.default(),
+        mut store_lkp
+    )
+    assert out_lkp.status == .NeedsStage
+    assert out_lkp.stages.len() == 1
+    assert bloodglot.ir.verify_ir(store_lkp).is_ok()
+}
+
+test "informatica fails closed on unsupported functions, ambiguity, bad arity, and budgets" {
+    let cases: Vec<(str, bloodglot.ir.ReasonCode)> = [
+        ("ISNULL(a, b)", .ArityInvalid),
+        ("DECODE(a, 1)", .ArityInvalid),
+        ("IIF(flag_port, untyped_port)", .OperatorAmbiguous),
+        ("TRUNC(untyped_port)", .OperatorAmbiguous),
+        ("TRUNC(x, dyn_scale)", .FunctionUnsupported),
+        ("TRUNC(x, 'WW')", .FunctionUnsupported),
+        ("DATE_DIFF(d1, d2, 'DD')", .FunctionUnsupported),
+        ("DATE_DIFF(d1, d2, 'MS')", .FunctionUnsupported),
+        ("REPLACESTR(0, s, 'a', 'b')", .FunctionUnsupported),
+        ("REPLACESTR(1, s, 'a', 'b', 'c')", .FunctionUnsupported),
+        ("INSTR(s, 'a', -1)", .FunctionUnsupported),
+        ("INSTR(s, 'a', 1, 2)", .FunctionUnsupported),
+        ("TO_CHAR(dt, 'YYYYMMDD')", .FunctionUnsupported),
+        ("TO_DATE(s, 'MM/DD/YYYY')", .FunctionUnsupported),
+        ("REVERSE(s)", .FunctionUnsupported),
+        ("CUSTOM_UDF(x)", .FunctionUnsupported),
+        (":LKP.LKP_EMPTY()", .ArityInvalid),
+        ("/* unterminated block", .LexUnterminated),
+    ]
+    for entry in cases {
+        let (src, expected_code) = entry
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(src, Options.default(), mut store)
+        assert out.status == .FailedClosed
+        assert !out.diagnostics.is_empty() && out.diagnostics[0].code == expected_code
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2060)
+    buf.push_str("'")
+    for _ in 0..2048 {
+        buf.push_byte('x')
+    }
+    let store_str: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_str: Result = compile(buf, Options.default(), mut store_str)
+    assert out_str.status == .FailedClosed
+    assert !out_str.diagnostics.is_empty() && out_str.diagnostics[0].code == .LexUnterminated
+    assert out_str.lex_steps <= buf.len() + 2
+
+    let deep_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(620)
+    for _ in 0..300 { deep_buf.push_byte('(') }
+    deep_buf.push_byte('1')
+    for _ in 0..300 { deep_buf.push_byte(')') }
+    let store_deep: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_deep: Result = compile(deep_buf, Options.default(), mut store_deep)
+    assert out_deep.status == .FailedClosed
+    assert !out_deep.diagnostics.is_empty() && out_deep.diagnostics[0].code == .LimitDepth
+
+    let nested_sub: str = "START_POS"
+    for _ in 0..22 {
+        nested_sub = "LENGTH(SUBSTR(RAW_TXT, $nested_sub, 2))"
+    }
+    let store_budget: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out_budget: Result = compile(nested_sub, Options.default(), mut store_budget)
+    assert out_budget.status == .FailedClosed
+    assert !out_budget.diagnostics.is_empty() && out_budget.diagnostics[0].code == .LimitOutputNodes
+}
+
+test "verify property informatica arbitrary bytes terminate linearly" {
+    verify.property(seed: 919, trials: 180, name: "informatica_arbitrary_bytes") { mut tape =>
+        let raw: Vec<u8> = tape.bytes(96)
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(raw, Options.default(), mut store)
+        out.lex_steps <= raw.len() + 2
+    }
+}

@@ -1,0 +1,43 @@
+-- Measure: Page 2 - Temporal Analysis - Subtitle
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR PctChange = [Analysis - Period Change %]
+VAR YearsAboveAvg = [Analysis - Years Above Avg (Livability)]
+
+VAR YearlyScores = 
+    ADDCOLUMNS(
+        VALUES('City Metrics'[Year]),
+        "@Score", [Avg Livability Score]
+    )
+
+VAR BestYear = 
+    MAXX(
+        TOPN(1, YearlyScores, [@Score], DESC),
+        'City Metrics'[Year]
+    )
+    
+VAR BestScore = 
+    MAXX(
+        TOPN(1, YearlyScores, [@Score], DESC),
+        [@Score]
+    )
+
+VAR WorstYear = 
+    MAXX(
+        TOPN(1, YearlyScores, [@Score], ASC),
+        'City Metrics'[Year]
+    )
+    
+VAR WorstScore = 
+    MAXX(
+        TOPN(1, YearlyScores, [@Score], ASC),
+        [@Score]
+    )
+
+RETURN
+FORMAT(PctChange, "+0.0%;-0.0%") & " over 10 years • " &
+"Best: " & BestYear & " (" & FORMAT(BestScore, "0.0") & ") • " &
+"Worst: " & WorstYear & " (" & FORMAT(WorstScore, "0.0") & ") • " &
+FORMAT(YearsAboveAvg, "0") & " of 10 years above avg"

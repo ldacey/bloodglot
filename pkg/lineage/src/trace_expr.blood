@@ -1,0 +1,615 @@
+/// Expression column resolution, projection shapes, VALUES shapes, and table-function shapes.
+namespace bloodglot.lineage
+
+/// Resolves a column name inside one FROM-clause binding, checking named columns, edits, and open slots.
+priv fn tracer_find_in_binding(
+    tracer: Tracer,
+    binding: Binding,
+    column: str,
+    mut found: Trace,
+    mut fuel: Fuel,
+) -> Lookup {
+    let .Some(shape) = tracer.shapes.get_view(binding.key) else {
+        trace_add_unresolved(mut found, column)
+        return .Open
+    }
+    if shape.positions.get_cloned_str(column) is .Some(position) {
+        let source = shape.slots[position].trace
+        fuel_burn(mut fuel, trace_size(source))
+        trace_absorb(mut found, source)
+        found.direct = source.direct
+        found.parameter = source.parameter.clone()
+        return .Named
+    }
+    if !shape.has_open { return .Absent }
+
+    for slot in shape.slots {
+        fuel_burn(mut fuel, slot.edits.len())
+        if find_edit(slot.edits, column) is .Some(position) && slot.edits[position].trace is .Some(replacement) {
+            trace_absorb(mut found, replacement)
+            found.direct = replacement.direct
+            found.parameter = replacement.parameter.clone()
+            return .Named
+        }
+    }
+
+    let tables = bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+    let inputs = new_trace()
+    let open_count: u64 = 0
+    for slot in shape.slots {
+        fuel_burn(mut fuel, 1)
+        if slot.open && find_edit(slot.edits, column) is .None {
+            open_count += 1
+            tables.extend(slot.tables)
+            trace_absorb(mut inputs, slot.trace)
+        }
+    }
+    if open_count == 0 { return .Absent }
+    let table_list = tables.into_vec()
+    let has_inputs = trace_size(inputs) > 1
+    if open_count == 1 && has_inputs {
+        for table in table_list { trace_add_origin(mut found, table, column) }
+        trace_absorb(mut found, inputs)
+        return .Open
+    }
+    if table_list.len() == 1 && !has_inputs {
+        trace_add_origin(mut found, table_list[0], column)
+        found.direct = true
+        return .Open
+    }
+    if table_list.is_empty() { trace_add_unresolved(mut found, column) }
+    for table in table_list {
+        trace_add_unresolved(mut found, "$table.$column")
+    }
+    trace_absorb_as_unresolved(mut found, inputs)
+    found.direct = true
+    .Open
+}
+
+/// Resolves a qualified field access against a binding or its whole-row provenance.
+priv fn tracer_find_field(
+    tracer: Tracer,
+    binding: Binding,
+    column: str,
+    mut found: Trace,
+    mut fuel: Fuel,
+) -> bool {
+    if tracer_find_in_binding(tracer, binding, column, mut found, mut fuel) != .Absent { return true }
+    let .Some(shape) = tracer.shapes.get_view(binding.key) else { return false }
+    let .Some(row) = shape.row.clone() else { return false }
+    trace_absorb(mut found, row)
+    found.direct = false
+    true
+}
+
+/// Resolves an unqualified column name across all bindings of one scope frame.
+priv fn tracer_find_unqualified(
+    tracer: Tracer,
+    frame: u64,
+    column: str,
+    mut found: Trace,
+    mut fuel: Fuel,
+) -> Lookup {
+    let named = new_trace()
+    let open = new_trace()
+    let merged = new_trace()
+    let listed_count: u64 = 0
+    let named_count: u64 = 0
+    let open_count: u64 = 0
+    let merged_count: u64 = 0
+
+    for binding in tracer.frames[frame].bindings {
+        let candidate = new_trace()
+        let outcome = tracer_find_in_binding(tracer, binding, column, mut candidate, mut fuel)
+        if outcome == .Absent { continue }
+        if binding.merged_columns.contains(column) {
+            trace_absorb(mut merged, candidate)
+            merged_count += 1
+        }
+        if outcome == .Named {
+            if tracer.described.columns.contains(binding.key) { listed_count += 1 }
+            if named_count == 0 { named = candidate.clone() } else { trace_absorb(mut named, candidate) }
+            named_count += 1
+        } else {
+            if open_count == 0 { open = candidate.clone() } else { trace_absorb(mut open, candidate) }
+            open_count += 1
+        }
+    }
+
+    let may_merge = tracer.frames[frame].hides_shared && named_count > 0 && open_count > 0
+    if may_merge || tracer.frames[frame].vague_columns.contains(column) {
+        trace_absorb_as_unresolved(mut found, open)
+        trace_absorb(mut found, named)
+        return .Open
+    }
+    if merged_count > 0 {
+        trace_absorb(mut found, merged)
+        return .Named
+    }
+    if listed_count > 0 && named_count + open_count > 1 {
+        trace_absorb_as_unresolved(mut found, named)
+        trace_absorb_as_unresolved(mut found, open)
+        found.direct = true
+        return .Open
+    }
+    if named_count > 0 {
+        trace_absorb(mut found, named)
+        found.direct = named.direct && named_count == 1
+        found.parameter = named.parameter.clone()
+        return .Named
+    }
+    if open_count == 0 { return .Absent }
+    found.direct = true
+    if open_count == 1 {
+        trace_absorb(mut found, open)
+        return .Open
+    }
+    trace_absorb_as_unresolved(mut found, open)
+    .Open
+}
+
+/// Reports whether a dialect permits lateral column alias references within the same SELECT list.
+priv fn allows_lateral_alias(kind: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .DuckDb | .Databricks | .Spark | .Snowflake | .Redshift | .Teradata | .ClickHouse | .Netezza => true,
+        _ => false,
+    }
+}
+
+/// Resolves an unqualified column name considering both base relations and prior lateral SELECT aliases.
+priv fn tracer_find_with_aliases(
+    tracer: Tracer,
+    frame: u64,
+    column: str,
+    aliases: std.SecureMap<str, AliasDef>,
+    mut found: Trace,
+    mut fuel: Fuel,
+) -> Lookup {
+    let local = new_trace()
+    let outcome = tracer_find_unqualified(tracer, frame, column, mut local, mut fuel)
+    let alias_view = aliases.get_view_str(column)
+    if (outcome != .Named || !tracer.described.base_beats_alias) && alias_view is .Some(definition) {
+        fuel_burn(mut fuel, trace_size(definition.trace))
+        if outcome == .Absent {
+            trace_absorb(mut found, definition.trace)
+            found.direct = definition.trace.direct
+            found.parameter = definition.trace.parameter.clone()
+            return .Named
+        }
+        if !definition.shadows_base {
+            trace_absorb_as_unresolved(mut found, local)
+            trace_absorb_as_unresolved(mut found, definition.trace)
+            found.direct = true
+            return .Open
+        }
+    }
+    trace_absorb(mut found, local)
+    found.direct = local.direct
+    found.parameter = local.parameter.clone()
+    outcome
+}
+
+/// Records an unknown column as missing when a schema catalog is active, else as unresolved.
+priv fn tracer_add_unknown(tracer: Tracer, mut found: Trace, name: str) {
+    if tracer.described.is_active { trace_add_missing(mut found, name) } else { trace_add_unresolved(mut found, name) }
+}
+
+/// Records a missing column against a catalog-described binding or falls back to add_unknown.
+priv fn tracer_add_unknown_column(
+    tracer: Tracer,
+    binding: Binding,
+    column: str,
+    written: str,
+    mut found: Trace,
+) {
+    if tracer.described.columns.contains(binding.key) {
+        if tracer.shapes.get_view(binding.key) is .Some(shape) {
+            trace_add_missing(mut found, "${shape.slots[0].trace.origins[0].table}.$column")
+            return
+        }
+    }
+    tracer_add_unknown(tracer, mut found, written)
+}
+
+/// Reports whether a bare identifier matches any relation alias visible in the frame chain.
+priv fn tracer_names_relation(tracer: Tracer, frame: u64, name: str) -> bool {
+    let scope = frame
+    while scope != 0 {
+        for binding in tracer.frames[scope].bindings {
+            if binding.alias == name { return true }
+        }
+        scope = tracer.frames[scope].parent
+    }
+    false
+}
+
+/// Turns an owner that was assumed for an unlisted relation into a doubt when an outer relation lists the column.
+priv fn tracer_doubt_outer_owner(tracer: Tracer, frame: u64, column: str, mut found: Trace, mut fuel: Fuel) {
+    let outer = tracer.frames[frame].parent
+    while outer != 0 {
+        let candidate = new_trace()
+        let outcome = tracer_find_unqualified(tracer, outer, column, mut candidate, mut fuel)
+        if outcome == .Named {
+            let doubted = new_trace()
+            trace_absorb_as_unresolved(mut doubted, found)
+            trace_absorb_as_unresolved(mut doubted, candidate)
+            doubted.direct = true
+            found = doubted
+            return
+        }
+        if outcome == .Open { return }
+        outer = tracer.frames[outer].parent
+    }
+}
+
+/// Resolves an unqualified or qualified column use through local and outer lexical frames.
+priv fn tracer_resolve_use(
+    tracer: Tracer,
+    column_use: bloodglot.resolve.ColumnUse,
+    frame: u64,
+    aliases: std.SecureMap<str, AliasDef>,
+    mut found: Trace,
+    mut fuel: Fuel,
+) -> Lookup {
+    if column_use.qualifier.is_empty() {
+        let local_found = new_trace()
+        let local = tracer_find_with_aliases(tracer, frame, column_use.column, aliases, mut local_found, mut fuel)
+        if tracer.bound_params.contains_str(column_use.column) {
+            if local == .Named {
+                trace_absorb(mut found, local_found)
+                found.direct = local_found.direct
+                found.parameter = local_found.parameter.clone()
+                return .Named
+            }
+            return .Named
+        }
+        trace_absorb(mut found, local_found)
+        found.direct = local_found.direct
+        found.parameter = local_found.parameter.clone()
+        if local == .Open && tracer.described.is_active {
+            tracer_doubt_outer_owner(tracer, frame, column_use.column, mut found, mut fuel)
+        }
+        if local != .Absent { return local }
+        let outer = tracer.frames[frame].parent
+        while outer != 0 {
+            let outcome = tracer_find_unqualified(tracer, outer, column_use.column, mut found, mut fuel)
+            if outcome != .Absent { return .Named }
+            outer = tracer.frames[outer].parent
+        }
+        if tracer_names_relation(tracer, frame, column_use.column) {
+            trace_add_unresolved(mut found, column_use.column)
+        } else {
+            tracer_add_unknown(tracer, mut found, column_use.column)
+        }
+        return .Absent
+    }
+
+    if column_use.schema.is_empty() && !tracer.bound_func.is_empty() && column_use.qualifier == tracer.bound_func && tracer.bound_params.contains_str(column_use.column) {
+        return .Named
+    }
+
+    let scope = frame
+    while scope != 0 {
+        for binding in tracer.frames[scope].bindings {
+            fuel_burn(mut fuel, 1)
+            let same_schema = column_use.schema.is_empty() || column_use.schema == binding.schema
+            if binding.alias == column_use.qualifier && same_schema {
+                if !tracer_find_field(tracer, binding, column_use.column, mut found, mut fuel) {
+                    tracer_add_unknown_column(tracer, binding, column_use.column, column_use.dotted(), mut found)
+                }
+                return .Named
+            }
+        }
+        for binding in tracer.frames[scope].bindings {
+            fuel_burn(mut fuel, 1)
+            if !column_use.schema.is_empty() && binding.alias == column_use.schema {
+                if !tracer_find_field(tracer, binding, column_use.qualifier, mut found, mut fuel) {
+                    tracer_add_unknown_column(tracer, binding, column_use.qualifier, column_use.dotted(), mut found)
+                }
+                found.direct = false
+                return .Named
+            }
+        }
+        scope = tracer.frames[scope].parent
+    }
+
+    if column_use.schema.is_empty() {
+        scope = frame
+        while scope != 0 {
+            let outcome = tracer_find_unqualified(tracer, scope, column_use.qualifier, mut found, mut fuel)
+            if outcome != .Absent {
+                found.direct = false
+                return .Named
+            }
+            scope = tracer.frames[scope].parent
+        }
+        tracer_add_unknown(tracer, mut found, column_use.dotted())
+        return .Absent
+    }
+    trace_add_unresolved(mut found, column_use.dotted())
+    .Absent
+}
+
+/// Absorbs all output slots of a scalar or predicate subquery into an expression trace.
+priv fn tracer_absorb_subquery(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    rel: bloodglot.ir.RelId,
+    mut found: Trace,
+    mut fuel: Fuel,
+) {
+    let key = tracer_shape_key(tracer, store, rel, mut fuel)
+    if tracer.described.exists_queries.contains(rel.raw) && projects_star(store, key) { return }
+    let .Some(shape) = tracer.shapes.get_view(key) else {
+        trace_add_unresolved(mut found, "*")
+        return
+    }
+    fuel_burn(mut fuel, shape_size(shape))
+    for slot in shape.slots {
+        trace_absorb(mut found, slot.trace)
+        for table in slot.tables { trace_add_unresolved(mut found, "$table.*") }
+        absorb_edits(slot.edits, mut found)
+    }
+}
+
+/// Traces all column uses, subqueries, and parameter markers referenced by one expression.
+priv fn tracer_trace_expr(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.ExprId,
+    spec: bloodglot.dialect.Spec,
+    frame: u64,
+    aliases: std.SecureMap<str, AliasDef>,
+    mut base_names: std.SecureMap<str, bool>,
+    mut fuel: Fuel,
+) -> Trace {
+    let expr = root
+    while store.expr_at(expr) is .Some(.Group { inner }) { expr = inner }
+
+    let uses: Vec<bloodglot.resolve.ColumnUse> = []
+    let stars = bloodglot.ir.UniqueStrs.with_key(tracer.sip_key)
+    let subqueries: Vec<bloodglot.ir.RelId> = []
+    bloodglot.resolve.collect_expr_uses(store, expr, spec, mut uses, mut stars, mut subqueries)
+    fuel_burn(mut fuel, uses.len() + subqueries.len() + 1)
+
+    let total = new_trace()
+    for column_use in uses {
+        let found = new_trace()
+        let outcome = tracer_resolve_use(tracer, column_use, frame, aliases, mut found, mut fuel)
+        if outcome == .Open && column_use.qualifier.is_empty() {
+            base_names.insert(column_use.column.clone(), true)
+        }
+        trace_absorb(mut total, found)
+        total.direct = found.direct
+        total.parameter = found.parameter.clone()
+    }
+    for subquery in subqueries {
+        tracer_absorb_subquery(tracer, store, subquery, mut total, mut fuel)
+    }
+
+    match store.expr_at(expr) {
+        .Some(.Ident { .. }) | .Some(.ColumnRef { .. }) => {},
+        .Some(.Param { name, .. }) => {
+            total.parameter = if store.interner.resolve(name) is .Some(text) { text.to_owned() } else { "?" }
+        },
+        _ => {
+            total.direct = false
+            total.parameter = ""
+        },
+    }
+    total
+}
+
+/// Computes the output shape of a SELECT projection including star expansions and lateral aliases.
+priv fn tracer_project_shape(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    input: bloodglot.ir.RelId,
+    items: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+    frame: u64,
+    mut fuel: Fuel,
+) -> Shape {
+    let shape = new_shape(tracer.sip_key)
+    let aliases = std.SecureMap.with_key<str, AliasDef>(tracer.sip_key)
+    let base_names = std.SecureMap.with_key<str, bool>(tracer.sip_key)
+    let keeps_aliases = allows_lateral_alias(spec.kind)
+    let start = items.start.to_u64()
+
+    for offset in 0..items.len.to_u64() {
+        if fuel.left == 0 { break }
+        let item = store.project_items[start + offset]
+        if store.expr_at(item.expr) is .Some(.Star { qualifier, quoted, edits }) {
+            let name = bloodglot.resolve.normalized_symbol(store, qualifier, quoted, spec)
+            let merges_listed = name.is_empty() && (tracer.described.is_active || store.joins_naturally(input))
+            if !store.changes_star_columns(edits) {
+                if merges_listed {
+                    tracer_expand_listed_star(tracer, store, input, frame, spec, mut shape, mut fuel)
+                } else {
+                    tracer_expand_star(tracer, name, frame, mut shape, mut fuel)
+                }
+                continue
+            }
+            let whole = new_shape(tracer.sip_key)
+            if merges_listed {
+                tracer_expand_listed_star(tracer, store, input, frame, spec, mut whole, mut fuel)
+            } else {
+                tracer_expand_star(tracer, name, frame, mut whole, mut fuel)
+            }
+            let changes = tracer_trace_star_edits(tracer, store, edits, spec, frame, aliases, mut base_names, mut fuel)
+            fuel_burn(mut fuel, shape_size(whole) * (changes.len() + 1))
+            push_edited_slots(mut shape, whole, changes, tracer.sip_key)
+            continue
+        }
+
+        let trace = tracer_trace_expr(tracer, store, item.expr, spec, frame, aliases, mut base_names, mut fuel)
+        let name = output_name_for_project(store, item, offset, spec)
+        shape_push_named(mut shape, name, trace)
+        if keeps_aliases && !item.alias.is_none() && !aliases.contains_str(name) {
+            let shadows_base = base_names.contains_str(name)
+            aliases.insert(name, AliasDef { trace, shadows_base })
+        }
+    }
+    shape
+}
+
+/// Computes the output shape of a VALUES relation across all rows and columns.
+priv fn tracer_values_shape(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    rows: bloodglot.ir.ListRange,
+    width: u32,
+    spec: bloodglot.dialect.Spec,
+    frame: u64,
+    mut fuel: Fuel,
+) -> Shape {
+    let shape = new_shape(tracer.sip_key)
+    let aliases = std.SecureMap.with_key<str, AliasDef>(tracer.sip_key)
+    let base_names = std.SecureMap.with_key<str, bool>(tracer.sip_key)
+    let start = rows.start.to_u64()
+    let count = rows.len.to_u64()
+    for column in 0..width.to_u64() {
+        let total = new_trace()
+        loop (offset: u64 = column) {
+            if offset >= count || fuel.left == 0 { break }
+            let cell = tracer_trace_expr(tracer, store, store.expr_lists[start + offset], spec, frame, aliases, mut base_names, mut fuel)
+            trace_absorb(mut total, cell)
+            if rows.len == width { total.parameter = cell.parameter.clone() }
+            continue(offset + width.to_u64())
+        }
+        total.direct = false
+        let name = bloodglot.resolve.normalize_ident(bloodglot.dialect.values_column_name(spec.kind, column), spec.ident_folding)
+        shape_push_named(mut shape, name, total)
+    }
+    shape
+}
+
+/// Normalized metadata and traced argument inputs for one table-valued function call.
+priv struct CalledFunction {
+    pub spec: bloodglot.ir.TableFunctionSpec
+    pub name: str
+    pub alias: str
+    pub id: str
+    pub inputs: Trace
+}
+
+/// Reports whether a table-valued function generates its own provenance origin rather than reshaping inputs.
+priv fn CalledFunction.is_origin(called: CalledFunction) -> bool {
+    let has_inputs = trace_size(called.inputs) > 1
+    !has_inputs || !bloodglot.dialect.reshapes_arguments(called.name)
+}
+
+/// Builds the trace for one named output column of a table-valued function.
+priv fn CalledFunction.column_trace(called: CalledFunction, column: str) -> Trace {
+    let trace = called.inputs.clone()
+    if !called.is_origin() { return trace }
+    trace.direct = trace_size(trace) == 1
+    trace_add_origin(mut trace, called.id, column)
+    trace
+}
+
+/// Reports whether a table-valued function can expose additional unenumerated columns.
+priv fn CalledFunction.hides_columns(called: CalledFunction, kind: bloodglot.dialect.Kind) -> bool {
+    if called.spec.declared.len > 0 { return false }
+    if !bloodglot.dialect.output_columns(kind, called.name).is_empty() { return false }
+    match kind {
+        .DuckDb => !bloodglot.dialect.names_column_after_alias(kind, called.name),
+        .Postgres => called.name != "GENERATE_SERIES",
+        .Databricks | .Spark | .Trino => called.spec.column_aliases.len == 0,
+        _ => true,
+    }
+}
+
+/// Returns the declared or dialect-builtin output column names of a table-valued function.
+priv fn CalledFunction.source_columns(
+    called: CalledFunction,
+    store: bloodglot.ir.Store,
+    spec: bloodglot.dialect.Spec,
+) -> Vec<str> {
+    let names: Vec<str> = []
+    let start = called.spec.declared.start.to_u64()
+    for offset in 0..called.spec.declared.len.to_u64() {
+        let column = store.declared_columns[start + offset]
+        names.push(bloodglot.resolve.normalized_symbol(store, column.name, column.quoted, spec))
+    }
+    if !names.is_empty() { return names }
+    for column in bloodglot.dialect.output_columns(spec.kind, called.name) {
+        names.push(bloodglot.resolve.normalize_ident_for_spec(column, false, spec))
+    }
+    names
+}
+
+/// Traces argument expressions of a table-valued function and constructs its CalledFunction descriptor.
+priv fn tracer_call_function(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    spec_idx: u32,
+    function: bloodglot.ir.TableFunctionSpec,
+    spec: bloodglot.dialect.Spec,
+    frame: u64,
+    mut fuel: Fuel,
+) -> CalledFunction {
+    let inputs = new_trace()
+    let aliases = std.SecureMap.with_key<str, AliasDef>(tracer.sip_key)
+    let base_names = std.SecureMap.with_key<str, bool>(tracer.sip_key)
+    for value in store.table_function_values(function) {
+        trace_absorb(mut inputs, tracer_trace_expr(tracer, store, value, spec, frame, aliases, mut base_names, mut fuel))
+    }
+    let path = function.function
+    let is_builtin = path.schema.is_none() && !path.table_quoted
+    CalledFunction {
+        spec: function
+        name: if is_builtin && store.interner.resolve(path.table) is .Some(text) { bloodglot.resolve.normalize_ident(text, .FoldUpper) } else { "" }
+        alias: bloodglot.resolve.normalized_symbol(store, path.alias, path.alias_quoted, spec)
+        id: bloodglot.resolve.table_function_id(store, spec_idx, spec)
+        inputs
+    }
+}
+
+/// Computes the output shape of a table-valued function relation.
+priv fn tracer_function_shape(
+    tracer: Tracer,
+    store: bloodglot.ir.Store,
+    spec_idx: u32,
+    spec: bloodglot.dialect.Spec,
+    frame: u64,
+    mut fuel: Fuel,
+) -> Shape {
+    let shape = new_shape(tracer.sip_key)
+    let .Some(function) = store.table_function_at(spec_idx) else { return shape }
+    let called = tracer_call_function(tracer, store, spec_idx, function, spec, frame, mut fuel)
+    let source_names = called.source_columns(store, spec)
+    let renamed = function.column_aliases.len.to_u64()
+    for position in 0..std.num.max(source_names.len(), renamed) {
+        let source_name = if position < source_names.len() { source_names[position].clone() } else { "" }
+        let name = source_name.clone()
+        if position < renamed && store.expr_at(store.expr_lists[function.column_aliases.start.to_u64() + position]) is .Some(.Ident { name: symbol, quoted }) {
+            name = bloodglot.resolve.normalized_symbol(store, symbol, quoted, spec)
+            if source_name.is_empty() { source_name = name.clone() }
+        }
+        shape_push_named(mut shape, name, called.column_trace(source_name))
+    }
+
+    if shape.slots.is_empty() && bloodglot.dialect.names_column_after_alias(spec.kind, called.name) {
+        let own_name = bloodglot.resolve.normalize_ident_for_spec(called.name, false, spec)
+        let has_alias = !called.alias.is_empty()
+        if has_alias || spec.kind != .BigQuery {
+            shape_push_named(mut shape, if has_alias { called.alias.clone() } else { own_name.clone() }, called.column_trace(own_name))
+            if spec.kind == .DuckDb && !shape.positions.contains_str(own_name) { shape.positions.insert(own_name, 0) }
+        }
+    }
+    if function.numbering != .None && renamed == 0 {
+        let number_name = if function.offset_name.is_none() {
+            bloodglot.resolve.normalize_ident_for_spec(if function.numbering == .Offset { "offset" } else { "ordinality" }, false, spec)
+        } else {
+            bloodglot.resolve.normalized_symbol(store, function.offset_name, function.offset_quoted, spec)
+        }
+        shape_push_named(mut shape, number_name, called.column_trace(number_name))
+    }
+    if called.hides_columns(spec.kind) {
+        let tables: Vec<str> = if called.is_origin() { [called.id.clone()] } else { [] }
+        shape_push_traced_open(mut shape, tables, called.inputs)
+    }
+    shape.row = .Some(called.inputs.clone())
+    shape
+}

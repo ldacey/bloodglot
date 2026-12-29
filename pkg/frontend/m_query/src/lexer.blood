@@ -1,0 +1,315 @@
+/// Lexer, token definitions, and literal decoding for Power Query M expressions.
+namespace bloodglot.frontend.m_query
+
+/// Token kind produced by the Power Query M lexer.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum TokKind {
+    Int
+    Number
+    String
+    Ident
+    QuotedIdent
+    FieldBracket
+    Dot
+    Comma
+    LParen
+    RParen
+    Plus
+    Minus
+    Star
+    Slash
+    Amp
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    Invalid
+    Eof
+}
+
+/// Compact token record stored in the token vector.
+@derive(Copy, Eq, Show)
+priv struct Tok {
+    pub kind: TokKind
+    pub start: u32
+    pub len: u32
+}
+
+/// Scans past a double-quoted M string or quoted identifier, honoring `""` escapes.
+priv fn scan_quoted_end(source: [u8], open_quote: u64) -> Option<u64> {
+    let total = source.len()
+    loop (cursor: u64 = open_quote + 1) {
+        if cursor >= total { break .None }
+        if source[cursor] == '"' {
+            if cursor + 1 < total && source[cursor + 1] == '"' { continue(cursor + 2) }
+            break .Some(cursor + 1)
+        }
+        continue(cursor + 1)
+    }
+}
+
+/// Reports whether a Power Query M quoted identifier `#"..."` starts at pos.
+priv fn starts_quoted_ident(source: [u8], pos: u64) -> bool {
+    pos + 1 < source.len() && source[pos] == '#' && source[pos + 1] == '"'
+}
+
+/// Reports whether a quoted identifier slice contains an unsupported `#(...)` escape.
+priv fn contains_char_escape(source: [u8], start: u64, end: u64) -> bool {
+    loop (cursor: u64 = start) {
+        if cursor + 1 >= end { break false }
+        if source[cursor] == '#' && source[cursor + 1] == '(' { break true }
+        continue(cursor + 1)
+    }
+}
+
+/// Scans a `/* ... */` block comment starting at pos, returning None if unterminated.
+priv fn scan_block_comment_end(source: [u8], pos: u64) -> Option<u64> {
+    let total = source.len()
+    loop (c: u64 = pos + 2) {
+        if c + 1 >= total { return .None }
+        if source[c] == '*' && source[c + 1] == '/' { return .Some(c + 2) }
+        continue(c + 1)
+    }
+}
+
+/// Scans a `[field]` or `[#"quoted"]` field bracket token starting at pos.
+priv fn scan_field_bracket_end(source: [u8], pos: u64) -> Option<u64> {
+    let total = source.len()
+    let name_end = if starts_quoted_ident(source, pos + 1) {
+        scan_quoted_end(source, pos + 2) ?? total
+    } else {
+        pos + 1
+    }
+    loop (c: u64 = name_end) {
+        if c >= total { return .None }
+        if source[c] == ']' { return .Some(c + 1) }
+        continue(c + 1)
+    }
+}
+
+/// Scans an integer or floating-point decimal literal starting at pos.
+priv fn scan_number(source: [u8], pos: u64) -> (TokKind, u64) {
+    let total = source.len()
+    let end = loop (c: u64 = pos + 1) {
+        if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+        continue(c + 1)
+    }
+    let is_float = false
+    if end + 1 < total && source[end] == '.' && bloodglot.ir.is_ascii_digit(source[end + 1]) {
+        is_float = true
+        end = loop (c: u64 = end + 2) {
+            if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+            continue(c + 1)
+        }
+    }
+    if end < total && (source[end] == 'e' || source[end] == 'E') {
+        let exp_pos = end + 1
+        if exp_pos < total && (source[exp_pos] == '+' || source[exp_pos] == '-') { exp_pos += 1 }
+        if exp_pos < total && bloodglot.ir.is_ascii_digit(source[exp_pos]) {
+            is_float = true
+            end = loop (c: u64 = exp_pos + 1) {
+                if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+                continue(c + 1)
+            }
+        }
+    }
+    (if is_float { .Number } else { .Int }, end)
+}
+
+/// Matches a two-character Power Query M comparison operator at pos.
+priv fn match_two_char(source: [u8], pos: u64) -> Option<TokKind> {
+    if pos + 1 >= source.len() { return .None }
+    let a = source[pos]
+    let b = source[pos + 1]
+    if a == '<' && b == '>' { return .Some(.Neq) }
+    if a == '<' && b == '=' { return .Some(.Lte) }
+    if a == '>' && b == '=' { return .Some(.Gte) }
+    .None
+}
+
+/// Maps a single punctuation or operator byte to its token kind.
+priv fn single_char_kind(b: u8) -> TokKind {
+    match b {
+        '.' => .Dot,
+        ',' => .Comma,
+        '(' => .LParen,
+        ')' => .RParen,
+        '+' => .Plus,
+        '-' => .Minus,
+        '*' => .Star,
+        '/' => .Slash,
+        '&' => .Amp,
+        '=' => .Eq,
+        '<' => .Lt,
+        '>' => .Gt,
+        _ => .Invalid,
+    }
+}
+
+/// Appends an unterminated-lexeme diagnostic and EOF token before aborting tokenization.
+priv fn lex_unterminated(
+    move tokens: Vec<Tok>,
+    move diags: Vec<bloodglot.ir.Diagnostic>,
+    pos: u64,
+    total: u64,
+    steps: u64,
+    message: str,
+) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let span = bloodglot.ir.Span.new(pos.to_u32(), total.to_u32())
+    diags.push(bloodglot.ir.Diagnostic.new(.LexUnterminated, span, message))
+    tokens.push(Tok { kind: .Eof, start: total.to_u32(), len: 0 })
+    (tokens, diags, steps + (total - pos))
+}
+
+/// Tokenizes a Power Query M expression into a token vector with linear byte progression.
+priv fn lex_m(source: [u8]) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let tokens = Vec.with_capacity<Tok>(source.len() / 2 + 2)
+    let diags: Vec<bloodglot.ir.Diagnostic> = []
+    let total = source.len()
+    let steps: u64 = 0
+
+    loop (pos: u64 = 0) {
+        if pos >= total {
+            steps += 1
+            tokens.push(Tok { kind: .Eof, start: total.to_u32(), len: 0 })
+            break
+        }
+        let b = source[pos]
+        if bloodglot.ir.is_ascii_space(b) {
+            let end = loop (c: u64 = pos + 1) {
+                if c >= total || !bloodglot.ir.is_ascii_space(source[c]) { break c }
+                continue(c + 1)
+            }
+            steps += (end - pos)
+            continue(end)
+        }
+        if b == '/' && pos + 1 < total && source[pos + 1] == '/' {
+            let end = loop (c: u64 = pos + 2) {
+                if c >= total || source[c] == '\n' { break c }
+                continue(c + 1)
+            }
+            steps += (end - pos)
+            continue(end)
+        }
+        if b == '/' && pos + 1 < total && source[pos + 1] == '*' {
+            let .Some(end) = scan_block_comment_end(source, pos) else {
+                return lex_unterminated(move tokens, move diags, pos, total, steps, "unterminated block comment in M expression")
+            }
+            steps += (end - pos)
+            continue(end)
+        }
+        if b == '"' {
+            let .Some(end) = scan_quoted_end(source, pos) else {
+                return lex_unterminated(move tokens, move diags, pos, total, steps, "unterminated string literal in M expression")
+            }
+            steps += (end - pos)
+            tokens.push(Tok { kind: .String, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if starts_quoted_ident(source, pos) {
+            let .Some(end) = scan_quoted_end(source, pos + 1) else {
+                return lex_unterminated(move tokens, move diags, pos, total, steps, "unterminated quoted identifier in M expression")
+            }
+            if contains_char_escape(source, pos + 2, end) {
+                let span = bloodglot.ir.Span.new(pos.to_u32(), end.to_u32())
+                diags.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "character escapes in M quoted identifiers are not supported"))
+            }
+            steps += (end - pos)
+            tokens.push(Tok { kind: .QuotedIdent, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if b == '[' {
+            let .Some(end) = scan_field_bracket_end(source, pos) else {
+                return lex_unterminated(move tokens, move diags, pos, total, steps, "unterminated field bracket in M expression")
+            }
+            steps += (end - pos)
+            tokens.push(Tok { kind: .FieldBracket, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if bloodglot.ir.is_ascii_digit(b) {
+            let (kind, end) = scan_number(source, pos)
+            steps += (end - pos)
+            tokens.push(Tok { kind, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if bloodglot.ir.is_ascii_ident_start(b) {
+            let end = loop (c: u64 = pos + 1) {
+                if c >= total || !bloodglot.ir.is_ascii_ident_continue(source[c]) { break c }
+                continue(c + 1)
+            }
+            steps += (end - pos)
+            tokens.push(Tok { kind: .Ident, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if match_two_char(source, pos) is .Some(kind) {
+            steps += 2
+            tokens.push(Tok { kind, start: pos.to_u32(), len: 2 })
+            continue(pos + 2)
+        }
+
+        steps += 1
+        let kind = single_char_kind(b)
+        if kind == .Invalid {
+            let span = bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32())
+            diags.push(bloodglot.ir.Diagnostic.new(.LexInvalidChar, span, "unexpected character in M expression"))
+        }
+        tokens.push(Tok { kind, start: pos.to_u32(), len: 1 })
+        continue(pos + 1)
+    }
+
+    (tokens, diags, steps)
+}
+
+/// Extracts the raw UTF-8 slice corresponding to a token.
+priv fn tok_text(source: [u8], tok: Tok) -> str {
+    let s = tok.start.to_u64()
+    bloodglot.ir.slice_utf8(source, s, s + tok.len.to_u64())
+}
+
+/// Decodes a double-quoted M string literal with `""` unescaping.
+priv fn decode_m_string(source: [u8], tok: Tok) -> str {
+    let s = tok.start.to_u64()
+    let l = tok.len.to_u64()
+    if l < 2 || s + l > source.len() { return "" }
+    let end = s + l - 1
+    let out = std.bytes.Bytes.with_capacity(l)
+    loop (c: u64 = s + 1) {
+        if c >= end { break }
+        if source[c] == '"' && c + 1 < end && source[c + 1] == '"' {
+            out.push_byte('"')
+            continue(c + 2)
+        }
+        out.push_byte(source[c])
+        continue(c + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes a `[field]` or `[#"quoted"]` M field bracket token to its column name.
+priv fn decode_bracket_field(source: [u8], tok: Tok) -> str {
+    let s = tok.start.to_u64()
+    let l = tok.len.to_u64()
+    if l < 2 || s + l > source.len() { return "" }
+    if l >= 5 && starts_quoted_ident(source, s + 1) && source[s + l - 2] == '"' {
+        return decode_m_string(source, Tok { kind: .String, start: tok.start + 2, len: tok.len - 3 })
+    }
+    bloodglot.ir.slice_utf8(source, s + 1, s + l - 1)
+}
+
+/// Returns the unquoted identifier name for a plain or `#"..."` identifier token.
+priv fn ident_text(source: [u8], tok: Tok) -> str {
+    if tok.kind == .QuotedIdent {
+        return decode_m_string(source, Tok { kind: .String, start: tok.start + 1, len: tok.len - 1 })
+    }
+    tok_text(source, tok)
+}
+
+/// Parses an integer token into a non-negative i64 when within range.
+priv fn parse_i64(source: [u8], tok: Tok) -> Option<i64> {
+    let s = tok.start.to_u64()
+    let e = s + tok.len.to_u64()
+    if e > source.len() { return .None }
+    bloodglot.ir.parse_decimal_i64(source[s..e])
+}

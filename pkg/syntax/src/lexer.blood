@@ -1,0 +1,531 @@
+/// Single-pass linear SQL byte lexer and columnar tokenizer.
+namespace bloodglot.syntax
+
+/// Single-pass forward byte lexer with strict linear step accounting.
+@derive(Copy, Eq, Show)
+pub struct Lexer {
+    pub pos: u64
+    pub steps: u64
+}
+
+/// Creates a new lexer positioned at byte zero.
+pub fn Lexer.new() -> Lexer {
+    Lexer { pos: 0, steps: 0 }
+}
+
+/// Result of tokenizing a SQL buffer into columnar Token.SoA storage.
+pub struct LexOutput {
+    pub tokens: Token.SoA
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub steps: u64
+}
+
+/// Reports whether a byte is ASCII whitespace.
+priv fn is_space(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'
+}
+
+/// Reports whether a byte is an ASCII decimal digit.
+priv fn is_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+/// Advances across decimal digits, allowing DuckDB underscore separators.
+priv fn scan_digits(source: [u8], start: u64, spec: bloodglot.dialect.Spec) -> u64 {
+    loop (cursor: u64 = start) {
+        if cursor >= source.len() { break cursor }
+        let separates = spec.kind == .DuckDb && source[cursor] == '_' && cursor + 1 < source.len() && is_digit(source[cursor + 1])
+        if !separates && !is_digit(source[cursor]) { break cursor }
+        continue(cursor + 1)
+    }
+}
+
+/// Reports whether a byte is an ASCII hexadecimal digit.
+priv fn is_hex_digit(byte: u8) -> bool {
+    is_digit(byte) || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}
+
+/// Reports whether a byte can start an unquoted ASCII SQL identifier.
+priv fn is_ident_start(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '_'
+}
+
+/// Reports whether a byte can continue an unquoted ASCII SQL identifier.
+priv fn is_ident_continue(byte: u8) -> bool {
+    is_ident_start(byte) || is_digit(byte) || byte == '$'
+}
+
+/// Reports whether a byte can continue an identifier under the given dialect spec.
+priv fn is_ident_continue_for_spec(byte: u8, spec: bloodglot.dialect.Spec) -> bool {
+    is_ident_continue(byte) || (spec.allow_dollar_hash_ident && byte == '#')
+}
+
+/// Reports whether a backslash escape code is rejected as unsupported.
+priv fn is_unsupported_backslash_escape(b: u8) -> bool {
+    (b >= '0' && b <= '7') || b == 'x' || b == 'X' || b == 'u' || b == 'U'
+}
+
+/// Advances lexer to end, records steps, and returns the spanned token.
+priv fn finish_token(mut lexer: Lexer, kind: TokenKind, start: u64, end: u64) -> Token {
+    lexer.steps += (end - start)
+    lexer.pos = end
+    Token { kind, start: start.to_u32(), len: (end - start).to_u32() }
+}
+
+/// Scans a triple-quoted string literal to its closing delimiter or EOF.
+priv fn scan_triple_quoted_string(
+    mut lexer: Lexer,
+    source: [u8],
+    start: u64,
+    quote_start: u64,
+    quote_ch: u8,
+    kind: TokenKind,
+    backslash_escapes: bool,
+) -> Token {
+    let total = source.len()
+    let has_invalid_escape = false
+    let end = loop (cursor: u64 = quote_start + 3) {
+        if cursor >= total { return finish_token(mut lexer, .Unterminated, start, total) }
+        if backslash_escapes && source[cursor] == '\\' {
+            if cursor + 1 >= total { return finish_token(mut lexer, .Unterminated, start, total) }
+            if is_unsupported_backslash_escape(source[cursor + 1]) { has_invalid_escape = true }
+            continue(cursor + 2)
+        }
+        if cursor + 2 < total && source[cursor] == quote_ch && source[cursor + 1] == quote_ch && source[cursor + 2] == quote_ch {
+            break cursor + 3
+        }
+        continue(cursor + 1)
+    }
+    finish_token(mut lexer, if has_invalid_escape { .Invalid } else { kind }, start, end)
+}
+
+/// Scans a single-quoted, double-quoted, or triple-quoted string literal.
+priv fn scan_quoted_string(
+    mut lexer: Lexer,
+    source: [u8],
+    start: u64,
+    quote_start: u64,
+    quote_ch: u8,
+    kind: TokenKind,
+    backslash_escapes: bool,
+    doubled_quote_escapes: bool,
+) -> Token {
+    let total = source.len()
+    if !doubled_quote_escapes && quote_start + 2 < total && source[quote_start + 1] == quote_ch && source[quote_start + 2] == quote_ch {
+        return scan_triple_quoted_string(mut lexer, source, start, quote_start, quote_ch, kind, backslash_escapes)
+    }
+    let has_invalid_escape = false
+    let end = loop (cursor: u64 = quote_start + 1) {
+        if cursor >= total { return finish_token(mut lexer, .Unterminated, start, total) }
+        if backslash_escapes && source[cursor] == '\\' {
+            if cursor + 1 >= total { return finish_token(mut lexer, .Unterminated, start, total) }
+            if is_unsupported_backslash_escape(source[cursor + 1]) { has_invalid_escape = true }
+            continue(cursor + 2)
+        }
+        if source[cursor] == quote_ch {
+            if doubled_quote_escapes && cursor + 1 < total && source[cursor + 1] == quote_ch { continue(cursor + 2) }
+            break cursor + 1
+        }
+        continue(cursor + 1)
+    }
+    finish_token(mut lexer, if has_invalid_escape { .Invalid } else { kind }, start, end)
+}
+
+/// Scans a raw `r'...'` or `r"""..."""` string literal.
+priv fn scan_raw_string(
+    mut lexer: Lexer,
+    source: [u8],
+    start: u64,
+    style: bloodglot.dialect.RawStringStyle,
+) -> Token {
+    let total = source.len()
+    let quote_ch = source[start + 1]
+    let keeps_escaped_quotes = style == .KeepsEscapedQuotes
+    let width = raw_delimiter_width(source, start, style)
+    let end = loop (cursor: u64 = start + 1 + width) {
+        if cursor + width > total { return finish_token(mut lexer, .Unterminated, start, total) }
+        if keeps_escaped_quotes && source[cursor] == '\\' { continue(cursor + 2) }
+        let closes = source[cursor] == quote_ch
+            && (width == 1 || (source[cursor + 1] == quote_ch && source[cursor + 2] == quote_ch))
+        if closes { break cursor + width }
+        continue(cursor + 1)
+    }
+    finish_token(mut lexer, .String, start, end)
+}
+
+/// Reports whether the closing `$tag$` delimiter matches the opening tag bytes.
+priv fn dollar_tag_matches(source: [u8], tag_start: u64, cursor: u64, delim_len: u64) -> bool {
+    for offset in 0..delim_len {
+        if source[tag_start + offset] != source[cursor + offset] { return false }
+    }
+    true
+}
+
+/// Scans a dollar-quoted string literal when a valid opening tag is present.
+priv fn scan_dollar_string(
+    mut lexer: Lexer,
+    source: [u8],
+    start: u64,
+    style: bloodglot.dialect.DollarQuoteStyle,
+) -> Option<Token> {
+    let total = source.len()
+    if start + 1 >= total { return .None }
+    let tag_end = if source[start + 1] == '$' {
+        start + 2
+    } else if style == .Tagged && is_ident_start(source[start + 1]) {
+        let close_pos = loop (cursor: u64 = start + 2) {
+            if cursor >= total { break total }
+            let b = source[cursor]
+            if b == '$' { break cursor }
+            if !is_ident_start(b) && !is_digit(b) { break total }
+            continue(cursor + 1)
+        }
+        if close_pos >= total { return .None }
+        close_pos + 1
+    } else {
+        return .None
+    }
+
+    let delim_len = tag_end - start
+    let end = loop (cursor: u64 = tag_end) {
+        if cursor + delim_len > total { return .Some(finish_token(mut lexer, .Unterminated, start, total)) }
+        if source[cursor] == '$' && dollar_tag_matches(source, start, cursor, delim_len) { break cursor + delim_len }
+        continue(cursor + 1)
+    }
+    .Some(finish_token(mut lexer, .String, start, end))
+}
+
+/// Scans a quoted identifier delimited by `"`, `` ` ``, or `[...]`.
+priv fn scan_delimited_ident(mut lexer: Lexer, source: [u8], start: u64, close_ch: u8) -> Token {
+    let total = source.len()
+    let end = loop (cursor: u64 = start + 1) {
+        if cursor >= total { return finish_token(mut lexer, .Unterminated, start, total) }
+        if source[cursor] == close_ch {
+            if cursor + 1 < total && source[cursor + 1] == close_ch { continue(cursor + 2) }
+            break cursor + 1
+        }
+        continue(cursor + 1)
+    }
+    finish_token(mut lexer, .QuotedIdent, start, end)
+}
+
+/// Scans UTF-8 BOM, whitespace, line comments, or block comments if present.
+priv fn scan_trivia_or_comment(
+    mut lexer: Lexer,
+    source: [u8],
+    start: u64,
+    first: u8,
+    spec: bloodglot.dialect.Spec,
+) -> Option<Token> {
+    let total = source.len()
+    if start == 0 && total >= 3 && first == 0xEF && source[1] == 0xBB && source[2] == 0xBF {
+        return .Some(finish_token(mut lexer, .Trivia, 0, 3))
+    }
+    if is_space(first) {
+        let end = loop (cursor: u64 = start + 1) {
+            if cursor >= total || !is_space(source[cursor]) { break cursor }
+            continue(cursor + 1)
+        }
+        return .Some(finish_token(mut lexer, .Trivia, start, end))
+    }
+    if first == '-' && start + 1 < total && source[start + 1] == '-' {
+        let end = loop (cursor: u64 = start + 2) {
+            if cursor >= total || source[cursor] == '\n' { break cursor }
+            continue(cursor + 1)
+        }
+        return .Some(finish_token(mut lexer, .Trivia, start, end))
+    }
+    if spec.hash_line_comments && first == '#' {
+        let end = loop (cursor: u64 = start + 1) {
+            if cursor >= total || source[cursor] == '\n' { break cursor }
+            continue(cursor + 1)
+        }
+        return .Some(finish_token(mut lexer, .Trivia, start, end))
+    }
+    if first == '/' && start + 1 < total && source[start + 1] == '*' {
+        let is_hint = start + 2 < total && source[start + 2] == '+'
+        let end = loop (cursor: u64 = start + 2, depth: u32 = 1) {
+            if cursor + 1 >= total { return .Some(finish_token(mut lexer, .Unterminated, start, total)) }
+            if spec.nested_block_comments && !is_hint && source[cursor] == '/' && source[cursor + 1] == '*' {
+                continue(cursor + 2, depth + 1)
+            }
+            if source[cursor] == '*' && source[cursor + 1] == '/' {
+                if depth <= 1 { break cursor + 2 }
+                continue(cursor + 2, depth - 1)
+            }
+            continue(cursor + 1, depth)
+        }
+        return .Some(finish_token(mut lexer, if is_hint { .Invalid } else { .Trivia }, start, end))
+    }
+    .None
+}
+
+/// Scans string literals, raw/dollar strings, and quoted/bracketed identifiers.
+priv fn scan_string_or_delimited(
+    mut lexer: Lexer,
+    source: [u8],
+    start: u64,
+    first: u8,
+    spec: bloodglot.dialect.Spec,
+) -> Option<Token> {
+    let total = source.len()
+    if first == '\'' {
+        let tok = scan_quoted_string(mut lexer, source, start, start, '\'', .String, spec.backslash_escapes, spec.doubled_quote_escapes)
+        if tok.kind == .String && spec.kind == .Teradata && lexer.pos < total && (source[lexer.pos] == 'x' || source[lexer.pos] == 'X') {
+            let suffix_end = loop (cursor: u64 = lexer.pos + 1) {
+                if cursor >= total || !is_ident_continue(source[cursor]) { break cursor }
+                continue(cursor + 1)
+            }
+            lexer.steps += (suffix_end - lexer.pos)
+            lexer.pos = suffix_end
+            return .Some(Token { kind: .Invalid, start: start.to_u32(), len: (suffix_end - start).to_u32() })
+        }
+        return .Some(tok)
+    }
+    if (first == 'N' || first == 'n') && start + 1 < total && source[start + 1] == '\'' {
+        return .Some(scan_quoted_string(mut lexer, source, start, start + 1, '\'', .NationalString, spec.backslash_escapes, spec.doubled_quote_escapes))
+    }
+    if (first == 'r' || first == 'R') && start + 1 < total && (source[start + 1] == '\'' || source[start + 1] == '"') {
+        let raw_style = bloodglot.dialect.raw_string_style(spec.kind)
+        if raw_style != .Unsupported { return .Some(scan_raw_string(mut lexer, source, start, raw_style)) }
+    }
+    if first == '$' {
+        let dq_style = bloodglot.dialect.dollar_quote_style(spec.kind)
+        if dq_style != .Unsupported {
+            if scan_dollar_string(mut lexer, source, start, dq_style) is .Some(tok) { return .Some(tok) }
+        }
+    }
+    if first == '"' {
+        if spec.double_quote_strings {
+            return .Some(scan_quoted_string(mut lexer, source, start, start, '"', .String, spec.backslash_escapes, spec.doubled_quote_escapes))
+        }
+        return .Some(scan_delimited_ident(mut lexer, source, start, '"'))
+    }
+    if first == '`' { return .Some(scan_delimited_ident(mut lexer, source, start, '`')) }
+    if first == '[' {
+        if spec.bracket_idents { return .Some(scan_delimited_ident(mut lexer, source, start, ']')) }
+        return .Some(finish_token(mut lexer, .LBracket, start, start + 1))
+    }
+    if first == ']' { return .Some(finish_token(mut lexer, .RBracket, start, start + 1)) }
+    .None
+}
+
+/// Scans hexadecimal, integer, or floating-point numeric literals.
+priv fn scan_number(mut lexer: Lexer, source: [u8], start: u64, first: u8, spec: bloodglot.dialect.Spec) -> Token {
+    let total = source.len()
+    if first == '0' && start + 2 < total && (source[start + 1] == 'x' || source[start + 1] == 'X') && is_hex_digit(source[start + 2]) {
+        let hex_end = loop (cursor: u64 = start + 3) {
+            if cursor >= total || !is_hex_digit(source[cursor]) { break cursor }
+            continue(cursor + 1)
+        }
+        if hex_end < total && is_ident_continue(source[hex_end]) {
+            let bad_end = loop (cursor: u64 = hex_end + 1) {
+                if cursor >= total || !is_ident_continue(source[cursor]) { break cursor }
+                continue(cursor + 1)
+            }
+            return finish_token(mut lexer, .Invalid, start, bad_end)
+        }
+        return finish_token(mut lexer, .HexLit, start, hex_end)
+    }
+
+    let end = scan_digits(source, start + 1, spec)
+    let is_float = false
+    if end + 1 < total && source[end] == '.' && is_digit(source[end + 1]) {
+        is_float = true
+        end = scan_digits(source, end + 2, spec)
+    }
+    if end < total && (source[end] == 'e' || source[end] == 'E') {
+        let exp_pos = end + 1
+        if exp_pos < total && (source[exp_pos] == '+' || source[exp_pos] == '-') { exp_pos += 1 }
+        if exp_pos < total && is_digit(source[exp_pos]) {
+            is_float = true
+            end = scan_digits(source, exp_pos + 1, spec)
+        }
+    }
+    if end < total && is_ident_continue(source[end]) {
+        let bad_end = loop (cursor: u64 = end + 1) {
+            if cursor >= total || !is_ident_continue(source[cursor]) { break cursor }
+            continue(cursor + 1)
+        }
+        return finish_token(mut lexer, .Invalid, start, bad_end)
+    }
+    finish_token(mut lexer, if is_float { .Number } else { .Int }, start, end)
+}
+
+/// Scans bare identifiers, `@`/`:`/`#` parameters, and colon operators.
+priv fn scan_ident_or_param(
+    mut lexer: Lexer,
+    source: [u8],
+    start: u64,
+    first: u8,
+    spec: bloodglot.dialect.Spec,
+) -> Option<Token> {
+    let total = source.len()
+    if is_ident_start(first) {
+        let end = loop (cursor: u64 = start + 1) {
+            if cursor >= total || !is_ident_continue_for_spec(source[cursor], spec) { break cursor }
+            continue(cursor + 1)
+        }
+        return .Some(finish_token(mut lexer, .Ident, start, end))
+    }
+    if first == '@' && start + 1 < total && is_ident_start(source[start + 1]) {
+        if !spec.supports_at_params { return .Some(finish_token(mut lexer, .Invalid, start, start + 1)) }
+        let end = loop (cursor: u64 = start + 2) {
+            if cursor >= total || !is_ident_continue(source[cursor]) { break cursor }
+            continue(cursor + 1)
+        }
+        return .Some(finish_token(mut lexer, .ParamAt, start, end))
+    }
+    if first == ':' {
+        if start + 1 < total && source[start + 1] == ':' { return .Some(finish_token(mut lexer, .ColonColon, start, start + 2)) }
+        if spec.kind == .DuckDb && start + 1 < total && source[start + 1] == '=' {
+            return .Some(finish_token(mut lexer, .ColonEq, start, start + 2))
+        }
+        if start + 1 < total && is_ident_start(source[start + 1]) {
+            let end = loop (cursor: u64 = start + 2) {
+                if cursor >= total || !is_ident_continue(source[cursor]) { break cursor }
+                continue(cursor + 1)
+            }
+            return .Some(finish_token(mut lexer, .ParamColon, start, end))
+        }
+        if bloodglot.dialect.has_colon_token(spec.kind) { return .Some(finish_token(mut lexer, .Colon, start, start + 1)) }
+    }
+    if first == '#' && start + 1 < total && is_ident_start(source[start + 1]) {
+        let end = loop (cursor: u64 = start + 2) {
+            if cursor >= total || !is_ident_continue(source[cursor]) { break cursor }
+            continue(cursor + 1)
+        }
+        if end < total && source[end] == '#' { return .Some(finish_token(mut lexer, .ParamHash, start, end + 1)) }
+        return .Some(finish_token(mut lexer, .Ident, start, end))
+    }
+    .None
+}
+
+/// Scans multi-character and single-character SQL operators and punctuation.
+priv fn scan_operator_or_punct(
+    mut lexer: Lexer,
+    source: [u8],
+    start: u64,
+    first: u8,
+    spec: bloodglot.dialect.Spec,
+) -> Token {
+    let total = source.len()
+    if first == '<' && start + 2 < total && source[start + 1] == '=' && source[start + 2] == '>' {
+        return finish_token(mut lexer, if spec.supports_spaceship_eq { .NullSafeEq } else { .Invalid }, start, start + 3)
+    }
+    if first == '<' && start + 1 < total && source[start + 1] == '>' { return finish_token(mut lexer, .Neq, start, start + 2) }
+    if first == '!' && start + 1 < total && source[start + 1] == '=' { return finish_token(mut lexer, .Neq, start, start + 2) }
+    if first == '<' && start + 1 < total && source[start + 1] == '=' { return finish_token(mut lexer, .Lte, start, start + 2) }
+    if first == '>' && start + 1 < total && source[start + 1] == '=' { return finish_token(mut lexer, .Gte, start, start + 2) }
+    if first == '=' && start + 1 < total && source[start + 1] == '=' && (spec.kind == .ClickHouse || spec.kind == .SQLite) {
+        return finish_token(mut lexer, .Eq, start, start + 2)
+    }
+    if first == '-' && start + 1 < total && source[start + 1] == '>' {
+        let is_long = start + 2 < total && source[start + 2] == '>'
+        let width: u64 = if is_long { 3 } else { 2 }
+        return finish_token(mut lexer, if is_long { .LongArrow } else { .Arrow }, start, start + width)
+    }
+    if spec.kind == .DuckDb && first == '/' && start + 1 < total && source[start + 1] == '/' {
+        return finish_token(mut lexer, .SlashSlash, start, start + 2)
+    }
+    if first == '|' && start + 1 < total && source[start + 1] == '|' { return finish_token(mut lexer, .PipePipe, start, start + 2) }
+
+    let kind: TokenKind = match first {
+        '(' => .LParen,
+        ')' => .RParen,
+        ',' => .Comma,
+        '.' => .Dot,
+        '~' => if spec.tilde_column_sep { .Tilde } else { .Invalid },
+        ';' => .Semicolon,
+        '+' => .Plus,
+        '-' => .Minus,
+        '*' => .Star,
+        '/' => .Slash,
+        '%' => .Percent,
+        '=' => .Eq,
+        '<' => .Lt,
+        '>' => .Gt,
+        '?' => .Question,
+        '{' => if bloodglot.dialect.has_brace_literals(spec.kind) { .LBrace } else { .Invalid },
+        '}' => if bloodglot.dialect.has_brace_literals(spec.kind) { .RBrace } else { .Invalid },
+        _ => .Invalid,
+    }
+    finish_token(mut lexer, kind, start, start + 1)
+}
+
+/// Scans the next token from source without heap allocation and advances lexer position strictly forward.
+pub fn Lexer.next_token(mut lexer: Lexer, source: [u8], spec: bloodglot.dialect.Spec) -> Token {
+    let total = source.len()
+    if lexer.pos >= total {
+        lexer.steps += 1
+        return Token { kind: .Eof, start: total.to_u32(), len: 0 }
+    }
+    let start = lexer.pos
+    let first = source[start]
+    if scan_trivia_or_comment(mut lexer, source, start, first, spec) is .Some(tok) { return tok }
+    if scan_string_or_delimited(mut lexer, source, start, first, spec) is .Some(tok) { return tok }
+    if is_digit(first) { return scan_number(mut lexer, source, start, first, spec) }
+    if scan_ident_or_param(mut lexer, source, start, first, spec) is .Some(tok) { return tok }
+    scan_operator_or_punct(mut lexer, source, start, first, spec)
+}
+
+/// Tokenizes a full UTF-8 byte slice in guaranteed linear time, recording comments in TriviaStore.
+pub fn tokenize(
+    source: [u8],
+    spec: bloodglot.dialect.Spec,
+    mut trivia: bloodglot.ir.TriviaStore,
+) -> LexOutput {
+    let tokens = Token.SoA.with_capacity(source.len() / 2 + 2)
+    let diagnostics: Vec<bloodglot.ir.Diagnostic> = []
+    let lexer = Lexer.new()
+
+    loop {
+        let token = lexer.next_token(source, spec)
+        match token.kind {
+            .Eof => {
+                tokens.push(token)
+                break
+            },
+            .Trivia => {
+                let start = token.start.to_u64()
+                if spec.hash_line_comments && token.len >= 1 && start < source.len() && source[start] == '#' {
+                    trivia.push(.LineComment, bloodglot.ir.Span.new(token.start, token.start + token.len))
+                } else if token.len >= 2 && start + 1 < source.len() {
+                    if source[start] == '-' && source[start + 1] == '-' {
+                        trivia.push(.LineComment, bloodglot.ir.Span.new(token.start, token.start + token.len))
+                    } else if source[start] == '/' && source[start + 1] == '*' {
+                        trivia.push(.BlockComment, bloodglot.ir.Span.new(token.start, token.start + token.len))
+                    }
+                }
+            },
+            .Unterminated => {
+                diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .LexUnterminated
+                    span: bloodglot.ir.Span.new(token.start, token.start + token.len)
+                    message: "unterminated string, comment, or delimited identifier"
+                })
+                tokens.push(Token { kind: .Eof, start: source.len().to_u32(), len: 0 })
+                break
+            },
+            .Invalid => {
+                diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .LexInvalidChar
+                    span: bloodglot.ir.Span.new(token.start, token.start + token.len)
+                    message: "unexpected character in SQL input"
+                })
+                tokens.push(token)
+            },
+            .ParamColon => {
+                if spec.kind == .DuckDb && ends_lambda_params(source, tokens) {
+                    lexer.pos = token.start.to_u64() + 1
+                    tokens.push(Token { kind: .Colon, start: token.start, len: 1 })
+                } else {
+                    tokens.push(token)
+                }
+            },
+            _ => { tokens.push(token) },
+        }
+    }
+
+    LexOutput { tokens, diagnostics, steps: lexer.steps }
+}

@@ -1,0 +1,198 @@
+/// Lowering and portability checks for lambdas, null treatments, star edits, LATERAL, and NATURAL joins.
+namespace bloodglot.rewrite
+
+/// Builds an UnsupportedConstruct diagnostic for non-portable SQL query forms.
+priv fn not_portable(span: bloodglot.ir.Span, message: str) -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: message.clone() }
+}
+
+/// Lowers a Lambda expression on same-dialect passes and rejects cross-dialect lambdas.
+priv fn lower_lambda(
+    mut store: bloodglot.ir.Store,
+    items: bloodglot.ir.ListRange,
+    keyword: bool,
+    opts: Options,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if opts.source_dialect != opts.target_dialect {
+        return .Err(not_portable(span, "lambda arguments have no proven equivalent on the target dialect"))
+    }
+    let mapped = map_list(store, expr_map, items)
+    let weight = charge_items(mut store, mapped, span, weights)?
+    let id = store.push_expr_budgeted(.Lambda { items: store.push_expr_list(mapped), keyword }, span)?
+    set_weight(mut weights, id, weight)
+    .Ok(id)
+}
+
+/// Lowers IGNORE NULLS / RESPECT NULLS wrappers on same-dialect passes and fails closed across dialects.
+priv fn lower_null_treatment(
+    mut store: bloodglot.ir.Store,
+    call: bloodglot.ir.ExprId,
+    treatment: bloodglot.ir.NullTreatment,
+    inside: bool,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if opts.source_dialect != opts.target_dialect {
+        return .Err(not_portable(span, "IGNORE NULLS and RESPECT NULLS are not portable across dialects"))
+    }
+    let weight = 1 + get_weight(weights, call)
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.NullTreatment { call, treatment, inside }, span)?
+    set_weight(mut weights, id, weight)
+    .Ok(id)
+}
+
+/// Lowers SELECT * EXCEPT / REPLACE star edits when both dialects share star edit semantics.
+priv fn lower_edited_star(
+    mut store: bloodglot.ir.Store,
+    qualifier: bloodglot.ir.SymId,
+    quoted: bool,
+    index: u32,
+    opts: Options,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some(edits) = store.star_edits.get_cloned(index.to_u64()) else { return .Err(not_portable(span, "star edits are missing")) }
+    if opts.source_dialect != opts.target_dialect {
+        let shares = bloodglot.dialect.shares_star_edits(opts.source_dialect) && bloodglot.dialect.shares_star_edits(opts.target_dialect)
+        let replaces = edits.replaced.len == 0 || bloodglot.dialect.supports_star_replace(opts.target_dialect)
+        if !shares || !replaces { return .Err(not_portable(span, "target dialect cannot leave out or replace columns of a star")) }
+    }
+
+    let weight = 1 + edits.excluded.len.to_u64()
+    let mapped: Vec<bloodglot.ir.ProjectItem> = []
+    let start = edits.replaced.start.to_u64()
+    for offset in 0..edits.replaced.len.to_u64() {
+        let item = store.project_items[start + offset]
+        item.expr = map_expr(expr_map, item.expr)
+        weight += get_weight(weights, item.expr)
+        mapped.push(item)
+    }
+    charge_tree_weight(mut store, weight, span)?
+    if !store.budget.charge(1) {
+        return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output expression node budget exceeded" })
+    }
+    edits.replaced = store.push_project_items(mapped)
+    let id = store.push_edited_star(qualifier, quoted, edits, span)
+    set_weight(mut weights, id, weight)
+    .Ok(id)
+}
+
+/// Reports whether a relation reads directly from one physical base table (not a CTE).
+priv fn reads_one_base_table(store: bloodglot.ir.Store, root: bloodglot.ir.RelId) -> bool {
+    let current = root
+    while store.rel_at(current) is .Some(.Filter { input, .. }) { current = input }
+    let .Some(.TableScan { spec_idx }) = store.rel_at(current) else { return false }
+    let .Some(scan) = store.table_scan_at(spec_idx) else { return false }
+    if !scan.schema.is_none() { return true }
+
+    let name = if store.interner.resolve(scan.table) is .Some(text) { ascii_upper_str(text) } else { "" }
+    for cte in store.cte_defs {
+        if store.interner.resolve(cte.name) is .Some(text) && ascii_upper_str(text) == name { return false }
+    }
+    true
+}
+
+/// Verifies that cross-dialect star edits only appear over a single physical base table.
+priv fn check_edited_stars(
+    store: bloodglot.ir.Store,
+    input: bloodglot.ir.RelId,
+    items: bloodglot.ir.ListRange,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.source_dialect == opts.target_dialect { return .Ok(()) }
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        let .Some(.Star { edits, .. }) = store.expr_at(store.project_items[start + offset].expr) else { continue }
+        if store.changes_star_columns(edits) && !reads_one_base_table(store, input) {
+            return .Err(not_portable(span, "star edits are portable only over one base table, whose column names are unique"))
+        }
+    }
+    .Ok(())
+}
+
+/// Checks whether both source and target dialects share LATERAL derived-table support.
+priv fn check_lateral_dialects(opts: Options, span: bloodglot.ir.Span) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.source_dialect == opts.target_dialect { return .Ok(()) }
+    let shares = bloodglot.dialect.shares_lateral_subquery(opts.source_dialect) && bloodglot.dialect.shares_lateral_subquery(opts.target_dialect)
+    if shares { .Ok(()) } else { .Err(not_portable(span, "LATERAL derived table has no proven equivalent on the target dialect")) }
+}
+
+/// Validates cross-dialect join forms when the right side contains a LATERAL derived table.
+priv fn check_lateral_join(
+    store: bloodglot.ir.Store,
+    join: bloodglot.ir.JoinSpec,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.source_dialect == opts.target_dialect { return .Ok(()) }
+    let first = join.right
+    while store.rel_at(first) is .Some(.Join { spec_idx }) && store.join_spec_at(spec_idx) is .Some(nested) { first = nested.left }
+    let scan = if store.rel_at(first) is .Some(.RenameColumns { input, .. }) { input } else { first }
+    if !(store.rel_at(scan) is .Some(.SubqueryScan { lateral: true, .. })) { return .Ok(()) }
+
+    let has_condition = !join.condition.is_none()
+    let is_portable = match join.kind {
+        .Cross => true,
+        .Inner | .Left => has_condition && opts.target_dialect != .Trino,
+        _ => false,
+    }
+    if first == join.right && is_portable { .Ok(()) } else { .Err(not_portable(span, "this join with a LATERAL derived table is not portable across dialects")) }
+}
+
+/// Reports whether source and target share identical NATURAL JOIN matching semantics.
+priv fn keeps_natural_join(opts: Options) -> bool {
+    opts.source_dialect == opts.target_dialect || (is_spark_family(opts.source_dialect) && is_spark_family(opts.target_dialect))
+}
+
+/// Reports whether all leaf inputs of a join tree are single physical base tables.
+priv fn joins_base_tables(store: bloodglot.ir.Store, join: bloodglot.ir.JoinSpec) -> bool {
+    let work: Vec<bloodglot.ir.RelId> = [join.left, join.right]
+    while (try work.pop()).ok() is .Some(current) {
+        if store.rel_at(current) is .Some(.Join { spec_idx }) && store.join_spec_at(spec_idx) is .Some(nested) {
+            work.push(nested.left)
+            work.push(nested.right)
+        } else if !reads_one_base_table(store, current) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates cross-dialect portability of a NATURAL JOIN.
+priv fn check_natural_join(
+    store: bloodglot.ir.Store,
+    join: bloodglot.ir.JoinSpec,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if keeps_natural_join(opts) { return .Ok(()) }
+    let matches_same_names = bloodglot.dialect.ignores_column_case(opts.source_dialect) && bloodglot.dialect.ignores_column_case(opts.target_dialect)
+    let has_kind = join.kind != .Full || opts.target_dialect != .MySQL
+    if matches_same_names && has_kind && joins_base_tables(store, join) { return .Ok(()) }
+    .Err(not_portable(span, "NATURAL JOIN can match other columns on the target dialect"))
+}
+
+/// Rejects unqualified SELECT * over a NATURAL JOIN across dialects with different column ordering.
+priv fn check_natural_star(
+    store: bloodglot.ir.Store,
+    input: bloodglot.ir.RelId,
+    items: bloodglot.ir.ListRange,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if keeps_natural_join(opts) || !store.joins_naturally(input) { return .Ok(()) }
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        if store.expr_at(store.project_items[start + offset].expr) is .Some(.Star { qualifier, .. }) && qualifier.is_none() {
+            return .Err(not_portable(span, "SELECT * over a NATURAL JOIN orders its columns by dialect"))
+        }
+    }
+    .Ok(())
+}

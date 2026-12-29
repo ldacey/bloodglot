@@ -1,0 +1,304 @@
+/// Built-in DataStage function lowering, condition coercion, and vendor operator helpers.
+namespace bloodglot.frontend.datastage
+
+/// Verifies exact argument count and records an ArityInvalid diagnostic on mismatch.
+priv fn require_arity(
+    mut parser: Parser,
+    args_len: u64,
+    expected: u64,
+    span: bloodglot.ir.Span,
+    name: view str,
+) -> bool {
+    if args_len != expected {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, span, "invalid argument count for DataStage function $name"))
+        return false
+    }
+    true
+}
+
+/// Records a FunctionUnsupported diagnostic at span.
+priv fn push_unsupported(mut parser: Parser, span: bloodglot.ir.Span, message: str) {
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, span, message))
+}
+
+/// Extracts the interned symbol of a StringLit expression if present.
+priv fn string_literal_symbol(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<bloodglot.ir.SymId> {
+    match store.expr_at(id) {
+        .Some(.StringLit { text, .. }) => .Some(text),
+        _ => .None,
+    }
+}
+
+/// Counts Unicode scalar values in an interned symbol.
+priv fn literal_char_count(store: bloodglot.ir.Store, symbol: bloodglot.ir.SymId) -> u64 {
+    let .Some(text) = store.interner.resolve(symbol) else { return 0 }
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+/// Coerces a non-boolean DataStage condition expression into `expr <> 0`.
+priv fn coerce_condition(mut store: bloodglot.ir.Store, condition: bloodglot.ir.ExprId) -> bloodglot.ir.ExprId {
+    if bloodglot.ir.is_boolean_predicate(store, condition) { return condition }
+    let span = store.expr_span_at(condition) ?? bloodglot.ir.Span.new(0, 0)
+    let zero = store.push_expr(.IntLit { value: 0 }, span)
+    store.push_expr(.Binary { op: .Neq, left: condition, right: zero }, span)
+}
+
+/// Builds `COALESCE(CAST(value AS VARCHAR), '')` for NullToEmpty and Cats lowering.
+priv fn push_empty_if_null(
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId {
+    let text_type = store.push_type(.Varchar { max_len: 0 })
+    let as_text = store.push_expr(.Cast { expr: value, target_type: text_type, try_cast: false }, span)
+    let empty_symbol = store.interner.intern("")
+    let empty = store.push_expr(.StringLit { text: empty_symbol, national: false }, span)
+    let range = store.push_expr_list([as_text, empty])
+    store.push_expr(.Coalesce { args: range }, span)
+}
+
+/// Lowers 2- and 3-argument DataStage Trim calls with character and mode options.
+priv fn build_char_trim(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() < 2 || args.len() > 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, span, "Trim requires 1 to 3 arguments"))
+        return .None
+    }
+    let .Some(trim_char) = string_literal_symbol(store, args[1]) else {
+        push_unsupported(mut parser, span, "DataStage Trim character must be a string literal")
+        return .None
+    }
+
+    let option = if args.len() == 2 {
+        "R"
+    } else if string_literal_symbol(store, args[2]) is .Some(symbol) {
+        if store.interner.resolve(symbol) is .Some(text) { text.to_owned() } else { "" }
+    } else {
+        ""
+    }
+    let whitespace_op: Option<bloodglot.ir.VendorOp> = match option {
+        "D" => .Some(.DsTrim { collapse_tabs: parser.collapse_tabs }),
+        "E" => .Some(.DsTrimB { trim_tabs: parser.collapse_tabs }),
+        "F" => .Some(.DsTrimF { trim_tabs: parser.collapse_tabs }),
+        _ => .None,
+    }
+    if whitespace_op is .Some(op) {
+        let range = store.push_expr_list([args[0]])
+        return .Some(store.push_vendor(op, range, span))
+    }
+    if literal_char_count(store, trim_char) != 1 {
+        push_unsupported(mut parser, span, "DataStage Trim character must be exactly one character")
+        return .None
+    }
+
+    match option {
+        "L" => .Some(store.push_expr(.Trim { expr: args[0], chars: args[1], mode: .Leading }, span)),
+        "T" => .Some(store.push_expr(.Trim { expr: args[0], chars: args[1], mode: .Trailing }, span)),
+        "B" => .Some(store.push_expr(.Trim { expr: args[0], chars: args[1], mode: .Both }, span)),
+        "A" => {
+            let text_type = store.push_type(.Varchar { max_len: 0 })
+            let as_text = store.push_expr(.Cast { expr: args[0], target_type: text_type, try_cast: false }, span)
+            let empty_symbol = store.interner.intern("")
+            let empty = store.push_expr(.StringLit { text: empty_symbol, national: false }, span)
+            let range = store.push_expr_list([as_text, args[1], empty])
+            .Some(store.push_expr(.BuiltinCall { kind: .Replace, distinct: false, args: range }, span))
+        },
+        "R" => {
+            let range = store.push_expr_list([args[0]])
+            .Some(store.push_vendor(.DsTrimChar { trim_char }, range, span))
+        },
+        _ => {
+            push_unsupported(mut parser, span, "unsupported or dynamic DataStage Trim option")
+            .None
+        },
+    }
+}
+
+/// Lowers 3-argument DataStage Ereplace calls while failing closed on unsupported options.
+priv fn build_ereplace(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() > 3 {
+        push_unsupported(mut parser, span, "Ereplace occurrence and begin arguments are not supported")
+        return .None
+    }
+    if !require_arity(mut parser, args.len(), 3, span, "Ereplace") { return .None }
+    if string_literal_symbol(store, args[1]) is .Some(symbol) {
+        if literal_char_count(store, symbol) == 0 {
+            push_unsupported(mut parser, span, "Ereplace with an empty substring prefixes text and is not supported")
+            return .None
+        }
+    }
+    let range = store.push_expr_list(args)
+    .Some(store.push_expr(.BuiltinCall { kind: .Replace, distinct: false, args: range }, span))
+}
+
+/// Lowers DataStage Field calls into the DsField vendor operator.
+priv fn build_field(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() == 4 {
+        if !(store.expr_at(args[3]) is .Some(.IntLit { value: 1 })) {
+            push_unsupported(mut parser, span, "Field group count other than literal 1 is not supported")
+            return .None
+        }
+    } else if !require_arity(mut parser, args.len(), 3, span, "Field") {
+        return .None
+    }
+    if string_literal_symbol(store, args[1]) is .Some(symbol) {
+        if literal_char_count(store, symbol) != 1 {
+            push_unsupported(mut parser, span, "Field delimiter must be exactly one character")
+            return .None
+        }
+    }
+    let range = store.push_expr_list([args[0], args[1], args[2]])
+    .Some(store.push_vendor(.DsField, range, span))
+}
+
+/// Lowers a DataStage Lookup call into a LookupJoin stage requirement and StageHole placeholder.
+priv fn build_lookup(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() < 2 || args.len() > 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Lookup requires 2 or 3 arguments"))
+        return .None
+    }
+    let stage_id = parser.next_stage_id
+    parser.next_stage_id += 1
+    let rel_sym = match store.expr_at(args[0]) {
+        .Some(.Ident { name, .. }) => name,
+        .Some(.StringLit { text, .. }) => text,
+        _ => store.interner.intern("lookup_relation"),
+    }
+    let default_expr = if args.len() >= 3 { args[2] } else { bloodglot.ir.EXPR_NONE }
+    parser.stages.push(.LookupJoin { stage_id, relation: rel_sym, key_expr: args[1], default_expr, return_expr: bloodglot.ir.EXPR_NONE, span: call_span })
+    .Some(store.push_vendor(.StageHole { stage_id }, bloodglot.ir.LIST_EMPTY, call_span))
+}
+
+/// Lowers a direct builtin call with exact arity checking.
+priv fn lower_simple_builtin(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    expected: u64,
+    name: view str,
+    kind: bloodglot.ir.BuiltinFunc,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), expected, call_span, name) { return .None }
+    let range = store.push_expr_list(args)
+    .Some(store.push_expr(.BuiltinCall { kind, distinct: false, args: range }, call_span))
+}
+
+/// Dispatches a parsed DataStage function call to canonical IR or vendor operators.
+priv fn lower_ds_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match upper {
+        "TRIM" => {
+            if args.len() == 1 {
+                let range = store.push_expr_list(args)
+                return .Some(store.push_vendor(.DsTrim { collapse_tabs: parser.collapse_tabs }, range, call_span))
+            }
+            build_char_trim(mut parser, mut store, args, call_span)
+        },
+        "TRIMB" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "TrimB") { return .None }
+            let range = store.push_expr_list(args)
+            .Some(store.push_vendor(.DsTrimB { trim_tabs: parser.collapse_tabs }, range, call_span))
+        },
+        "TRIMF" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "TrimF") { return .None }
+            let range = store.push_expr_list(args)
+            .Some(store.push_vendor(.DsTrimF { trim_tabs: parser.collapse_tabs }, range, call_span))
+        },
+        "NULLTOZERO" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "NullToZero") { return .None }
+            let zero = store.push_expr(.IntLit { value: 0 }, call_span)
+            let range = store.push_expr_list([args[0], zero])
+            .Some(store.push_expr(.Coalesce { args: range }, call_span))
+        },
+        "NULLTOVALUE" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "NullToValue") { return .None }
+            let range = store.push_expr_list(args)
+            .Some(store.push_expr(.Coalesce { args: range }, call_span))
+        },
+        "NULLTOEMPTY" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "NullToEmpty") { return .None }
+            .Some(push_empty_if_null(mut store, args[0], call_span))
+        },
+        "EMPTYTONULL" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "EmptyToNull") { return .None }
+            let empty_symbol = store.interner.intern("")
+            let empty = store.push_expr(.StringLit { text: empty_symbol, national: false }, call_span)
+            .Some(store.push_expr(.NullIf { left: args[0], right: empty }, call_span))
+        },
+        "EREPLACE" => build_ereplace(mut parser, mut store, args, call_span),
+        "FIELD" => build_field(mut parser, mut store, args, call_span),
+        "SUBSTRINGS" => {
+            if !require_arity(mut parser, args.len(), 3, call_span, "Substrings") { return .None }
+            let range = store.push_expr_list(args)
+            .Some(store.push_vendor(.DsSubstring, range, call_span))
+        },
+        "CATS" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "Cats") { return .None }
+            let left = push_empty_if_null(mut store, args[0], call_span)
+            let right = push_empty_if_null(mut store, args[1], call_span)
+            let range = store.push_expr_list([left, right])
+            .Some(store.push_expr(.BuiltinCall { kind: .Concat, distinct: false, args: range }, call_span))
+        },
+        "ISNULL" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "IsNull") { return .None }
+            .Some(store.push_expr(.IsNull { expr: args[0], negated: false }, call_span))
+        },
+        "ISNOTNULL" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, "IsNotNull") { return .None }
+            .Some(store.push_expr(.IsNull { expr: args[0], negated: true }, call_span))
+        },
+        "CHAR" => lower_simple_builtin(mut parser, mut store, args, 1, "Char", .Chr, call_span),
+        "STR" => lower_simple_builtin(mut parser, mut store, args, 2, "Str", .Repeat, call_span),
+        "UPCASE" => lower_simple_builtin(mut parser, mut store, args, 1, "UpCase", .Upper, call_span),
+        "DOWNCASE" => lower_simple_builtin(mut parser, mut store, args, 1, "DownCase", .Lower, call_span),
+        "LEFT" => lower_simple_builtin(mut parser, mut store, args, 2, "Left", .Left, call_span),
+        "RIGHT" => lower_simple_builtin(mut parser, mut store, args, 2, "Right", .Right, call_span),
+        "LEN" => lower_simple_builtin(mut parser, mut store, args, 1, "Len", .Length, call_span),
+        "LOOKUP" => build_lookup(mut parser, mut store, args, call_span),
+        _ => {
+            push_unsupported(mut parser, call_span, "unsupported DataStage function: $upper")
+            let callee = store.interner.intern(upper)
+            let range = store.push_expr_list(args)
+            .Some(store.push_dynamic_call(
+                bloodglot.ir.DynamicCallSpec {
+                    catalog: bloodglot.ir.SYM_NONE
+                    catalog_quoted: false
+                    schema: bloodglot.ir.SYM_NONE
+                    schema_quoted: false
+                    callee
+                    callee_quoted: false
+                    distinct: false
+                    args: range
+                },
+                call_span
+            ))
+        },
+    }
+}

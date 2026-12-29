@@ -1,0 +1,193 @@
+/// Lowering and portability checks for table-valued functions (UNNEST, EXPLODE, generators).
+namespace bloodglot.rewrite
+
+/// Reports whether an uppercase generator name is shared identically across Databricks and Spark.
+priv fn is_shared_spark_generator(upper_name: view str) -> bool {
+    match upper_name {
+        "EXPLODE" | "EXPLODE_OUTER" | "POSEXPLODE" | "POSEXPLODE_OUTER" | "INLINE" | "INLINE_OUTER" | "RANGE" => true,
+        _ => false,
+    }
+}
+
+/// Returns the uppercased unqualified name of a table function, or empty if qualified or quoted.
+priv fn called_name(store: bloodglot.ir.Store, function: bloodglot.ir.TableScanSpec) -> str {
+    if !function.schema.is_none() || function.table_quoted { return "" }
+    if store.interner.resolve(function.table) is .Some(name) { ascii_upper_str(name) } else { "" }
+}
+
+/// Reports whether a table-valued function call references any columns, stars, or subqueries.
+priv fn reads_columns(store: bloodglot.ir.Store, called: bloodglot.ir.TableFunctionSpec, spec: bloodglot.dialect.Spec) -> bool {
+    let key = store.sip_key()
+    let columns = bloodglot.ir.UniqueStrs.with_key(key)
+    let stars = bloodglot.ir.UniqueStrs.with_key(key)
+    let subqueries: Vec<bloodglot.ir.RelId> = []
+    for value in store.table_function_values(called) {
+        bloodglot.resolve.collect_expr_columns_for_spec(store, value, spec, mut columns, mut stars, mut subqueries)
+    }
+    !columns.is_empty() || !stars.is_empty() || !subqueries.is_empty()
+}
+
+/// Remaps all expression arguments inside a table-valued function argument list.
+priv fn map_table_args(
+    mut store: bloodglot.ir.Store,
+    args: bloodglot.ir.ListRange,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+) -> bloodglot.ir.ListRange {
+    let mapped: Vec<bloodglot.ir.TableArg> = []
+    let start = args.start.to_u64()
+    for offset in 0..args.len.to_u64() {
+        let arg = store.table_args[start + offset]
+        arg.values = store.push_expr_list(map_list(store, expr_map, arg.values))
+        mapped.push(arg)
+    }
+    store.push_table_args(mapped)
+}
+
+/// Builds a FunctionUnsupported diagnostic for non-portable table functions.
+priv fn no_proven_function(span: bloodglot.ir.Span) -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic {
+        code: .FunctionUnsupported
+        span
+        message: "table function has no equivalent with proven rows on the target dialect"
+    }
+}
+
+/// Translates element-unnesting table functions (UNNEST <-> EXPLODE) across DuckDB, BigQuery, Databricks, and Spark.
+priv fn lower_element_function(
+    mut store: bloodglot.ir.Store,
+    called: bloodglot.ir.TableFunctionSpec,
+    spec_idx: u32,
+    opts: Options,
+    source_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.TableFunctionSpec, bloodglot.ir.Diagnostic> {
+    let source = opts.source_dialect
+    let target = opts.target_dialect
+    let name = called_name(store, called.function)
+    let splits_elements = match source {
+        .DuckDb | .BigQuery => name == "UNNEST",
+        .Databricks | .Spark => name == "EXPLODE",
+        _ => false,
+    }
+    let is_plain = called.args.len == 1
+        && store.table_args[called.args.start.to_u64()].style == .Positional
+        && called.numbering == .None
+        && !called.wrapped
+        && !called.function.alias.is_none()
+    if !splits_elements || !is_plain || !(target == .DuckDb || is_spark_family(target)) {
+        return .Err(no_proven_function(span))
+    }
+
+    let lowered = called
+    if called.column_aliases.len == 0 {
+        if is_spark_family(source) { return .Err(no_proven_function(span)) }
+        let column = store.push_expr_budgeted(.Ident { name: called.function.alias, quoted: called.function.alias_quoted }, span)?
+        lowered.column_aliases = store.push_expr_list([column])
+        if source == .BigQuery {
+            lowered.function.alias = store.interner.intern("_u${spec_idx + 1}")
+            lowered.function.alias_quoted = false
+        }
+    } else if called.column_aliases.len != 1 {
+        return .Err(no_proven_function(span))
+    }
+    lowered.function.table = store.interner.intern(if target == .DuckDb { "UNNEST" } else { "EXPLODE" })
+    lowered.lateral = is_spark_family(target) && reads_columns(store, called, source_spec)
+    .Ok(lowered)
+}
+
+/// Lowers a TableFunction relational node and remaps its arguments.
+priv fn lower_table_function(
+    mut store: bloodglot.ir.Store,
+    spec_idx: u32,
+    opts: Options,
+    source_spec: bloodglot.dialect.Spec,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.RelId, bloodglot.ir.Diagnostic> {
+    let .Some(called) = store.table_function_at(spec_idx) else { return .Err(no_proven_function(span)) }
+    let source = opts.source_dialect
+    let target = opts.target_dialect
+    let keeps_function = source == target
+        || (is_spark_family(source) && is_spark_family(target) && is_shared_spark_generator(called_name(store, called.function)))
+    let lowered = if keeps_function { called } else { lower_element_function(mut store, called, spec_idx, opts, source_spec, span)? }
+    lowered.args = map_table_args(mut store, called.args, expr_map)
+    store.push_table_function_budgeted(lowered, span)
+}
+
+/// Rejects correlated lateral table functions in leading FROM position on Spark-family targets.
+priv fn check_leading_function(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.RelId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.source_dialect == opts.target_dialect || !is_spark_family(opts.target_dialect) { return .Ok(()) }
+    let current = root
+    loop {
+        match store.rel_at(current) {
+            .Some(.Filter { input, .. }) | .Some(.Aggregate { input, .. }) | .Some(.Windows { input, .. }) => { current = input },
+            .Some(.Join { spec_idx }) => {
+                let .Some(join) = store.join_spec_at(spec_idx) else { return .Ok(()) }
+                current = join.left
+            },
+            .Some(.TableFunction { spec_idx }) => {
+                let is_correlated = store.table_function_at(spec_idx) is .Some(called) && called.lateral
+                return if is_correlated && !is_spark_family(opts.source_dialect) { .Err(no_proven_function(span)) } else { .Ok(()) }
+            },
+            _ => { return .Ok(()) },
+        }
+    }
+}
+
+/// Rejects BigQuery SELECT * over UNNEST table functions when lowering to other dialects.
+priv fn check_expanded_elements(
+    store: bloodglot.ir.Store,
+    root: bloodglot.ir.RelId,
+    items: bloodglot.ir.ListRange,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.source_dialect != .BigQuery || opts.target_dialect == .BigQuery { return .Ok(()) }
+    let start = items.start.to_u64()
+    let has_star = false
+    for offset in 0..items.len.to_u64() {
+        if store.expr_at(store.project_items[start + offset].expr) is .Some(.Star { .. }) { has_star = true }
+    }
+    if !has_star { return .Ok(()) }
+
+    let work: Vec<bloodglot.ir.RelId> = [root]
+    while (try work.pop()).ok() is .Some(current) {
+        match store.rel_at(current) {
+            .Some(.Filter { input, .. }) | .Some(.Aggregate { input, .. }) | .Some(.Windows { input, .. }) => { work.push(input) },
+            .Some(.Join { spec_idx }) => {
+                if store.join_spec_at(spec_idx) is .Some(join) {
+                    work.push(join.right)
+                    work.push(join.left)
+                }
+            },
+            .Some(.TableFunction { .. }) => { return .Err(no_proven_function(span)) },
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+/// Validates cross-dialect join types on the right side when joining a table-valued function.
+priv fn check_joined_function(
+    store: bloodglot.ir.Store,
+    join: bloodglot.ir.JoinSpec,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.source_dialect == opts.target_dialect { return .Ok(()) }
+    if store.rel_at(join.right) is .Some(.Join { .. }) { return check_leading_function(store, join.right, opts, span) }
+    if !(store.rel_at(join.right) is .Some(.TableFunction { .. })) { return .Ok(()) }
+
+    let has_condition = !join.condition.is_none() || join.using_cols.len > 0
+    let is_portable = match join.kind {
+        .Cross => true,
+        .Inner | .Left => has_condition,
+        _ => false,
+    }
+    if is_portable { .Ok(()) } else { .Err(no_proven_function(span)) }
+}

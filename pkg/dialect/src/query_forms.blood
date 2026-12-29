@@ -1,0 +1,102 @@
+/// Dialect rules for lambdas, null treatment, star edits, lateral subqueries, and column naming.
+namespace bloodglot.dialect
+
+/// Reports whether a dialect writes a lambda argument with an arrow.
+pub fn supports_arrow_lambda(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Databricks | .Spark | .Trino | .Snowflake | .ClickHouse => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a DuckDB function reads an arrow argument as a lambda and not as a JSON path.
+pub fn takes_lambda(upper_name: view str) -> bool {
+    match upper_name {
+        "LIST_TRANSFORM" | "ARRAY_TRANSFORM" | "LIST_APPLY" | "ARRAY_APPLY" | "APPLY" | "LIST_FILTER"
+        | "ARRAY_FILTER" | "FILTER" | "LIST_REDUCE" | "ARRAY_REDUCE" | "REDUCE" | "INVOKE" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect accepts IGNORE NULLS and RESPECT NULLS on a function call.
+pub fn supports_null_treatment(kind: Kind) -> bool {
+    match kind {
+        .Postgres | .MySQL | .SQLite | .Hive | .SapOpenSql => false,
+        _ => true,
+    }
+}
+
+/// Reports whether IGNORE NULLS can end the argument list of a call.
+pub fn treats_nulls_inside_call(kind: Kind) -> bool {
+    match kind {
+        .TSql | .Trino | .Databricks | .Spark => false,
+        _ => supports_null_treatment(kind),
+    }
+}
+
+/// Returns the word that leaves columns out of a star, or an empty string when there is none.
+pub fn star_exclusion_word(kind: Kind) -> str {
+    match kind {
+        .DuckDb | .Snowflake => "EXCLUDE",
+        .BigQuery | .Databricks | .Spark | .ClickHouse => "EXCEPT",
+        _ => "",
+    }
+}
+
+/// Reports whether a dialect replaces column values inside a star.
+pub fn supports_star_replace(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Snowflake | .BigQuery | .ClickHouse => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a star with edits drops or replaces the same columns as in the other listed dialects.
+pub fn shares_star_edits(kind: Kind) -> bool {
+    kind != .ClickHouse && star_exclusion_word(kind) != ""
+}
+
+/// Reports whether a dialect accepts LATERAL in front of a derived table.
+pub fn supports_lateral_subquery(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .Databricks | .Spark | .Snowflake | .Trino | .MySQL | .Oracle | .Db2 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a LATERAL derived table returns the same rows as on the other listed dialects.
+pub fn shares_lateral_subquery(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .Databricks | .Spark | .Trino => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect joins on every shared column name with NATURAL JOIN.
+pub fn supports_natural_join(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Postgres | .Databricks | .Spark | .Snowflake | .Oracle | .MySQL | .SQLite | .Redshift | .Netezza => true,
+        _ => false,
+    }
+}
+
+/// Reports whether column names match without regard to case, quoted or not.
+pub fn ignores_column_case(kind: Kind) -> bool {
+    match kind {
+        .DuckDb | .Databricks | .Spark | .MySQL | .SQLite => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a column in parentheses gives its name to the output column.
+pub fn names_through_parentheses(kind: Kind) -> bool {
+    match kind {
+        .Snowflake | .Oracle | .MySQL | .Db2 | .Teradata | .SapOpenSql | .Netezza => false,
+        _ => true,
+    }
+}
+
+/// Reports whether a cast of a column gives the column name to the output column.
+pub fn names_through_cast(kind: Kind) -> bool {
+    kind == .Postgres || kind == .Redshift || kind == .Databricks || kind == .Spark
+}

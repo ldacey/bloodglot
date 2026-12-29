@@ -1,0 +1,337 @@
+/// Built-in SAP Data Services ATL function lowering helpers.
+namespace bloodglot.frontend.atl
+
+/// Verifies exact argument count and records an ArityInvalid diagnostic on mismatch.
+priv fn require_arity(
+    mut parser: Parser,
+    args_len: u64,
+    expected: u64,
+    span: bloodglot.ir.Span,
+    name: view str,
+) -> bool {
+    if args_len != expected {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, span, "invalid argument count for BODS ATL function $name"))
+        return false
+    }
+    true
+}
+
+/// Coerces integer literal condition operands in BODS `ifthenelse`/`decode` to boolean literals.
+priv fn coerce_cond_expr(mut store: bloodglot.ir.Store, cond: bloodglot.ir.ExprId) -> bloodglot.ir.ExprId {
+    let span = store.expr_span_at(cond) ?? bloodglot.ir.Span.new(0, 0)
+    if bloodglot.ir.signed_int_literal(store, cond) is .Some(value) {
+        return store.push_expr(.BoolLit { value: value != 0 }, span)
+    }
+    cond
+}
+
+/// Builds a space-and-tab trim expression for BODS `ltrim_blanks` and `rtrim_blanks`.
+priv fn build_blank_trim(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    target_expr: bloodglot.ir.ExprId,
+    mode: bloodglot.ir.TrimMode,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let sp_sym = store.interner.intern(" ")
+    let sp_lit = store.push_expr(.StringLit { text: sp_sym, national: false }, span)
+    let nine_lit = store.push_expr(.IntLit { value: 9 }, span)
+    let chr_range = store.push_expr_list([nine_lit])
+    let tab_expr = store.push_expr(.BuiltinCall { kind: .Chr, distinct: false, args: chr_range }, span)
+    let chars_expr = store.push_expr(.Binary { op: .Concat, left: sp_lit, right: tab_expr }, span)
+    let id = store.push_expr(.Trim { expr: target_expr, chars: chars_expr, mode }, span)
+    if !record_weight(mut parser, id, 5 + get_weight(parser, target_expr), span) { return .None }
+    .Some(id)
+}
+
+/// Lowers BODS `decode(c1, v1, ..., default)` into a searched CASE expression.
+priv fn lower_decode(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() < 3 || args.len() % 2 == 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "BODS decode requires odd argument count >= 3 (condition/value pairs plus default)"))
+        return .None
+    }
+    let pair_count = (args.len() - 1) / 2
+    let branch_list: Vec<bloodglot.ir.CaseBranch> = []
+    for p_idx in 0..pair_count {
+        let c_expr = coerce_cond_expr(mut store, args[p_idx * 2])
+        branch_list.push(bloodglot.ir.CaseBranch { when_expr: c_expr, then_expr: args[p_idx * 2 + 1] })
+    }
+    let branches = store.push_case_branches(branch_list)
+    let id = store.push_case(
+        bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: args[args.len() - 1] },
+        call_span
+    )
+    if !record_weight(mut parser, id, 1 + args_weight, call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers BODS `substr(s, start, len)` normalizing start index 0 to 1.
+priv fn lower_substr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 3, call_span, "substr") { return .None }
+    let start_raw = args[1]
+    let (norm_start, extra_w): (bloodglot.ir.ExprId, u64) = match bloodglot.ir.signed_int_literal(store, start_raw) {
+        .Some(0) => (store.push_expr(.IntLit { value: 1 }, call_span), 1),
+        .Some(_) => (start_raw, 0),
+        .None => {
+            let zero_lit = store.push_expr(.IntLit { value: 0 }, call_span)
+            let one_lit = store.push_expr(.IntLit { value: 1 }, call_span)
+            let cond_eq = store.push_expr(.Binary { op: .Eq, left: start_raw, right: zero_lit }, call_span)
+            let br = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_eq, then_expr: one_lit }])
+            let guarded = store.push_case(
+                bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: br, else_expr: start_raw },
+                call_span
+            )
+            (guarded, 4 + get_weight(parser, start_raw))
+        },
+    }
+    let range = store.push_expr_list([args[0], norm_start, args[2]])
+    let id = store.push_expr(.Substring { args: range }, call_span)
+    if !record_weight(mut parser, id, 1 + args_weight + extra_w, call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers BODS `cast(expr, 'type_spec')` with dotted date normalization when casting to Date/Timestamp.
+priv fn lower_cast(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 2, call_span, "cast") { return .None }
+    let type_arg = bloodglot.ir.unwrap_group_expr(store, args[1])
+    let .Some(.StringLit { text: type_sym, .. }) = store.expr_at(type_arg) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, call_span, "BODS cast requires a string-literal type specification"))
+        return .None
+    }
+    let raw_type_str = if store.interner.resolve(type_sym) is .Some(ts) { ts.to_owned() } else { "" }
+    let .Some(dtype) = parse_bods_type(raw_type_str) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, call_span, "unsupported BODS cast data type: $raw_type_str"))
+        return .None
+    }
+    let cast_input = if dtype == .Date || dtype == .Timestamp {
+        let .Some(norm) = normalize_atl_date_operand(mut parser, mut store, args[0], call_span) else { return .None }
+        norm
+    } else {
+        args[0]
+    }
+    let tid = store.push_type(dtype)
+    let id = store.push_expr(.Cast { expr: cast_input, target_type: tid, try_cast: false }, call_span)
+    if !record_weight(mut parser, id, 1 + get_weight(parser, cast_input), call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers BODS `to_date(expr, 'fmt')` for supported ISO and dotted BODS format strings.
+priv fn lower_to_date(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 2, call_span, "to_date") { return .None }
+    let fmt_arg = bloodglot.ir.unwrap_group_expr(store, args[1])
+    let .Some(.StringLit { text: fmt_sym, .. }) = store.expr_at(fmt_arg) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "unsupported BODS ATL function: TO_DATE"))
+        return .None
+    }
+    let raw_fmt = if store.interner.resolve(fmt_sym) is .Some(fs) { bloodglot.ir.ascii_upper(fs.trim()) } else { "" }
+    let target_dt: Option<bloodglot.ir.DataType> = match raw_fmt {
+        "YYYY.MM.DD" | "YYYY-MM-DD" => .Some(.Date),
+        "YYYY.MM.DD HH24:MI:SS" | "YYYY-MM-DD HH24:MI:SS" => .Some(.Timestamp),
+        _ => .None,
+    }
+    let .Some(dtype) = target_dt else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "unsupported BODS ATL function: TO_DATE"))
+        return .None
+    }
+    let .Some(norm) = normalize_atl_date_operand(mut parser, mut store, args[0], call_span) else { return .None }
+    let tid = store.push_type(dtype)
+    let id = store.push_expr(.Cast { expr: norm, target_type: tid, try_cast: false }, call_span)
+    if !record_weight(mut parser, id, 1 + get_weight(parser, norm), call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers a direct builtin ATL function with exact arity checking and weight accounting.
+priv fn lower_simple_builtin(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    expected: u64,
+    name: view str,
+    kind: bloodglot.ir.BuiltinFunc,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), expected, call_span, name) { return .None }
+    let range = store.push_expr_list(args)
+    let id = store.push_expr(.BuiltinCall { kind, distinct: false, args: range }, call_span)
+    if !record_weight(mut parser, id, 1 + args_weight, call_span) { return .None }
+    .Some(id)
+}
+
+/// Lowers BODS `ltrim`, `rtrim`, `round`, `trunc`, `lpad`, `rpad`, and `index`.
+priv fn lower_atl_string_or_math(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    args_weight: u64,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    match upper_name {
+        "LTRIM" | "RTRIM" => {
+            if args.is_empty() || args.len() > 2 {
+                let label = if upper_name == "LTRIM" { "ltrim" } else { "rtrim" }
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "BODS $label requires 1 or 2 arguments"))
+                return .None
+            }
+            let mode: bloodglot.ir.TrimMode = if upper_name == "LTRIM" { .Leading } else { .Trailing }
+            let chars = if args.len() == 2 { args[1] } else { bloodglot.ir.EXPR_NONE }
+            let id = store.push_expr(.Trim { expr: args[0], chars, mode }, call_span)
+            if !record_weight(mut parser, id, 1 + args_weight, call_span) { return .None }
+            .Some(id)
+        },
+        "ROUND" => {
+            if args.is_empty() || args.len() > 2 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "BODS round requires 1 or 2 arguments"))
+                return .None
+            }
+            let range = store.push_expr_list(args)
+            let id = store.push_expr(.BuiltinCall { kind: .Round, distinct: false, args: range }, call_span)
+            if !record_weight(mut parser, id, 1 + args_weight, call_span) { return .None }
+            .Some(id)
+        },
+        "TRUNC" => {
+            if args.is_empty() || args.len() > 2 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "BODS trunc requires 1 or 2 arguments"))
+                return .None
+            }
+            let trunc_args: Vec<bloodglot.ir.ExprId> = if args.len() == 1 { [args[0], store.push_expr(.IntLit { value: 0 }, call_span)] } else { args }
+            let range = store.push_expr_list(trunc_args)
+            let id = store.push_expr(.BuiltinCall { kind: .Trunc, distinct: false, args: range }, call_span)
+            if !record_weight(mut parser, id, 2 + args_weight, call_span) { return .None }
+            .Some(id)
+        },
+        "LPAD" | "RPAD" => {
+            if args.len() < 2 || args.len() > 3 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "BODS lpad/rpad requires 2 or 3 arguments"))
+                return .None
+            }
+            let pad_args: Vec<bloodglot.ir.ExprId> = if args.len() == 2 {
+                let sp_sym = store.interner.intern(" ")
+                [args[0], args[1], store.push_expr(.StringLit { text: sp_sym, national: false }, call_span)]
+            } else {
+                args
+            }
+            let range = store.push_expr_list(pad_args)
+            let id = store.push_expr(.Pad { args: range, is_left: upper_name == "LPAD" }, call_span)
+            if !record_weight(mut parser, id, 2 + args_weight, call_span) { return .None }
+            .Some(id)
+        },
+        "INDEX" => {
+            if !require_arity(mut parser, args.len(), 3, call_span, "index") { return .None }
+            let start_inner = bloodglot.ir.unwrap_group_expr(store, args[2])
+            if !(store.expr_at(start_inner) is .Some(.IntLit { value: 1 })) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "BODS index() with start offset other than literal 1 cannot lower to 2-argument STRPOS"))
+                return .None
+            }
+            let range = store.push_expr_list([args[0], args[1]])
+            let id = store.push_expr(.BuiltinCall { kind: .StrPosition, distinct: false, args: range }, call_span)
+            if !record_weight(mut parser, id, 1 + args_weight, call_span) { return .None }
+            .Some(id)
+        },
+        _ => {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "unsupported BODS ATL function: $upper_name"))
+            let callee = store.interner.intern(upper_name)
+            let id = store.push_dynamic_call(
+                bloodglot.ir.DynamicCallSpec {
+                    catalog: bloodglot.ir.SYM_NONE
+                    catalog_quoted: false
+                    schema: bloodglot.ir.SYM_NONE
+                    schema_quoted: false
+                    callee
+                    callee_quoted: false
+                    distinct: false
+                    args: store.push_expr_list(args)
+                },
+                call_span
+            )
+            if !record_weight(mut parser, id, 1 + args_weight, call_span) { return .None }
+            .Some(id)
+        },
+    }
+}
+
+/// Dispatches a parsed BODS ATL function call to canonical IR expressions.
+priv fn lower_atl_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    upper_name: view str,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let args_weight: u64 = 0
+    for arg_id in args { args_weight += get_weight(parser, arg_id) }
+
+    match upper_name {
+        "IFTHENELSE" => {
+            if !require_arity(mut parser, args.len(), 3, call_span, "ifthenelse") { return .None }
+            let cond_e = coerce_cond_expr(mut store, args[0])
+            let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_e, then_expr: args[1] }])
+            let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: args[2] }, call_span)
+            if !record_weight(mut parser, id, 1 + args_weight, call_span) { return .None }
+            .Some(id)
+        },
+        "DECODE" => lower_decode(mut parser, mut store, args, args_weight, call_span),
+        "NVL" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "nvl") { return .None }
+            let range = store.push_expr_list(args)
+            let id = store.push_expr(.Coalesce { args: range }, call_span)
+            if !record_weight(mut parser, id, 1 + args_weight, call_span) { return .None }
+            .Some(id)
+        },
+        "LTRIM_BLANKS" | "LTRIM_BLANKS_EXT" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, upper_name) { return .None }
+            build_blank_trim(mut parser, mut store, args[0], .Leading, call_span)
+        },
+        "RTRIM_BLANKS" | "RTRIM_BLANKS_EXT" => {
+            if !require_arity(mut parser, args.len(), 1, call_span, upper_name) { return .None }
+            build_blank_trim(mut parser, mut store, args[0], .Trailing, call_span)
+        },
+        "UPPER" => lower_simple_builtin(mut parser, mut store, args, 1, "upper", .Upper, args_weight, call_span),
+        "LOWER" => lower_simple_builtin(mut parser, mut store, args, 1, "lower", .Lower, args_weight, call_span),
+        "LENGTH" => lower_simple_builtin(mut parser, mut store, args, 1, "length", .Length, args_weight, call_span),
+        "ABS" => lower_simple_builtin(mut parser, mut store, args, 1, "abs", .Abs, args_weight, call_span),
+        "CEIL" => lower_simple_builtin(mut parser, mut store, args, 1, "ceil", .Ceil, args_weight, call_span),
+        "FLOOR" => lower_simple_builtin(mut parser, mut store, args, 1, "floor", .Floor, args_weight, call_span),
+        "REPLACE_SUBSTR" => lower_simple_builtin(mut parser, mut store, args, 3, "replace_substr", .Replace, args_weight, call_span),
+        "WORD_EXT" => {
+            if !require_arity(mut parser, args.len(), 3, call_span, "word_ext") { return .None }
+            let range = store.push_expr_list([args[0], args[2], args[1]])
+            let id = store.push_expr(.BuiltinCall { kind: .SplitPart, distinct: false, args: range }, call_span)
+            if !record_weight(mut parser, id, 1 + args_weight, call_span) { return .None }
+            .Some(id)
+        },
+        "SUBSTR" => lower_substr(mut parser, mut store, args, args_weight, call_span),
+        "CAST" => lower_cast(mut parser, mut store, args, call_span),
+        "TO_DATE" => lower_to_date(mut parser, mut store, args, call_span),
+        "SYSDATE" => {
+            if !require_arity(mut parser, args.len(), 0, call_span, "sysdate") { return .None }
+            let id = store.push_expr(.BuiltinCall { kind: .CurrentTimestamp, distinct: false, args: bloodglot.ir.LIST_EMPTY }, call_span)
+            if !record_weight(mut parser, id, 1, call_span) { return .None }
+            .Some(id)
+        },
+        _ => lower_atl_string_or_math(mut parser, mut store, upper_name, args, args_weight, call_span),
+    }
+}

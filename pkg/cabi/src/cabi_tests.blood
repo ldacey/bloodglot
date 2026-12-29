@@ -1,0 +1,77 @@
+namespace bloodglot.cabi
+
+test "cabi entrypoints write SQL and SHA-256 digest into caller buffers and reject unknown dialects" {
+    assert abi_version() == 1
+    let buf: Vec<u8> = Vec.with_capacity<u8>(128)
+    for _ in 0..128 { buf.push(0) }
+    let written: i64 = transpile_into("SELECT TOP (10) ISNULL(a, 0) FROM t", 4, 0, mut buf.items.slice_mut(0, 128))
+    assert written > 0
+    let emitted: str = std.text.from_utf8_slice(buf.view_of()[0..written.to_u64()]) ?? ""
+    assert emitted == "SELECT COALESCE(a, 0) FROM t LIMIT 10"
+
+    let small: Vec<u8> = [0, 0, 0, 0]
+    let too_small: i64 = transpile_into("SELECT 1", 0, 0, mut small.items.slice_mut(0, 4))
+    assert too_small < -1000
+
+    let fp_buf: Vec<u8> = Vec.with_capacity<u8>(64)
+    for _ in 0..64 { fp_buf.push(0) }
+    let fp_written: i64 = fingerprint_into("SELECT a FROM t", 0, mut fp_buf.items.slice_mut(0, 64))
+    assert fp_written == 64
+
+    assert transpile_sql("SELECT 1", 99, 0) == -2
+    assert transpile_sql("SELECT 1", 18, 0) == -2
+    let verified_tags: Vec<u32> = [0, 1, 2, 3]
+    for tag in verified_tags {
+        assert transpile_sql("SELECT a FROM t", tag, tag) > 0
+        assert fingerprint_len("SELECT a FROM t", tag) == 64
+    }
+    let source_only_tags: Vec<u32> = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    for tag in source_only_tags {
+        assert transpile_sql("SELECT a FROM t", tag, tag) == -2
+        assert transpile_into("SELECT a FROM t", 4, tag, mut buf.items.slice_mut(0, 128)) == -2
+        assert transpile_sql("SELECT a FROM t", tag, 0) > 0
+        assert fingerprint_len("SELECT a FROM t", tag) == 64
+        assert fingerprint_into("SELECT a FROM t", tag, mut fp_buf.items.slice_mut(0, 64)) == 64
+    }
+    assert transpile_sql("EXEC dbo.proc", 4, 0) == -1
+}
+
+test "cabi eval_json_into evaluates sql, datastage, m_query, and atl with exact resize and utf8 handling" {
+    let req_atl: str = "{\"id\":\"a1\",\"mode\":\"expr\",\"source_lang\":\"atl\",\"target_dialect\":\"duckdb\",\"text\":\"ifthenelse(Query.FLAG = 1, substr(Query.CODE, 0, 3), $$G_KEY)\",\"secret_params\":[\"G_KEY\"]}"
+    let tiny: Vec<u8> = [0, 0, 0, 0]
+    let resize_code: i64 = eval_json_into(req_atl, mut tiny.items.slice_mut(0, 4))
+    assert resize_code < -1000
+    let needed: u64 = (-resize_code - 1000).to_u64()
+    assert needed > 32
+
+    let exact_buf: Vec<u8> = Vec.with_capacity<u8>(needed)
+    for _ in 0..needed { exact_buf.push(0) }
+    let written: i64 = eval_json_into(req_atl, mut exact_buf.items.slice_mut(0, needed))
+    assert written == needed.to_i64()
+    let json_out: str = std.text.from_utf8_slice(exact_buf.view_of()[0..needed]) ?? ""
+    assert json_out.contains("\"id\":\"a1\"")
+    assert json_out.contains("\"status\":\"compiled\"")
+    assert json_out.contains("SECRET('G_KEY')")
+
+    let bad_utf8: Vec<u8> = [0xFF, 0xFE, 0x7B]
+    let utf8_buf: Vec<u8> = Vec.with_capacity<u8>(64)
+    for _ in 0..64 { utf8_buf.push(0) }
+    assert eval_json_into(bad_utf8, mut utf8_buf.items.slice_mut(0, 64)) == -1
+
+    let bad_json_buf: Vec<u8> = Vec.with_capacity<u8>(512)
+    for _ in 0..512 { bad_json_buf.push(0) }
+    let bad_written: i64 = eval_json_into("{malformed", mut bad_json_buf.items.slice_mut(0, 512))
+    assert bad_written > 0
+    let bad_resp: str = std.text.from_utf8_slice(bad_json_buf.view_of()[0..bad_written.to_u64()]) ?? ""
+    assert bad_resp.contains("\"status\":\"failed_closed\"")
+    assert bad_resp.contains("\"reason_code\":\"invalid_request\"")
+}
+
+test "cabi eval_ipc_into rejects malformed ipc, invalid dialect, and unknown table" {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64)
+    for _ in 0..64 { out.push(0) }
+    assert eval_ipc_into([1, 2, 3], "duckdb", "outcomes", mut out.items.slice_mut(0, 64)) == -1
+    assert eval_ipc_into([1, 2, 3], "bad_dialect", "outcomes", mut out.items.slice_mut(0, 64)) == -2
+    assert eval_ipc_into([1, 2, 3], "bigquery", "outcomes", mut out.items.slice_mut(0, 64)) == -2
+    assert eval_ipc_into([1, 2, 3], "duckdb", "bad_table", mut out.items.slice_mut(0, 64)) == -2
+}

@@ -1,0 +1,93 @@
+-- Measure: Tutorial Page 1 - 03 KPI Cards
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+"
+<div style='
+    background: linear-gradient(135deg, #0A1628 0%, #1a2942 100%);
+    border: 1px solid #4A9B9B;
+    border-radius: 6px;
+    padding: 20px;
+    max-width: 280px;
+    margin: 10px auto;
+    box-shadow: 0 6px 24px rgba(0,0,0,0.3);
+    font-family: Segoe UI, sans-serif;
+    color: #ffffff;
+    position: relative;
+'>
+    <div style='
+        font-size: 9px;
+        font-weight: 600;
+        color: #4A9B9B;
+        letter-spacing: 1px;
+        text-transform: uppercase;
+        margin-bottom: 10px;
+    '>Tutorial · Step 3 of 7</div>
+    
+    <div style='
+        font-size: 16px;
+        font-weight: 700;
+        margin-bottom: 10px;
+        line-height: 1.2;
+        color: #ffffff;
+    '>Understanding KPI Cards</div>
+    
+    <div style='
+        font-size: 12px;
+        line-height: 1.4;
+        color: #b8c5d6;
+        margin-bottom: 10px;
+    '>Four cards provide an executive summary:</div>
+    
+    <div style='
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+        margin-bottom: 10px;
+    '>
+        <div style='background: rgba(74, 155, 155, 0.1); padding: 7px; border-radius: 4px; border: 1px solid rgba(74, 155, 155, 0.3);'>
+            <div style='font-size: 10px; color: #4A9B9B; font-weight: 600; margin-bottom: 2px;'>Livability Score</div>
+            <div style='font-size: 9px; color: #b8c5d6;'>Overall index</div>
+        </div>
+        <div style='background: rgba(74, 155, 155, 0.1); padding: 7px; border-radius: 4px; border: 1px solid rgba(74, 155, 155, 0.3);'>
+            <div style='font-size: 10px; color: #4A9B9B; font-weight: 600; margin-bottom: 2px;'>City Rank</div>
+            <div style='font-size: 9px; color: #b8c5d6;'>Position</div>
+        </div>
+        <div style='background: rgba(74, 155, 155, 0.1); padding: 7px; border-radius: 4px; border: 1px solid rgba(74, 155, 155, 0.3);'>
+            <div style='font-size: 10px; color: #4A9B9B; font-weight: 600; margin-bottom: 2px;'>Strongest</div>
+            <div style='font-size: 9px; color: #b8c5d6;'>Best metric</div>
+        </div>
+        <div style='background: rgba(74, 155, 155, 0.1); padding: 7px; border-radius: 4px; border: 1px solid rgba(74, 155, 155, 0.3);'>
+            <div style='font-size: 10px; color: #4A9B9B; font-weight: 600; margin-bottom: 2px;'>Weakest</div>
+            <div style='font-size: 9px; color: #b8c5d6;'>Needs improvement</div>
+        </div>
+    </div>
+    
+    <div style='
+        background: rgba(255, 255, 255, 0.05);
+        padding: 7px 9px;
+        border-radius: 4px;
+        font-size: 10px;
+        color: #4A9B9B;
+    '>
+        💡 <strong>Tip:</strong> Hover for tooltips
+    </div>
+    
+    <div style='
+        position: absolute;
+        bottom: 12px;
+        right: 12px;
+        width: 40px;
+        height: 2px;
+        background: rgba(74, 155, 155, 0.2);
+        border-radius: 2px;
+    '>
+        <div style='
+            width: 42%;
+            height: 100%;
+            background: #4A9B9B;
+            border-radius: 2px;
+        '></div>
+    </div>
+</div>
+"

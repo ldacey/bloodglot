@@ -1,0 +1,32 @@
+namespace bloodglot.dialect
+
+test "interval keywords follow the units that each dialect accepts" {
+    assert resolve_interval_keyword(.Spark, "HOURS") == .Some(.Hour)
+    assert resolve_interval_keyword(.DuckDb, "QUARTER") == .Some(.Quarter)
+    assert resolve_interval_keyword(.Spark, "QUARTER") is .None
+    assert resolve_interval_keyword(.Postgres, "DAY") == .Some(.Day)
+    assert resolve_interval_keyword(.Postgres, "DAYS") is .None
+    assert resolve_interval_keyword(.DuckDb, "D") is .None
+}
+
+test "interval text units read abbreviations where the dialect has them" {
+    assert resolve_interval_text_unit(.Postgres, "HRS") == .Some(.Hour)
+    assert resolve_interval_text_unit(.DuckDb, "M") == .Some(.Minute)
+    assert resolve_interval_text_unit(.Snowflake, "MON") == .Some(.Month)
+    assert resolve_interval_text_unit(.Spark, "HRS") is .None
+    assert resolve_interval_text_unit(.Postgres, "QUARTER") is .None
+    assert resolve_interval_text_unit(.DuckDb, "DECADE") is .None
+}
+
+test "date shifts record the proven result type of each dialect" {
+    assert date_shift_result(.DuckDb, .Day, false) == .BecomesTimestamp
+    assert date_shift_result(.Spark, .Week, false) == .KeepsDate
+    assert date_shift_result(.Spark, .Hour, false) == .BecomesTimestamp
+    assert date_shift_result(.Databricks, .Month, false) == .KeepsDate
+    assert date_shift_result(.Databricks, .Day, false) == .KeepsDate
+    assert date_shift_result(.Databricks, .Week, false) == .KeepsDate
+    assert date_shift_result(.Databricks, .Hour, false) == .BecomesTimestamp
+    assert date_shift_result(.Snowflake, .Day, true) == .KeepsDate
+    assert date_shift_result(.Snowflake, .Day, false) == .BecomesTimestamp
+    assert date_shift_result(.Oracle, .Day, false) == .Unproven
+}

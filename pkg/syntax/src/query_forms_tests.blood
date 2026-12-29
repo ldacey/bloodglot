@@ -1,0 +1,117 @@
+namespace bloodglot.syntax
+
+priv fn parse_form(kind: bloodglot.dialect.Kind, sql: str, mut store: bloodglot.ir.Store) -> str {
+    let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut store)
+    if !out.diagnostics.is_empty() { return out.diagnostics[0].code.as_str() }
+    for node in store.exprs {
+        match node {
+            .Lambda { items, keyword } => { return "lambda ${items.len - 1} ${if keyword { "keyword" } else { "arrow" }}" },
+            .NullTreatment { treatment, inside, .. } => {
+                return "${if treatment == .Ignore { "ignore" } else { "respect" }} ${if inside { "inside" } else { "after" }}"
+            },
+            .ArrayAgg { spec_idx } => {
+                if store.array_agg_at(spec_idx) is .Some(agg) && agg.null_treatment != .Default {
+                    return "${if agg.null_treatment == .Ignore { "ignore" } else { "respect" }} inside"
+                }
+            },
+            _ => {},
+        }
+    }
+    for edits in store.star_edits { return "star ${edits.excluded.len} ${edits.replaced.len}" }
+    for node in store.rels {
+        if node is .SubqueryScan { lateral: true, .. } { return "lateral" }
+    }
+    "other"
+}
+
+test "parser reads lambda arguments, null treatment, star edits and lateral subqueries" {
+    let cases: Vec<(bloodglot.dialect.Kind, str, str)> = [
+        (.DuckDb, "SELECT list_transform(a, LAMBDA x : x + 1) FROM t", "lambda 1 keyword"),
+        (.DuckDb, "SELECT list_transform(a, lambda x, i:x + i) FROM t", "lambda 2 keyword"),
+        (.DuckDb, "SELECT list_filter(a, x -> x > 1) FROM t", "lambda 1 arrow"),
+        (.DuckDb, "SELECT f(j -> 'k') FROM t", "other"),
+        (.Databricks, "SELECT transform(a, (x, i) -> x + i) FROM t", "lambda 2 arrow"),
+        (.Spark, "SELECT exists(a, x -> x > 1) FROM t", "lambda 1 arrow"),
+        (.Spark, "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u)", "other"),
+        (.Trino, "SELECT filter(a, x -> x > 1) FROM t", "lambda 1 arrow"),
+        (.DuckDb, "SELECT LAST_VALUE(x IGNORE NULLS) OVER (ORDER BY d) FROM t", "ignore inside"),
+        (.DuckDb, "SELECT LAST_VALUE(x) IGNORE NULLS OVER (ORDER BY d) FROM t", "ignore inside"),
+        (.Snowflake, "SELECT LAST_VALUE(x) RESPECT NULLS OVER (ORDER BY d) FROM t", "respect after"),
+        (.BigQuery, "SELECT ARRAY_AGG(x IGNORE NULLS) FROM t", "ignore inside"),
+        (.DuckDb, "SELECT * EXCLUDE a FROM t", "star 1 0"),
+        (.DuckDb, "SELECT t.* EXCLUDE (a, b) REPLACE (c + 1 AS c) FROM t", "star 2 1"),
+        (.DuckDb, "SELECT * EXCLUDE (a, b,) REPLACE (c + 1 AS c,) FROM t", "star 2 1"),
+        (.DuckDb, "SELECT * EXCLUDE a REPLACE 3 AS x, 6 AS z FROM t", "star 1 1"),
+        (.BigQuery, "SELECT * EXCEPT (a) FROM t", "star 1 0"),
+        (.Databricks, "SELECT * EXCEPT (SELECT 1)", "other"),
+        (.DuckDb, "SELECT * FROM t, LATERAL (SELECT t.a) AS u", "lateral"),
+        (.Postgres, "SELECT * FROM t LEFT JOIN LATERAL (SELECT t.a) AS u ON TRUE", "lateral"),
+    ]
+    for (kind, sql, expected) in cases {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        assert parse_form(kind, sql, mut store) == expected
+        assert bloodglot.ir.verify_ir(store).is_ok()
+    }
+}
+
+test "parser keeps lambda parameters apart from columns" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    assert parse_form(.DuckDb, "SELECT list_transform(a, LAMBDA x : X.f + k + t.x) + x FROM t", mut store) == "lambda 1 keyword"
+    let params: u64 = 0
+    let columns: u64 = 0
+    for node in store.exprs {
+        if node is .LambdaRef { .. } { params += 1 }
+        if node is .Ident { .. } { columns += 1 }
+        if node is .ColumnRef { .. } { columns += 1 }
+    }
+    assert params == 2 && columns == 4
+}
+
+priv fn count_arrows(sql: str) -> (u64, u64) {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(.DuckDb), ParseOptions.default(), mut store)
+    assert out.diagnostics.is_empty()
+    let json: u64 = 0
+    let lambdas: u64 = 0
+    for node in store.exprs {
+        if node is .Binary { op: .JsonGet, .. } { json += 1 }
+        if node is .Lambda { .. } { lambdas += 1 }
+    }
+    (json, lambdas)
+}
+
+test "arrow after a qualified name is a json path and after a bare name in a list function a lambda" {
+    assert count_arrows("SELECT t.j -> ('$.' || t.k) FROM t") == (1, 0)
+    assert count_arrows("SELECT list_transform(t.l, x -> x + 1) FROM t") == (0, 1)
+    assert count_arrows("SELECT list_transform(t.j -> (t.k), x -> x + 1) FROM t") == (1, 1)
+    assert count_arrows("SELECT list_transform(l, LAMBDA x : x -> (t.k)) FROM t") == (1, 1)
+    assert count_arrows("SELECT list_transform(l, LAMBDA x : list_filter(x, x -> x > 1)) FROM t") == (0, 2)
+}
+
+test "parser fails closed on query forms without a proven meaning" {
+    let cases: Vec<(bloodglot.dialect.Kind, str)> = [
+        (.DuckDb, "SELECT list_transform(a, LAMBDA x : (SELECT MAX(v) FROM u)) FROM t"),
+        (.DuckDb, "SELECT list_transform(a, LAMBDA (x, i) : x) FROM t"),
+        (.DuckDb, "SELECT coalesce(LAMBDA x : x, 1) FROM t"),
+        (.DuckDb, "SELECT f(x -> x + 1) FROM t"),        (.Trino, "SELECT reduce(a, 0, () -> 1) FROM t"),
+        (.TSql, "SELECT f(x -> x + 1) FROM t"),
+        (.DuckDb, "SELECT COLUMNS(LAMBDA c : c LIKE 'n%') FROM t"),
+        (.BigQuery, "SELECT * EXCEPT (a,) FROM t"),
+        (.DuckDb, "SELECT FIRST(x IGNORE NULLS) FROM t"),
+        (.DuckDb, "SELECT MAX(x IGNORE NULLS) OVER () FROM t"),
+        (.Postgres, "SELECT LAST_VALUE(x) IGNORE NULLS OVER (ORDER BY d) FROM t"),
+        (.Snowflake, "SELECT LAG(x IGNORE NULLS) RESPECT NULLS OVER (ORDER BY d) FROM t"),
+        (.DuckDb, "SELECT * EXCLUDE (t.a) FROM t"),
+        (.DuckDb, "SELECT * EXCLUDE () FROM t"),
+        (.DuckDb, "SELECT * REPLACE (a + 1) FROM t"),
+        (.DuckDb, "SELECT COUNT(* EXCLUDE (a)) FROM t"),
+        (.Databricks, "SELECT * REPLACE (a + 1 AS a) FROM t"),
+        (.Postgres, "SELECT * EXCLUDE (a) FROM t"),
+        (.BigQuery, "SELECT * FROM t, LATERAL (SELECT t.a) AS u"),
+        (.DuckDb, "SELECT * FROM t, LATERAL (u) AS v"),
+    ]
+    for (kind, sql) in cases {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        assert !parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut store).diagnostics.is_empty()
+    }
+}

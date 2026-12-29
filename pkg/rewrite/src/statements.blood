@@ -1,0 +1,363 @@
+/// Lowering passes for DDL and DML statements (CREATE SCHEMA/DATABASE, WRITE/INSERT, and CREATE FUNCTION).
+namespace bloodglot.rewrite
+
+/// Builds an UnsupportedConstruct diagnostic reporting a missing clause equivalent.
+priv fn no_equivalent(span: bloodglot.ir.Span, clause: str) -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "target dialect has no equivalent for $clause" }
+}
+
+/// Reports whether a query might produce non-exact or fractional column values for INSERT rounding checks.
+priv fn may_store_fractions(store: bloodglot.ir.Store, query: bloodglot.ir.RelId, kinds: Vec<ValueKind>) -> bool {
+    let work: Vec<bloodglot.ir.RelId> = [query]
+    while (try work.pop()).ok() is .Some(current) {
+        match store.rel_at(current) {
+            .Some(.Project { items, .. }) => {
+                let start = items.start.to_u64()
+                for offset in 0..items.len.to_u64() {
+                    if !is_exact_kind(get_kind(kinds, store.project_items[start + offset].expr)) { return true }
+                }
+            },
+            .Some(.Values { .. }) => {},
+            .Some(.Sort { input, .. }) | .Some(.Qualify { input, .. }) | .Some(.WithCte { body: input, .. }) => { work.push(input) },
+            .Some(.SetOp { left, right, .. }) => {
+                work.push(right)
+                work.push(left)
+            },
+            _ => { return true },
+        }
+    }
+    false
+}
+
+/// Reports whether a ValueKind is non-fractional and exact across dialect INSERT conversions.
+priv fn is_exact_kind(kind: ValueKind) -> bool {
+    match kind {
+        .Null | .Bool | .Int | .String | .Date | .Timestamp | .LegacyTimestamp => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a VALUES cell expression is a constant literal or current-time call.
+priv fn is_constant_cell(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId) -> bool {
+    loop (current: bloodglot.ir.ExprId = root) {
+        match store.expr_at(current) {
+            .Some(.Group { inner: next }) | .Some(.Unary { operand: next, .. }) | .Some(.Cast { expr: next, .. }) => { continue(next) },
+            .Some(.NullLit) => { break true },
+            .Some(.HexLit { .. }) => { break false },
+            .Some(.BuiltinCall { kind, .. }) => { break kind == .CurrentDate || kind == .CurrentTimestamp },
+            _ => { break is_non_null_literal(store, current) },
+        }
+    }
+}
+
+/// Validates multi-row VALUES compatibility and column type consistency for cross-dialect INSERT statements.
+priv fn check_value_rows(
+    store: bloodglot.ir.Store,
+    rows: bloodglot.ir.ListRange,
+    width: u32,
+    kinds: Vec<ValueKind>,
+    options: Options,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let source = options.source_dialect
+    let target = options.target_dialect
+    if source == target || (is_spark_family(source) && is_spark_family(target)) { return .Ok(()) }
+    if rows.len > width && !bloodglot.dialect.supports_many_value_rows(target) {
+        return .Err(no_equivalent(span, "several rows after VALUES"))
+    }
+
+    let rounds_alike = source_spec.cast_to_int_rounds == target_spec.cast_to_int_rounds
+    let column_kinds: Vec<ValueKind> = []
+    let start = rows.start.to_u64()
+    for offset in 0..rows.len.to_u64() {
+        let cell = store.expr_lists[start + offset]
+        if !is_constant_cell(store, cell) { return .Err(no_equivalent(span, "a computed value after VALUES")) }
+        let kind = get_kind(kinds, cell)
+        let column = offset % width.to_u64()
+        if offset < width.to_u64() { column_kinds.push(.Null) }
+        let agrees = kind == .Null || column_kinds[column] == .Null || column_kinds[column] == kind
+        let is_proven = is_exact_kind(kind) || (rounds_alike && rows.len == width)
+        if !agrees || !is_proven {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .OperatorAmbiguous
+                span
+                message: "each column after VALUES needs one proven non-fractional type on the target"
+            })
+        }
+        if kind != .Null { column_kinds[column] = kind }
+    }
+    .Ok(())
+}
+
+/// Lowers CREATE SCHEMA and CREATE DATABASE statements across target namespace models.
+priv fn lower_namespace(
+    store: bloodglot.ir.Store,
+    declared: bloodglot.ir.WriteSpec,
+    options: Options,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.WriteSpec, bloodglot.ir.Diagnostic> {
+    let source = options.source_dialect
+    let target = options.target_dialect
+    if source == target { return .Ok(declared) }
+
+    let is_database = declared.kind == .CreateDatabase
+    if is_database && !bloodglot.dialect.database_holds_tables(source) {
+        return .Err(no_equivalent(span, "a database that holds schemas"))
+    }
+    let keeps_database = bloodglot.dialect.database_holds_tables(target)
+        && (is_database || !bloodglot.dialect.supports_write_kind(target, .CreateSchema))
+    let lowered = declared
+    lowered.kind = if keeps_database { .CreateDatabase } else { .CreateSchema }
+
+    if !bloodglot.dialect.supports_write_kind(target, lowered.kind) { return .Err(no_equivalent(span, declared.kind.as_str())) }
+    if !bloodglot.dialect.supports_create_mode(target, lowered.kind, declared.mode) { return .Err(no_equivalent(span, declared.mode.as_str())) }
+    if !declared.target.schema.is_none() && bloodglot.dialect.namespace_name_parts(target, lowered.kind) < 2 {
+        return .Err(no_equivalent(span, "a catalog in a schema name"))
+    }
+    let start = declared.options.start.to_u64()
+    for offset in 0..declared.options.len.to_u64() {
+        let option = store.write_options[start + offset]
+        if !bloodglot.dialect.supports_write_option(target, lowered.kind, option) {
+            return .Err(no_equivalent(span, option.clause()))
+        }
+    }
+    .Ok(lowered)
+}
+
+/// Reports whether an unqualified INSERT target table name collides with a CTE in its query.
+priv fn target_shadows_cte(store: bloodglot.ir.Store, target: bloodglot.ir.TableScanSpec, ctes: bloodglot.ir.ListRange) -> bool {
+    if !target.schema.is_none() { return false }
+    let .Some(table) = store.interner.resolve(target.table) else { return true }
+    let table_name = ascii_upper_str(table)
+    let start = ctes.start.to_u64()
+    for offset in 0..ctes.len.to_u64() {
+        if store.interner.resolve(store.cte_defs[start + offset].name) is .Some(name) && ascii_upper_str(name) == table_name { return true }
+    }
+    false
+}
+
+/// Reports whether a table target is a T-SQL `#` temporary session table.
+priv fn is_session_table(store: bloodglot.ir.Store, target: bloodglot.ir.TableScanSpec, source: bloodglot.dialect.Kind) -> bool {
+    source == .TSql && store.interner.resolve(target.table) is .Some(name) && name.starts_with("#")
+}
+
+/// Prepends USING DELTA to Databricks CREATE TABLE options when targeting Spark without an explicit USING clause.
+priv fn add_default_format(
+    mut store: bloodglot.ir.Store,
+    options: bloodglot.ir.ListRange,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ListRange {
+    let format = store.push_expr(.Ident { name: store.interner.intern("DELTA"), quoted: false }, span)
+    let items: Vec<bloodglot.ir.WriteOption> = [.Using { format }]
+    let start = options.start.to_u64()
+    for offset in 0..options.len.to_u64() {
+        let option = store.write_options[start + offset]
+        if option is .Using { .. } { return options }
+        items.push(option)
+    }
+    store.push_write_options(items)
+}
+
+/// Lowers CREATE TABLE/VIEW and INSERT write target specifications across dialects.
+priv fn lower_write_target(
+    mut store: bloodglot.ir.Store,
+    declared: bloodglot.ir.WriteSpec,
+    query: bloodglot.ir.RelId,
+    kinds: Vec<ValueKind>,
+    options: Options,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.WriteSpec, bloodglot.ir.Diagnostic> {
+    let source = options.source_dialect
+    let target = options.target_dialect
+    if source == target { return .Ok(declared) }
+
+    if !bloodglot.dialect.supports_write_kind(target, declared.kind) { return .Err(no_equivalent(span, declared.kind.as_str())) }
+    if !bloodglot.dialect.supports_create_mode(target, declared.kind, declared.mode) { return .Err(no_equivalent(span, declared.mode.as_str())) }
+    if declared.column_comments.len > 0 && !bloodglot.dialect.supports_view_column_comments(target) {
+        return .Err(no_equivalent(span, "a column COMMENT"))
+    }
+    let start = declared.options.start.to_u64()
+    for offset in 0..declared.options.len.to_u64() {
+        let option = store.write_options[start + offset]
+        if !bloodglot.dialect.supports_write_option(target, declared.kind, option) {
+            return .Err(no_equivalent(span, option.clause()))
+        }
+    }
+
+    let lowered = declared
+    if declared.kind == .CreateTable && source == .Databricks && target == .Spark {
+        lowered.options = add_default_format(mut store, declared.options, span)
+    }
+    if declared.kind != .InsertInto && declared.kind != .InsertOverwrite { return .Ok(lowered) }
+
+    if is_session_table(store, declared.target, source) { return .Err(no_equivalent(span, "a session table as INSERT target")) }
+    if declared.kind == .InsertOverwrite && (source == .Hive || target == .Hive) {
+        return .Err(no_equivalent(span, "INSERT OVERWRITE, because Hive replaces partitions"))
+    }
+    if source_spec.cast_to_int_rounds != target_spec.cast_to_int_rounds && may_store_fractions(store, query, kinds) {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .OperatorAmbiguous
+            span
+            message: "INSERT into an integer column rounds differently on the target, so each value needs a proven non-fractional type"
+        })
+    }
+    if store.rel_at(query) is .Some(.WithCte { ctes, .. }) {
+        lowered.leading_with = !bloodglot.dialect.accepts_with_after_insert(target)
+        if lowered.leading_with && !bloodglot.dialect.accepts_with_before_insert(target) {
+            return .Err(no_equivalent(span, "WITH on INSERT"))
+        }
+        if lowered.leading_with && target_shadows_cte(store, declared.target, ctes) {
+            return .Err(bloodglot.ir.Diagnostic { code: .NameAmbiguous, span, message: "INSERT target has the name of a CTE" })
+        }
+    }
+    .Ok(lowered)
+}
+
+/// Rewrites one CREATE FUNCTION parameter or return type handle across dialects.
+priv fn rewrite_function_type(
+    mut store: bloodglot.ir.Store,
+    dtype_id: bloodglot.ir.TypeId,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.TypeId, bloodglot.ir.Diagnostic> {
+    if dtype_id.is_none() { return .Ok(bloodglot.ir.TYPE_NONE) }
+    let declared_dt = store.type_at(dtype_id) ?? .Unknown
+    let orig_dt = if target_spec.kind == .TSql || target_spec.kind == .Netezza { declared_dt } else { declared_dt.to_plain_character() }
+    let new_dt = rewrite_data_type(orig_dt, source_spec, target_spec, span)?
+    .Ok(store.push_type(new_dt))
+}
+
+/// Lowers CREATE FUNCTION specifications within the same dialect or across Databricks/Spark.
+priv fn lower_same_family_function_spec(
+    mut store: bloodglot.ir.Store,
+    declared: bloodglot.ir.FunctionSpec,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    new_body_expr: bloodglot.ir.ExprId,
+    new_body_query: bloodglot.ir.RelId,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.FunctionSpec, bloodglot.ir.Diagnostic> {
+    let new_params: Vec<bloodglot.ir.FunctionParam> = []
+    let p_start = declared.params.start.to_u64()
+    for offset in 0..declared.params.len.to_u64() {
+        let p = store.function_params[p_start + offset]
+        let def_mapped = if p.default_expr.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(expr_map, p.default_expr) }
+        let dt = rewrite_function_type(mut store, p.dtype, source_spec, target_spec, span)?
+        new_params.push(bloodglot.ir.FunctionParam { name: p.name, quoted: p.quoted, dtype: dt, default_expr: def_mapped, comment: p.comment })
+    }
+    let new_ret_cols: Vec<bloodglot.ir.FunctionParam> = []
+    let r_start = declared.return_columns.start.to_u64()
+    for offset in 0..declared.return_columns.len.to_u64() {
+        let col = store.function_params[r_start + offset]
+        let dt = rewrite_function_type(mut store, col.dtype, source_spec, target_spec, span)?
+        new_ret_cols.push(bloodglot.ir.FunctionParam { name: col.name, quoted: col.quoted, dtype: dt, default_expr: bloodglot.ir.EXPR_NONE, comment: col.comment })
+    }
+    let new_ret_type = rewrite_function_type(mut store, declared.return_type, source_spec, target_spec, span)?
+    .Ok(bloodglot.ir.FunctionSpec {
+        mode: declared.mode
+        temporary: declared.temporary
+        is_macro: bloodglot.dialect.create_function_uses_macro(target_spec.kind)
+        target: declared.target
+        params: store.push_function_params(new_params)
+        returns_table: declared.returns_table
+        return_type: new_ret_type
+        return_columns: store.push_function_params(new_ret_cols)
+        language_sql: declared.language_sql
+        determinism: declared.determinism
+        data_access: declared.data_access
+        comment: declared.comment
+        body_expr: new_body_expr
+        body_query: new_body_query
+    })
+}
+
+/// Validates cross-dialect CREATE FUNCTION header and body-shape compatibility.
+priv fn check_cross_dialect_function_spec(
+    declared: bloodglot.ir.FunctionSpec,
+    target: bloodglot.dialect.Kind,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if !bloodglot.dialect.supports_create_function(target) { return .Err(no_equivalent(span, "CREATE FUNCTION")) }
+    if !bloodglot.dialect.supports_function_create_mode(target, declared.mode) { return .Err(no_equivalent(span, declared.mode.as_str())) }
+    if target == .DuckDb && !declared.target.catalog.is_none() { return .Err(no_equivalent(span, "a 3-part catalog-qualified function name")) }
+    if !declared.comment.is_none() && !is_spark_family(target) { return .Err(no_equivalent(span, "COMMENT on CREATE FUNCTION")) }
+    if !declared.body_query.is_none() {
+        if !declared.returns_table { return .Err(no_equivalent(span, "a scalar SQL function with a SELECT body")) }
+        if !bloodglot.dialect.supports_table_function_ddl(target) { return .Err(no_equivalent(span, "RETURNS TABLE on CREATE FUNCTION")) }
+        if target == .DuckDb && declared.return_columns.len > 0 {
+            return .Err(no_equivalent(span, "typed RETURNS TABLE columns on DuckDB CREATE MACRO"))
+        }
+    }
+    .Ok(())
+}
+
+/// Lowers CREATE FUNCTION/MACRO definitions across dialects.
+priv fn lower_function_spec(
+    mut store: bloodglot.ir.Store,
+    declared: bloodglot.ir.FunctionSpec,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    rel_map: Vec<bloodglot.ir.RelId>,
+    options: Options,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.FunctionSpec, bloodglot.ir.Diagnostic> {
+    let source = options.source_dialect
+    let target = options.target_dialect
+    let new_body_expr = if declared.body_expr.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(expr_map, declared.body_expr) }
+    let new_body_query = if declared.body_query.is_none() { bloodglot.ir.REL_NONE } else { map_rel(rel_map, declared.body_query) }
+
+    if source == target || (is_spark_family(source) && is_spark_family(target)) {
+        return lower_same_family_function_spec(mut store, declared, expr_map, new_body_expr, new_body_query, source_spec, target_spec, span)
+    }
+    check_cross_dialect_function_spec(declared, target, span)?
+
+    let target_untyped = bloodglot.dialect.create_function_uses_macro(target)
+    let new_params: Vec<bloodglot.ir.FunctionParam> = []
+    let p_start = declared.params.start.to_u64()
+    for offset in 0..declared.params.len.to_u64() {
+        let p = store.function_params[p_start + offset]
+        if !p.default_expr.is_none() { return .Err(no_equivalent(span, "DEFAULT parameter values on CREATE FUNCTION")) }
+        if !p.comment.is_none() && !is_spark_family(target) { return .Err(no_equivalent(span, "parameter COMMENT on CREATE FUNCTION")) }
+        let dt = if target_untyped {
+            bloodglot.ir.TYPE_NONE
+        } else {
+            if p.dtype.is_none() { return .Err(no_equivalent(span, "untyped parameters on CREATE FUNCTION")) }
+            rewrite_function_type(mut store, p.dtype, source_spec, target_spec, span)?
+        }
+        new_params.push(bloodglot.ir.FunctionParam { name: p.name, quoted: p.quoted, dtype: dt, default_expr: bloodglot.ir.EXPR_NONE, comment: bloodglot.ir.EXPR_NONE })
+    }
+
+    let new_ret_type = if target_untyped || declared.returns_table {
+        bloodglot.ir.TYPE_NONE
+    } else if !declared.return_type.is_none() {
+        rewrite_function_type(mut store, declared.return_type, source_spec, target_spec, span)?
+    } else if target == .BigQuery {
+        bloodglot.ir.TYPE_NONE
+    } else {
+        return .Err(no_equivalent(span, "omitted RETURNS type on CREATE FUNCTION"))
+    }
+
+    .Ok(bloodglot.ir.FunctionSpec {
+        mode: declared.mode
+        temporary: declared.temporary
+        is_macro: target_untyped
+        target: declared.target
+        params: store.push_function_params(new_params)
+        returns_table: declared.returns_table
+        return_type: new_ret_type
+        return_columns: bloodglot.ir.LIST_EMPTY
+        language_sql: false
+        determinism: .Default
+        data_access: .Default
+        comment: bloodglot.ir.EXPR_NONE
+        body_expr: new_body_expr
+        body_query: new_body_query
+    })
+}

@@ -1,0 +1,59 @@
+/// Summarization of FROM table function invocations and file reader metadata.
+namespace bloodglot.pipeline
+
+/// One table function in FROM with its lineage identity and the files that it reads.
+@derive(Eq, Show)
+pub struct TableFunctionSummary {
+    pub id: str
+    pub name: str
+    pub alias: str
+    pub locations: Vec<str>
+    pub data_source: str
+    pub format: str
+}
+
+/// Extracts string literal text from an expression handle if present.
+priv fn text_value(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> str {
+    if store.expr_at(id) is .Some(.StringLit { text, .. }) && store.interner.resolve(text) is .Some(value) {
+        return value.to_owned()
+    }
+    ""
+}
+
+/// Builds a TableFunctionSummary from one TableFunctionSpec in the IR store.
+priv fn summarize_table_function(
+    store: bloodglot.ir.Store,
+    spec_idx: u32,
+    spec: bloodglot.dialect.Spec,
+) -> Option<TableFunctionSummary> {
+    let .Some(called) = store.table_function_at(spec_idx) else { return .None }
+    let summary = TableFunctionSummary {
+        id: bloodglot.resolve.table_function_id(store, spec_idx, spec)
+        name: bloodglot.resolve.scan_name(store, called.function, spec)
+        alias: bloodglot.resolve.normalized_symbol(store, called.function.alias, called.function.alias_quoted, spec)
+        locations: []
+        data_source: ""
+        format: ""
+    }
+    let reads_files = called.function.schema.is_none()
+        && bloodglot.dialect.reads_files(spec.kind, bloodglot.resolve.normalize_ident(summary.name, .FoldUpper))
+    let start = called.args.start.to_u64()
+    for offset in 0..called.args.len.to_u64() {
+        let arg = store.table_args[start + offset]
+        let is_location = arg.style == .Keyword || (offset == 0 && arg.style == .Positional && reads_files)
+        for position in 0..arg.values.len.to_u64() {
+            let value = text_value(store, store.expr_lists[arg.values.start.to_u64() + position])
+            if value.is_empty() { continue }
+            if is_location {
+                summary.locations.push(value)
+                continue
+            }
+            match bloodglot.resolve.normalized_symbol(store, arg.name, false, bloodglot.dialect.spec_for(.DuckDb)) {
+                "data_source" => { summary.data_source = value },
+                "format" => { summary.format = value },
+                _ => {},
+            }
+        }
+    }
+    .Some(summary)
+}

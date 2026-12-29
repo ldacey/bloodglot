@@ -1,0 +1,12 @@
+/// Manifest for bloodglot.frontend.atl SAP Data Services BODS ATL expression frontend.
+Package {
+    name: "bloodglot.frontend.atl"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

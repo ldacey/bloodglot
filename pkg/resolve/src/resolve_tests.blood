@@ -1,0 +1,80 @@
+namespace bloodglot.resolve
+
+test "resolve excludes cte names while preserving self-named physical tables" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let orders_sym: bloodglot.ir.SymId = store.interner.intern("orders")
+    let col_sym: bloodglot.ir.SymId = store.interner.intern("id")
+
+    let phys_scan: bloodglot.ir.RelId = store.push_table_scan(
+        bloodglot.ir.TableScanSpec {
+            catalog: bloodglot.ir.SYM_NONE
+            catalog_quoted: false
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            table: orders_sym
+            table_quoted: false
+            alias: bloodglot.ir.SYM_NONE
+            alias_quoted: false
+        },
+        bloodglot.ir.Span.new(0, 12)
+    )
+    let id_col: bloodglot.ir.ExprId = store.push_expr(.Ident { name: col_sym, quoted: false }, bloodglot.ir.Span.new(0, 2))
+    let items: bloodglot.ir.ListRange = store.push_project_items([
+        bloodglot.ir.ProjectItem { expr: id_col, alias: bloodglot.ir.SYM_NONE, quoted: false }
+    ])
+    let cte_body: bloodglot.ir.RelId = store.push_rel(.Project { input: phys_scan, items, distinct: false }, bloodglot.ir.Span.new(0, 20))
+
+    let outer_scan: bloodglot.ir.RelId = store.push_table_scan(
+        bloodglot.ir.TableScanSpec {
+            catalog: bloodglot.ir.SYM_NONE
+            catalog_quoted: false
+            schema: bloodglot.ir.SYM_NONE
+            schema_quoted: false
+            table: orders_sym
+            table_quoted: false
+            alias: bloodglot.ir.SYM_NONE
+            alias_quoted: false
+        },
+        bloodglot.ir.Span.new(25, 31)
+    )
+    let outer_body: bloodglot.ir.RelId = store.push_rel(.Project { input: outer_scan, items, distinct: false }, bloodglot.ir.Span.new(25, 40))
+    let cte_defs: bloodglot.ir.ListRange = store.push_cte_defs([
+        bloodglot.ir.CteDef { name: orders_sym, name_quoted: false, rel: cte_body }
+    ])
+    let with_cte: bloodglot.ir.RelId = store.push_rel(.WithCte { ctes: cte_defs, body: outer_body, recursive: false }, bloodglot.ir.Span.new(0, 40))
+
+    let graph: ScopeGraph = resolve_rel(store, with_cte, bloodglot.dialect.spec_for(.DuckDb))
+    assert graph.physical_tables.len() == 1
+    assert graph.physical_tables[0] == "orders"
+    assert graph.cte_names.len() == 1
+    assert graph.cte_names[0] == "orders"
+}
+
+test "resolve reports columns of window frames, unused window definitions, and aggregate filters" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let columns: Vec<bloodglot.ir.ExprId> = []
+    for name in ["v", "p", "k", "n"] {
+        columns.push(store.push_expr(.Ident { name: store.interner.intern(name), quoted: false }, span))
+    }
+    let frame: bloodglot.ir.WindowFrame = bloodglot.ir.WindowFrame.unwritten()
+    frame.unit = .Rows
+    frame.start = .Preceding
+    frame.start_offset = columns[3]
+    let partition: bloodglot.ir.ListRange = store.push_expr_list([columns[2]])
+    let spec_idx: u32 = store.push_window_spec(bloodglot.ir.WindowSpec.inline(partition, bloodglot.ir.LIST_EMPTY, frame))
+    let name: bloodglot.ir.SymId = store.interner.intern("w")
+    let defs: bloodglot.ir.ListRange = store.push_window_defs([bloodglot.ir.WindowDef { name, quoted: false, spec_idx }])
+
+    let empty: bloodglot.ir.RelId = store.push_rel(.EmptyScan, span)
+    let windows: bloodglot.ir.RelId = store.push_rel(.Windows { input: empty, defs }, span)
+    let args: bloodglot.ir.ListRange = store.push_expr_list([columns[0]])
+    let call: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Sum, distinct: false, args }, span)
+    let filtered: bloodglot.ir.ExprId = store.push_expr(.AggFilter { call, predicate: columns[1] }, span)
+    let items: bloodglot.ir.ListRange = store.push_project_items([
+        bloodglot.ir.ProjectItem { expr: filtered, alias: bloodglot.ir.SYM_NONE, quoted: false }
+    ])
+    let root: bloodglot.ir.RelId = store.push_rel(.Project { input: windows, items, distinct: false }, span)
+
+    assert resolve_rel(store, root, bloodglot.dialect.spec_for(.DuckDb)).used_columns == ["k", "n", "p", "v"]
+}

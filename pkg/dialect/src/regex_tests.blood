@@ -1,0 +1,8 @@
+namespace bloodglot.dialect
+
+test "regular expression engines follow the vendor of each dialect" {
+    assert regex_engine(.Databricks) == .Java && regex_engine(.Hive) == .Java
+    assert regex_engine(.DuckDb) == .Re2 && regex_engine(.BigQuery) == .Re2
+    assert regex_engine(.MySQL) == .Unproven && regex_engine(.ClickHouse) == .Unproven
+    assert regex_search_function(.DuckDb) == .Some("REGEXP_MATCHES") && regex_search_function(.Snowflake) is .None
+}

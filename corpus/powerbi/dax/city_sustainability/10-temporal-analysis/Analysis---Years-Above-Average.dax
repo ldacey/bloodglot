@@ -1,0 +1,11 @@
+-- Measure: Analysis - Years Above Average
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+COUNTROWS(
+    FILTER(
+        ALL('City Metrics'[Year]),
+        [Selected City Metric] > [All Cities Benchmark]
+    )
+)

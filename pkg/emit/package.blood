@@ -1,0 +1,13 @@
+/// Manifest for bloodglot.emit iterative read-only target SQL emitter.
+Package {
+    name: "bloodglot.emit"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+        Dep { name: "bloodglot.dialect", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

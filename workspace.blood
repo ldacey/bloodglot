@@ -1,0 +1,22 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "pkg/ir",
+        "pkg/dialect",
+        "pkg/syntax",
+        "pkg/frontend/datastage",
+        "pkg/frontend/m_query",
+        "pkg/frontend/atl",
+        "pkg/frontend/informatica",
+        "pkg/frontend/ssis",
+        "pkg/frontend/dax",
+        "pkg/frontend/abap",
+        "pkg/resolve",
+        "pkg/lineage",
+        "pkg/rewrite",
+        "pkg/emit",
+        "pkg/pipeline",
+        "pkg/cabi",
+        "pkg/cli"
+    ]
+}

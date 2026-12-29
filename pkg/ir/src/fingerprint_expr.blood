@@ -1,0 +1,421 @@
+/// Enum tag tables and sub-structure helpers for canonical AST fingerprinting.
+namespace bloodglot.ir
+
+/// Maps a NULL ordering variant to its stable fingerprint tag.
+priv fn null_order_tag(order: NullOrder) -> u32 {
+    match order {
+        .Default => 0,
+        .NullsFirst => 1,
+        .NullsLast => 2,
+    }
+}
+
+/// Maps a temporal unit variant to its stable fingerprint tag.
+priv fn date_part_tag(part: DatePart) -> u32 {
+    match part {
+        .Year => 1,
+        .Quarter => 2,
+        .Month => 3,
+        .Week => 4,
+        .Day => 5,
+        .Hour => 6,
+        .Minute => 7,
+        .Second => 8,
+        .Millisecond => 10,
+        .Microsecond => 11,
+        .DayOfYear => 9,
+        .WeekIso => 12,
+        .YearIso => 13,
+        .YearOfWeek => 14,
+        .YearWeek => 15,
+        .DayOfWeekFromZero => 16,
+        .DayOfWeekFromOne => 17,
+        .DayOfWeekIso => 18,
+        .DayOfWeekSession => 19,
+        .Nanosecond => 20,
+        .Epoch => 21,
+        .EpochSecond => 22,
+        .EpochMillisecond => 23,
+        .EpochMicrosecond => 24,
+        .EpochNanosecond => 25,
+        .TimezoneOffset => 26,
+        .TimezoneHour => 27,
+        .TimezoneMinute => 28,
+        .Era => 29,
+        .Decade => 30,
+        .Century => 31,
+        .Millennium => 32,
+        .Julian => 33,
+    }
+}
+
+/// Maps a subquery usage context to its stable fingerprint tag.
+priv fn subquery_kind_tag(kind: SubqueryKind) -> u32 {
+    match kind {
+        .Scalar => 1,
+        .Exists => 2,
+        .In => 3,
+    }
+}
+
+/// Maps a unary operator to its stable fingerprint tag.
+priv fn unary_tag(op: UnaryOp) -> u32 {
+    match op {
+        .Neg => 1,
+        .Pos => 2,
+        .Not => 3,
+    }
+}
+
+/// Maps a binary operator to its stable fingerprint tag.
+priv fn binary_tag(op: BinaryOp) -> u32 {
+    match op {
+        .Add => 1,
+        .Sub => 2,
+        .Mul => 3,
+        .Div => 4,
+        .IntDiv => 20,
+        .SafeDiv => 5,
+        .Mod => 6,
+        .Concat => 7,
+        .Eq => 8,
+        .Neq => 9,
+        .Lt => 10,
+        .Lte => 11,
+        .Gt => 12,
+        .Gte => 13,
+        .And => 14,
+        .Or => 15,
+        .Like => 16,
+        .ILike => 17,
+        .NotLike => 18,
+        .NotILike => 19,
+        .RegexMatch => 23,
+        .NotRegexMatch => 24,
+        .InList => 25,
+        .JsonGet => 21,
+        .JsonGetText => 22,
+    }
+}
+
+/// Maps a trim side mode to its stable fingerprint tag.
+priv fn trim_tag(mode: TrimMode) -> u32 {
+    match mode {
+        .Both => 1,
+        .Leading => 2,
+        .Trailing => 3,
+    }
+}
+
+/// Maps a canonical builtin function to its stable fingerprint tag.
+priv fn builtin_tag(kind: BuiltinFunc) -> u32 {
+    match kind {
+        .Upper => 1,
+        .Lower => 2,
+        .Length => 3,
+        .Left => 4,
+        .Right => 5,
+        .Replace => 6,
+        .RegexpReplace => 7,
+        .Repeat => 38,
+        .Concat => 8,
+        .ConcatWs => 9,
+        .SplitPart => 10,
+        .StrPosition => 11,
+        .Chr => 12,
+        .Abs => 13,
+        .Ceil => 14,
+        .Floor => 15,
+        .Trunc => 37,
+        .Round => 16,
+        .RoundEven => 17,
+        .Bround => 18,
+        .CurrentDate => 19,
+        .CurrentTimestamp => 20,
+        .DateAdd => 21,
+        .DateAddDays => 42,
+        .DateSubDays => 43,
+        .AddMonths => 49,
+        .DateDiff => 22,
+        .DateDiffElapsed => 41,
+        .DateTrunc => 23,
+        .LastDay => 39,
+        .Extract => 40,
+        .Year => 24,
+        .Month => 25,
+        .Day => 26,
+        .DayOfWeek => 50,
+        .WeekOfYear => 51,
+        .StartsWith => 46,
+        .EndsWith => 47,
+        .Contains => 48,
+        .SubstringIndex => 52,
+        .GetJsonObject => 53,
+        .RegexpExtract => 54,
+        .RegexpExtractAll => 55,
+        .ToDate => 56,
+        .ToTimestamp => 57,
+        .DateFormat => 58,
+        .ArrayCompact => 59,
+        .Count => 27,
+        .Sum => 28,
+        .Avg => 29,
+        .Min => 30,
+        .Max => 31,
+        .StddevSamp => 44,
+        .Grouping => 45,
+        .RowNumber => 32,
+        .Rank => 33,
+        .DenseRank => 34,
+        .Greatest => 35,
+        .Least => 36,
+    }
+}
+
+/// Maps a grouping set combinator to its stable fingerprint tag.
+priv fn grouping_kind_tag(kind: GroupingKind) -> u32 {
+    match kind {
+        .Rollup => 1,
+        .Cube => 2,
+        .Sets => 3,
+        .Tuple => 4,
+    }
+}
+
+/// Maps a window frame unit to its stable fingerprint tag.
+priv fn frame_unit_tag(unit: FrameUnit) -> u32 {
+    match unit {
+        .Default => 0,
+        .Rows => 1,
+        .Range => 2,
+        .Groups => 3,
+    }
+}
+
+/// Maps a window frame boundary to its stable fingerprint tag.
+priv fn frame_bound_tag(bound: FrameBound) -> u32 {
+    match bound {
+        .UnboundedPreceding => 1,
+        .Preceding => 2,
+        .CurrentRow => 3,
+        .Following => 4,
+        .UnboundedFollowing => 5,
+    }
+}
+
+/// Maps a window base kind to its stable fingerprint tag.
+priv fn window_base_tag(base: WindowBase) -> u32 {
+    match base {
+        .Inline => 0,
+        .Named => 1,
+        .Extended => 2,
+    }
+}
+
+/// Maps a join strategy to its stable fingerprint tag.
+priv fn join_tag(kind: JoinKind) -> u32 {
+    match kind {
+        .Inner => 1,
+        .Left => 2,
+        .Right => 3,
+        .Full => 4,
+        .Cross => 5,
+        .LeftSemi => 6,
+        .LeftAnti => 7,
+    }
+}
+
+/// Maps a relational set operation kind to its stable fingerprint tag.
+priv fn set_op_tag(op: SetOpKind) -> u32 {
+    match op {
+        .Union => 1,
+        .Intersect => 2,
+        .Except => 3,
+    }
+}
+
+/// Maps a table function argument style to its stable fingerprint tag.
+priv fn arg_style_tag(style: ArgStyle) -> u8 {
+    match style {
+        .Positional => 1,
+        .Word => 2,
+        .Keyword => 3,
+        .Equals => 4,
+        .Assign => 5,
+        .Arrow => 6,
+    }
+}
+
+/// Maps a table function row numbering mode to its stable fingerprint tag.
+priv fn row_numbering_tag(numbering: RowNumbering) -> u8 {
+    match numbering {
+        .None => 1,
+        .Ordinality => 2,
+        .Offset => 3,
+    }
+}
+
+/// Appends the schema, qualifier, and column symbols of a ColumnRefSpec.
+priv fn append_col_ref_into(
+    store: Store,
+    ref_idx: u32,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if store.col_ref_at(ref_idx) is .Some(cr) {
+        append_symbol(mut out, store.interner, cr.schema, cr.schema_quoted, folding, quoted_case_sensitive)
+        append_symbol(mut out, store.interner, cr.qualifier, cr.qualifier_quoted, folding, quoted_case_sensitive)
+        append_symbol(mut out, store.interner, cr.column, cr.column_quoted, folding, quoted_case_sensitive)
+    }
+}
+
+/// Pushes an expression list range onto the worklist in reverse order for forward traversal.
+priv fn push_list_items(store: Store, mut stack: Vec<WorkItem>, items: ListRange) {
+    let start = items.start.to_u64()
+    loop (rem: u64 = items.len.to_u64()) {
+        if rem == 0 { break }
+        stack.push(.Expr { id: store.expr_lists[start + rem - 1] })
+        continue(rem - 1)
+    }
+}
+
+/// Pushes a sort key range onto the worklist in reverse order for forward traversal.
+priv fn push_sort_key_items(store: Store, mut stack: Vec<WorkItem>, keys: ListRange) {
+    let start = keys.start.to_u64()
+    loop (rem: u64 = keys.len.to_u64()) {
+        if rem == 0 { break }
+        let sk = store.sort_keys[start + rem - 1]
+        stack.push(.Tag { value: null_order_tag(sk.null_order) })
+        stack.push(.Tag { value: if sk.descending { 1 } else { 0 } })
+        stack.push(.Expr { id: sk.expr })
+        continue(rem - 1)
+    }
+}
+
+/// Pushes star exclusion and replacement expressions onto the worklist.
+priv fn push_star_edit_items(store: Store, edits: StarEdits, mut stack: Vec<WorkItem>) {
+    let first_value = edits.replaced.start.to_u64()
+    loop (rem: u64 = edits.replaced.len.to_u64()) {
+        if rem == 0 { break }
+        let item = store.project_items[first_value + rem - 1]
+        stack.push(.Sym { id: item.alias, quoted: item.quoted })
+        stack.push(.Expr { id: item.expr })
+        continue(rem - 1)
+    }
+    push_list_items(store, mut stack, edits.excluded)
+}
+
+/// Pushes window partition, sort key, base reference, and frame items onto the worklist.
+priv fn push_window_spec_items(store: Store, spec: WindowSpec, mut stack: Vec<WorkItem>) {
+    if spec.frame.unit != .Default && spec.base != .Named {
+        stack.push(.Expr { id: spec.frame.end_offset })
+        stack.push(.Expr { id: spec.frame.start_offset })
+        stack.push(.Tag { value: frame_bound_tag(spec.frame.end) })
+        stack.push(.Tag { value: frame_bound_tag(spec.frame.start) })
+        stack.push(.Tag { value: if spec.frame.between { 1 } else { 0 } })
+        stack.push(.Tag { value: frame_unit_tag(spec.frame.unit) })
+        stack.push(.Tag { value: 271 })
+    }
+    if spec.base != .Inline {
+        stack.push(.Sym { id: spec.base_name, quoted: spec.base_quoted })
+        stack.push(.Tag { value: window_base_tag(spec.base) })
+        stack.push(.Tag { value: 272 })
+    }
+    if spec.base == .Inline || (spec.base == .Extended && spec.own_order) {
+        push_sort_key_items(store, mut stack, spec.order_by)
+    }
+    if spec.base == .Inline || (spec.base == .Extended && spec.own_partition) {
+        push_list_items(store, mut stack, spec.partition_by)
+    }
+}
+
+/// Serializes a vendor-specific scalar semantic operator tag and payload.
+priv fn serialize_vendor_op(
+    store: Store,
+    vop: VendorOp,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match vop {
+        .DsTrim { collapse_tabs } => { append_u32_le(mut out, 1); out.push_byte(if collapse_tabs { 1 } else { 0 }) },
+        .DsTrimB { trim_tabs } => { append_u32_le(mut out, 2); out.push_byte(if trim_tabs { 1 } else { 0 }) },
+        .DsTrimF { trim_tabs } => { append_u32_le(mut out, 3); out.push_byte(if trim_tabs { 1 } else { 0 }) },
+        .DsTrimChar { trim_char } => { append_u32_le(mut out, 11); append_raw_symbol(mut out, store.interner, trim_char) },
+        .DsSubstring => { append_u32_le(mut out, 12) },
+        .DsField => { append_u32_le(mut out, 13) },
+        .TSqlLen => { append_u32_le(mut out, 9) },
+        .MTrim { mode } => { append_u32_le(mut out, 10); append_u32_le(mut out, trim_tag(mode)) },
+        .MEq => { append_u32_le(mut out, 4) },
+        .MNeq => { append_u32_le(mut out, 5) },
+        .MRoundEven => { append_u32_le(mut out, 6) },
+        .ConversionExit { name } => {
+            append_u32_le(mut out, 7)
+            append_symbol(mut out, store.interner, name, false, folding, quoted_case_sensitive)
+        },
+        .StageHole { stage_id } => { append_u32_le(mut out, 8); append_u32_le(mut out, stage_id) },
+        .AtlNormalizeDate => { append_u32_le(mut out, 14) },
+    }
+}
+
+/// Serializes a scalar leaf literal expression (integer or string) into the fingerprint buffer.
+priv fn serialize_leaf_into(store: Store, leaf: ExprId, mut out: std.bytes.Bytes) {
+    match store.expr_at(leaf) {
+        .Some(.IntLit { value }) => {
+            out.push_byte(1)
+            append_i64_le(mut out, value)
+        },
+        .Some(.StringLit { text, .. }) => {
+            out.push_byte(2)
+            append_raw_symbol(mut out, store.interner, text)
+        },
+        _ => { out.push_byte(0) },
+    }
+}
+
+/// Serializes the metadata, arguments, declared columns, and aliases of a table function.
+priv fn serialize_table_function_into(
+    store: Store,
+    spec: TableFunctionSpec,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let function = spec.function
+    append_symbol(mut out, store.interner, function.catalog, function.catalog_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, function.schema, function.schema_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, function.table, function.table_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, function.alias, function.alias_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, spec.offset_name, spec.offset_quoted, folding, quoted_case_sensitive)
+    out.push_byte(if spec.wrapped { 1 } else { 0 })
+    out.push_byte(if spec.lateral { 1 } else { 0 })
+    out.push_byte(row_numbering_tag(spec.numbering))
+
+    append_u32_le(mut out, spec.args.len)
+    let arg_start = spec.args.start.to_u64()
+    for offset in 0..spec.args.len.to_u64() {
+        let arg = store.table_args[arg_start + offset]
+        out.push_byte(arg_style_tag(arg.style))
+        append_symbol(mut out, store.interner, arg.name, false, folding, quoted_case_sensitive)
+        append_u32_le(mut out, arg.values.len)
+    }
+
+    append_u32_le(mut out, spec.declared.len)
+    let column_start = spec.declared.start.to_u64()
+    for offset in 0..spec.declared.len.to_u64() {
+        let column = store.declared_columns[column_start + offset]
+        append_symbol(mut out, store.interner, column.name, column.quoted, folding, quoted_case_sensitive)
+        append_raw_symbol(mut out, store.interner, column.type_text)
+        append_symbol(mut out, store.interner, column.collation, false, folding, quoted_case_sensitive)
+        serialize_leaf_into(store, column.source, mut out)
+    }
+
+    append_u32_le(mut out, spec.column_aliases.len)
+    let alias_start = spec.column_aliases.start.to_u64()
+    for offset in 0..spec.column_aliases.len.to_u64() {
+        if store.expr_at(store.expr_lists[alias_start + offset]) is .Some(.Ident { name, quoted }) {
+            append_symbol(mut out, store.interner, name, quoted, folding, quoted_case_sensitive)
+        }
+    }
+}

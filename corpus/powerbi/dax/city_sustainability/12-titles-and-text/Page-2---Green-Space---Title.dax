@@ -1,0 +1,17 @@
+-- Measure: Page 2 - Green Space - Title
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR TrendValue = [Analysis - Trend Direction (Green Space)]
+VAR TrendEmoji = 
+    SWITCH(
+        TrendValue,
+        "improving", "↗",
+        "declining", "↘",
+        "stable", "→",
+        ""
+    )
+
+RETURN
+"Green Space is " & TrendValue & " " & TrendEmoji

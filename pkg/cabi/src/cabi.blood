@@ -1,0 +1,136 @@
+/// Capability-free C11 and freestanding Wasm32 FFI exports for Bloodglot.
+namespace bloodglot.cabi
+
+/// Maps a numeric C-ABI SQL dialect tag (0..17) to its dialect Kind.
+priv fn dialect_from_tag(tag: u32) -> Option<bloodglot.dialect.Kind> {
+    match tag {
+        0 => .Some(.DuckDb),
+        1 => .Some(.Databricks),
+        2 => .Some(.Spark),
+        3 => .Some(.Snowflake),
+        4 => .Some(.TSql),
+        5 => .Some(.Oracle),
+        6 => .Some(.Teradata),
+        7 => .Some(.SapOpenSql),
+        8 => .Some(.Postgres),
+        9 => .Some(.Trino),
+        10 => .Some(.BigQuery),
+        11 => .Some(.Redshift),
+        12 => .Some(.Db2),
+        13 => .Some(.MySQL),
+        14 => .Some(.Hive),
+        15 => .Some(.ClickHouse),
+        16 => .Some(.SQLite),
+        17 => .Some(.Netezza),
+        _ => .None,
+    }
+}
+
+/// Copies bytes into a caller buffer or returns -(needed + 1000) when out is too small.
+priv fn write_bytes_into(raw: [u8], mut out: [u8]) -> i64 {
+    let needed = raw.len()
+    if needed > out.len() {
+        return -(needed.to_i64() + 1000)
+    }
+    for i in 0..needed { out[i] = raw[i] }
+    needed.to_i64()
+}
+
+/// Validates SQL input length and UTF-8 bytes before compiling a raw SQL request.
+priv fn compile_raw_sql(
+    source: [u8],
+    src: bloodglot.dialect.Kind,
+    dst: bloodglot.dialect.Kind,
+) -> Option<bloodglot.pipeline.Outcome> {
+    if source.len() > bloodglot.ir.MAX_INPUT_BYTES { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(source) else { return .None }
+    .Some(bloodglot.pipeline.compile(bloodglot.pipeline.Request.sql(src.as_str(), dst, text)))
+}
+
+/// Returns the Bloodglot C11 and Wasm32 ABI version number.
+@export("bloodglot_abi_version")
+pub fn abi_version() -> u32 {
+    1
+}
+
+/// Transpiles SQL into a caller-provided buffer, returning bytes written, -1 on compile error, -2 on invalid or source-only target dialect, or -(needed + 1000) if buffer is too small.
+@export("bloodglot_transpile_into")
+pub fn transpile_into(
+    source: [u8],
+    source_dialect_tag: u32,
+    target_dialect_tag: u32,
+    mut out: [u8],
+) -> i64 {
+    let .Some(src) = dialect_from_tag(source_dialect_tag) else { return -2 }
+    let .Some(dst) = dialect_from_tag(target_dialect_tag) else { return -2 }
+    if !dst.is_supported_target() { return -2 }
+    let .Some(outcome) = compile_raw_sql(source, src, dst) else { return -1 }
+    if outcome.status == .FailedClosed { return -1 }
+    write_bytes_into(outcome.sql, mut out)
+}
+
+/// Fingerprints SQL into a caller-provided 64-byte buffer, returning 64 on success or negative error code.
+@export("bloodglot_fingerprint_into")
+pub fn fingerprint_into(
+    source: [u8],
+    source_dialect_tag: u32,
+    mut out: [u8],
+) -> i64 {
+    let .Some(src) = dialect_from_tag(source_dialect_tag) else { return -2 }
+    let .Some(outcome) = compile_raw_sql(source, src, .DuckDb) else { return -1 }
+    if outcome.fingerprint_sha256.is_empty() { return -1 }
+    write_bytes_into(outcome.fingerprint_sha256, mut out)
+}
+
+/// Transpiles a SQL statement through the pure capability-free pipeline and returns emitted UTF-8 byte length or negative error code.
+@export("bloodglot_transpile_sql")
+pub fn transpile_sql(source: [u8], source_dialect_tag: u32, target_dialect_tag: u32) -> i32 {
+    let .Some(src) = dialect_from_tag(source_dialect_tag) else { return -2 }
+    let .Some(dst) = dialect_from_tag(target_dialect_tag) else { return -2 }
+    if !dst.is_supported_target() { return -2 }
+    let .Some(outcome) = compile_raw_sql(source, src, dst) else { return -1 }
+    if outcome.status == .FailedClosed { return -1 }
+    outcome.sql.len().to_i32()
+}
+
+/// Fingerprints a SQL statement through the pure pipeline and returns digest hex length (64) or negative error code.
+@export("bloodglot_fingerprint_len")
+pub fn fingerprint_len(source: [u8], source_dialect_tag: u32) -> i32 {
+    let .Some(src) = dialect_from_tag(source_dialect_tag) else { return -2 }
+    let .Some(outcome) = compile_raw_sql(source, src, .DuckDb) else { return -1 }
+    if outcome.fingerprint_sha256.is_empty() { return -1 }
+    outcome.fingerprint_sha256.len().to_i32()
+}
+
+/// Evaluates a structured JSON request across SQL and legacy frontends into a caller-provided UTF-8 buffer, returning bytes written, -1 on invalid UTF-8 input, or -(needed + 1000) when out is too small.
+@export("bloodglot_eval_json_into")
+pub fn eval_json_into(
+    request_json: [u8],
+    mut out: [u8],
+) -> i64 {
+    let envelope_limit = bloodglot.ir.MAX_INPUT_BYTES * 16
+    let response_json = if request_json.len() > envelope_limit {
+        bloodglot.pipeline.encode_error_json("", "limit_input", "JSON request size ${request_json.len()} bytes exceeds maximum envelope limit of $envelope_limit bytes")
+    } else {
+        let .Ok(request_text) = try std.text.from_utf8_slice(request_json) else { return -1 }
+        bloodglot.pipeline.eval_json_request(request_text)
+    }
+    write_bytes_into(response_json, mut out)
+}
+
+/// Evaluates an Arrow IPC batch request stream into a caller-provided buffer, returning bytes written, -1 on malformed IPC or UTF-8, -2 on invalid target dialect or table name, or -(needed + 1000) when out is too small.
+@export("bloodglot_eval_ipc_into")
+pub fn eval_ipc_into(
+    request_ipc: [u8],
+    default_target_dialect: [u8],
+    table_name: [u8],
+    mut out: [u8],
+) -> i64 {
+    let .Ok(target_str) = try std.text.from_utf8_slice(default_target_dialect) else { return -1 }
+    let .Ok(table_str) = try std.text.from_utf8_slice(table_name) else { return -1 }
+    match bloodglot.pipeline.eval_ipc_stream(request_ipc, target_str, table_str) {
+        .Ok(ipc_bytes) => write_bytes_into(ipc_bytes, mut out),
+        .Err(.InvalidDialect { .. }) | .Err(.UnverifiedTarget { .. }) | .Err(.UnknownTable { .. }) => -2,
+        .Err(.MalformedIpc { .. }) => -1,
+    }
+}

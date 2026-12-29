@@ -1,0 +1,32 @@
+-- Measure: Alt Text - Line Chart
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CityName = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR MetricOrder = SELECTEDVALUE('Parameter'[Parameter Order])
+VAR MetricName = 
+    SWITCH(
+        MetricOrder,
+        0, "Livability Index",
+        1, "Housing Affordability",
+        2, "Transit Quality",
+        3, "Green Space",
+        4, "Emissions",
+        "selected metric"
+    )
+VAR TrendValue = [Analysis - Trend Direction]
+VAR PctChange = [Analysis - Period Change %]
+VAR CurrentValue = CALCULATE([Selected City Metric], 'City Metrics'[Year] = 2024)
+VAR PeakYear = [Analysis - Peak Year]
+VAR LowestYear = [Analysis - Lowest Year]
+
+VAR AltText = 
+    "Line chart showing " & MetricName & " trends for " & CityName & " from 2015 to 2024. " &
+    "The metric is " & TrendValue & " with " & FORMAT(ABS(PctChange), "0.0%") & " change over the period. " &
+    "Current value in 2024 is " & FORMAT(CurrentValue, "0.0") & ". " &
+    "Peak year was " & PeakYear & " and lowest year was " & LowestYear & ". " &
+    "A benchmark line shows all cities average for comparison."
+
+RETURN
+AltText

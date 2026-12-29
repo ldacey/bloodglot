@@ -1,0 +1,313 @@
+/// Shared ASCII, budget, binding resolution, IR inspection, and diagnostic helpers for frontends.
+namespace bloodglot.ir
+
+/// Reports whether a byte is ASCII whitespace.
+pub fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Reports whether a byte is an ASCII decimal digit.
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Reports whether a byte is an ASCII hexadecimal digit.
+pub fn is_ascii_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Reports whether a byte is an ASCII letter.
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Reports whether a byte can start an ASCII identifier.
+pub fn is_ascii_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+
+/// Reports whether a byte can continue an ASCII identifier.
+pub fn is_ascii_ident_continue(b: u8) -> bool {
+    is_ascii_ident_start(b) || is_ascii_digit(b)
+}
+
+/// Converts an ASCII byte slice to uppercase UTF-8 text.
+pub fn ascii_upper_bytes(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// Converts ASCII letters in a string view to uppercase.
+pub fn ascii_upper(text: view str) -> str {
+    let raw: [u8] = text
+    ascii_upper_bytes(raw)
+}
+
+/// Converts ASCII letters in a string view to lowercase.
+pub fn ascii_lower(text: view str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// Reports whether two string views are equal ignoring ASCII letter case.
+pub fn eq_ignore_ascii_case(left: view str, right: view str) -> bool {
+    let lb: [u8] = left
+    let rb: [u8] = right
+    if lb.len() != rb.len() { return false }
+    for idx in 0..lb.len() {
+        let a = if lb[idx] >= 'a' && lb[idx] <= 'z' { lb[idx] - 32 } else { lb[idx] }
+        let b = if rb[idx] >= 'a' && rb[idx] <= 'z' { rb[idx] - 32 } else { rb[idx] }
+        if a != b { return false }
+    }
+    true
+}
+
+/// Decodes a byte slice range from source as UTF-8, returning an empty string on out-of-bounds or invalid UTF-8.
+pub fn slice_utf8(source: [u8], start: u64, end: u64) -> str {
+    if end > source.len() || start > end { return "" }
+    std.text.from_utf8_slice(source[start..end]) ?? ""
+}
+
+/// Reports whether text is a simple unquoted ASCII SQL identifier.
+pub fn is_simple_sql_ident(text: view str) -> bool {
+    let raw: [u8] = text
+    if raw.is_empty() { return false }
+    if !is_ascii_ident_start(raw[0]) { return false }
+    for b in raw {
+        if !is_ascii_ident_continue(b) { return false }
+    }
+    true
+}
+
+/// Parses an unsigned ASCII decimal integer slice into a non-negative i64 without overflow.
+pub fn parse_decimal_i64(bytes: [u8]) -> Option<i64> {
+    if bytes.is_empty() { return .None }
+    let acc: i64 = 0
+    for b in bytes {
+        if !is_ascii_digit(b) { return .None }
+        let digit = (b - '0').to_i64()
+        if acc > 922_337_203_685_477_580 { return .None }
+        let scaled = acc * 10
+        if scaled > 9_223_372_036_854_775_807 - digit { return .None }
+        acc = scaled + digit
+    }
+    .Some(acc)
+}
+
+/// Formats 10^exp as a decimal literal string with a trailing ".0".
+pub fn decimal_power_of_ten(exp: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(exp + 3)
+    out.push_byte('1')
+    for _ in 0..exp { out.push_byte('0') }
+    out.push_str(".0")
+    out.to_str() ?? "1.0"
+}
+
+/// Returns a LimitInput diagnostic if source_len exceeds the effective maximum input byte budget.
+pub fn check_frontend_input_limit(source_len: u64, requested_max: u64) -> Option<Diagnostic> {
+    let input_limit = effective_max_input_bytes(requested_max)
+    if source_len > input_limit {
+        return .Some(Diagnostic {
+            code: .LimitInput
+            span: Span.new(0, 0)
+            message: "input size $source_len bytes exceeds maximum limit of $input_limit bytes"
+        })
+    }
+    .None
+}
+
+/// Clamps a requested recursion depth into [1, 256], defaulting 0 to 256.
+pub fn clamp_frontend_depth(requested: u32) -> u32 {
+    if requested == 0 || requested > 256 { 256 } else { requested }
+}
+
+/// Computes the standard parser step budget from the lexed token count.
+pub fn frontend_step_budget(token_count: u64) -> u64 {
+    token_count * 16 + 256
+}
+
+/// Constructs an error diagnostic with the given reason code, span, and message.
+pub fn Diagnostic.new(code: ReasonCode, span: Span, message: str) -> Diagnostic {
+    Diagnostic { code, span, message: message.clone() }
+}
+
+/// Strips a single leading '$' prefix from a variable or parameter name.
+pub fn strip_leading_dollar(text: view str) -> str {
+    let raw: [u8] = text
+    if !raw.is_empty() && raw[0] == '$' {
+        return std.text.from_utf8_slice(raw[1..raw.len()]) ?? ""
+    }
+    text.to_owned()
+}
+
+/// Reports whether any secret binding matches name_upper (optionally stripping a leading '$').
+pub fn is_secret_binding_name(
+    store: Store,
+    bindings: [Binding],
+    name_upper: view str,
+    strip_dollar: bool,
+) -> bool {
+    for binding in bindings {
+        if binding.secrecy == .Secret {
+            if store.interner.resolve(binding.name) is .Some(btext) {
+                let norm = if strip_dollar { ascii_upper(strip_leading_dollar(btext)) } else { ascii_upper(btext) }
+                if norm == name_upper { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves a binding by uppercase name using BindingKind precedence, reporting ambiguity on distinct-kind ties.
+pub fn resolve_binding_by_name(
+    store: Store,
+    bindings: [Binding],
+    name_upper: view str,
+    strip_dollar: bool,
+) -> (Option<Binding>, bool) {
+    let best: Option<Binding> = .None
+    let best_rank: u8 = 255
+    let ambiguous = false
+
+    for binding in bindings {
+        if store.interner.resolve(binding.name) is .Some(btext) {
+            let norm = if strip_dollar { ascii_upper(strip_leading_dollar(btext)) } else { ascii_upper(btext) }
+            if norm == name_upper {
+                let rank = binding.kind.precedence()
+                if rank < best_rank {
+                    best = .Some(binding)
+                    best_rank = rank
+                    ambiguous = false
+                } else if rank == best_rank {
+                    if best is .Some(prev) && prev.kind == binding.kind {
+                        if binding.secrecy == .Secret {
+                            best = .Some(Binding {
+                                name: prev.name
+                                kind: prev.kind
+                                data_type: prev.data_type
+                                secrecy: .Secret
+                            })
+                        }
+                    } else {
+                        ambiguous = true
+                    }
+                }
+            }
+        }
+    }
+    (best, ambiguous)
+}
+
+/// Emits an IR expression for a resolved binding, honoring secrecy and parameter style.
+pub fn emit_binding_expr(
+    mut store: Store,
+    binding: Binding,
+    fallback_name: view str,
+    param_style: ParamStyle,
+    strip_dollar: bool,
+    span: Span,
+) -> ExprId {
+    let param_sym = if strip_dollar {
+        let norm_name = if store.interner.resolve(binding.name) is .Some(bt) {
+            strip_leading_dollar(bt)
+        } else {
+            fallback_name.to_owned()
+        }
+        store.interner.intern(norm_name)
+    } else {
+        binding.name
+    }
+    if binding.secrecy == .Secret {
+        return store.push_expr(.Param { name: param_sym, style: .SecretRef }, span)
+    }
+    if binding.kind == .JobParameter {
+        return store.push_expr(.Param { name: param_sym, style: param_style }, span)
+    }
+    store.push_expr(.Ident { name: binding.name, quoted: false }, span)
+}
+
+/// Unwraps nested Group expression wrappers iteratively up to a fixed safety bound.
+pub fn unwrap_group_expr(store: Store, id: ExprId) -> ExprId {
+    let curr = id
+    let steps: u64 = 0
+    loop {
+        if curr.is_none() || steps > 256 { return curr }
+        steps += 1
+        match store.expr_at(curr) {
+            .Some(.Group { inner }) => { curr = inner },
+            _ => { return curr },
+        }
+    }
+}
+
+/// Extracts a signed integer literal value after unwrapping Group and unary +/- nodes.
+pub fn signed_int_literal(store: Store, id: ExprId) -> Option<i64> {
+    let curr = unwrap_group_expr(store, id)
+    match store.expr_at(curr) {
+        .Some(.IntLit { value }) => .Some(value),
+        .Some(.Unary { op: .Neg, operand }) => {
+            let inner = unwrap_group_expr(store, operand)
+            match store.expr_at(inner) {
+                .Some(.IntLit { value }) => .Some(0 - value),
+                _ => .None,
+            }
+        },
+        .Some(.Unary { op: .Pos, operand }) => {
+            let inner = unwrap_group_expr(store, operand)
+            match store.expr_at(inner) {
+                .Some(.IntLit { value }) => .Some(value),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Iteratively reports whether an IR expression evaluates to a SQL boolean predicate.
+pub fn is_boolean_predicate(store: Store, root: ExprId) -> bool {
+    let work: Vec<ExprId> = [root]
+    let found = false
+    while (try work.pop()).ok() is .Some(id) {
+        let .Some(node) = store.expr_at(id) else { return false }
+        match node {
+            .Group { inner } => { work.push(inner) },
+            .Case { spec_idx } => {
+                let .Some(spec) = store.case_spec_at(spec_idx) else { return false }
+                if !spec.else_expr.is_none() { work.push(spec.else_expr) }
+                let start = spec.branches.start.to_u64()
+                for offset in 0..spec.branches.len.to_u64() {
+                    work.push(store.case_branches[start + offset].then_expr)
+                }
+            },
+            .NullLit => {},
+            .BoolLit { .. } | .IsNull { .. } | .IsBool { .. } | .IsDistinctFrom { .. } | .InList { .. } | .InSubquery { .. } | .Between { .. } | .Like { .. } => {
+                found = true
+            },
+            .Unary { op, .. } => {
+                if op != .Not { return false }
+                found = true
+            },
+            .Binary { op, .. } => {
+                match op {
+                    .Add | .Sub | .Mul | .Div | .IntDiv | .SafeDiv | .Mod | .Concat => { return false },
+                    _ => { found = true },
+                }
+            },
+            .VendorCall { op_idx, .. } => {
+                match store.vendor_op_at(op_idx) {
+                    .Some(.MEq | .MNeq) => { found = true },
+                    _ => { return false },
+                }
+            },
+            _ => { return false },
+        }
+    }
+    found
+}

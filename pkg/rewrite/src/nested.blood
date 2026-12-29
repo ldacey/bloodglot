@@ -1,0 +1,299 @@
+/// Lowering passes for nested collections, subscripts, field access, column lists, and VALUES relations.
+namespace bloodglot.rewrite
+
+/// Context flags describing how a VALUES relation is consumed in the enclosing query.
+@derive(Copy)
+priv struct ValuesUse {
+    pub shows_names: bool
+    pub in_from: bool
+    pub in_write: bool
+}
+
+/// Reports whether source and target share native nested collection semantics.
+priv fn is_native_nested(opts: Options) -> bool {
+    opts.source_dialect == opts.target_dialect || (is_spark_family(opts.source_dialect) && is_spark_family(opts.target_dialect))
+}
+
+/// Builds an UnsupportedConstruct diagnostic for non-portable nested constructs.
+priv fn nested_unsupported(span: bloodglot.ir.Span, construct: str) -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "$construct cannot be transpiled across dialects" }
+}
+
+/// Reports whether a bare identifier names a zero-arg SQL session function (such as CURRENT_USER).
+priv fn is_session_function_name(store: bloodglot.ir.Store, name: bloodglot.ir.SymId) -> bool {
+    let .Some(text) = store.interner.resolve(name) else { return false }
+    match ascii_upper_str(text) {
+        "CURRENT_SCHEMA" | "CURRENT_CATALOG" | "CURRENT_USER" | "CURRENT_ROLE" | "CURRENT_TIME" | "SESSION_USER" | "LOCALTIME" | "LOCALTIMESTAMP" => true,
+        _ => false,
+    }
+}
+
+/// Finds the single proven non-null ValueKind shared by all elements of a list or VALUES column.
+priv fn shared_literal_kind(store: bloodglot.ir.Store, items: [bloodglot.ir.ExprId], kinds: Vec<ValueKind>) -> Option<ValueKind> {
+    let shared = ValueKind.Null
+    for item in items {
+        let kind = get_kind(kinds, item)
+        if kind == .Null { continue }
+        if shared != .Null && kind != shared { return .None }
+        shared = kind
+    }
+    match shared {
+        .Int | .String | .Bool | .Date | .Timestamp | .LegacyTimestamp | .Decimal => .Some(shared),
+        _ => .None,
+    }
+}
+
+/// Maps every expression handle in an IR ListRange through expr_map.
+priv fn map_list(store: bloodglot.ir.Store, expr_map: Vec<bloodglot.ir.ExprId>, range: bloodglot.ir.ListRange) -> Vec<bloodglot.ir.ExprId> {
+    let mapped: Vec<bloodglot.ir.ExprId> = []
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() { mapped.push(map_expr(expr_map, store.expr_lists[start + offset])) }
+    mapped
+}
+
+/// Computes total tree weight for a slice of expressions and charges store.budget.
+priv fn charge_items(
+    mut store: bloodglot.ir.Store,
+    items: [bloodglot.ir.ExprId],
+    span: bloodglot.ir.Span,
+    weights: Vec<u64>,
+) -> Result<u64, bloodglot.ir.Diagnostic> {
+    let weight: u64 = 1
+    for item in items { weight += get_weight(weights, item) }
+    charge_tree_weight(mut store, weight, span)?
+    .Ok(weight)
+}
+
+/// Rejects list literals appearing outside allowed parent contexts across dialects.
+priv fn reject_loose_lists(
+    store: bloodglot.ir.Store,
+    parent: bloodglot.ir.ExprId,
+    stack: Vec<WalkVertex>,
+    first_child: u64,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if store.expr_at(parent) is .Some(.Group { .. } | .Subscript { .. } | .BuiltinCall { kind: .ArrayCompact, .. }) { return .Ok(()) }
+    for index in first_child..stack.len() {
+        let .Expr { id, .. } = stack[index] else { continue }
+        if store.expr_at(peel_groups(store, id)) is .Some(.ListLit { .. }) {
+            return .Err(nested_unsupported(store.expr_span_at(id) ?? bloodglot.ir.Span.new(0, 0), "an operation on a list literal"))
+        }
+    }
+    .Ok(())
+}
+
+/// Lowers list, struct, map, and tuple literals across dialects.
+priv fn lower_collection(
+    mut store: bloodglot.ir.Store,
+    node: bloodglot.ir.ExprNode,
+    opts: Options,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let range = match node {
+        .ListLit { items } | .Tuple { items } | .StructLit { entries: items, .. } => items,
+        _ => bloodglot.ir.LIST_EMPTY,
+    }
+    let items = map_list(store, expr_map, range)
+    if !is_native_nested(opts) {
+        let reads_postgres_list = opts.source_dialect == .Postgres && opts.target_dialect == .DuckDb
+        let reads_spark_list = is_spark_family(opts.source_dialect) && opts.target_dialect == .DuckDb
+        let keeps_lists = reads_postgres_list || reads_spark_list || (opts.source_dialect == .DuckDb && is_spark_family(opts.target_dialect))
+        if !(node is .ListLit { .. }) || !keeps_lists {
+            return .Err(nested_unsupported(span, "a list, struct, map, or row literal"))
+        }
+        if shared_literal_kind(store, items, kinds) is .None {
+            return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "a list literal across dialects needs elements of one proven type" })
+        }
+    }
+
+    let weight = charge_items(mut store, items, span, weights)?
+    let mapped = store.push_expr_list(items)
+    let lowered: bloodglot.ir.ExprNode = match node {
+        .StructLit { is_map, .. } => .StructLit { entries: mapped, is_map },
+        .Tuple { .. } => .Tuple { items: mapped },
+        _ => .ListLit { items: mapped },
+    }
+    let id = store.push_expr_budgeted(lowered, span)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, .Unknown)
+    .Ok(id)
+}
+
+/// Lowers array subscripts and slices, translating 1-based DuckDB subscripts to Spark TRY_ELEMENT_AT.
+priv fn lower_subscript(
+    mut store: bloodglot.ir.Store,
+    spec_idx: u32,
+    opts: Options,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some(access) = store.subscript_at(spec_idx) else { return .Err(nested_unsupported(span, "a subscript without its specification")) }
+    let lowered = bloodglot.ir.SubscriptSpec {
+        expr: map_expr(expr_map, access.expr)
+        lower: map_expr(expr_map, access.lower)
+        upper: map_expr(expr_map, access.upper)
+        step: map_expr(expr_map, access.step)
+        is_slice: access.is_slice
+    }
+    let weight = charge_items(mut store, [lowered.expr, lowered.lower, lowered.upper, lowered.step], span, weights)?
+    if is_native_nested(opts) {
+        if !store.budget.charge(1) {
+            return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output expression node budget exceeded" })
+        }
+        let id = store.push_subscript(lowered, span)
+        set_weight(mut weights, id, weight)
+        set_kind(mut kinds, id, .Unknown)
+        return .Ok(id)
+    }
+
+    let position = signed_int_literal(store, lowered.lower) ?? 0
+    let counts_from_one = opts.source_dialect == .DuckDb && is_spark_family(opts.target_dialect)
+    if access.is_slice || !counts_from_one || position == 0 || get_kind(kinds, lowered.expr) != .Unknown {
+        return .Err(nested_unsupported(span, "this subscript or slice"))
+    }
+    let id = push_target_call(mut store, "TRY_ELEMENT_AT", [lowered.expr, lowered.lower], span)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, .Unknown)
+    .Ok(id)
+}
+
+/// Lowers struct field access across native pairs and DuckDB-to-Spark.
+priv fn lower_field_access(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    field: bloodglot.ir.SymId,
+    quoted: bool,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let reads_same_field = opts.source_dialect == .DuckDb && is_spark_family(opts.target_dialect)
+    if !is_native_nested(opts) && !reads_same_field { return .Err(nested_unsupported(span, "struct field access")) }
+    let weight = charge_items(mut store, [expr], span, weights)?
+    let id = store.push_expr_budgeted(.FieldAccess { expr, field, quoted }, span)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, .Unknown)
+    .Ok(id)
+}
+
+/// Computes the known output column count of a relation when no star hides its width.
+priv fn relation_width(store: bloodglot.ir.Store, rel: bloodglot.ir.RelId) -> Option<u64> {
+    let current = rel
+    loop {
+        match store.rel_at(current) {
+            .Some(.SubqueryScan { rel: inner, .. }) => { current = inner },
+            .Some(.Sort { input, .. }) | .Some(.Qualify { input, .. }) => { current = input },
+            .Some(.SetOp { left, .. }) => { current = left },
+            .Some(.WithCte { body, .. }) => { current = body },
+            .Some(.Values { width, .. }) => { return .Some(width.to_u64()) },
+            .Some(.Project { items, .. }) => {
+                let start = items.start.to_u64()
+                for offset in 0..items.len.to_u64() {
+                    if store.expr_at(store.project_items[start + offset].expr) is .Some(.Star { .. }) { return .None }
+                }
+                return .Some(items.len.to_u64())
+            },
+            _ => { return .None },
+        }
+    }
+}
+
+/// Validates and lowers CTE, table, or derived-table column rename lists across dialects.
+priv fn lower_column_list(
+    mut store: bloodglot.ir.Store,
+    source_input: bloodglot.ir.RelId,
+    input: bloodglot.ir.RelId,
+    columns: bloodglot.ir.ListRange,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.RelId, bloodglot.ir.Diagnostic> {
+    if opts.source_dialect != opts.target_dialect {
+        let accepts = match store.rel_at(input) {
+            .Some(.TableScan { .. }) => bloodglot.dialect.has_table_columns(opts.target_dialect),
+            .Some(.SubqueryScan { .. }) => bloodglot.dialect.has_derived_columns(opts.target_dialect),
+            _ => bloodglot.dialect.has_cte_columns(opts.target_dialect),
+        }
+        if !accepts { return .Err(nested_unsupported(span, "a column list on this relation")) }
+        if relation_width(store, source_input) is .Some(count) && count != columns.len.to_u64() && !bloodglot.dialect.allows_short_column_list(opts.target_dialect) {
+            return .Err(nested_unsupported(span, "a column list that names only some columns"))
+        }
+    }
+    store.push_rel_budgeted(.RenameColumns { input, columns }, span)
+}
+
+/// Classifies how every VALUES relation in the store is used (standalone, FROM, renamed, or INSERT).
+priv fn classify_values(store: bloodglot.ir.Store, rel_count: u64, expr_count: u64) -> Vec<ValuesUse> {
+    let uses: Vec<ValuesUse> = []
+    let has_values = for index in 0..rel_count {
+        if store.rels[index] is .Values { .. } { break true }
+    } else {
+        false
+    }
+    if !has_values { return uses }
+
+    for _ in 0..rel_count { uses.push(ValuesUse { shows_names: true, in_from: false, in_write: false }) }
+    for index in 0..rel_count {
+        match store.rels[index] {
+            .RenameColumns { input, columns } => {
+                let named = if store.rel_at(input) is .Some(.SubqueryScan { rel, .. }) { rel } else { input }
+                let covers = relation_width(store, named) == .Some(columns.len.to_u64())
+                if covers && named.index() < rel_count { uses[named.index()].shows_names = false }
+            },
+            .SetOp { right, .. } => { if right.index() < rel_count { uses[right.index()].shows_names = false } },
+            .SubqueryScan { rel, .. } => { if rel.index() < rel_count { uses[rel.index()].in_from = true } },
+            _ => {},
+        }
+    }
+    for index in 0..expr_count {
+        match store.exprs[index] {
+            .Subquery { rel, .. } | .InSubquery { rel, .. } => { if rel.index() < rel_count { uses[rel.index()].shows_names = false } },
+            _ => {},
+        }
+    }
+    for stmt in store.stmts {
+        if stmt is .Write { query, .. } && query.index() < rel_count { uses[query.index()].in_write = true }
+    }
+    uses
+}
+
+/// Lowers a VALUES relation, validating column types and wrapping in SELECT * FROM (...) when required.
+priv fn lower_values(
+    mut store: bloodglot.ir.Store,
+    rows: bloodglot.ir.ListRange,
+    width: u32,
+    values_use: ValuesUse,
+    opts: Options,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+    kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.RelId, bloodglot.ir.Diagnostic> {
+    let mapped = map_list(store, expr_map, rows)
+    let crosses = opts.source_dialect != opts.target_dialect && !values_use.in_write
+    if crosses {
+        if !bloodglot.dialect.has_values_table(opts.target_dialect) { return .Err(nested_unsupported(span, "VALUES")) }
+        if values_use.shows_names { return .Err(nested_unsupported(span, "VALUES without a column list")) }
+        for position in 0..width.to_u64() {
+            let column: Vec<bloodglot.ir.ExprId> = []
+            loop (offset: u64 = position) {
+                if offset >= mapped.len() { break }
+                column.push(mapped[offset])
+                continue(offset + width.to_u64())
+            }
+            if shared_literal_kind(store, column, kinds) is .None {
+                return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "a VALUES column across dialects needs values of one proven type" })
+            }
+        }
+    }
+    let values = store.push_rel_budgeted(.Values { rows: store.push_expr_list(mapped), width }, span)?
+    if !crosses || values_use.in_from || bloodglot.dialect.has_values_query(opts.target_dialect) { return .Ok(values) }
+
+    let scan = store.push_rel_budgeted(.SubqueryScan { rel: values, alias: bloodglot.ir.SYM_NONE, alias_quoted: false, lateral: false }, span)?
+    let star = store.push_expr_budgeted(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, span)?
+    let items = store.push_project_items([bloodglot.ir.ProjectItem { expr: star, alias: bloodglot.ir.SYM_NONE, quoted: false }])
+    store.push_rel_budgeted(.Project { input: scan, items, distinct: false }, span)
+}

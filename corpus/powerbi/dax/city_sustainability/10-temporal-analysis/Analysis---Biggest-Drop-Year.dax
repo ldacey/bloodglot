@@ -1,0 +1,35 @@
+-- Measure: Analysis - Biggest Drop Year
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR YearlyChanges = 
+    ADDCOLUMNS(
+        FILTER(ALL('City Metrics'[Year]), 'City Metrics'[Year] > 2015),
+        "CurrentValue", [Selected City Metric],
+        "PreviousValue", 
+            CALCULATE(
+                [Selected City Metric],
+                'City Metrics'[Year] = EARLIER('City Metrics'[Year]) - 1
+            ),
+        "YearChange", 
+            [Selected City Metric] - 
+            CALCULATE(
+                [Selected City Metric],
+                'City Metrics'[Year] = EARLIER('City Metrics'[Year]) - 1
+            )
+    )
+
+VAR BiggestDrop = MINX(YearlyChanges, [YearChange])
+
+VAR DropYear = 
+    CALCULATE(
+        SELECTEDVALUE('City Metrics'[Year]),
+        FILTER(
+            YearlyChanges,
+            [YearChange] = BiggestDrop
+        )
+    )
+
+RETURN
+IF(BiggestDrop < -1, DropYear, BLANK())

@@ -1,0 +1,20 @@
+-- Measure: Header - Main Title
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR MetricOrder = SELECTEDVALUE('Parameter'[Parameter Order])
+
+VAR Title = 
+    SWITCH(
+        MetricOrder,
+        0, "Livability Index Analysis",
+        1, "Housing Affordability Analysis",
+        2, "Transit Quality Analysis",
+        3, "Green Space Analysis",
+        4, "Emissions Analysis",
+        "Select a Metric Below to Begin"
+    )
+
+RETURN
+Title

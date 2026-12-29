@@ -1,0 +1,712 @@
+/// Lowering passes for data types, casts, LIKE predicates, CASE, COALESCE, IN, BETWEEN, TRIM, SUBSTRING, and PAD.
+namespace bloodglot.rewrite
+
+/// Rewrites an IR DataType between source and target dialects, failing closed on incompatible types.
+priv fn rewrite_data_type(
+    dtype: bloodglot.ir.DataType,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.DataType, bloodglot.ir.Diagnostic> {
+    match dtype {
+        .Money | .SmallMoney => {
+            let is_native = source_spec.kind == .TSql || source_spec.kind == .Postgres
+            if is_native && source_spec.kind == target_spec.kind { return .Ok(dtype) }
+            if source_spec.kind == .Postgres {
+                return .Err(rejection(.TypeUnsupported, span, "the scale of Postgres MONEY depends on the server locale"))
+            }
+            .Ok(.Decimal { precision: if dtype == .Money { 19 } else { 10 }, scale: 4 })
+        },
+        .TimeDigits { digits } | .TimestampDigits { digits } | .TimestampTzDigits { digits } => {
+            if source_spec.kind == target_spec.kind { return .Ok(dtype) }
+            let bare: bloodglot.ir.DataType = match dtype {
+                .TimeDigits { .. } => .Time,
+                .TimestampTzDigits { .. } => .TimestampTz,
+                _ => .Timestamp,
+            }
+            let fits_target = digits == bloodglot.dialect.default_fraction_digits(target_spec.kind)
+            if fits_target && bare == .Timestamp { return .Ok(.Timestamp) }
+            if fits_target || digits == bloodglot.dialect.default_fraction_digits(source_spec.kind) {
+                return rewrite_data_type(bare, source_spec, target_spec, span)
+            }
+            .Err(rejection(.TypeUnsupported, span, "explicit fractional second precision has no equivalent on target dialect"))
+        },
+        .TinyIntUnsigned => .Ok(if target_spec.kind == .TSql || target_spec.kind == .ClickHouse { .TinyIntUnsigned } else { .Int16 }),
+        .DecimalBare => {
+            if source_spec.kind == target_spec.kind {
+                .Ok(.DecimalBare)
+            } else if source_spec.bare_decimal_fixed {
+                .Ok(.Decimal { precision: source_spec.default_decimal_precision, scale: source_spec.default_decimal_scale })
+            } else {
+                .Err(bloodglot.ir.Diagnostic {
+                    code: .TypeUnsupported
+                    span
+                    message: "bare DECIMAL/NUMERIC from arbitrary-scale source dialect has no fixed-precision target equivalent"
+                })
+            }
+        },
+        .Uuid | .Time => {
+            if target_spec.kind == .Databricks || target_spec.kind == .Spark || target_spec.kind == .Hive {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .TypeUnsupported
+                    span
+                    message: "UUID and TIME cast types are not supported on Databricks, Spark, or Hive"
+                })
+            }
+            .Ok(dtype)
+        },
+        .DateTime | .SmallDateTime => {
+            if source_spec.kind == target_spec.kind { return .Ok(dtype) }
+            let digits = bloodglot.dialect.default_fraction_digits(target_spec.kind)
+            if dtype == .SmallDateTime || digits >= 3 { return .Ok(.Timestamp) }
+            if target_spec.kind == .MySQL { return .Ok(.TimestampNs) }
+            .Err(rejection(.TypeUnsupported, span, "target timestamp type does not keep the milliseconds of DATETIME"))
+        },
+        .Timestamp => {
+            let bare_drops_digits = target_spec.kind == .Trino || target_spec.kind == .MySQL
+            .Ok(if bare_drops_digits && source_spec.kind != target_spec.kind { .TimestampNs } else { .Timestamp })
+        },
+        .Native { .. } | .List { .. } | .FixedList { .. } | .Map { .. } | .Struct { .. } => {
+            let spark_pair = is_spark_family(source_spec.kind) && is_spark_family(target_spec.kind)
+            if source_spec.kind == target_spec.kind || spark_pair { return .Ok(dtype) }
+            .Err(bloodglot.ir.Diagnostic {
+                code: .TypeUnsupported
+                span
+                message: "a nested or native type cannot be transpiled across dialects"
+            })
+        },
+        _ => .Ok(dtype),
+    }
+}
+
+/// Validates SQLite and TRY_CAST target portability constraints for a CAST expression.
+priv fn check_cast_portability(
+    ctx: LowerCtx,
+    orig_dt: bloodglot.ir.DataType,
+    new_dt: bloodglot.ir.DataType,
+    e_kind: ValueKind,
+    try_cast: bool,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if ctx.opts.source_dialect != ctx.opts.target_dialect && (ctx.opts.source_dialect == .SQLite || ctx.opts.target_dialect == .SQLite) {
+        match orig_dt {
+            .Date | .Timestamp | .TimestampTz | .TimestampNs | .DateTime | .SmallDateTime | .Time | .TimeDigits { .. } | .TimestampDigits { .. } | .TimestampTzDigits { .. } | .DecimalBare | .Decimal { .. } | .Money | .SmallMoney | .Bool => {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .TypeUnsupported
+                    span
+                    message: "SQLite CAST has no native Date, Timestamp, Time, Decimal, or Boolean type affinity"
+                })
+            },
+            _ => {},
+        }
+    }
+    if ctx.opts.source_dialect == .SQLite && ctx.opts.target_dialect != .SQLite && is_integer_data_type(orig_dt) && e_kind == .String {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .OperatorAmbiguous
+            span
+            message: "SQLite CAST of text to INTEGER uses prefix parsing that differs from target dialect"
+        })
+    }
+    if try_cast && ctx.opts.target_dialect == .ClickHouse && !clickhouse_supports_try_cast_type(new_dt) {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "ClickHouse has no OrNull cast equivalent for this data type" })
+    }
+    if try_cast && ctx.opts.source_dialect != ctx.opts.target_dialect && !supports_try_cast(ctx.opts.target_dialect) {
+        return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "target dialect has no TRY_CAST equivalent" })
+    }
+    .Ok(())
+}
+
+/// Guards strict string-to-integer TRY_CAST on DuckDB and Snowflake with a regex integer check.
+priv fn lower_strict_int_try_cast(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    e_new: bloodglot.ir.ExprId,
+    new_dt: bloodglot.ir.DataType,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let w = 7 + get_weight(ctx.weights, e_new) * 2
+    charge_tree_weight(mut store, w, span)?
+    let varchar_tid = store.push_type(.Varchar { max_len: 0 })
+    let as_varchar = if is_cast_to(store, e_new, .Varchar { max_len: 0 }) {
+        e_new
+    } else {
+        store.push_expr_budgeted(.Cast { expr: e_new, target_type: varchar_tid, try_cast: false }, span)?
+    }
+    let regex_fn = if ctx.opts.target_dialect == .Snowflake { "REGEXP_LIKE" } else { "REGEXP_MATCHES" }
+    let regex_pat = if ctx.opts.target_dialect == .Snowflake {
+        "^[[:space:]]*[+-]?[0-9]+[[:space:]]*$"
+    } else {
+        "^[ \\t\\r\\n]*[+-]?[0-9]+[ \\t\\r\\n]*$"
+    }
+    let pat_lit = push_text_literal(mut store, regex_pat, span)?
+    let cond_expr = push_target_call(mut store, regex_fn, [as_varchar, pat_lit], span)?
+    let new_tid = store.push_type(new_dt)
+    let cast_expr = store.push_expr_budgeted(.Cast { expr: e_new, target_type: new_tid, try_cast: true }, span)?
+    let null_lit = store.push_expr_budgeted(.NullLit, span)?
+    if !store.budget.charge(1) {
+        return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output expression node budget exceeded" })
+    }
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_expr, then_expr: cast_expr }])
+    let guarded = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: null_lit }, span)
+    set_weight(mut ctx.weights, guarded, w)
+    set_kind(mut ctx.kinds, guarded, .Int)
+    .Ok(guarded)
+}
+
+/// Aligns fractional-to-integer CAST rounding versus truncation between source and target dialects.
+priv fn lower_rounding_int_cast(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    e_new: bloodglot.ir.ExprId,
+    e_kind: ValueKind,
+    new_dt: bloodglot.ir.DataType,
+    source_rounds_cast: bool,
+    try_cast: bool,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if e_kind == .Unknown {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .OperatorAmbiguous
+            span
+            message: "cast to integer on untyped operand differs between rounding and truncation across dialects"
+        })
+    }
+    if e_kind != .Float && e_kind != .Decimal && e_kind != .Money && e_kind != .Numeric {
+        return .Ok(.None)
+    }
+    let adjusted_e = if !source_rounds_cast && ctx.target_spec.cast_to_int_rounds {
+        let trunc_args = store.push_expr_list([e_new])
+        store.push_expr_budgeted(.BuiltinCall { kind: .Trunc, distinct: false, args: trunc_args }, span)?
+    } else {
+        let zero_lit = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
+        let round_args = store.push_expr_list([e_new, zero_lit])
+        store.push_expr_budgeted(.BuiltinCall { kind: .Round, distinct: false, args: round_args }, span)?
+    }
+    let new_tid = store.push_type(new_dt)
+    let w = 3 + get_weight(ctx.weights, e_new)
+    charge_tree_weight(mut store, w, span)?
+    let id = store.push_expr_budgeted(.Cast { expr: adjusted_e, target_type: new_tid, try_cast }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Int)
+    .Ok(.Some(id))
+}
+
+/// Lowers truncating bounded VARCHAR(n) or CHAR(n) casts onto targets that do not truncate on CAST.
+priv fn lower_truncating_char_cast(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    e_new: bloodglot.ir.ExprId,
+    orig_dt: bloodglot.ir.DataType,
+    try_cast: bool,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let (limit, is_char): (u32, bool) = match orig_dt {
+        .Varchar { max_len } => (max_len, false),
+        .Char { len } => (len, true),
+        _ => (0, false),
+    }
+    if limit == 0 { return .Ok(.None) }
+    let unbounded_tid = store.push_type(.Varchar { max_len: 0 })
+    let as_str = store.push_expr_budgeted(.Cast { expr: e_new, target_type: unbounded_tid, try_cast }, span)?
+    let len_lit = store.push_expr_budgeted(.IntLit { value: limit.to_i64() }, span)?
+    let len_arg = if ctx.is_duckdb { ensure_cast(mut store, len_lit, .Int64, span, mut ctx.weights)? } else { len_lit }
+    let left_args = store.push_expr_list([as_str, len_arg])
+    let truncated = store.push_expr_budgeted(.BuiltinCall { kind: .Left, distinct: false, args: left_args }, span)?
+    if !is_char {
+        let w = 4 + get_weight(ctx.weights, e_new)
+        charge_tree_weight(mut store, w, span)?
+        set_weight(mut ctx.weights, truncated, w)
+        set_kind(mut ctx.kinds, truncated, .String)
+        return .Ok(.Some(truncated))
+    }
+    let final_id = if ctx.source_spec.char_cast_pads && !ctx.target_spec.char_cast_pads {
+        let pad_len_lit = store.push_expr_budgeted(.IntLit { value: limit.to_i64() }, span)?
+        let pad_len_arg = if ctx.target_spec.narrow_int_fn_args_i32 {
+            ensure_cast(mut store, pad_len_lit, .Int32, span, mut ctx.weights)?
+        } else {
+            pad_len_lit
+        }
+        let sp_lit = push_text_literal(mut store, " ", span)?
+        let pad_args = store.push_expr_list([truncated, pad_len_arg, sp_lit])
+        store.push_expr_budgeted(.Pad { args: pad_args, is_left: false }, span)?
+    } else {
+        truncated
+    }
+    let w = 6 + get_weight(ctx.weights, e_new)
+    charge_tree_weight(mut store, w, span)?
+    set_weight(mut ctx.weights, final_id, w)
+    set_kind(mut ctx.kinds, final_id, .String)
+    .Ok(.Some(final_id))
+}
+
+/// Checks Snowflake bounded VARCHAR/CHAR length enforcement and drops redundant length bounds across dialects.
+priv fn normalize_bounded_char_cast_type(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    e_new: bloodglot.ir.ExprId,
+    declared_dt: bloodglot.ir.DataType,
+    new_dt: bloodglot.ir.DataType,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.DataType, bloodglot.ir.Diagnostic> {
+    if ctx.opts.source_dialect == ctx.opts.target_dialect { return .Ok(new_dt) }
+    let bounded_limit = match declared_dt {
+        .Varchar { max_len } | .NationalVarchar { max_len } => max_len,
+        .Char { len } | .NationalChar { len } => len,
+        _ => 0,
+    }
+    if bounded_limit == 0 { return .Ok(new_dt) }
+    if ctx.opts.source_dialect == .Snowflake {
+        let fits_bound = match store.expr_at(peel_groups(store, e_new)) {
+            .Some(.NullLit) => true,
+            .Some(.StringLit { text, .. }) => {
+                if store.interner.resolve(text) is .Some(resolved) {
+                    let char_count: u64 = 0
+                    for _ in resolved.chars() { char_count += 1 }
+                    char_count <= bounded_limit.to_u64()
+                } else {
+                    false
+                }
+            },
+            _ => false,
+        }
+        if !fits_bound {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span
+                message: "Snowflake bounded VARCHAR/CHAR casts raise error 100078 when text exceeds the declared length"
+            })
+        }
+        return .Ok(match declared_dt {
+            .NationalVarchar { .. } | .NationalChar { .. } if ctx.target_spec.kind == .TSql => .NationalVarchar { max_len: 0 },
+            _ => .Varchar { max_len: 0 },
+        })
+    }
+    if !ctx.source_spec.varchar_cast_truncates && !ctx.source_spec.char_cast_pads {
+        return .Ok(match declared_dt {
+            .NationalVarchar { .. } | .NationalChar { .. } if ctx.target_spec.kind == .TSql => .NationalVarchar { max_len: 0 },
+            _ => .Varchar { max_len: 0 },
+        })
+    }
+    .Ok(new_dt)
+}
+
+/// Lowers a CAST or TRY_CAST expression across dialect type, rounding, truncation, and timezone rules.
+priv fn lower_cast_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    expr: bloodglot.ir.ExprId,
+    target_type: bloodglot.ir.TypeId,
+    try_cast: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let e_new = map_expr(ctx.expr_map, expr)
+    let e_kind = get_kind(ctx.kinds, e_new)
+    let declared_dt = widen_literal_precision(store, e_new, store.type_at(target_type) ?? .Unknown, ctx.opts)
+    let orig_dt = if ctx.target_spec.kind == .TSql || ctx.target_spec.kind == .Netezza { declared_dt } else { declared_dt.to_plain_character() }
+    let new_dt = rewrite_data_type(orig_dt, ctx.source_spec, ctx.target_spec, span)?
+    check_datetime_cast(store, e_new, e_kind, declared_dt, ctx.opts, span)?
+    check_cast_portability(ctx, orig_dt, new_dt, e_kind, try_cast, span)?
+
+    let needs_strict_guard = try_cast
+        && (ctx.opts.target_dialect == .DuckDb || ctx.opts.target_dialect == .Snowflake)
+        && ctx.opts.source_dialect != ctx.opts.target_dialect
+        && is_strict_int_string_dialect(ctx.opts.source_dialect)
+        && is_integer_data_type(orig_dt)
+        && e_kind == .String
+    if needs_strict_guard { return lower_strict_int_try_cast(mut store, mut ctx, e_new, new_dt, span) }
+
+    let source_rounds_cast = if ctx.opts.source_dialect == .TSql && e_kind == .Money { true } else { ctx.source_spec.cast_to_int_rounds }
+    if rounds_untyped_ties(e_kind, orig_dt, ctx.opts) {
+        return cast_untyped_to_integer(mut store, e_new, new_dt, try_cast, span, mut ctx.weights, mut ctx.kinds)
+    }
+    e_new = align_float_ties(mut store, e_new, orig_dt, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+    if ctx.opts.source_dialect != ctx.opts.target_dialect && is_integer_data_type(orig_dt) && source_rounds_cast != ctx.target_spec.cast_to_int_rounds && !is_integral_call(store, e_new) {
+        if lower_rounding_int_cast(mut store, mut ctx, e_new, e_kind, new_dt, source_rounds_cast, try_cast, span)? is .Some(id) {
+            return .Ok(id)
+        }
+    }
+    if ctx.opts.source_dialect != ctx.opts.target_dialect && ctx.source_spec.varchar_cast_truncates && !ctx.target_spec.varchar_cast_truncates {
+        if lower_truncating_char_cast(mut store, mut ctx, e_new, orig_dt, try_cast, span)? is .Some(id) {
+            return .Ok(id)
+        }
+    }
+    new_dt = normalize_bounded_char_cast_type(store, ctx, e_new, declared_dt, new_dt, span)?
+    if ctx.opts.target_dialect == .DuckDb && (new_dt == .TimestampTz || new_dt is .TimestampTzDigits { .. }) {
+        e_new = normalize_duckdb_tz_offset_lit(mut store, e_new, span, mut ctx.weights, mut ctx.kinds)?
+    }
+
+    let new_tid = store.push_type(new_dt)
+    let w = 1 + get_weight(ctx.weights, e_new)
+    charge_tree_weight(mut store, w, span)?
+    let id = store.push_expr_budgeted(.Cast { expr: e_new, target_type: new_tid, try_cast }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, kind_from_data_type(orig_dt))
+    set_scale(mut ctx.scales, id, scale_from_data_type(orig_dt, ctx.source_spec))
+    .Ok(id)
+}
+
+/// Reports whether a LIKE pattern contains an unescaped '[' bracket character.
+priv fn has_unescaped_tsql_bracket(pattern: view str, escape_char: Option<u8>) -> bool {
+    let raw: [u8] = pattern
+    let len = raw.len()
+    let i: u64 = 0
+    while i < len {
+        let b = raw[i]
+        if escape_char is .Some(ec) && b == ec && i + 1 < len {
+            i += 2
+            continue
+        }
+        if b == '[' { return true }
+        i += 1
+    }
+    false
+}
+
+/// Doubles every backslash in a string for backslash-escaping LIKE targets.
+priv fn double_backslashes(text: view str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    for b in raw {
+        if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Reports whether a string slice contains any backslash byte.
+priv fn contains_backslash(text: view str) -> bool {
+    let raw: [u8] = text
+    for b in raw {
+        if b == '\\' { return true }
+    }
+    false
+}
+
+/// Rejects LIKE patterns that hit T-SQL bracket character class semantics across dialects.
+priv fn check_tsql_like_brackets(
+    store: bloodglot.ir.Store,
+    p_new: bloodglot.ir.ExprId,
+    esc_new: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let esc_byte: Option<u8> = match store.expr_at(esc_new) {
+        .Some(.StringLit { text, .. }) => {
+            if store.interner.resolve(text) is .Some(es) {
+                let eb: [u8] = es
+                if eb.len() == 1 { .Some(eb[0]) } else { .None }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    match store.expr_at(p_new) {
+        .Some(.StringLit { text, .. }) => {
+            if store.interner.resolve(text) is .Some(raw_pat) && has_unescaped_tsql_bracket(raw_pat, esc_byte) {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .UnsupportedConstruct
+                    span
+                    message: "LIKE pattern containing '[' has incompatible T-SQL bracket character class semantics across dialects"
+                })
+            }
+            .Ok(())
+        },
+        _ => .Err(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span
+            message: "dynamic LIKE pattern cannot safely translate T-SQL bracket character class semantics across dialects"
+        }),
+    }
+}
+
+/// Lowers a LIKE or ILIKE predicate, aligning case sensitivity, T-SQL brackets, and default escapes.
+priv fn lower_like_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    orig_id: bloodglot.ir.ExprId,
+    spec_idx: u32,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some(ls) = store.like_spec_at(spec_idx) else { return .Ok(orig_id) }
+    let e_new = map_expr(ctx.expr_map, ls.expr)
+    let p_new = map_expr(ctx.expr_map, ls.pattern)
+    let esc_new = map_expr(ctx.expr_map, ls.escape)
+    let final_pat = p_new
+    let final_esc = esc_new
+    let final_ilike = ls.ilike
+
+    if ctx.opts.source_dialect == .SQLite && ctx.opts.target_dialect != .SQLite {
+        if !ctx.target_spec.supports_ilike {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "SQLite case-insensitive LIKE has no ILIKE equivalent on target dialect" })
+        }
+        final_ilike = true
+    } else if ctx.opts.source_dialect != .SQLite && ctx.opts.target_dialect == .SQLite && !ls.ilike {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "case-sensitive LIKE cannot lower safely to case-insensitive SQLite LIKE" })
+    }
+
+    if (ctx.opts.source_dialect == .TSql && ctx.opts.target_dialect != .TSql) || (ctx.opts.source_dialect != .TSql && ctx.opts.target_dialect == .TSql) {
+        check_tsql_like_brackets(store, p_new, esc_new, span)?
+    }
+
+    if final_esc.is_none() {
+        if ctx.source_spec.default_like_escape_backslash && !ctx.target_spec.default_like_escape_backslash {
+            final_esc = push_text_literal(mut store, "\\", span)?
+        } else if !ctx.source_spec.default_like_escape_backslash && ctx.target_spec.default_like_escape_backslash {
+            match store.expr_at(p_new) {
+                .Some(.StringLit { text, national }) => {
+                    if store.interner.resolve(text) is .Some(raw_pat) && contains_backslash(raw_pat) {
+                        let d_sym = store.interner.intern(double_backslashes(raw_pat))
+                        final_pat = store.push_expr_budgeted(.StringLit { text: d_sym, national }, span)?
+                    }
+                },
+                _ => {
+                    let one_lit = push_text_literal(mut store, "\\", span)?
+                    let two_lit = push_text_literal(mut store, "\\\\", span)?
+                    let rep_args = store.push_expr_list([p_new, one_lit, two_lit])
+                    final_pat = store.push_expr_budgeted(.BuiltinCall { kind: .Replace, distinct: false, args: rep_args }, span)?
+                },
+            }
+        }
+    }
+
+    let w = 2 + get_weight(ctx.weights, e_new) + get_weight(ctx.weights, final_pat) + get_weight(ctx.weights, final_esc)
+    charge_tree_weight(mut store, w, span)?
+    let id = store.push_like_budgeted(
+        bloodglot.ir.LikeSpec { expr: e_new, pattern: final_pat, escape: final_esc, ilike: final_ilike, negated: ls.negated },
+        span
+    )?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Bool)
+    .Ok(id)
+}
+
+/// Lowers an IN list predicate with optional trailing-space trimming and collation checks.
+priv fn lower_in_list_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    items: bloodglot.ir.ListRange,
+    negated: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let mapped: Vec<bloodglot.ir.ExprId> = []
+    let w: u64 = 1
+    let start = items.start.to_u64()
+    let count = items.len.to_u64()
+    let apply_rtrim = ctx.opts.rtrim_comparisons && count >= 2
+        && !is_non_string_literal(store, map_expr(ctx.expr_map, store.expr_lists[start]))
+        && !is_non_string_literal(store, map_expr(ctx.expr_map, store.expr_lists[start + 1]))
+    for offset in 0..count {
+        let item_raw = map_expr(ctx.expr_map, store.expr_lists[start + offset])
+        let item = if apply_rtrim { ensure_rtrim(mut store, item_raw, span, mut ctx.weights)? } else { item_raw }
+        w += get_weight(ctx.weights, item)
+        mapped.push(item)
+    }
+    charge_tree_weight(mut store, w, span)?
+    check_text_collation_drift(mapped, ctx.opts, ctx.kinds, span, mut ctx.warnings)?
+    let range = store.push_expr_list(mapped)
+    let id = store.push_expr_budgeted(.InList { items: range, negated }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Bool)
+    .Ok(id)
+}
+
+/// Lowers a BETWEEN predicate with optional trailing-space trimming and collation checks.
+priv fn lower_between_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    items: bloodglot.ir.ListRange,
+    negated: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let start = items.start.to_u64()
+    let subj_raw = map_expr(ctx.expr_map, store.expr_lists[start])
+    let b0_raw = map_expr(ctx.expr_map, store.expr_lists[start + 1])
+    let b1_raw = map_expr(ctx.expr_map, store.expr_lists[start + 2])
+    check_text_collation_drift([subj_raw, b0_raw, b1_raw], ctx.opts, ctx.kinds, span, mut ctx.warnings)?
+    let apply_rtrim = ctx.opts.rtrim_comparisons && !is_non_string_literal(store, subj_raw) && !is_non_string_literal(store, b0_raw) && !is_non_string_literal(store, b1_raw)
+    let subj = if apply_rtrim { ensure_rtrim(mut store, subj_raw, span, mut ctx.weights)? } else { subj_raw }
+    let b0 = if apply_rtrim { ensure_rtrim(mut store, b0_raw, span, mut ctx.weights)? } else { b0_raw }
+    let b1 = if apply_rtrim { ensure_rtrim(mut store, b1_raw, span, mut ctx.weights)? } else { b1_raw }
+    let w = 1 + get_weight(ctx.weights, subj) + get_weight(ctx.weights, b0) + get_weight(ctx.weights, b1)
+    charge_tree_weight(mut store, w, span)?
+    let range = store.push_expr_list([subj, b0, b1])
+    let id = store.push_expr_budgeted(.Between { items: range, negated }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Bool)
+    .Ok(id)
+}
+
+/// Lowers a searched or simple CASE expression while propagating branch ValueKinds and DecimalScales.
+priv fn lower_case_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    orig_id: bloodglot.ir.ExprId,
+    spec_idx: u32,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let .Some(spec) = store.case_spec_at(spec_idx) else { return .Ok(orig_id) }
+    let op_raw = map_expr(ctx.expr_map, spec.operand)
+    let is_simple_rtrim = ctx.opts.rtrim_comparisons && !op_raw.is_none() && !is_non_string_literal(store, op_raw)
+    let op_new = if is_simple_rtrim { ensure_rtrim(mut store, op_raw, span, mut ctx.weights)? } else { op_raw }
+    let else_new = map_expr(ctx.expr_map, spec.else_expr)
+    let branches: Vec<bloodglot.ir.CaseBranch> = []
+    let branch_kinds: Vec<ValueKind> = []
+    let branch_scales: Vec<Option<DecimalScale>> = []
+    let simple_cmp: Vec<bloodglot.ir.ExprId> = if !op_raw.is_none() { [op_raw] } else { [] }
+    let w = 1 + get_weight(ctx.weights, op_new) + get_weight(ctx.weights, else_new)
+    let start = spec.branches.start.to_u64()
+    for offset in 0..spec.branches.len.to_u64() {
+        let b = store.case_branches[start + offset]
+        let wn_raw = map_expr(ctx.expr_map, b.when_expr)
+        let wn = if op_raw.is_none() {
+            coerce_numeric_condition(mut store, wn_raw, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+        } else {
+            simple_cmp.push(wn_raw)
+            if is_simple_rtrim { ensure_rtrim(mut store, wn_raw, span, mut ctx.weights)? } else { wn_raw }
+        }
+        let tn = map_expr(ctx.expr_map, b.then_expr)
+        branch_kinds.push(get_kind(ctx.kinds, tn))
+        branch_scales.push(get_scale(ctx.scales, tn))
+        w += get_weight(ctx.weights, wn) + get_weight(ctx.weights, tn)
+        branches.push(bloodglot.ir.CaseBranch { when_expr: wn, then_expr: tn })
+    }
+    if !simple_cmp.is_empty() { check_text_collation_drift(simple_cmp, ctx.opts, ctx.kinds, span, mut ctx.warnings)? }
+    if !else_new.is_none() {
+        branch_kinds.push(get_kind(ctx.kinds, else_new))
+        branch_scales.push(get_scale(ctx.scales, else_new))
+    }
+    charge_tree_weight(mut store, w, span)?
+    let br_range = store.push_case_branches(branches)
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: op_new, branches: br_range, else_expr: else_new }, span)
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, merge_branch_kinds(branch_kinds))
+    set_scale(mut ctx.scales, id, merge_branch_scales(branch_scales, branch_kinds))
+    .Ok(id)
+}
+
+/// Lowers a COALESCE expression while merging branch kinds and scales.
+priv fn lower_coalesce_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    args: bloodglot.ir.ListRange,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let mapped: Vec<bloodglot.ir.ExprId> = []
+    let arg_kinds: Vec<ValueKind> = []
+    let arg_scales: Vec<Option<DecimalScale>> = []
+    let w: u64 = 1
+    let start = args.start.to_u64()
+    for offset in 0..args.len.to_u64() {
+        let item = map_expr(ctx.expr_map, store.expr_lists[start + offset])
+        arg_kinds.push(get_kind(ctx.kinds, item))
+        arg_scales.push(get_scale(ctx.scales, item))
+        w += get_weight(ctx.weights, item)
+        mapped.push(item)
+    }
+    charge_tree_weight(mut store, w, span)?
+    let range = store.push_expr_list(mapped)
+    let id = store.push_expr_budgeted(.Coalesce { args: range }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, merge_branch_kinds(arg_kinds))
+    set_scale(mut ctx.scales, id, merge_branch_scales(arg_scales, arg_kinds))
+    .Ok(id)
+}
+
+/// Lowers a SUBSTRING expression, aligning start positions and DuckDB argument types.
+priv fn lower_substring_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    args: bloodglot.ir.ListRange,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let mapped: Vec<bloodglot.ir.ExprId> = []
+    let w: u64 = 1
+    let sources = map_list(store, ctx.expr_map, args)
+    let aligned = align_substring_start(mut store, sources, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+    let zero_pos_adj = ctx.source_spec.substr_zero_is_one && !ctx.target_spec.substr_zero_is_one
+    for offset in 0..aligned.len() {
+        let item_raw = aligned[offset]
+        if (ctx.opts.source_dialect == .SQLite || ctx.opts.source_dialect == .ClickHouse) && ctx.opts.target_dialect != ctx.opts.source_dialect && offset == 1 {
+            if store.expr_at(item_raw) is .Some(.IntLit { value: 0 }) {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .UnsupportedConstruct
+                    span
+                    message: "SUBSTR/SUBSTRING with start position 0 has dialect-specific semantics not portable across dialects"
+                })
+            }
+        }
+        let item_adj = if zero_pos_adj && offset == 1 && (signed_int_literal(store, item_raw) ?? 0) == 0 {
+            match store.expr_at(item_raw) {
+                .Some(.IntLit { value: 0 }) => store.push_expr_budgeted(.IntLit { value: 1 }, span)?,
+                .Some(.IntLit { .. }) => item_raw,
+                _ => {
+                    let zero_lit = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
+                    let one_lit = store.push_expr_budgeted(.IntLit { value: 1 }, span)?
+                    let cond_eq = store.push_expr_budgeted(.Binary { op: .Eq, left: item_raw, right: zero_lit }, span)?
+                    let br = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_eq, then_expr: one_lit }])
+                    store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: br, else_expr: item_raw }, span)
+                },
+            }
+        } else {
+            item_raw
+        }
+        let coerced = if ctx.is_duckdb && offset == 0 {
+            ensure_cast(mut store, item_adj, .Varchar { max_len: 0 }, span, mut ctx.weights)?
+        } else if ctx.is_duckdb && offset >= 1 {
+            ensure_cast(mut store, item_adj, .Int64, span, mut ctx.weights)?
+        } else {
+            item_adj
+        }
+        w += get_weight(ctx.weights, coerced)
+        mapped.push(coerced)
+    }
+    charge_tree_weight(mut store, w, span)?
+    let range = store.push_expr_list(mapped)
+    let id = store.push_expr_budgeted(.Substring { args: range }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .String)
+    .Ok(id)
+}
+
+/// Lowers an LPAD or RPAD expression, normalizing default space fill and integer width types.
+priv fn lower_pad_expr(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    args: bloodglot.ir.ListRange,
+    is_left: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let mapped: Vec<bloodglot.ir.ExprId> = []
+    let w: u64 = 1
+    let start = args.start.to_u64()
+    let count = args.len.to_u64()
+    if count < 2 || count > 3 {
+        return .Err(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "LPAD/RPAD requires 2 or 3 arguments" })
+    }
+    for offset in 0..count {
+        let item = map_expr(ctx.expr_map, store.expr_lists[start + offset])
+        let coerced = if ctx.target_spec.narrow_int_fn_args_i32 && offset == 1 {
+            ensure_cast(mut store, item, .Int32, span, mut ctx.weights)?
+        } else if ctx.is_duckdb && (offset == 0 || offset == 2) {
+            ensure_cast(mut store, item, .Varchar { max_len: 0 }, span, mut ctx.weights)?
+        } else {
+            item
+        }
+        w += get_weight(ctx.weights, coerced)
+        mapped.push(coerced)
+    }
+    if count == 2 {
+        w += 1
+        mapped.push(push_text_literal(mut store, " ", span)?)
+    }
+    charge_tree_weight(mut store, w, span)?
+    let range = store.push_expr_list(mapped)
+    let id = store.push_expr_budgeted(.Pad { args: range, is_left }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .String)
+    .Ok(id)
+}

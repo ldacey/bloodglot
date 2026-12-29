@@ -1,0 +1,324 @@
+/// Identifier quoting, ASCII case helpers, and SQL string literal emission.
+namespace bloodglot.emit
+
+/// Reports whether a byte can start an unquoted ASCII SQL identifier.
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+/// Reports whether a byte can continue an unquoted ASCII SQL identifier.
+priv fn is_ascii_ident_continue(b: u8) -> bool {
+    is_ascii_ident_start(b) || (b >= '0' && b <= '9') || b == '$'
+}
+
+/// Reports whether an identifier matches a core SQL reserved keyword.
+priv fn is_sql_reserved_word(text: view str) -> bool {
+    match uppercase_ascii(text) {
+        "SELECT" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" | "LIMIT"
+        | "OFFSET" | "FETCH" | "UNION" | "INTERSECT" | "EXCEPT" | "JOIN" | "INNER" | "LEFT"
+        | "RIGHT" | "FULL" | "CROSS" | "OUTER" | "NATURAL" | "ON" | "USING" | "WHEN" | "THEN"
+        | "ELSE" | "END" | "AS" | "ALL" | "DISTINCT" | "WITH" | "INTO" | "SET" | "VALUES"
+        | "CASE" | "AND" | "OR" | "NOT" | "IS" | "IN" | "BETWEEN" | "LIKE" | "ILIKE" | "TRUE"
+        | "FALSE" | "NULL" | "EXISTS" | "TABLE" | "CREATE" | "DROP" | "ALTER" | "INSERT"
+        | "UPDATE" | "DELETE" | "MERGE" | "ONLY" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an identifier must be emitted with dialect delimiters.
+priv fn needs_quoting(text: view str, quoted: bool, spec: bloodglot.dialect.Spec) -> bool {
+    if quoted { return true }
+    let raw: [u8] = text
+    if raw.is_empty() { return true }
+    let start_idx: u64 = 0
+    if spec.kind == .TSql && raw[0] == '#' {
+        start_idx = if raw.len() > 1 && raw[1] == '#' { 2 } else { 1 }
+        if start_idx >= raw.len() { return true }
+    }
+    if !is_ascii_ident_start(raw[start_idx]) { return true }
+    let idx = start_idx + 1
+    while idx < raw.len() {
+        let b = raw[idx]
+        if !is_ascii_ident_continue(b) && !(spec.allow_dollar_hash_ident && b == '#') { return true }
+        idx += 1
+    }
+    is_sql_reserved_word(text) || bloodglot.dialect.needs_keyword_quotes(spec.kind, uppercase_ascii(text))
+}
+
+/// Pushes an identifier, avoiding quoting when an unquoted dialect keyword is allowed raw.
+priv fn push_bare_name(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    symbol: bloodglot.ir.SymId,
+    quoted: bool,
+    spec: bloodglot.dialect.Spec,
+) {
+    let is_keyword = if store.interner.resolve(symbol) is .Some(name) {
+        bloodglot.dialect.needs_keyword_quotes(spec.kind, uppercase_ascii(name))
+    } else {
+        false
+    }
+    if is_keyword && !quoted {
+        work.push(.RawIdent { symbol })
+    } else {
+        work.push(.Ident { symbol, quoted })
+    }
+}
+
+/// Writes an identifier wrapped in the target dialect's quote delimiters.
+priv fn quote_ident_into(mut out: std.bytes.Bytes, text: view str, spec: bloodglot.dialect.Spec) {
+    out.push_byte(spec.ident_open)
+    let raw: [u8] = text
+    for b in raw {
+        if b == spec.ident_close {
+            out.push_byte(spec.ident_close)
+        }
+        out.push_byte(b)
+    }
+    out.push_byte(spec.ident_close)
+}
+
+/// Resolves and writes an identifier symbol, folding case and quoting when required.
+priv fn emit_ident_into(
+    store: bloodglot.ir.Store,
+    mut out: std.bytes.Bytes,
+    symbol: bloodglot.ir.SymId,
+    quoted: bool,
+    spec: bloodglot.dialect.Spec,
+) {
+    let .Some(name) = store.interner.resolve(symbol) else { return }
+    if needs_quoting(name, quoted, spec) {
+        if !quoted && spec.ident_folding == .FoldUpper && spec.quoted_ident_case_sensitive {
+            quote_ident_into(mut out, uppercase_ascii(name), spec)
+        } else if !quoted && spec.ident_folding == .FoldLower && bloodglot.dialect.needs_keyword_quotes(spec.kind, uppercase_ascii(name)) {
+            quote_ident_into(mut out, lowercase_ascii(name), spec)
+        } else {
+            quote_ident_into(mut out, name, spec)
+        }
+    } else {
+        out.push_bytes(name)
+    }
+}
+
+/// Writes a string literal for a dialect that interprets backslash escapes.
+priv fn emit_backslash_string_into(mut out: std.bytes.Bytes, raw: [u8], spec: bloodglot.dialect.Spec) {
+    out.push_byte('\'')
+    for b in raw {
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\'' {
+            let doubles_quote = spec.doubled_quote_escapes && spec.kind != .Databricks && spec.kind != .Spark && spec.kind != .Hive
+            if doubles_quote { out.push_str("''") } else { out.push_str("\\'") }
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+}
+
+/// Writes a string literal containing control characters using CHR/CHAR concatenation.
+priv fn emit_ctrl_string_into(mut out: std.bytes.Bytes, raw: [u8], national: bool, spec: bloodglot.dialect.Spec) {
+    let chr_fn = if spec.kind == .TSql || spec.kind == .SQLite { "CHAR(" } else { "CHR(" }
+    let concat_op = if spec.kind == .TSql { " + " } else { " || " }
+    let open_quote = false
+    let emitted_part = false
+    for b in raw {
+        if b == '\n' || b == '\r' || b == '\t' {
+            if open_quote {
+                out.push_byte('\'')
+                open_quote = false
+            }
+            if emitted_part { out.push_str(concat_op) }
+            out.push_str(chr_fn)
+            out.push_u64(b.to_u64())
+            out.push_byte(')')
+            emitted_part = true
+        } else {
+            if !open_quote {
+                if emitted_part { out.push_str(concat_op) }
+                if national && spec.kind == .TSql { out.push_byte('N') }
+                out.push_byte('\'')
+                open_quote = true
+                emitted_part = true
+            }
+            if b == '\'' { out.push_byte('\'') }
+            out.push_byte(b)
+        }
+    }
+    if open_quote { out.push_byte('\'') }
+    if !emitted_part { out.push_str("''") }
+}
+
+/// Writes a SQL string literal following the target dialect's escaping and national prefix rules.
+priv fn emit_string_lit_into(mut out: std.bytes.Bytes, text: view str, national: bool, spec: bloodglot.dialect.Spec) {
+    let raw: [u8] = text
+    if spec.backslash_escapes {
+        emit_backslash_string_into(mut out, raw, spec)
+        return
+    }
+    let has_ctrl = for b in raw {
+        if b == '\n' || b == '\r' || b == '\t' { break true }
+    } else {
+        false
+    }
+    if !has_ctrl {
+        if national && spec.kind == .TSql { out.push_byte('N') }
+        out.push_byte('\'')
+        for b in raw {
+            if b == '\'' { out.push_byte('\'') }
+            out.push_byte(b)
+        }
+        out.push_byte('\'')
+        return
+    }
+    emit_ctrl_string_into(mut out, raw, national, spec)
+}
+
+/// Writes a LIKE ESCAPE or option string literal without splitting control bytes.
+priv fn emit_escape_lit_into(mut out: std.bytes.Bytes, text: view str, spec: bloodglot.dialect.Spec) {
+    if spec.backslash_escapes {
+        emit_string_lit_into(mut out, text, false, spec)
+        return
+    }
+    let raw: [u8] = text
+    out.push_byte('\'')
+    for b in raw {
+        if b == '\'' { out.push_byte('\'') }
+        out.push_byte(b)
+    }
+    out.push_byte('\'')
+}
+
+/// Returns an ASCII-lowercased copy of a string slice.
+priv fn lowercase_ascii(text: view str) -> str {
+    let raw: [u8] = text
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'A' && b <= 'Z' { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+    }
+    buf.to_str() ?? ""
+}
+
+/// Returns an ASCII-uppercased copy of a string slice.
+priv fn uppercase_ascii(text: view str) -> str {
+    let raw: [u8] = text
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'a' && b <= 'z' { buf.push_byte(b - 32) } else { buf.push_byte(b) }
+    }
+    buf.to_str() ?? ""
+}
+
+/// Pushes a BigQuery backtick-wrapped multi-part path when all parts are quoted.
+priv fn push_quoted_path(mut work: Vec<Work>, name: bloodglot.ir.TableScanSpec, spec: bloodglot.dialect.Spec) -> bool {
+    let quotes_whole_path = spec.kind == .BigQuery
+        && name.table_quoted
+        && !name.schema.is_none()
+        && name.schema_quoted
+        && (name.catalog.is_none() || name.catalog_quoted)
+    if !quotes_whole_path { return false }
+
+    work.push(.Text { text: "`" })
+    work.push(.RawIdent { symbol: name.table })
+    work.push(.Text { text: "." })
+    work.push(.RawIdent { symbol: name.schema })
+    if !name.catalog.is_none() {
+        work.push(.Text { text: "." })
+        work.push(.RawIdent { symbol: name.catalog })
+    }
+    work.push(.Text { text: "`" })
+    true
+}
+
+/// Pushes a dot-separated catalog.schema.table identifier onto the worklist.
+priv fn push_qualified_name(mut work: Vec<Work>, name: bloodglot.ir.TableScanSpec) {
+    work.push(.Ident { symbol: name.table, quoted: name.table_quoted })
+    if !name.schema.is_none() {
+        work.push(.Text { text: "." })
+        work.push(.Ident { symbol: name.schema, quoted: name.schema_quoted })
+    }
+    if !name.catalog.is_none() {
+        work.push(.Text { text: "." })
+        work.push(.Ident { symbol: name.catalog, quoted: name.catalog_quoted })
+    }
+}
+
+/// Reports whether raw bytes match a mask where '9' requires an ASCII digit.
+priv fn is_digit_mask(raw: [u8], mask: view str) -> bool {
+    let shape: [u8] = mask
+    if raw.len() < shape.len() { return false }
+    for idx in 0..shape.len() {
+        let is_digit = raw[idx] >= '0' && raw[idx] <= '9'
+        let matches_shape = if shape[idx] == '9' { is_digit } else { raw[idx] == shape[idx] }
+        if !matches_shape { return false }
+    }
+    true
+}
+
+/// Returns DATE or TIMESTAMP literal prefix when Oracle/Teradata accepts typed literal syntax.
+priv fn temporal_literal_keyword(
+    store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    target_type: bloodglot.ir.TypeId,
+    spec: bloodglot.dialect.Spec,
+) -> Option<str> {
+    if spec.kind != .Oracle && spec.kind != .Teradata { return .None }
+    let .Some(.StringLit { text, .. }) = store.expr_at(expr) else { return .None }
+    let .Some(resolved) = store.interner.resolve(text) else { return .None }
+    let raw: [u8] = resolved
+    match store.type_at(target_type) {
+        .Some(.Date) => if raw.len() == 10 && is_digit_mask(raw, "9999-99-99") { .Some("DATE ") } else { .None },
+        .Some(.Timestamp) => {
+            if !is_digit_mask(raw, "9999-99-99 99:99:99") { return .None }
+            for idx in 19..raw.len() {
+                let allowed = if idx == 19 { raw[idx] == '.' } else { raw[idx] >= '0' && raw[idx] <= '9' }
+                if !allowed { return .None }
+            }
+            .Some("TIMESTAMP ")
+        },
+        _ => .None,
+    }
+}
+
+/// Reports whether negating an operand needs parentheses to avoid `--` or `-+`.
+priv fn needs_neg_parens(store: bloodglot.ir.Store, operand: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(operand) {
+        .Some(.Unary { op: .Neg, .. }) | .Some(.Unary { op: .Pos, .. }) => true,
+        .Some(.IntLit { value }) => value < 0,
+        _ => false,
+    }
+}
+
+/// Reports whether an expression is a single Unicode scalar character string literal.
+priv fn is_single_char_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let .Some(.StringLit { text, .. }) = store.expr_at(id) else { return false }
+    let .Some(raw) = store.interner.resolve(text) else { return false }
+    let count: u64 = 0
+    for _ in raw.chars() {
+        count += 1
+        if count > 1 { return false }
+    }
+    count == 1
+}
+
+/// Reports whether an operand inside TRIM(... FROM ...) must be parenthesized.
+priv fn needs_from_clause_parens(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(id) {
+        .Some(.Unary { .. } | .Binary { .. } | .Like { .. } | .IsNull { .. } | .IsBool { .. } | .IsDistinctFrom { .. } | .InList { .. } | .InSubquery { .. } | .Between { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Pushes an operand of TRIM, wrapping operator expressions in parentheses.
+priv fn push_from_clause_operand(store: bloodglot.ir.Store, mut work: Vec<Work>, id: bloodglot.ir.ExprId) {
+    let wrap = needs_from_clause_parens(store, id)
+    if wrap { work.push(.Text { text: ")" }) }
+    work.push(.Expr { id, parent_prec: 0 })
+    if wrap { work.push(.Text { text: "(" }) }
+}

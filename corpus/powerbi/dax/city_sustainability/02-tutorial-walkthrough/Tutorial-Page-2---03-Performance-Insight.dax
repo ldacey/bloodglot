@@ -1,0 +1,64 @@
+-- Measure: Tutorial Page 2 - 03 Performance Insight
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+"
+<div style='
+    background: linear-gradient(135deg, #0A1628 0%, #1a2942 100%);
+    border: 1px solid #4A9B9B;
+    border-radius: 6px;
+    padding: 20px;
+    max-width: 280px;
+    margin: 10px auto;
+    box-shadow: 0 6px 24px rgba(0,0,0,0.3);
+    font-family: Segoe UI, sans-serif;
+    color: #ffffff;
+    position: relative;
+'>
+    <div style='
+        font-size: 9px;
+        font-weight: 600;
+        color: #4A9B9B;
+        letter-spacing: 1px;
+        text-transform: uppercase;
+        margin-bottom: 10px;
+    '>Tutorial · Step 4 of 7</div>
+    
+    <div style='
+        font-size: 17px;
+        font-weight: 700;
+        margin-bottom: 10px;
+        line-height: 1.2;
+        color: #ffffff;
+    '>Performance Analysis Insight</div>
+    
+    <div style='
+        font-size: 12px;
+        line-height: 1.4;
+        color: #b8c5d6;
+        margin-bottom: 12px;
+    '>The insight box provides a dynamic narrative analyzing the city's strongest dimension, weakest dimension, and overall balance across all metrics.</div>
+    
+    <div style='
+        height: 28px;
+        margin-bottom: 0px;
+    '></div>
+    
+    <div style='
+        position: absolute;
+        bottom: 12px;
+        right: 12px;
+        width: 40px;
+        height: 2px;
+        background: rgba(74, 155, 155, 0.2);
+        border-radius: 2px;
+    '>
+        <div style='
+            width: 50%;
+            height: 100%;
+            background: #4A9B9B;
+            border-radius: 2px;
+        '></div>
+    </div>
+</div>
+"

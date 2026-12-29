@@ -1,0 +1,673 @@
+/// Portable regular expression pattern and replacement translator across Java, RE2, Snowflake, and POSIX engines.
+namespace bloodglot.rewrite
+
+/// 128-bit ASCII character bitset plus non-ASCII wide flag used for regex overlap checks.
+@derive(Copy, Eq)
+priv struct CharSet {
+    pub low: u64
+    pub high: u64
+    pub wide: bool
+}
+
+/// Returns an empty CharSet.
+priv fn CharSet.none() -> CharSet {
+    CharSet { low: 0, high: 0, wide: false }
+}
+
+/// Returns a copy of set with one ASCII byte added.
+priv fn CharSet.with(set: CharSet, code: u8) -> CharSet {
+    let bit: u64 = 1
+    if code < 64 {
+        CharSet { low: set.low | (bit << code.to_u64()), high: set.high, wide: set.wide }
+    } else {
+        CharSet { low: set.low, high: set.high | (bit << (code - 64).to_u64()), wide: set.wide }
+    }
+}
+
+/// Returns a copy of set with every ASCII byte in [first, last] added.
+priv fn CharSet.with_range(set: CharSet, first: u8, last: u8) -> CharSet {
+    let result = set
+    for code in first.to_u64()..=last.to_u64() { result = result.with(code.to_u8()) }
+    result
+}
+
+/// Returns the union of two CharSets.
+priv fn CharSet.join(set: CharSet, other: CharSet) -> CharSet {
+    CharSet { low: set.low | other.low, high: set.high | other.high, wide: set.wide || other.wide }
+}
+
+/// Reports whether two CharSets share at least one character.
+priv fn CharSet.meets(set: CharSet, other: CharSet) -> bool {
+    (set.low & other.low) != 0 || (set.high & other.high) != 0 || (set.wide && other.wide)
+}
+
+/// Returns the complement of set across ASCII and non-ASCII characters.
+priv fn CharSet.negate(set: CharSet) -> CharSet {
+    CharSet { low: set.low ^ std.u64.MAX, high: set.high ^ std.u64.MAX, wide: true }
+}
+
+/// Decoded regex token produced by RegexReader escape and literal readers.
+@derive(Copy)
+priv enum RegexAtom {
+    Char { code: u8 }
+    Wide { width: u64 }
+    Digit { negated: bool }
+    Word { negated: bool }
+    Space { negated: bool }
+    TextEnd
+}
+
+/// Per-group nullability and trailing character set state during regex translation.
+@derive(Copy)
+priv struct RegexLevel {
+    pub is_empty: bool
+    pub nullable: bool
+    pub any_nullable: bool
+    pub outer_tail: CharSet
+    pub choice_tail: CharSet
+}
+
+/// Opens a fresh group tracking level with the surrounding trailing character set.
+priv fn RegexLevel.open(outer_tail: CharSet) -> RegexLevel {
+    RegexLevel { is_empty: true, nullable: true, any_nullable: false, outer_tail, choice_tail: CharSet.none() }
+}
+
+/// Stateful single-pass regex parser and translator between source and target engines.
+priv struct RegexReader {
+    pub raw: Vec<u8>
+    pub position: u64
+    pub source: bloodglot.dialect.RegexEngine
+    pub target: bloodglot.dialect.RegexEngine
+    pub replaces: bool
+    pub out: std.bytes.Bytes
+    pub levels: Vec<RegexLevel>
+    pub captures: u64
+    pub pending: CharSet
+    pub tail: CharSet
+    pub has_top_choice: bool
+}
+
+/// Returns the byte at reader.position + offset, or 0 past the end.
+priv fn RegexReader.peek(reader: RegexReader, offset: u64) -> u8 {
+    let index = reader.position + offset
+    if index < reader.raw.len() { reader.raw[index] } else { 0 }
+}
+
+/// Reports whether an ASCII byte is a regex metacharacter requiring escaping when literal.
+priv fn is_regex_metachar(code: u8) -> bool {
+    match code {
+        '.' | '\\' | '?' | '*' | '+' | '{' | '}' | '|' | '^' | '$' | '[' | ']' | '(' | ')' => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an ASCII byte is alphanumeric.
+priv fn is_alphanumeric(code: u8) -> bool {
+    (code >= '0' && code <= '9') || (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z')
+}
+
+/// Returns the backslash escape sequence for whitespace control bytes, or empty string.
+priv fn escape_letter(code: u8) -> str {
+    match code {
+        '\t' => "\\t",
+        '\n' => "\\n",
+        '\r' => "\\r",
+        12 => "\\f",
+        _ => "",
+    }
+}
+
+/// Returns the ASCII whitespace CharSet for a regex engine.
+priv fn space_set(engine: bloodglot.dialect.RegexEngine) -> CharSet {
+    let plain = CharSet.none().with(' ').with('\t').with('\n').with(12).with('\r')
+    if engine == .Java { plain.with(11) } else { plain }
+}
+
+/// Returns the ASCII word character CharSet ([0-9a-zA-Z_]).
+priv fn word_set() -> CharSet {
+    CharSet.none().with_range('0', '9').with_range('a', 'z').with_range('A', 'Z').with('_')
+}
+
+/// Reads and validates a backslash escape sequence from the pattern stream.
+priv fn RegexReader.read_escape(mut reader: RegexReader) -> Result<RegexAtom, str> {
+    let code = reader.peek(1)
+    let source = reader.source
+    let has_shorthand = source == .Java || source == .Re2 || source == .Snowflake
+    let is_punctuation = code > ' ' && code < 127 && !is_alphanumeric(code) && code != '_'
+    reader.position += 2
+    if has_shorthand && (code == 'd' || code == 'D') { return .Ok(.Digit { negated: code == 'D' }) }
+    if has_shorthand && (code == 'w' || code == 'W') { return .Ok(.Word { negated: code == 'W' }) }
+    if source == .Java || source == .Re2 {
+        if code == 's' || code == 'S' { return .Ok(.Space { negated: code == 'S' }) }
+        if code == 'z' { return .Ok(.TextEnd) }
+    }
+    if !source.is_strict() {
+        match code {
+            't' => { return .Ok(.Char { code: '\t' }) },
+            'n' => { return .Ok(.Char { code: '\n' }) },
+            'r' => { return .Ok(.Char { code: '\r' }) },
+            'f' => { return .Ok(.Char { code: 12 }) },
+            _ => {},
+        }
+    }
+    if is_regex_metachar(code) || (is_punctuation && !source.is_strict()) { return .Ok(.Char { code }) }
+    .Err("escape sequence")
+}
+
+/// Reads one plain ASCII byte or UTF-8 multibyte codepoint from the pattern stream.
+priv fn RegexReader.read_plain(mut reader: RegexReader) -> RegexAtom {
+    let first = reader.peek(0)
+    if first < 128 {
+        reader.position += 1
+        return .Char { code: first }
+    }
+    let width: u64 = 1
+    while reader.peek(width) >= 128 && reader.peek(width) < 192 { width += 1 }
+    reader.position += width
+    .Wide { width }
+}
+
+/// Writes one literal ASCII character to the target pattern buffer with required escaping.
+priv fn RegexReader.write_char(mut reader: RegexReader, code: u8) {
+    if is_regex_metachar(code) { reader.out.push_byte('\\') }
+    if !reader.target.is_strict() && !escape_letter(code).is_empty() {
+        reader.out.push_str(escape_letter(code))
+    } else {
+        reader.out.push_byte(code)
+    }
+}
+
+/// Copies a UTF-8 multibyte sequence verbatim to the output buffer.
+priv fn RegexReader.copy_wide(mut reader: RegexReader, width: u64) {
+    for index in (reader.position - width)..reader.position { reader.out.push_byte(reader.raw[index]) }
+}
+
+/// Returns the target character-class body matching source `\s`.
+priv fn RegexReader.class_spaces(reader: RegexReader) -> Result<str, str> {
+    if reader.source == .Java && (reader.target == .Re2 || reader.target == .Snowflake) { return .Ok("[:space:]") }
+    if reader.source == .Re2 && reader.target == .Java { return .Ok(" \\t\\n\\f\\r") }
+    .Err("\\s")
+}
+
+/// Writes one literal character inside a bracket character class.
+priv fn RegexReader.write_class_char(mut reader: RegexReader, code: u8) -> Result<(), str> {
+    let is_special = code == '\\' || code == ']' || code == '[' || code == '^' || code == '&'
+    if is_special && reader.target.is_strict() && code != '&' { return .Err("escaped character in a class") }
+    if !reader.target.is_strict() && !escape_letter(code).is_empty() {
+        reader.out.push_str(escape_letter(code))
+        return .Ok(())
+    }
+    if is_special && !reader.target.is_strict() { reader.out.push_byte('\\') }
+    reader.out.push_byte(code)
+    .Ok(())
+}
+
+/// Reads and emits a validated alphanumeric range inside a bracket character class.
+priv fn RegexReader.read_class_range(mut reader: RegexReader, first: u8) -> Result<CharSet, str> {
+    reader.position += 1
+    let last = reader.peek(0)
+    reader.position += 1
+    let is_digit_range = first >= '0' && last <= '9'
+    let may_sort = reader.source.sorts_ranges() || reader.target.sorts_ranges()
+    if !is_alphanumeric(first) || !is_alphanumeric(last) || last < first || (may_sort && !is_digit_range) { return .Err("character range") }
+    reader.out.push_byte(first)
+    reader.out.push_byte('-')
+    reader.out.push_byte(last)
+    .Ok(CharSet.none().with_range(first, last))
+}
+
+/// Reads and translates a bracket character class `[...]` and returns its matched CharSet.
+priv fn RegexReader.read_class(mut reader: RegexReader) -> Result<CharSet, str> {
+    reader.position += 1
+    reader.out.push_byte('[')
+    let negated = reader.peek(0) == '^'
+    if negated {
+        reader.position += 1
+        reader.out.push_byte('^')
+    }
+    let set = CharSet.none()
+    let has_dash = false
+    let count: u64 = 0
+    while reader.peek(0) != ']' {
+        if reader.position >= reader.raw.len() { return .Err("open character class") }
+        let code = reader.peek(0)
+        let is_last = reader.peek(1) == ']'
+        if code == '[' || (code == '&' && reader.peek(1) == '&') || (code == '-' && count > 0 && !is_last) {
+            return .Err("nested or ambiguous character class")
+        }
+        count += 1
+        let atom = if code == '\\' { reader.read_escape()? } else { reader.read_plain() }
+        match atom {
+            .Char { code: literal } => {
+                if literal == '-' {
+                    has_dash = true
+                    set = set.with('-')
+                } else if reader.peek(0) == '-' && reader.peek(1) != ']' {
+                    set = set.join(reader.read_class_range(literal)?)
+                } else {
+                    reader.write_class_char(literal)?
+                    set = set.with(literal)
+                }
+            },
+            .Wide { width } => {
+                if reader.peek(0) == '-' && reader.peek(1) != ']' { return .Err("character range") }
+                reader.copy_wide(width)
+                set.wide = true
+            },
+            .Digit { negated: false } => {
+                reader.out.push_str("0-9")
+                set = set.with_range('0', '9')
+            },
+            .Word { negated: false } => {
+                reader.out.push_str("a-zA-Z0-9_")
+                set = set.join(word_set())
+            },
+            .Space { negated: false } => {
+                reader.out.push_str(reader.class_spaces()?)
+                set = set.join(space_set(reader.source))
+            },
+            _ => { return .Err("negated shorthand in a class") },
+        }
+    }
+    if count == 0 { return .Err("empty character class") }
+    reader.position += 1
+    if has_dash { reader.out.push_byte('-') }
+    reader.out.push_byte(']')
+    .Ok(if negated { set.negate() } else { set })
+}
+
+/// Translates the `.` wildcard between Java, RE2, and Snowflake line-terminator semantics.
+priv fn RegexReader.write_dot(mut reader: RegexReader) -> Result<CharSet, str> {
+    let line_feed = CharSet.none().with('\n')
+    if reader.source == .Java && reader.target == .Re2 {
+        reader.out.push_str("[^\\n\\r\\x{85}\\x{2028}\\x{2029}]")
+        return .Ok(line_feed.with('\r').negate())
+    }
+    let stops_at_line_feed = reader.source == .Re2 || reader.source == .Snowflake
+    if stops_at_line_feed && reader.target == .Java {
+        reader.out.push_str("[^\\n]")
+    } else if stops_at_line_feed && (reader.target == .Re2 || reader.target == .Snowflake) {
+        reader.out.push_byte('.')
+    } else {
+        return .Err("dot")
+    }
+    .Ok(line_feed.negate())
+}
+
+/// Emits a shorthand character class (`\d`, `\w`, `\s`, and their negations) for the target engine.
+priv fn RegexReader.write_shorthand(mut reader: RegexReader, letter: u8, set: CharSet, negated: bool) -> Result<CharSet, str> {
+    let has_shorthand = reader.target == .Java || reader.target == .Re2 || reader.target == .Snowflake
+    if !has_shorthand { return .Err("shorthand class") }
+    if letter == 's' {
+        let spaces = reader.class_spaces()?
+        reader.out.push_str(if negated { "[^" } else { "[" })
+        reader.out.push_str(spaces)
+        reader.out.push_byte(']')
+    } else {
+        reader.out.push_byte('\\')
+        reader.out.push_byte(if negated { letter - 32 } else { letter })
+    }
+    .Ok(if negated { set.negate() } else { set })
+}
+
+/// Writes the strict end-of-string anchor for the target engine.
+priv fn RegexReader.write_text_end(mut reader: RegexReader) {
+    reader.out.push_str(if reader.target == .Snowflake || reader.target == .Postgres { "$" } else { "\\z" })
+}
+
+/// Translates a trailing `$` anchor between source and target newline rules.
+priv fn RegexReader.read_dollar(mut reader: RegexReader) -> Result<(), str> {
+    if reader.position + 1 != reader.raw.len() { return .Err("$ before the end") }
+    reader.position += 1
+    if reader.source == .Re2 || reader.source == .Snowflake || reader.source == .Postgres {
+        reader.write_text_end()
+        return .Ok(())
+    }
+    let can_expand = reader.source == .Java && reader.target == .Re2 && !reader.replaces
+    if !can_expand || reader.tail.meets(CharSet.none().with('\r')) { return .Err("$") }
+    reader.out.push_str("(?:\\r\\n|[\\n\\r\\x{85}\\x{2028}\\x{2029}])?\\z")
+    .Ok(())
+}
+
+/// Reads an integer repetition count (0..=255) inside `{m,n}`.
+priv fn RegexReader.read_count(mut reader: RegexReader) -> Option<u64> {
+    let value: u64 = 0
+    let digits: u64 = 0
+    while reader.peek(0) >= '0' && reader.peek(0) <= '9' && digits < 4 {
+        value = value * 10 + (reader.peek(0) - '0').to_u64()
+        digits += 1
+        reader.position += 1
+    }
+    if digits == 0 || value > 255 { .None } else { .Some(value) }
+}
+
+/// Reads a greedy quantifier (`*`, `+`, `?`, `{m,n}`) and rejects lazy or possessive modifiers.
+priv fn RegexReader.read_quantifier(mut reader: RegexReader) -> Result<(u64, bool), str> {
+    let start = reader.position
+    let result: (u64, bool) = (1, false)
+    match reader.peek(0) {
+        '*' => { result = (0, true) },
+        '+' => { result = (1, true) },
+        '?' => { result = (0, true) },
+        '{' => {
+            reader.position += 1
+            let .Some(minimum) = reader.read_count() else { return .Err("repetition count") }
+            let is_variable = false
+            if reader.peek(0) == ',' {
+                reader.position += 1
+                is_variable = true
+                if reader.peek(0) != '}' {
+                    let .Some(maximum) = reader.read_count() else { return .Err("repetition count") }
+                    if maximum < minimum || maximum == 0 { return .Err("repetition count") }
+                    is_variable = maximum != minimum
+                }
+            }
+            if reader.peek(0) != '}' || (minimum == 0 && !is_variable) { return .Err("repetition count") }
+            result = (minimum, is_variable)
+        },
+        _ => { return .Ok(result) },
+    }
+    reader.position += 1
+    match reader.peek(0) {
+        '*' | '+' | '?' | '{' => { return .Err("lazy or possessive repetition") },
+        _ => {},
+    }
+    for index in start..reader.position { reader.out.push_byte(reader.raw[index]) }
+    .Ok(result)
+}
+
+/// Applies quantifier nullability and replacement overlap checks after an atom.
+priv fn RegexReader.settle(mut reader: RegexReader, set: CharSet) -> Result<(), str> {
+    let (minimum, is_variable) = reader.read_quantifier()?
+    if reader.replaces && reader.pending.meets(set) { return .Err("repetition that overlaps the next part") }
+    if is_variable {
+        reader.pending = if minimum == 0 { reader.pending.join(set) } else { set }
+    } else {
+        reader.pending = CharSet.none()
+    }
+    reader.tail = if minimum == 0 { reader.tail.join(set) } else { set }
+
+    let last = reader.levels.len() - 1
+    reader.levels[last].is_empty = false
+    if minimum > 0 { reader.levels[last].nullable = false }
+    .Ok(())
+}
+
+/// Opens a capturing `(...)` or non-capturing `(?:...)` group.
+priv fn RegexReader.open_group(mut reader: RegexReader) -> Result<(), str> {
+    reader.position += 1
+    if reader.peek(0) == '?' {
+        let is_known = !reader.source.is_strict() && !reader.target.is_strict()
+        if reader.peek(1) != ':' || !is_known { return .Err("group modifier") }
+        reader.position += 2
+        reader.out.push_str("(?:")
+    } else {
+        reader.captures += 1
+        reader.out.push_byte('(')
+    }
+    if reader.levels.len() > 32 { return .Err("group depth") }
+    reader.levels.push(RegexLevel.open(reader.tail))
+    reader.tail = CharSet.none()
+    .Ok(())
+}
+
+/// Closes a group and updates enclosing level nullability and trailing character sets.
+priv fn RegexReader.close_group(mut reader: RegexReader) -> Result<(), str> {
+    let .Some(closed) = (try reader.levels.pop()).ok() else { return .Err("unmatched parenthesis") }
+    if reader.levels.is_empty() { return .Err("unmatched parenthesis") }
+    if closed.is_empty { return .Err("empty group") }
+    reader.position += 1
+    reader.out.push_byte(')')
+
+    let nullable = closed.nullable || closed.any_nullable
+    let before = reader.position
+    let (minimum, _) = reader.read_quantifier()?
+    let is_repeated = reader.position != before
+    if is_repeated && (reader.replaces || nullable) { return .Err("repeated group") }
+    let own_tail = reader.tail.join(closed.choice_tail)
+    reader.tail = if nullable || minimum == 0 { own_tail.join(closed.outer_tail) } else { own_tail }
+    let last = reader.levels.len() - 1
+    reader.levels[last].is_empty = false
+    if minimum > 0 && !nullable { reader.levels[last].nullable = false }
+    .Ok(())
+}
+
+/// Processes a `|` alternation separator within the current group level.
+priv fn RegexReader.start_choice(mut reader: RegexReader) -> Result<(), str> {
+    let last = reader.levels.len() - 1
+    if reader.replaces || reader.levels[last].is_empty { return .Err("alternation") }
+    let any_nullable = reader.levels[last].nullable || reader.levels[last].any_nullable
+    let choice_tail = reader.levels[last].choice_tail.join(reader.tail)
+    reader.levels[last] = RegexLevel { is_empty: true, nullable: true, any_nullable, outer_tail: reader.levels[last].outer_tail, choice_tail }
+    if last == 0 { reader.has_top_choice = true }
+    reader.tail = CharSet.none()
+    reader.position += 1
+    reader.out.push_byte('|')
+    .Ok(())
+}
+
+/// Reads and emits one regex atom (class, dot, escape, or literal character).
+priv fn RegexReader.read_atom(mut reader: RegexReader) -> Result<(), str> {
+    if reader.peek(0) == '[' {
+        let members = reader.read_class()?
+        return reader.settle(members)
+    }
+    if reader.peek(0) == '.' {
+        reader.position += 1
+        let any = reader.write_dot()?
+        return reader.settle(any)
+    }
+    let atom = if reader.peek(0) == '\\' { reader.read_escape()? } else { reader.read_plain() }
+    let set = match atom {
+        .Char { code } => {
+            reader.write_char(code)
+            CharSet.none().with(code)
+        },
+        .Wide { width } => {
+            reader.copy_wide(width)
+            CharSet { low: 0, high: 0, wide: true }
+        },
+        .Digit { negated } => reader.write_shorthand('d', CharSet.none().with_range('0', '9'), negated)?,
+        .Word { negated } => reader.write_shorthand('w', word_set(), negated)?,
+        .Space { negated } => reader.write_shorthand('s', space_set(reader.source), negated)?,
+        .TextEnd => {
+            if reader.position != reader.raw.len() { return .Err("\\z before the end") }
+            reader.write_text_end()
+            return .Ok(())
+        },
+    }
+    reader.settle(set)
+}
+
+/// Parses and translates the entire regular expression pattern from start to end.
+priv fn RegexReader.read_pattern(mut reader: RegexReader) -> Result<(), str> {
+    let has_anchor = false
+    while reader.position < reader.raw.len() {
+        match reader.peek(0) {
+            '^' => {
+                if reader.position != 0 { return .Err("^ after the start") }
+                has_anchor = true
+                reader.position += 1
+                reader.out.push_byte('^')
+            },
+            '$' => {
+                has_anchor = true
+                reader.read_dollar()?
+            },
+            '(' => { reader.open_group()? },
+            ')' => { reader.close_group()? },
+            '|' => { reader.start_choice()? },
+            '*' | '+' | '?' | '{' | '}' | ']' | 0 => { return .Err("unescaped special character") },
+            _ => { reader.read_atom()? },
+        }
+    }
+    if reader.levels.len() != 1 { return .Err("open group") }
+    let top = reader.levels[0]
+    if top.is_empty && (!has_anchor || reader.has_top_choice) { return .Err("empty pattern") }
+    if reader.replaces && (top.nullable || reader.captures > 9) { return .Err("pattern that can match no text") }
+    .Ok(())
+}
+
+/// Translated portable regular expression text along with its capturing group count.
+priv struct PortableRegex {
+    pub text: str
+    pub captures: u64
+}
+
+/// Translates a literal regular expression pattern between source and target dialects.
+priv fn translate_pattern(raw: view str, source: bloodglot.dialect.Kind, target: bloodglot.dialect.Kind, replaces: bool) -> Result<PortableRegex, str> {
+    let reader = RegexReader {
+        raw: std.bytes.of_str(raw)
+        position: 0
+        source: bloodglot.dialect.regex_engine(source)
+        target: bloodglot.dialect.regex_engine(target)
+        replaces
+        out: std.bytes.Bytes.with_capacity(raw.len() + 16)
+        levels: [RegexLevel.open(CharSet.none())]
+        captures: 0
+        pending: CharSet.none()
+        tail: CharSet.none()
+        has_top_choice: false
+    }
+    if reader.source == .Unproven || reader.target == .Unproven { return .Err("engine without a documented equivalent") }
+    let matches_whole_text = reader.source == .Snowflake && !replaces
+    if matches_whole_text { reader.out.push_str("^(?:") }
+    reader.read_pattern()?
+    if matches_whole_text { reader.out.push_str(")\\z") }
+    .Ok(PortableRegex { text: reader.out.to_str() ?? "", captures: reader.captures })
+}
+
+/// Writes one capture backreference in target syntax (`$n` or `\n`).
+priv fn push_group_reference(mut out: std.bytes.Bytes, group: u8, next: u8, target: bloodglot.dialect.RegexEngine) -> Result<(), str> {
+    if target == .Java || target == .Joni {
+        if next >= '0' && next <= '9' { return .Err("digit after a group reference") }
+        out.push_byte('$')
+        out.push_byte(group)
+        return .Ok(())
+    }
+    if group == '0' && target != .Re2 { return .Err("reference to the whole match") }
+    out.push_byte('\\')
+    out.push_byte(group)
+    .Ok(())
+}
+
+/// Translates REGEXP_REPLACE replacement string backreferences and escapes between engines.
+priv fn translate_replacement(raw: view str, source: bloodglot.dialect.Kind, target: bloodglot.dialect.Kind, captures: u64) -> Result<str, str> {
+    let from = bloodglot.dialect.regex_engine(source)
+    let to = bloodglot.dialect.regex_engine(target)
+    let bytes: [u8] = raw
+    if from == .Posix || to == .Posix {
+        return if raw.contains("\\") || raw.contains(r"$") { .Err("escape in the replacement") } else { .Ok(raw.to_owned()) }
+    }
+    let reads_dollar = from == .Java || from == .Joni
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+    let index: u64 = 0
+    while index < bytes.len() {
+        let code = bytes[index]
+        let next: u8 = if index + 1 < bytes.len() { bytes[index + 1] } else { 0 }
+        let after: u8 = if index + 2 < bytes.len() { bytes[index + 2] } else { 0 }
+        let marks_group = if reads_dollar { code == '$' } else { code == '\\' }
+        if marks_group && next >= '0' && next <= '9' {
+            let is_known = (next - '0').to_u64() <= captures && (next != '0' || from == .Java || from == .Re2)
+            if !is_known || (reads_dollar && after >= '0' && after <= '9') { return .Err("group reference") }
+            push_group_reference(mut out, next, after, to)?
+            index += 2
+            continue
+        }
+        if marks_group && reads_dollar { return .Err("group reference") }
+
+        let literal = code
+        index += 1
+        if code == '\\' {
+            let keeps_escape = next != 0 && next < 128 && (reads_dollar || (next == '\\' && from != .Snowflake))
+            if !keeps_escape { return .Err("escape in the replacement") }
+            literal = next
+            index += 1
+        }
+        if literal == '\\' {
+            if to == .Snowflake { return .Err("backslash in the replacement") }
+            out.push_byte('\\')
+        } else if literal == '$' && (to == .Java || to == .Joni) {
+            out.push_byte('\\')
+        }
+        out.push_byte(literal)
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+/// Builds an UnsupportedConstruct diagnostic explaining why a regex is not portable.
+priv fn regex_not_portable(span: bloodglot.ir.Span, part: str) -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "regular expression has no proven equivalent on the target: $part" }
+}
+
+/// Returns the resolved text of a StringLit expression, or None.
+priv fn literal_text(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<str> {
+    let .Some(.StringLit { text, .. }) = store.expr_at(id) else { return .None }
+    if store.interner.resolve(text) is .Some(raw) { .Some(raw.to_owned()) } else { .None }
+}
+
+/// Reports whether source and target share the same documented regex engine.
+priv fn shares_regex_engine(opts: Options) -> bool {
+    let engine = bloodglot.dialect.regex_engine(opts.source_dialect)
+    opts.source_dialect == opts.target_dialect || (engine != .Unproven && engine == bloodglot.dialect.regex_engine(opts.target_dialect))
+}
+
+/// Translates pattern and replacement literal arguments of REGEXP_REPLACE across dialects.
+priv fn lower_regex_replacement(
+    mut store: bloodglot.ir.Store,
+    pattern: bloodglot.ir.ExprId,
+    replacement: bloodglot.ir.ExprId,
+    opts: Options,
+    span: bloodglot.ir.Span,
+) -> Result<(bloodglot.ir.ExprId, bloodglot.ir.ExprId), bloodglot.ir.Diagnostic> {
+    if shares_regex_engine(opts) { return .Ok((pattern, replacement)) }
+    let .Some(pattern_text) = literal_text(store, pattern) else { return .Err(regex_not_portable(span, "computed pattern")) }
+    let .Some(new_text) = literal_text(store, replacement) else { return .Err(regex_not_portable(span, "computed replacement")) }
+
+    let translated = translate_pattern(pattern_text, opts.source_dialect, opts.target_dialect, true)
+    let .Ok(portable) = translated else { return .Err(regex_not_portable(span, translated.err() ?? "pattern")) }
+    let rewritten = translate_replacement(new_text, opts.source_dialect, opts.target_dialect, portable.captures)
+    let .Ok(portable_text) = rewritten else { return .Err(regex_not_portable(span, rewritten.err() ?? "replacement")) }
+    let pattern_new = push_text_literal(mut store, portable.text, span)?
+    let replacement_new = push_text_literal(mut store, portable_text, span)?
+    .Ok((pattern_new, replacement_new))
+}
+
+/// Lowers regex match operators (`~`, `RLIKE`, `REGEXP`) across dialect regex engines and functions.
+priv fn lower_regex_match(
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    pattern: bloodglot.ir.ExprId,
+    negated: bool,
+    opts: Options,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let op = if negated { bloodglot.ir.BinaryOp.NotRegexMatch } else { bloodglot.ir.BinaryOp.RegexMatch }
+    if opts.source_dialect == opts.target_dialect || (is_spark_family(opts.source_dialect) && is_spark_family(opts.target_dialect)) {
+        return store.push_expr_budgeted(.Binary { op, left: subject, right: pattern }, span)
+    }
+    let .Some(text) = literal_text(store, pattern) else { return .Err(regex_not_portable(span, "computed pattern")) }
+    if shares_regex_engine(opts) {
+        if text.is_empty() { return .Err(regex_not_portable(span, "empty pattern")) }
+        return store.push_expr_budgeted(.Binary { op, left: subject, right: pattern }, span)
+    }
+
+    let translated = translate_pattern(text, opts.source_dialect, opts.target_dialect, false)
+    let .Ok(portable) = translated else { return .Err(regex_not_portable(span, translated.err() ?? "pattern")) }
+    let pattern_new = push_text_literal(mut store, portable.text, span)?
+    if bloodglot.dialect.regex_engine(opts.target_dialect) == .Java {
+        return store.push_expr_budgeted(.Binary { op, left: subject, right: pattern_new }, span)
+    }
+
+    let search: Option<str> = if opts.target_dialect == .Snowflake { .Some("REGEXP_INSTR") } else { bloodglot.dialect.regex_search_function(opts.target_dialect) }
+    let .Some(function) = search else { return .Err(regex_not_portable(span, "operator without a search function")) }
+    let text_subject = if opts.target_dialect == .DuckDb { ensure_cast(mut store, subject, .Varchar { max_len: 0 }, span, mut weights)? } else { subject }
+    let call = push_target_call(mut store, function, [text_subject, pattern_new], span)?
+    if opts.target_dialect == .Snowflake {
+        let zero = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
+        return store.push_expr_budgeted(.Binary { op: if negated { .Eq } else { .Gt }, left: call, right: zero }, span)
+    }
+    if !negated { return .Ok(call) }
+    store.push_expr_budgeted(.Unary { op: .Not, operand: call }, span)
+}

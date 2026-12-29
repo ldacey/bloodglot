@@ -1,0 +1,642 @@
+/// Parsing helpers for nested types, list/struct literals, subscripts, VALUES, and column lists.
+namespace bloodglot.syntax
+
+/// Reports whether the cursor is positioned at a colon or split parameter colon.
+priv fn at_colon(state: State, tokens: Token.SoA) -> bool {
+    let kind = peek(state, tokens).kind
+    kind == .Colon || kind == .ParamColon
+}
+
+/// Returns the identifier half of a split `:name` token when split_colon is active.
+priv fn split_param_token(state: State, index: u64, tok: Token) -> Token {
+    if tok.kind != .ParamColon || state.split_colon != index + 1 { return tok }
+    Token { kind: .Ident, start: tok.start + 1, len: tok.len - 1 }
+}
+
+/// Consumes a `:` token, splitting `:ident` into `:` followed by `ident` when needed.
+priv fn consume_colon(mut state: State, tokens: Token.SoA) -> bool {
+    match peek(state, tokens).kind {
+        .Colon => {
+            state.cursor += 1
+            true
+        },
+        .ParamColon => {
+            state.split_colon = state.cursor + 1
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Consumes the expected token kind or pushes a parse diagnostic at the cursor.
+priv fn expect_token(mut state: State, tokens: Token.SoA, kind: TokenKind, message: str) -> bool {
+    if peek(state, tokens).kind != kind {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, message)
+        return false
+    }
+    state.cursor += 1
+    true
+}
+
+/// Builds a byte span from start through the last consumed token.
+priv fn span_from(state: State, tokens: Token.SoA, start: u32) -> bloodglot.ir.Span {
+    let last = if state.cursor == 0 { peek(state, tokens) } else { token_at(tokens, state.cursor - 1) }
+    bloodglot.ir.Span.new(start, last.start + last.len)
+}
+
+/// Parses comma-separated `name [:] type` fields inside a STRUCT/ROW/OBJECT type.
+priv fn parse_struct_fields(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    close: TokenKind,
+    depth: u32,
+) -> Option<bloodglot.ir.ListRange> {
+    let fields: Vec<bloodglot.ir.StructField> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some((name, quoted, _)) = parse_ident_sym(mut state, mut store, source, tokens, true) else {
+            fail_at_cursor(mut state, tokens, .TypeUnsupported, "expected struct field name")
+            return .None
+        }
+        if bloodglot.dialect.struct_field_uses_colon(state.spec.kind) { let _ = consume_colon(mut state, tokens) }
+        let .Some(dtype) = parse_data_type(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        fields.push(bloodglot.ir.StructField { name, quoted, dtype })
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+    }
+    if !expect_token(mut state, tokens, close, "expected end of struct type") { return .None }
+    .Some(store.push_struct_fields(fields))
+}
+
+/// Parses an ARRAY, MAP, or STRUCT nested type expression after its opener.
+priv fn parse_nested_type(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    upper: view str,
+    close: TokenKind,
+    depth: u32,
+) -> Option<bloodglot.ir.TypeId> {
+    state.cursor += 2
+    if upper != "ARRAY" && upper != "MAP" {
+        let .Some(fields) = parse_struct_fields(mut state, mut store, source, tokens, close, depth) else { return .None }
+        return .Some(store.push_type(.Struct { fields }))
+    }
+
+    let .Some(first) = parse_data_type(mut state, mut store, source, tokens, depth + 1) else { return .None }
+    let nested: bloodglot.ir.DataType = .List { element: first }
+    if upper == "MAP" {
+        if !expect_token(mut state, tokens, .Comma, "expected ',' between map key and value types") { return .None }
+        let .Some(value) = parse_data_type(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        nested = .Map { key: first, value }
+    }
+    if !expect_token(mut state, tokens, close, "expected end of nested type") { return .None }
+    .Some(store.push_type(nested))
+}
+
+/// Parses the base nested, native, or scalar type before any suffix `[]` modifiers.
+priv fn parse_type_head(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.TypeId> {
+    let tok = peek(state, tokens)
+    if tok.kind != .Ident { return parse_scalar_type(mut state, mut store, source, tokens) }
+    let upper = token_upper(source, tok)
+    let kind = state.spec.kind
+    let style = bloodglot.dialect.nested_type_style(kind)
+    let opener: TokenKind = if style == .Angle { .Lt } else { .LParen }
+    let next = peek_offset(state, tokens, 1)
+
+    let is_struct = upper == bloodglot.dialect.struct_type_name(kind) || (kind == .DuckDb && upper == "ROW")
+    let is_nested = match upper {
+        "ARRAY" => style == .Angle || style == .Paren,
+        "MAP" => style != .Unsupported && kind != .Postgres && kind != .BigQuery,
+        _ => is_struct,
+    }
+    if is_nested && next.kind == opener {
+        if !charge_step(mut state, tokens) { return .None }
+        return parse_nested_type(mut state, mut store, source, tokens, upper, if opener == .Lt { .Gt } else { .RParen }, depth)
+    }
+    if bloodglot.dialect.is_native_type_name(kind, upper) && next.kind != .LParen {
+        state.cursor += 1
+        return .Some(store.push_type(.Native { name: store.interner.intern(upper) }))
+    }
+    parse_scalar_type(mut state, mut store, source, tokens)
+}
+
+/// Parses a full SQL data type including suffix array brackets when supported.
+priv fn parse_data_type(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.TypeId> {
+    if !check_depth(mut state, tokens, depth) { return .None }
+    let .Some(head) = parse_type_head(mut state, mut store, source, tokens, depth) else { return .None }
+    if bloodglot.dialect.nested_type_style(state.spec.kind) != .Suffix { return .Some(head) }
+
+    let result = head
+    while peek(state, tokens).kind == .LBracket {
+        if !charge_step(mut state, tokens) { return .None }
+        state.cursor += 1
+        let size_tok = peek(state, tokens)
+        let wrapped: bloodglot.ir.DataType = .List { element: result }
+        if size_tok.kind == .Int {
+            let start = size_tok.start.to_u64()
+            let size = parse_int_bytes(source[start..start + size_tok.len.to_u64()]) ?? 0
+            if size < 1 || size > 1_000_000 {
+                fail_at_cursor(mut state, tokens, .TypeUnsupported, "array size is out of range")
+                return .None
+            }
+            state.cursor += 1
+            wrapped = .FixedList { element: result, size: size.to_u32() }
+        }
+        if !expect_token(mut state, tokens, .RBracket, "expected ']' in array type") { return .None }
+        result = store.push_type(wrapped)
+    }
+    .Some(result)
+}
+
+/// Parses a comma-separated list of expressions terminated by close.
+priv fn parse_expr_items(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    close: TokenKind,
+    depth: u32,
+) -> Option<Vec<bloodglot.ir.ExprId>> {
+    let items: Vec<bloodglot.ir.ExprId> = []
+    if peek(state, tokens).kind != close {
+        loop {
+            let .Some(item) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            items.push(item)
+            if peek(state, tokens).kind != .Comma { break }
+            state.cursor += 1
+        }
+    }
+    if token_is_keyword(source, peek(state, tokens), "FOR") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "list comprehension is not yet modeled")
+        return .None
+    }
+    if !expect_token(mut state, tokens, close, "expected end of expression list") { return .None }
+    .Some(items)
+}
+
+/// Parses a bracketed `[e1, e2, ...]` list literal expression.
+priv fn parse_list_literal(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    state.cursor += 1
+    let items: Vec<bloodglot.ir.ExprId> = []
+    loop {
+        if peek(state, tokens).kind == .RBracket && items.is_empty() { break }
+        let nested = peek(state, tokens)
+        let is_inner_list = nested.kind == .LBracket && !bloodglot.dialect.has_bracket_lists(state.spec.kind)
+        let element = if is_inner_list {
+            if !check_depth(mut state, tokens, depth + 1) { return .None }
+            parse_list_literal(mut state, mut store, source, tokens, nested.start, depth + 1)
+        } else {
+            parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1)
+        }
+        let .Some(item) = element else { return .None }
+        items.push(item)
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+    }
+    if token_is_keyword(source, peek(state, tokens), "FOR") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "list comprehension is not yet modeled")
+        return .None
+    }
+    if !expect_token(mut state, tokens, .RBracket, "expected ']' closing list literal") { return .None }
+    let range = store.push_expr_list(items)
+    .Some(store.push_expr(.ListLit { items: range }, span_from(state, tokens, start)))
+}
+
+/// Parses one field key inside a brace struct literal or STRUCT_PACK call.
+priv fn parse_struct_key(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ExprId> {
+    let tok = peek(state, tokens)
+    let accepts_names = state.spec.kind == .DuckDb
+    let name: Option<str> = match tok.kind {
+        .String => .Some(decode_string_literal(source, tok, state.spec)),
+        .Ident => if accepts_names { .Some(token_text(source, tok)) } else { .None },
+        .QuotedIdent => if accepts_names { .Some(decode_quoted_ident(source, tok)) } else { .None },
+        _ => .None,
+    }
+    let .Some(text) = name else {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected struct field name")
+        return .None
+    }
+    state.cursor += 1
+    let symbol = store.interner.intern(text)
+    .Some(store.push_expr(.StringLit { text: symbol, national: false }, span_from(state, tokens, tok.start)))
+}
+
+/// Parses a brace-delimited `{ k: v, ... }` struct or `MAP { k: v, ... }` literal.
+priv fn parse_brace_literal(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start: u32,
+    is_map: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    state.cursor += 1
+    let entries: Vec<bloodglot.ir.ExprId> = []
+    while peek(state, tokens).kind != .RBrace {
+        if !charge_step(mut state, tokens) { return .None }
+        let parsed_key = if is_map {
+            parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1)
+        } else {
+            parse_struct_key(mut state, mut store, source, tokens)
+        }
+        let .Some(key) = parsed_key else { return .None }
+        if !consume_colon(mut state, tokens) {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ':' after key")
+            return .None
+        }
+        let .Some(value) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        entries.push(key)
+        entries.push(value)
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+    }
+    if !expect_token(mut state, tokens, .RBrace, "expected '}' closing literal") { return .None }
+    let range = store.push_expr_list(entries)
+    .Some(store.push_expr(.StructLit { entries: range, is_map }, span_from(state, tokens, start)))
+}
+
+/// Parses a multi-element parenthesized `(e1, e2, ...)` row value tuple.
+priv fn parse_row_value(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    first: bloodglot.ir.ExprId,
+    start: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    state.cursor += 1
+    let .Some(rest) = parse_expr_items(mut state, mut store, source, tokens, .RParen, depth) else { return .None }
+    if rest.is_empty() {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "row value with one element is not yet modeled")
+        return .None
+    }
+    let items: Vec<bloodglot.ir.ExprId> = [first]
+    for item in rest { items.push(item) }
+    let range = store.push_expr_list(items)
+    .Some(store.push_expr(.Tuple { items: range }, span_from(state, tokens, start)))
+}
+
+/// Parses `ARRAY[...]` or `MAP{...}` prefixed nested literals.
+priv fn parse_nested_prefix(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    upper: view str,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let start = peek(state, tokens).start
+    state.cursor += 1
+    if upper == "ARRAY" { return parse_list_literal(mut state, mut store, source, tokens, start, depth) }
+    parse_brace_literal(mut state, mut store, source, tokens, start, true, depth)
+}
+
+/// Reports whether the cursor begins an `ARRAY[...]` or DuckDB `MAP{...}` literal.
+priv fn starts_nested_literal(state: State, tokens: Token.SoA, upper: view str) -> bool {
+    let next = peek_offset(state, tokens, 1).kind
+    match upper {
+        "ARRAY" => next == .LBracket && bloodglot.dialect.has_array_keyword(state.spec.kind),
+        "MAP" => next == .LBrace && state.spec.kind == .DuckDb,
+        _ => false,
+    }
+}
+
+/// Reports whether the cursor begins an unsupported `ARRAY<T>[...]` or `STRUCT<...>(...)` literal.
+priv fn starts_typed_constructor(state: State, tokens: Token.SoA, upper: view str) -> bool {
+    let is_type_name = upper == "ARRAY" || upper == "STRUCT" || upper == "MAP"
+    is_type_name
+        && peek_offset(state, tokens, 1).kind == .Lt
+        && bloodglot.dialect.nested_type_style(state.spec.kind) == .Angle
+}
+
+/// Reports whether `STRUCT(...)` contains a top-level `AS` field alias.
+priv fn starts_aliased_struct(state: State, source: [u8], tokens: Token.SoA, upper: view str) -> bool {
+    if upper != "STRUCT" || peek_offset(state, tokens, 1).kind != .LParen || !bloodglot.dialect.has_aliased_struct(state.spec.kind) { return false }
+    let nesting: u64 = 0
+    loop (offset: u64 = 1) {
+        let tok = peek_offset(state, tokens, offset)
+        match tok.kind {
+            .Eof | .Semicolon => { break false },
+            .LParen => { nesting += 1 },
+            .RParen => {
+                nesting -= 1
+                if nesting == 0 { break false }
+            },
+            _ => { if nesting == 1 && token_is_keyword(source, tok, "AS") { break true } },
+        }
+        continue(offset + 1)
+    }
+}
+
+/// Parses a `STRUCT(expr AS field, ...)` literal expression.
+priv fn parse_aliased_struct(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let start = peek(state, tokens).start
+    state.cursor += 2
+    let entries: Vec<bloodglot.ir.ExprId> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some(value) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        let name_start = peek(state, tokens).start
+        if token_is_keyword(source, peek(state, tokens), "AS") {
+            state.cursor += 1
+            let .Some((name, _, name_span)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected struct field name after AS")
+                return .None
+            }
+            entries.push(store.push_expr(.StringLit { text: name, national: false }, name_span))
+        } else {
+            entries.push(store.push_expr(.NullLit, bloodglot.ir.Span.new(name_start, name_start)))
+        }
+        entries.push(value)
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+    }
+    if !expect_token(mut state, tokens, .RParen, "expected ')' closing STRUCT") { return .None }
+    let range = store.push_expr_list(entries)
+    .Some(store.push_expr(.StructLit { entries: range, is_map: false }, span_from(state, tokens, start)))
+}
+
+/// Reports whether the cursor begins a DuckDB `STRUCT_PACK(k := v)` call.
+priv fn starts_struct_pack(state: State, tokens: Token.SoA, upper: view str) -> bool {
+    let key = peek_offset(state, tokens, 2).kind
+    state.spec.kind == .DuckDb
+        && upper == "STRUCT_PACK"
+        && peek_offset(state, tokens, 1).kind == .LParen
+        && (key == .Ident || key == .QuotedIdent)
+        && peek_offset(state, tokens, 3).kind == .ColonEq
+}
+
+/// Parses a DuckDB `STRUCT_PACK(k := v, ...)` literal expression.
+priv fn parse_struct_pack(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let start = peek(state, tokens).start
+    state.cursor += 2
+    let entries: Vec<bloodglot.ir.ExprId> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some(key) = parse_struct_key(mut state, mut store, source, tokens) else { return .None }
+        if peek(state, tokens).kind != .ColonEq {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ':=' after struct field name")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(value) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        entries.push(key)
+        entries.push(value)
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+    }
+    if !expect_token(mut state, tokens, .RParen, "expected ')' closing STRUCT_PACK") { return .None }
+    let range = store.push_expr_list(entries)
+    .Some(store.push_expr(.StructLit { entries: range, is_map: false }, span_from(state, tokens, start)))
+}
+
+/// Parses an array/map subscript `[idx]` or slice `[lo:hi:step]` postfix expression.
+priv fn parse_subscript(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    base: bloodglot.ir.ExprId,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if !check_depth(mut state, tokens, depth) { return .None }
+    let start = (store.expr_span_at(base) ?? bloodglot.ir.Span.new(0, 0)).start
+    state.cursor += 1
+    let access = bloodglot.ir.SubscriptSpec {
+        expr: base
+        lower: bloodglot.ir.EXPR_NONE
+        upper: bloodglot.ir.EXPR_NONE
+        step: bloodglot.ir.EXPR_NONE
+        is_slice: false
+    }
+    if !bloodglot.dialect.has_slices(state.spec.kind) || !at_colon(state, tokens) {
+        let .Some(lower) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        access.lower = lower
+    }
+    if bloodglot.dialect.has_slices(state.spec.kind) && consume_colon(mut state, tokens) {
+        access.is_slice = true
+        let after_minus = peek_offset(state, tokens, 1).kind
+        let has_steps = state.spec.kind == .DuckDb
+        if has_steps && peek(state, tokens).kind == .Minus && (after_minus == .Colon || after_minus == .ParamColon) {
+            state.cursor += 1
+        } else if !at_colon(state, tokens) && peek(state, tokens).kind != .RBracket {
+            let .Some(upper) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            access.upper = upper
+        }
+        if has_steps && consume_colon(mut state, tokens) {
+            let .Some(step) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            access.step = step
+        }
+    }
+    if !expect_token(mut state, tokens, .RBracket, "expected ']' closing subscript") { return .None }
+    .Some(store.push_subscript(access, span_from(state, tokens, start)))
+}
+
+/// Parses a DuckDB `elem [NOT] IN list_expr` list membership expression.
+priv fn parse_membership(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    element: bloodglot.ir.ExprId,
+    negated: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let start = (store.expr_span_at(element) ?? bloodglot.ir.Span.new(0, 0)).start
+    let .Some(list) = parse_expr_bp(mut state, mut store, source, tokens, 35, depth + 1) else { return .None }
+    let span = span_from(state, tokens, start)
+    let member = store.push_expr(.Binary { op: .InList, left: element, right: list }, span)
+    if !negated { return .Some(member) }
+    .Some(store.push_expr(.Unary { op: .Not, operand: member }, span))
+}
+
+/// Parses a postfix `.field` struct field access expression.
+priv fn parse_field_access(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    base: bloodglot.ir.ExprId,
+) -> Option<bloodglot.ir.ExprId> {
+    let start = (store.expr_span_at(base) ?? bloodglot.ir.Span.new(0, 0)).start
+    state.cursor += 1
+    let .Some((field, quoted, _)) = parse_ident_sym(mut state, mut store, source, tokens, true) else {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "expected struct field name after '.'")
+        return .None
+    }
+    if peek(state, tokens).kind == .LParen {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "method call syntax is not yet modeled")
+        return .None
+    }
+    .Some(store.push_expr(.FieldAccess { expr: base, field, quoted }, span_from(state, tokens, start)))
+}
+
+/// Reports whether the cursor begins a VALUES relation clause.
+priv fn starts_values(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    if !token_is_keyword(source, peek(state, tokens), "VALUES") { return false }
+    if !bloodglot.dialect.has_values_table(state.spec.kind) { return false }
+    let next = peek_offset(state, tokens, 1)
+    if next.kind == .LParen { return true }
+    if !bloodglot.dialect.has_bare_values_table(state.spec.kind) { return false }
+    match next.kind {
+        .Int | .Number | .String => true,
+        .Ident => !is_reserved_keyword(token_upper(source, next)) && peek_offset(state, tokens, 2).kind == .LParen,
+        _ => false,
+    }
+}
+
+/// Reports whether `VALUES` is immediately followed by a unary `+` or `-` sign.
+priv fn starts_signed_values(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    let next = peek_offset(state, tokens, 1).kind
+    bloodglot.dialect.has_bare_values_table(state.spec.kind)
+        && token_is_keyword(source, peek(state, tokens), "VALUES")
+        && (next == .Minus || next == .Plus)
+}
+
+/// Parses a `VALUES (...), (...)` relation node.
+priv fn parse_values(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    let start = peek(state, tokens).start
+    state.cursor += 1
+    let cells: Vec<bloodglot.ir.ExprId> = []
+    let width: u64 = 0
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let items: Vec<bloodglot.ir.ExprId> = []
+        if peek(state, tokens).kind == .LParen {
+            state.cursor += 1
+            let .Some(parsed) = parse_expr_items(mut state, mut store, source, tokens, .RParen, depth) else { return .None }
+            items = move parsed
+        } else if state.spec.kind == .Databricks || state.spec.kind == .Spark {
+            let .Some(single) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            items.push(single)
+        }
+        if items.is_empty() || (width > 0 && items.len() != width) {
+            fail_at_cursor(mut state, tokens, .ArityInvalid, "VALUES rows need the same number of values")
+            return .None
+        }
+        width = items.len()
+        for item in items { cells.push(item) }
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+    }
+    let rows = store.push_expr_list(cells)
+    .Some(store.push_rel(.Values { rows, width: width.to_u32() }, span_from(state, tokens, start)))
+}
+
+/// Parses a parenthesized `(c1, c2, ...)` list of column names.
+priv fn parse_column_names(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ListRange> {
+    state.cursor += 1
+    let names: Vec<bloodglot.ir.ExprId> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some((name, quoted, span)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name in column list")
+            return .None
+        }
+        names.push(store.push_expr(.Ident { name, quoted }, span))
+        if peek(state, tokens).kind != .Comma { break }
+        state.cursor += 1
+    }
+    if !expect_token(mut state, tokens, .RParen, "expected ')' closing column list") { return .None }
+    .Some(store.push_expr_list(names))
+}
+
+/// Parses an optional `(c1, c2, ...)` column alias list after a table or subquery alias.
+priv fn parse_column_aliases(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    rel: bloodglot.ir.RelId,
+    has_alias: bool,
+) -> Option<bloodglot.ir.RelId> {
+    let is_table = store.rel_at(rel) is .Some(.TableScan { .. })
+    let accepts = if is_table {
+        bloodglot.dialect.has_table_columns(state.spec.kind)
+    } else {
+        bloodglot.dialect.has_derived_columns(state.spec.kind)
+    }
+    if !has_alias || !accepts || peek(state, tokens).kind != .LParen { return .Some(rel) }
+    let start = (store.rel_span_at(rel) ?? bloodglot.ir.Span.new(0, 0)).start
+    let .Some(columns) = parse_column_names(mut state, mut store, source, tokens) else { return .None }
+    .Some(store.push_rel(.RenameColumns { input: rel, columns }, span_from(state, tokens, start)))
+}
+
+/// Parses a bare `VALUES (...) [AS alias (cols)]` derived table in FROM.
+priv fn parse_bare_values_table(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    let start = peek(state, tokens).start
+    let .Some(rel) = parse_values(mut state, mut store, source, tokens, depth) else { return .None }
+    let has_as = token_is_keyword(source, peek(state, tokens), "AS")
+    if has_as { state.cursor += 1 }
+    let alias = bloodglot.ir.SYM_NONE
+    let alias_quoted = false
+    if has_as || can_be_implicit_alias(source, peek(state, tokens), state.spec) {
+        let .Some((name, quoted, _)) = parse_name(mut state, mut store, source, tokens, .Relation) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected alias name after AS")
+            return .None
+        }
+        alias = name
+        alias_quoted = quoted
+    }
+    let scan = store.push_rel(.SubqueryScan { rel, alias, alias_quoted, lateral: false }, span_from(state, tokens, start))
+    parse_column_aliases(mut state, mut store, source, tokens, scan, !alias.is_none())
+}

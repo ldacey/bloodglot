@@ -1,0 +1,12 @@
+/// Manifest for bloodglot.frontend.datastage DataStage expression frontend.
+Package {
+    name: "bloodglot.frontend.datastage"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

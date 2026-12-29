@@ -1,0 +1,18 @@
+-- Measure: Analysis - Lowest Year (Livability)
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+VAR YearlyScores = 
+    ADDCOLUMNS(
+        VALUES('City Metrics'[Year]),
+        "@Score", [Avg Livability Score]
+    )
+
+VAR Result = 
+    MAXX(
+        TOPN(1, YearlyScores, [@Score], ASC),
+        'City Metrics'[Year]
+    )
+
+RETURN
+Result

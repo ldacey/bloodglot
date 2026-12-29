@@ -1,0 +1,12 @@
+/// Manifest for bloodglot.cabi capability-free C11 and freestanding Wasm32 exports.
+Package {
+    name: "bloodglot.cabi"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bloodglot_*"] }
+    deps: [
+        Dep { name: "bloodglot.ir", caps: [] }
+        Dep { name: "bloodglot.dialect", caps: [] }
+        Dep { name: "bloodglot.pipeline", caps: [] }
+    ]
+}

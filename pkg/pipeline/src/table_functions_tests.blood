@@ -1,0 +1,105 @@
+namespace bloodglot.pipeline
+
+priv fn lineage_of(source: str, kind: bloodglot.dialect.Kind, text: str) -> Vec<(str, str, Vec<str>, Vec<str>)> {
+    let req: Request = Request.sql(source, kind, text)
+    req.allow_unverified_target = true
+    let out: Outcome = compile(req)
+    assert out.status == .Compiled
+    let rows: Vec<(str, str, Vec<str>, Vec<str>)> = []
+    for output in out.outputs { rows.push((output.name.clone(), output.kind.clone(), output.inputs.clone(), output.unresolved.clone())) }
+    rows
+}
+
+test "pipeline reports the files and declared columns of a rowset view" {
+    let sql: str = "CREATE OR ALTER VIEW [s].[v] AS SELECT r.order_id, [amt], r.amt * 2 AS twice FROM OPENROWSET(BULK 'orders/*.parquet', DATA_SOURCE = 'lake', FORMAT = 'PARQUET') WITH ([order_id] VARCHAR(100) COLLATE Latin1_General_100_BIN2_UTF8, amt DECIMAL(18, 2) 3, ts DATETIME2(7)) AS r WHERE r.filepath(1) = '2024'"
+    let req: Request = Request.sql("tsql", .TSql, sql)
+    req.allow_unverified_target = true
+    let out: Outcome = compile(req)
+    assert out.status == .Compiled && out.sql == sql
+    assert out.physical_tables.is_empty()
+    assert out.table_functions == [TableFunctionSummary {
+        id: "openrowset#1"
+        name: "openrowset"
+        alias: "r"
+        locations: ["orders/*.parquet"]
+        data_source: "lake"
+        format: "PARQUET"
+    }]
+    assert out.outputs[0].kind == "exact" && out.outputs[0].inputs == ["openrowset#1.order_id"]
+    assert out.outputs[1].name == "amt" && out.outputs[1].inputs == ["openrowset#1.amt"]
+    assert out.outputs[2].kind == "derived" && out.outputs[2].inputs == ["openrowset#1.amt"]
+
+    let star: Vec<(str, str, Vec<str>, Vec<str>)> = lineage_of("tsql", .TSql, "SELECT * FROM OPENROWSET(BULK 'p', FORMAT = 'CSV') WITH (a INT 1, b INT 2) AS r")
+    assert star == [("a", "exact", ["openrowset#1.a"], []), ("b", "exact", ["openrowset#1.b"], [])]
+}
+
+test "lineage traces unnested columns to their array" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str, str, str)> = [
+        ("duckdb", .DuckDb, "SELECT x FROM s.t AS t, UNNEST(t.items) AS u(x)", "derived", "s.t.items"),
+        ("duckdb", .DuckDb, "SELECT unnest FROM t, UNNEST(t.items) AS u", "derived", "t.items"),
+        ("duckdb", .DuckDb, "SELECT id FROM t, UNNEST(t.items) AS u(x)", "exact", "t.id"),
+        ("duckdb", .DuckDb, "SELECT u.x.f FROM t, UNNEST(t.items) AS u(x)", "derived", "t.items"),
+        ("duckdb", .DuckDb, "SELECT y FROM t, UNNEST(t.a) AS u(x), UNNEST(u.x) AS w(y)", "derived", "t.a"),
+        ("duckdb", .DuckDb, "WITH c AS (SELECT a AS i FROM t) SELECT x FROM c, UNNEST(c.i) AS u(x)", "derived", "t.a"),
+        ("duckdb", .DuckDb, "SELECT d.x FROM (SELECT * FROM t, UNNEST(t.a) AS u(x)) AS d", "derived", "t.a"),
+        ("duckdb", .DuckDb, "SELECT c.id FROM read_csv('a.csv') AS c", "exact", "read_csv#1.id"),
+        ("snowflake", .Snowflake, "SELECT f.value FROM t, LATERAL FLATTEN(INPUT => t.c) f", "derived", "T.C"),
+        ("snowflake", .Snowflake, "SELECT id FROM t, LATERAL FLATTEN(INPUT => t.c) f", "exact", "T.ID"),
+        ("bigquery", .BigQuery, "SELECT x.f FROM t, UNNEST(t.a) AS x", "derived", "t.a"),
+        ("databricks", .Databricks, "SELECT u.col FROM t, LATERAL explode(t.a) AS u", "derived", "t.a"),
+    ]
+    for (source, kind, text, expected_kind, expected_input) in cases {
+        let rows: Vec<(str, str, Vec<str>, Vec<str>)> = lineage_of(source, kind, text)
+        assert rows.len() == 1 && rows[0].1 == expected_kind && rows[0].2 == [expected_input.clone()] && rows[0].3.is_empty()
+    }
+    let hidden: Vec<(str, str, Vec<str>, Vec<str>)> = lineage_of("databricks", .Databricks, "SELECT id FROM t, LATERAL explode(t.a) AS u")
+    assert hidden[0].1 == "ambiguous" && hidden[0].2.is_empty()
+
+    let rows_out: Outcome = compile(Request.sql("duckdb", .DuckDb, "SELECT id FROM t, UNNEST(t.items) AS u(x)"))
+    assert rows_out.row_columns == ["t.items"] && rows_out.physical_tables == ["t"]
+}
+
+test "pipeline lowers element functions between duckdb, bigquery and spark" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str, str)> = [
+        ("duckdb", .Databricks, "SELECT id, x FROM t, UNNEST(t.items) AS u(x)", "SELECT id, x FROM t CROSS JOIN LATERAL EXPLODE(t.items) AS u(x)"),
+        ("duckdb", .Spark, "SELECT id, u FROM t LEFT JOIN UNNEST(t.items) AS u ON TRUE", "SELECT id, u FROM t LEFT JOIN LATERAL EXPLODE(t.items) AS u(u) ON TRUE"),
+        ("databricks", .DuckDb, "SELECT id, x FROM t, LATERAL explode(t.items) AS u(x)", "SELECT id, x FROM t CROSS JOIN UNNEST(t.items) AS u(x)"),
+        ("databricks", .Spark, "SELECT p, x FROM t, LATERAL posexplode(t.items) AS u(p, x)", "SELECT p, x FROM t CROSS JOIN LATERAL posexplode(t.items) AS u(p, x)"),
+        ("bigquery", .DuckDb, "SELECT c.id, x FROM c, UNNEST(c.a) AS x", "SELECT c.id, x FROM c CROSS JOIN UNNEST(c.a) AS _u1(x)"),
+        ("bigquery", .Databricks, "SELECT c.id, x FROM c, UNNEST(c.a) AS x", "SELECT c.id, x FROM c CROSS JOIN LATERAL EXPLODE(c.a) AS _u1(x)"),
+    ]
+    for (source, target, text, expected) in cases {
+        let out: Outcome = compile(Request.sql(source, target, text))
+        assert out.status == .Compiled && out.sql == expected
+    }
+}
+
+test "pipeline fails closed on table functions without proven rows on the target" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str)> = [
+        ("tsql", .Databricks, "SELECT r.a FROM OPENROWSET(BULK 'p', FORMAT = 'PARQUET') WITH (a INT) AS r"),
+        ("duckdb", .Snowflake, "SELECT x FROM t, UNNEST(t.items) AS u(x)"),
+        ("duckdb", .Databricks, "SELECT x FROM t, UNNEST(t.items) WITH ORDINALITY AS u(x, n)"),
+        ("duckdb", .Databricks, "SELECT unnest FROM t, UNNEST(t.items)"),
+        ("duckdb", .Databricks, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM UNNEST(t.items) AS u(x) WHERE x = 1)"),
+        ("duckdb", .Databricks, "SELECT * FROM read_parquet('a.parquet') AS p"),
+        ("duckdb", .Databricks, "SELECT g.x FROM generate_series(1, 3) AS g(x)"),
+        ("databricks", .DuckDb, "SELECT u.col FROM t, LATERAL explode(t.items) AS u"),
+        ("databricks", .DuckDb, "SELECT x FROM t LEFT JOIN LATERAL explode(t.items) AS u(x)"),
+        ("databricks", .DuckDb, "SELECT x FROM t, LATERAL explode_outer(t.items) AS u(x)"),
+        ("bigquery", .DuckDb, "SELECT * FROM c, UNNEST(c.a) AS x"),
+        ("postgres", .DuckDb, "SELECT x FROM t, unnest(t.a) AS u(x)"),
+        ("trino", .Databricks, "SELECT x FROM t CROSS JOIN UNNEST(t.a) AS u(x)"),
+    ]
+    for (source, target, text) in cases {
+        let out: Outcome = compile(Request.sql(source, target, text))
+        assert out.status == .FailedClosed && out.reason_code == .FunctionUnsupported && out.sql.is_empty() && !out.table_functions.is_empty()
+    }
+}
+
+test "pipeline bounds table functions with many lateral references" {
+    let sql: str = "SELECT u1.x FROM t"
+    for index in 1..400 { sql.push(", UNNEST(t.a) AS u$index(x)") }
+    let out: Outcome = compile(Request.sql("duckdb", .DuckDb, sql))
+    assert out.status == .Compiled && out.table_functions.len() == 399
+    assert out.outputs[0].inputs == ["t.a"]
+}

@@ -1,0 +1,33 @@
+namespace bloodglot.dialect
+
+test "day of week units resolve to the numbering of each dialect" {
+    assert resolve_extract_part(.Databricks, "DOW") == .Some(.DayOfWeekFromOne) && resolve_extract_part(.BigQuery, "DAYOFWEEK") == .Some(.DayOfWeekFromOne)
+    assert resolve_extract_part(.DuckDb, "DOW") == .Some(.DayOfWeekFromZero) && resolve_extract_part(.Postgres, "DOW") == .Some(.DayOfWeekFromZero)
+    assert resolve_extract_part(.Trino, "DOW") == .Some(.DayOfWeekIso)
+    assert resolve_extract_part(.TSql, "DW") == .Some(.DayOfWeekSession) && resolve_extract_part(.Snowflake, "DOW") == .Some(.DayOfWeekSession)
+    assert resolve_extract_part(.Spark, "EPOCH") is .None && resolve_extract_part(.TSql, "M") is .None
+}
+
+test "every accepted unit has a name that resolves to the same meaning" {
+    let kinds: Vec<Kind> = [.Databricks, .Spark, .DuckDb, .Postgres, .Snowflake, .TSql, .BigQuery, .Trino]
+    let units: Vec<str> = [
+        "DOW", "DW", "DAYOFWEEK", "DAYOFWEEK_ISO", "DAYOFWEEKISO", "ISODOW", "DAY_OF_WEEK", "YEAROFWEEK", "YEAROFWEEKISO", "ISOYEAR", "YOW",
+        "WEEKISO", "ISOWEEK", "ISOWK", "EPOCH", "EPOCH_SECOND", "MILLISECOND", "MICROSECONDS", "NS", "TZOFFSET", "TIMEZONE", "TIMEZONE_HOUR", "ERA", "JULIAN", "DECADE",
+    ]
+    let known: u64 = 0
+    for kind in kinds {
+        for unit in units {
+            let .Some(part) = resolve_extract_part(kind, unit) else { continue }
+            let .Some(name) = extract_part_name(kind, part) else { assert false }
+            assert resolve_extract_part(kind, name) == .Some(part)
+            known += 1
+        }
+    }
+    assert known > 50
+}
+
+test "session and epoch units are not portable" {
+    assert is_portable_part(.WeekIso) && is_portable_part(.DayOfWeekFromZero)
+    assert !is_portable_part(.Week) && !is_portable_part(.DayOfWeekSession) && !is_portable_part(.Epoch) && !is_portable_part(.Millisecond)
+    assert keeps_second_fraction(.Databricks) && !keeps_second_fraction(.DuckDb)
+}

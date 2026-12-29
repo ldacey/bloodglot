@@ -1,0 +1,204 @@
+/// Table schema catalog and store-level column metadata for lineage tracing.
+namespace bloodglot.lineage
+
+/// Ordered column names of the tables that a caller describes, keyed by normalized table name.
+pub struct Catalog {
+    priv key: std.crypto.SipKey
+    pub tables: std.SecureMap<str, Vec<str>>
+}
+
+/// Creates a catalog that describes no table using a caller-supplied SipHash key.
+pub fn Catalog.with_key(key: std.crypto.SipKey) -> Catalog {
+    Catalog { key, tables: std.SecureMap.with_key<str, Vec<str>>(key) }
+}
+
+/// Adds one table with the quoting and folding rules of a dialect, and reports why a description is invalid.
+pub fn Catalog.add_table(
+    mut catalog: Catalog,
+    name: str,
+    columns: Vec<str>,
+    spec: bloodglot.dialect.Spec,
+) -> Result<(), str> {
+    let .Some(parts) = read_table_parts(name, spec) else {
+        return .Err("schemas has an invalid table name: $name")
+    }
+    let key = std.text.join(parts, PART_SEPARATOR)
+    if catalog.tables.contains_str(key) { return .Err("schemas describes the same table twice: $name") }
+    if columns.is_empty() { return .Err("schemas lists no column for table: $name") }
+
+    let names: Vec<str> = []
+    let seen = std.SecureMap.with_key<str, bool>(catalog.key)
+    for column in columns {
+        let .Some(normalized) = read_column_name(column, spec) else {
+            return .Err("schemas has an invalid column name in table: $name")
+        }
+        if seen.contains_str(normalized) { return .Err("schemas lists the same column twice in table: $name") }
+        seen.insert(normalized.clone(), true)
+        names.push(normalized)
+    }
+    catalog.tables.insert(key, names)
+    .Ok(())
+}
+
+priv const PART_SEPARATOR: str = "\u{1F}"
+
+/// Returns the matching closing quote byte for a dialect identifier delimiter.
+priv fn closing_quote(open: u8, spec: bloodglot.dialect.Spec) -> Option<u8> {
+    if open == spec.ident_open { return .Some(spec.ident_close) }
+    if open == spec.alt_ident_open { return .Some(spec.alt_ident_close) }
+    .None
+}
+
+/// Reports whether a raw identifier contains only plain unquoted identifier characters.
+priv fn is_plain_name(name: str) -> bool {
+    let bytes: [u8] = name
+    for position in 0..bytes.len() {
+        let b = bytes[position]
+        let is_letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128
+        let is_inner = (b >= '0' && b <= '9') || b == '$' || b == '#' || b == '@'
+        if !is_letter && !(position > 0 && is_inner) { return false }
+    }
+    !bytes.is_empty()
+}
+
+/// Reads a quoted identifier starting after its opening delimiter and returns its text and next offset.
+priv fn read_quoted_name(text: str, start: u64, close: u8) -> Option<(str, u64)> {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    loop (cursor: u64 = start) {
+        if cursor >= bytes.len() { break .None }
+        if bytes[cursor] != close {
+            out.push_byte(bytes[cursor])
+            continue(cursor + 1)
+        }
+        if cursor + 1 < bytes.len() && bytes[cursor + 1] == close {
+            out.push_byte(close)
+            continue(cursor + 2)
+        }
+        if out.is_empty() { break .None }
+        break .Some((out.to_str() ?? "", cursor + 1))
+    }
+}
+
+/// Parses and normalizes one column name under dialect quoting rules.
+priv fn read_column_name(text: str, spec: bloodglot.dialect.Spec) -> Option<str> {
+    let bytes: [u8] = text
+    if bytes.is_empty() { return .None }
+    if closing_quote(bytes[0], spec) is .Some(close) {
+        let .Some((name, next)) = read_quoted_name(text, 1, close) else { return .None }
+        if next != bytes.len() { return .None }
+        return .Some(bloodglot.resolve.normalize_ident_for_spec(name, true, spec))
+    }
+    .Some(bloodglot.resolve.normalize_ident_for_spec(text, !is_plain_name(text), spec))
+}
+
+/// Parses a possibly qualified table name into up to three normalized identifier parts.
+priv fn read_table_parts(text: str, spec: bloodglot.dialect.Spec) -> Option<Vec<str>> {
+    let bytes: [u8] = text
+    let parts: Vec<str> = []
+    let cursor: u64 = 0
+    loop {
+        if cursor >= bytes.len() || parts.len() == 3 { return .None }
+        if closing_quote(bytes[cursor], spec) is .Some(close) {
+            let .Some((name, next)) = read_quoted_name(text, cursor + 1, close) else { return .None }
+            let is_whole_path = spec.kind == .BigQuery && cursor == 0 && next == bytes.len() && name.contains(".")
+            if is_whole_path { return read_table_parts(name, spec) }
+            parts.push(bloodglot.resolve.normalize_ident_for_spec(name, true, spec))
+            cursor = next
+        } else {
+            let end = (try text.find_from(".", cursor)).ok() ?? bytes.len()
+            let name = text[cursor..end]
+            if name.is_empty() { return .None }
+            parts.push(bloodglot.resolve.normalize_ident_for_spec(name, !is_plain_name(name), spec))
+            cursor = end
+        }
+        if cursor == bytes.len() { return .Some(parts) }
+        if bytes[cursor] != '.' { return .None }
+        cursor += 1
+    }
+}
+
+/// Builds the catalog lookup key for a table scan specification.
+priv fn scan_key(store: bloodglot.ir.Store, scan: bloodglot.ir.TableScanSpec, spec: bloodglot.dialect.Spec) -> str {
+    let parts: Vec<str> = []
+    if !scan.catalog.is_none() { parts.push(bloodglot.resolve.normalized_symbol(store, scan.catalog, scan.catalog_quoted, spec)) }
+    if !scan.schema.is_none() { parts.push(bloodglot.resolve.normalized_symbol(store, scan.schema, scan.schema_quoted, spec)) }
+    parts.push(bloodglot.resolve.normalized_symbol(store, scan.table, scan.table_quoted, spec))
+    std.text.join(parts, PART_SEPARATOR)
+}
+
+/// Column facts that a catalog proves about the scans and subqueries of a store.
+priv struct Described {
+    pub columns: Map<u32, Vec<str>>
+    pub exists_queries: Set<u32>
+    pub is_active: bool
+    pub base_beats_alias: bool
+}
+
+/// Indexes catalog-backed table scans and EXISTS subqueries for a store.
+priv fn describe_store(store: bloodglot.ir.Store, catalog: Catalog, spec: bloodglot.dialect.Spec) -> Described {
+    let described = Described {
+        columns: Map.new()
+        exists_queries: Set.new()
+        is_active: !catalog.tables.is_empty()
+        base_beats_alias: true
+    }
+    if !described.is_active { return described }
+
+    described.base_beats_alias = match spec.kind {
+        .ClickHouse | .Netezza | .Teradata => false,
+        _ => true,
+    }
+    for index in 0..store.rels.len() {
+        let .TableScan { spec_idx } = store.rels[index] else { continue }
+        let .Some(scan) = store.table_scan_at(spec_idx) else { continue }
+        if catalog.tables.get_cloned_str(scan_key(store, scan, spec)) is .Some(columns) {
+            described.columns.insert(index.to_u32(), columns)
+        }
+    }
+    for expr in store.exprs {
+        if expr is .Subquery { rel, kind: .Exists } { let _ = described.exists_queries.insert(rel.raw) }
+    }
+    described
+}
+
+/// Counts total described columns across all matched table scans to scale fuel budgets.
+priv fn described_column_count(described: Described) -> u64 {
+    let total: u64 = 0
+    for key in described.columns.keys_view() {
+        if described.columns.get_view(key) is .Some(columns) { total += columns.len() }
+    }
+    total
+}
+
+/// Reports whether a projection relation contains a star expression.
+priv fn projects_star(store: bloodglot.ir.Store, key: u32) -> bool {
+    let .Some(.Project { items, .. }) = store.rel_at(bloodglot.ir.RelId { raw: key }) else { return false }
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        if store.expr_at(store.project_items[start + offset].expr) is .Some(.Star { .. }) { return true }
+    }
+    false
+}
+
+/// Position of the merged columns in SELECT * over a join with USING.
+@derive(Copy, Eq)
+priv enum MergedOrder {
+    InPlace
+    ListedFirst
+    LeftFirst
+}
+
+/// Reports whether comma joins bind with the same precedence as explicit joins in a dialect.
+priv fn comma_binds_like_join(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .Hive || kind == .BigQuery || kind == .SQLite
+}
+
+/// Returns the dialect ordering rule for columns merged by USING or NATURAL joins.
+priv fn merged_order(kind: bloodglot.dialect.Kind) -> MergedOrder {
+    match kind {
+        .DuckDb | .SQLite => .InPlace,
+        .MySQL => .LeftFirst,
+        _ => .ListedFirst,
+    }
+}

@@ -1,0 +1,287 @@
+/// Dialect identifiers, declarative dialect specifications, and spec dispatch.
+namespace bloodglot.dialect
+
+/// Supported SQL source and target dialects.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Kind {
+    TSql
+    Databricks
+    Spark
+    DuckDb
+    Snowflake
+    Oracle
+    Teradata
+    SapOpenSql
+    Postgres
+    Trino
+    BigQuery
+    Redshift
+    Db2
+    MySQL
+    Hive
+    ClickHouse
+    SQLite
+    Netezza
+}
+
+/// Parses a dialect name case-insensitively without silent fallback.
+pub fn Kind.from_name(name: view str) -> Option<Kind> {
+    let lower = std.bytes.Bytes.with_capacity(name.len())
+    let raw: [u8] = name
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            lower.push_byte(b + 32)
+        } else {
+            lower.push_byte(b)
+        }
+    }
+    let normalized = lower.to_str() ?? ""
+    match normalized {
+        "tsql" | "mssql" | "sqlserver" => .Some(.TSql),
+        "databricks" => .Some(.Databricks),
+        "spark" | "sparksql" | "spark2" => .Some(.Spark),
+        "duckdb" | "ansi" => .Some(.DuckDb),
+        "snowflake" => .Some(.Snowflake),
+        "oracle" => .Some(.Oracle),
+        "teradata" => .Some(.Teradata),
+        "sap" | "sapopensql" | "opensql" => .Some(.SapOpenSql),
+        "postgres" | "postgresql" => .Some(.Postgres),
+        "trino" | "presto" => .Some(.Trino),
+        "bigquery" | "bq" => .Some(.BigQuery),
+        "redshift" => .Some(.Redshift),
+        "db2" => .Some(.Db2),
+        "mysql" | "mariadb" => .Some(.MySQL),
+        "hive" | "impala" => .Some(.Hive),
+        "clickhouse" | "ch" => .Some(.ClickHouse),
+        "sqlite" | "sqlite3" => .Some(.SQLite),
+        "netezza" | "nzsql" => .Some(.Netezza),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical lowercase name of a dialect.
+pub fn Kind.as_str(kind: Kind) -> str {
+    match kind {
+        .TSql => "tsql",
+        .Databricks => "databricks",
+        .Spark => "spark",
+        .DuckDb => "duckdb",
+        .Snowflake => "snowflake",
+        .Oracle => "oracle",
+        .Teradata => "teradata",
+        .SapOpenSql => "sapopensql",
+        .Postgres => "postgres",
+        .Trino => "trino",
+        .BigQuery => "bigquery",
+        .Redshift => "redshift",
+        .Db2 => "db2",
+        .MySQL => "mysql",
+        .Hive => "hive",
+        .ClickHouse => "clickhouse",
+        .SQLite => "sqlite",
+        .Netezza => "netezza",
+    }
+}
+
+/// Reports whether a SQL dialect is a verified target deliverable.
+pub fn Kind.is_supported_target(kind: Kind) -> bool {
+    match kind {
+        .Databricks | .DuckDb | .Spark | .Snowflake => true,
+        _ => false,
+    }
+}
+
+/// Returns every accepted lowercase name for a dialect, starting with its canonical name.
+pub fn Kind.aliases(kind: Kind) -> Vec<str> {
+    match kind {
+        .TSql => ["tsql", "mssql", "sqlserver"],
+        .Databricks => ["databricks"],
+        .Spark => ["spark", "sparksql", "spark2"],
+        .DuckDb => ["duckdb", "ansi"],
+        .Snowflake => ["snowflake"],
+        .Oracle => ["oracle"],
+        .Teradata => ["teradata"],
+        .SapOpenSql => ["sapopensql", "sap", "opensql"],
+        .Postgres => ["postgres", "postgresql"],
+        .Trino => ["trino", "presto"],
+        .BigQuery => ["bigquery", "bq"],
+        .Redshift => ["redshift"],
+        .Db2 => ["db2"],
+        .MySQL => ["mysql", "mariadb"],
+        .Hive => ["hive", "impala"],
+        .ClickHouse => ["clickhouse", "ch"],
+        .SQLite => ["sqlite", "sqlite3"],
+        .Netezza => ["netezza", "nzsql"],
+    }
+}
+
+/// Returns all implemented SQL dialects ordered with verified targets first.
+pub fn Kind.all() -> Vec<Kind> {
+    [
+        .Databricks,
+        .DuckDb,
+        .Spark,
+        .Snowflake,
+        .TSql,
+        .Oracle,
+        .Teradata,
+        .SapOpenSql,
+        .Postgres,
+        .Trino,
+        .BigQuery,
+        .Redshift,
+        .Db2,
+        .MySQL,
+        .Hive,
+        .ClickHouse,
+        .SQLite,
+        .Netezza,
+    ]
+}
+
+/// Integer division evaluation semantics.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IntDivMode {
+    TruncateToInt
+    PromoteToFloat
+    PromoteToDecimal
+}
+
+/// Documented AVG result for integer input, where Unconfirmed means that vendor pages disagree.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IntegerAverage {
+    Truncated
+    Fractional
+    Unconfirmed
+}
+
+/// Trailing-space string comparison semantics.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StringPadMode {
+    ExactBytes
+    IgnoreTrailingSpaces
+}
+
+/// Row-count limit clause syntax style.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LimitStyle {
+    Limit
+    Top
+    Fetch
+}
+
+/// Aggregate FILTER support, where Grouped excludes aggregates that have an OVER clause.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FilterSupport {
+    Unsupported
+    Grouped
+    Full
+}
+
+/// WINDOW clause support, where Extensible also accepts OVER (name ORDER BY ...).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NamedWindowSupport {
+    Unsupported
+    NameOnly
+    Extensible
+}
+
+/// Window frame units that a dialect accepts.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FrameSupport {
+    Unsupported
+    Rows
+    RowsRange
+    RowsRangeGroups
+}
+
+/// Reports whether a dialect accepts a window frame unit.
+pub fn FrameSupport.accepts(support: FrameSupport, unit: bloodglot.ir.FrameUnit) -> bool {
+    match unit {
+        .Default => true,
+        .Rows => support != .Unsupported,
+        .Range => support == .RowsRange || support == .RowsRangeGroups,
+        .Groups => support == .RowsRangeGroups,
+    }
+}
+
+/// Pure data specification describing lexical, semantic, and emission rules for a dialect.
+/// Field defaults capture ANSI SQL baseline behavior so each dialect states only its deltas.
+@derive(Copy, Eq, Hash, Show)
+pub struct Spec {
+    pub kind: Kind
+    pub ident_open: u8 = '"'
+    pub ident_close: u8 = '"'
+    pub alt_ident_open: u8 = '"'
+    pub alt_ident_close: u8 = '"'
+    pub bracket_idents: bool = false
+    pub double_quote_strings: bool = false
+    pub backslash_escapes: bool = false
+    pub doubled_quote_escapes: bool = true
+    pub keep_like_backslash_escapes: bool = false
+    pub default_like_escape_backslash: bool = false
+    pub regexp_replace_global_by_default: bool = true
+    pub nested_block_comments: bool = false
+    pub hash_line_comments: bool = false
+    pub ident_folding: bloodglot.ir.IdentFolding = .FoldLower
+    pub quoted_ident_case_sensitive: bool = true
+    pub nulls_low_by_default: bool = false
+    pub nulls_last_in_desc: bool = true
+    pub supports_null_ordering: bool = true
+    pub intersect_binds_tighter: bool = true
+    pub sort_limit_binds_to_set_arm: bool = false
+    pub bare_intersect_except_keeps_duplicates: bool = false
+    pub supports_semi_anti_join: bool = false
+    pub cast_to_int_rounds: bool = false
+    pub varchar_cast_truncates: bool = true
+    pub char_cast_pads: bool = false
+    pub concat_null_yields_null: bool = true
+    pub concat_ws_null_yields_null: bool = false
+    pub regexp_dollar_backrefs: bool = false
+    pub greatest_least_null_propagates: bool = false
+    pub substr_zero_is_one: bool = false
+    pub week_start_iso_monday: bool = true
+    pub bare_decimal_fixed: bool = true
+    pub default_decimal_precision: u8 = 18
+    pub default_decimal_scale: u8 = 0
+    pub tilde_column_sep: bool = false
+    pub int_div_mode: IntDivMode = .TruncateToInt
+    pub integer_average: IntegerAverage = .Fractional
+    pub string_pad_mode: StringPadMode = .ExactBytes
+    pub narrow_int_fn_args_i32: bool = false
+    pub supports_qualify: bool = false
+    pub aggregate_filter: FilterSupport = .Unsupported
+    pub named_windows: NamedWindowSupport = .Unsupported
+    pub window_frames: FrameSupport = .RowsRange
+    pub supports_ilike: bool = false
+    pub supports_safe_div: bool = false
+    pub supports_select_unique: bool = false
+    pub supports_spaceship_eq: bool = false
+    pub supports_at_params: bool = false
+    pub allow_dollar_hash_ident: bool = false
+    pub limit_style: LimitStyle = .Limit
+}
+
+/// Returns the declarative specification for a SQL dialect.
+pub fn spec_for(kind: Kind) -> Spec {
+    match kind {
+        .TSql => spec_tsql(),
+        .Databricks => spec_databricks(),
+        .Spark => spec_spark(),
+        .DuckDb => spec_duckdb(),
+        .Snowflake => spec_snowflake(),
+        .Oracle => spec_oracle(),
+        .Teradata => spec_teradata(),
+        .SapOpenSql => spec_sap_open_sql(),
+        .Postgres => spec_postgres(),
+        .Trino => spec_trino(),
+        .BigQuery => spec_bigquery(),
+        .Redshift => spec_redshift(),
+        .Db2 => spec_db2(),
+        .MySQL => spec_mysql(),
+        .Hive => spec_hive(),
+        .ClickHouse => spec_clickhouse(),
+        .SQLite => spec_sqlite(),
+        .Netezza => spec_netezza(),
+    }
+}

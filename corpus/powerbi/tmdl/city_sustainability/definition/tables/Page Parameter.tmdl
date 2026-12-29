@@ -1,0 +1,37 @@
+﻿table 'Page Parameter'
+	isHidden
+
+	column Page
+		isHidden
+		formatString: 0
+		summarizeBy: sum
+		isNameInferred
+		sourceColumn: [Page]
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Page Label'
+		isHidden
+		summarizeBy: none
+		isNameInferred
+		sourceColumn: [Page Label]
+		sortByColumn: Page
+
+		annotation SummarizationSetBy = Automatic
+
+	partition 'Page Parameter' = calculated
+		mode: import
+		source =
+				
+				DATATABLE(
+				    "Page", INTEGER,
+				    "Page Label", STRING,
+				    {
+				        {1, "1-5"},
+				        {2, "6-10"},
+				        {3, "11-12"}
+				    }
+				)
+
+	annotation PBI_Id = 41d75005d9e242fa96a75cc1e040db8c
+

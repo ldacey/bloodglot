@@ -1,0 +1,478 @@
+/// ABAP slicing, string transformations, ALPHA conversions, type casts, and builtin functions.
+namespace bloodglot.frontend.abap
+
+/// Handles ABAP add slice.
+priv fn add_slice(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    offset: bloodglot.ir.ExprId,
+    length: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if is_number_kind(facts_of(parser, subject).kind) {
+        fail fault(.TypeUnsupported, span, "ABAP offset and length access requires a character field")
+    }
+    let text = to_text(mut parser, mut store, subject, span)?
+    let start = if offset.is_none() {
+        add_int(mut parser, mut store, 1, span)?
+    } else if store.expr_at(offset) is .Some(.IntLit { value }) {
+        add_int(mut parser, mut store, value + 1, span)?
+    } else {
+        let one = add_int(mut parser, mut store, 1, span)?
+        add_binary(mut parser, mut store, .Add, offset, one, .Int, span)?
+    }
+
+    let facts = facts_of(parser, text)
+    facts.weight += 1 + facts_of(parser, start).weight + facts_of(parser, length).weight
+    facts.fixed = 0
+    if store.expr_at(length) is .Some(.IntLit { value }) {
+        if value <= 0 || value > MAX_FIELD_WIDTH {
+            fail fault(.InvalidRequest, span, "ABAP substring length is out of range")
+        }
+        facts.width = value.to_u32()
+        facts.fixed = value.to_u32()
+    }
+    let args: Vec<bloodglot.ir.ExprId> = [text, start]
+    if !length.is_none() { args.push(length) }
+    check_weight(parser, facts.weight, span)?
+    let range = store.push_expr_list(args)
+    add_node(mut parser, mut store, .Substring { args: range }, facts, span)?
+}
+
+/// Handles ABAP add condense.
+priv fn add_condense(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let text = to_characters(mut parser, mut store, subject, span)?
+    let facts = facts_of(parser, text)
+    facts.weight += 3
+    facts.kind = .String
+    facts.fixed = 0
+    check_weight(parser, facts.weight, span)?
+    let range = store.push_expr_list([text])
+    let id = store.push_vendor(.DsTrim { collapse_tabs: false }, range, span)
+    record(mut parser, id, facts, span)?
+}
+
+/// Handles ABAP add replace all.
+priv fn add_replace_all(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    pattern: bloodglot.ir.ExprId,
+    replacement: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let text = to_characters(mut parser, mut store, subject, span)?
+    let facts = facts_of(parser, text)
+    let shrinks = literal_text(store, replacement) == .Some("")
+    let id = add_builtin(mut parser, mut store, .Replace, [text, pattern, replacement], .String, span)?
+    if shrinks {
+        let out_facts = facts_of(parser, id)
+        out_facts.width = facts.width
+        parser.facts[id.index()] = out_facts
+    }
+    id
+}
+
+/// Handles ABAP add replace first.
+priv fn add_replace_first(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    pattern: bloodglot.ir.ExprId,
+    replacement: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let text = to_text(mut parser, mut store, subject, span)?
+    let position = add_builtin(mut parser, mut store, .StrPosition, [text, pattern], .Int, span)?
+    let zero = add_int(mut parser, mut store, 0, span)?
+    let found = add_binary(mut parser, mut store, .Gt, position, zero, .Bool, span)?
+
+    let one = add_int(mut parser, mut store, 1, span)?
+    let head_length = add_binary(mut parser, mut store, .Sub, position, one, .Int, span)?
+    let head = add_slice(mut parser, mut store, text, bloodglot.ir.EXPR_NONE, head_length, span)?
+    let pattern_length: bloodglot.ir.ExprId = if literal_text(store, pattern) is .Some(raw) {
+        add_int(mut parser, mut store, char_count(raw).to_i64(), span)?
+    } else {
+        add_builtin(mut parser, mut store, .Length, [pattern], .Int, span)?
+    }
+    let tail_offset = add_binary(mut parser, mut store, .Add, head_length, pattern_length, .Int, span)?
+    let tail = add_slice(mut parser, mut store, text, tail_offset, bloodglot.ir.EXPR_NONE, span)?
+    let replaced = join_text(mut parser, mut store, [head, replacement, tail], span)?
+    add_case(mut parser, mut store, [bloodglot.ir.CaseBranch { when_expr: found, then_expr: replaced }], text, span)?
+}
+
+/// Handles ABAP check pattern.
+priv fn check_pattern(store: bloodglot.ir.Store, pattern: bloodglot.ir.ExprId, span: bloodglot.ir.Span) fails { bloodglot.ir.Diagnostic } {
+    if literal_text(store, pattern) == .Some("") {
+        fail fault(.UnsupportedConstruct, span, "ABAP raises an exception for an empty search pattern; a blank needs a backquoted literal")
+    }
+}
+
+/// Handles ABAP add alpha output.
+priv fn add_alpha_output(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let text = to_text(mut parser, mut store, subject, span)?
+    let zero = add_text(mut parser, mut store, "0", span)?
+    add_trim(mut parser, mut store, text, zero, .Leading, span)?
+}
+
+/// Handles ABAP add alpha input.
+priv fn add_alpha_input(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    width: u32,
+    overflow: AlphaOverflow,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if width == 0 || width == WIDTH_UNKNOWN {
+        fail fault(.ConversionExitUnsupported, span, "CONVERSION_EXIT_ALPHA_INPUT needs a known output field width")
+    }
+    let text = to_text(mut parser, mut store, subject, span)?
+    let input_width = facts_of(parser, text).width
+    let trimmed = add_trim(mut parser, mut store, text, bloodglot.ir.EXPR_NONE, .Both, span)?
+    let empty = add_text(mut parser, mut store, "", span)?
+    let digits = add_text(mut parser, mut store, "0123456789", span)?
+    let zero = add_text(mut parser, mut store, "0", span)?
+
+    let has_text = add_binary(mut parser, mut store, .Neq, trimmed, empty, .Bool, span)?
+    let without_digits = add_trim(mut parser, mut store, trimmed, digits, .Leading, span)?
+    let only_digits = add_binary(mut parser, mut store, .Eq, without_digits, empty, .Bool, span)?
+    let is_number = add_binary(mut parser, mut store, .And, has_text, only_digits, .Bool, span)?
+    let significant = add_trim(mut parser, mut store, trimmed, zero, .Leading, span)?
+    let significant_length = add_builtin(mut parser, mut store, .Length, [significant], .Int, span)?
+    let limit = add_int(mut parser, mut store, width.to_i64(), span)?
+    let fits = add_binary(mut parser, mut store, .Lte, significant_length, limit, .Bool, span)?
+    let is_padded = add_binary(mut parser, mut store, .And, is_number, fits, .Bool, span)?
+
+    let pad_facts = plain_facts(3 + facts_of(parser, significant).weight, .String)
+    pad_facts.width = width
+    let pad_args = store.push_expr_list([significant, limit, zero])
+    let padded = add_node(mut parser, mut store, .Pad { args: pad_args, is_left: true }, pad_facts, span)?
+    let unpadded = add_trim(mut parser, mut store, text, bloodglot.ir.EXPR_NONE, .Trailing, span)?
+    let unchanged: bloodglot.ir.ExprId = if overflow == .Truncate && input_width > width {
+        add_slice(mut parser, mut store, unpadded, bloodglot.ir.EXPR_NONE, limit, span)?
+    } else {
+        unpadded
+    }
+    let branches: Vec<bloodglot.ir.CaseBranch> = [bloodglot.ir.CaseBranch { when_expr: is_padded, then_expr: padded }]
+    if overflow == .Strip && input_width > width {
+        branches.push(bloodglot.ir.CaseBranch { when_expr: is_number, then_expr: significant })
+    }
+    add_case(mut parser, mut store, branches, unchanged, span)?
+}
+
+/// Handles ABAP cast from characters.
+priv fn cast_from_characters(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    target: bloodglot.ir.DataType,
+    kind: ValueKind,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let number = to_number(mut parser, mut store, value, span)?
+    if facts_of(parser, number).kind != .String {
+        return add_cast(mut parser, mut store, number, target, kind, span)?
+    }
+    let trimmed = add_trim(mut parser, mut store, number, bloodglot.ir.EXPR_NONE, .Both, span)?
+    let empty = add_text(mut parser, mut store, "", span)?
+    let facts = facts_of(parser, trimmed)
+    facts.weight += 2
+    facts.non_null = false
+    let present = add_node(mut parser, mut store, .NullIf { left: trimmed, right: empty }, facts, span)?
+    add_cast(mut parser, mut store, present, target, kind, span)?
+}
+
+/// Handles ABAP convert value.
+priv fn convert_value(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    value: bloodglot.ir.ExprId,
+    target: VariableType,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let facts = facts_of(parser, value)
+    if facts.kind == .Bool {
+        fail fault(.ParseUnexpectedToken, span, "ABAP condition used where a value is required")
+    }
+    match target {
+        .Unknown => value,
+        .Unsupported => { fail fault(.TypeUnsupported, span, "assignment to this ABAP data type is not supported") },
+        .Text { width } => {
+            if is_number_kind(facts.kind) {
+                fail fault(.TypeUnsupported, span, "ABAP writes the sign of a number after its digits in a character field; use a string template")
+            }
+            if facts.kind == .Null || facts.kind == .Temporal || width != 0 {
+                let text = to_text(mut parser, mut store, value, span)?
+                if width == 0 || facts_of(parser, text).width <= width { return text }
+                let length = add_int(mut parser, mut store, width.to_i64(), span)?
+                return add_slice(mut parser, mut store, text, bloodglot.ir.EXPR_NONE, length, span)?
+            }
+            value
+        },
+        .Integer => {
+            if facts.kind == .Int { return value }
+            cast_from_characters(mut parser, mut store, value, .Decimal { precision: 19, scale: 0 }, .Int, span)?
+        },
+        .Packed { precision, scale } => cast_from_characters(mut parser, mut store, value, .Decimal { precision, scale }, .Numeric, span)?,
+        .Float => {
+            if is_number_kind(facts.kind) { return value }
+            cast_from_characters(mut parser, mut store, value, .Float64, .Numeric, span)?
+        },
+        .Date => {
+            if facts.kind == .Null || facts.kind == .Temporal { return value }
+            let .Some(iso) = iso_date_text(literal_text(store, value) ?? "") else {
+                fail fault(.TypeUnsupported, span, "ABAP TYPE d accepts a date value or a valid 'YYYYMMDD' literal; declare DATE columns in column_types")
+            }
+            let text = add_text(mut parser, mut store, iso, span)?
+            add_cast(mut parser, mut store, text, .Date, .Temporal, span)?
+        },
+    }
+}
+
+/// Handles ABAP iso date text.
+priv fn iso_date_text(text: view str) -> Option<str> {
+    if text.len() != 8 { return .None }
+    let .Some(packed) = parse_int_text(text) else { return .None }
+    let year = packed / 10_000
+    let month = packed / 100 % 100
+    let day = packed % 100
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let month_days = match month {
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap { 29 } else { 28 },
+        _ => 31,
+    }
+    if year < 1 || month < 1 || month > 12 || day < 1 || day > month_days { return .None }
+
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(10)
+    for idx in 0..raw.len() {
+        if idx == 4 || idx == 6 { out.push_byte('-') }
+        out.push_byte(raw[idx])
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Handles ABAP initial value.
+priv fn initial_value(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    target: VariableType,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    match target {
+        .Text { .. } => add_text(mut parser, mut store, "", span)?,
+        .Integer | .Packed { .. } | .Float => add_int(mut parser, mut store, 0, span)?,
+        .Unsupported => { fail fault(.TypeUnsupported, span, "reading this ABAP data type is not supported") },
+        .Unknown | .Date => add_null(mut parser, mut store, span)?,
+    }
+}
+
+
+/// Handles ABAP add letter case.
+priv fn add_letter_case(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    is_upper: bool,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let subject_facts = facts_of(parser, subject)
+    let id = add_builtin(mut parser, mut store, if is_upper { .Upper } else { .Lower }, [subject], .String, span)?
+    let facts = facts_of(parser, id)
+    facts.width = subject_facts.width
+    parser.facts[id.index()] = facts
+    id
+}
+
+/// Handles ABAP is supported function.
+priv fn is_supported_function(name: view str) -> bool {
+    match name {
+        "to_upper" | "to_lower" | "strlen" | "condense" | "substring" | "replace" | "xsdbool"
+        | "alpha_input" | "alpha_output" | "abs" | "ceil" | "floor" | "trunc" => true,
+        _ => false,
+    }
+}
+
+/// Handles ABAP take argument.
+priv fn take_argument(store: bloodglot.ir.Store, args: Vec<Argument>, name: str, position: u64) -> Option<Argument> {
+    for idx in 0..args.len() {
+        let arg = args[idx]
+        if arg.name.is_none() {
+            if idx == position { return .Some(arg) }
+        } else if symbol_text(store, arg.name) == name {
+            return .Some(arg)
+        }
+    }
+    .None
+}
+
+/// Handles ABAP parse function.
+priv fn parse_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    first: Tok,
+    name: str,
+    depth: u32,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if !is_supported_function(name) {
+        let is_exit = name.starts_with("conversion_exit_")
+        advance(mut parser)
+        let _ = try {
+            while peek(parser).kind != .RParen && peek(parser).kind != .Eof {
+                if peek(parser).kind == .Ident && peek_ahead(parser, 1).kind == .Eq {
+                    advance(mut parser)
+                    advance(mut parser)
+                }
+                let _ = parse_value(mut parser, mut store, depth + 1)?
+            }
+            true
+        } catch {
+            bloodglot.ir.Diagnostic { .. } => false,
+        }
+        fail fault(if is_exit { .ConversionExitUnsupported } else { .FunctionUnsupported }, span_of(first), "unsupported ABAP function or method call: $name")
+    }
+    advance(mut parser)
+
+    let args: Vec<Argument> = []
+    while peek(parser).kind != .RParen {
+        let arg_name = bloodglot.ir.SYM_NONE
+        if peek(parser).kind == .Ident && peek_ahead(parser, 1).kind == .Eq && name != "xsdbool" {
+            arg_name = peek(parser).text
+            advance(mut parser)
+            advance(mut parser)
+        }
+        let first_token = parser.cursor
+        let value = if name == "xsdbool" {
+            parse_condition(mut parser, mut store, depth + 1)?
+        } else {
+            parse_value(mut parser, mut store, depth + 1)?
+        }
+        args.push(Argument { name: arg_name, value, first_token, end_token: parser.cursor })
+        if arg_name.is_none() && peek(parser).kind != .RParen {
+            fail unexpected(parser, "expected ')' closing ABAP function call")
+        }
+    }
+    advance(mut parser)
+    let span = span_since(parser, first)
+
+    let allowed: Vec<str> = match name {
+        "substring" => ["val", "off", "len"],
+        "replace" => ["val", "sub", "with", "occ"],
+        "alpha_input" => ["val", "width"],
+        _ => ["val"],
+    }
+    for arg in args {
+        if !arg.name.is_none() && !allowed.contains(symbol_text(store, arg.name)) {
+            fail fault(.FunctionUnsupported, span, "unsupported parameter for ABAP function $name")
+        }
+    }
+    let .Some(subject) = take_argument(store, args, "val", 0) else {
+        fail fault(.ArityInvalid, span, "ABAP function $name requires a value argument")
+    }
+    lower_function(mut parser, mut store, name, args, subject, span)?
+}
+
+/// Handles ABAP lower function.
+priv fn lower_function(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    name: str,
+    args: Vec<Argument>,
+    subject: Argument,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let value = subject.value
+    match name {
+        "to_upper" | "to_lower" => {
+            let text = to_characters(mut parser, mut store, value, span)?
+            add_letter_case(mut parser, mut store, text, name == "to_upper", span)?
+        },
+        "strlen" => {
+            let text = to_characters(mut parser, mut store, value, span)?
+            add_builtin(mut parser, mut store, .Length, [text], .Int, span)?
+        },
+        "condense" => add_condense(mut parser, mut store, value, span)?,
+        "xsdbool" => {
+            let yes = add_text(mut parser, mut store, "X", span)?
+            let no = add_text(mut parser, mut store, "", span)?
+            add_case(mut parser, mut store, [bloodglot.ir.CaseBranch { when_expr: value, then_expr: yes }], no, span)?
+        },
+        "substring" => {
+            let offset = take_argument(store, args, "off", 1)
+            let length = take_argument(store, args, "len", 2)
+            if offset is .None && length is .None {
+                fail fault(.ArityInvalid, span, "ABAP function substring requires off or len")
+            }
+            let offset_expr = match offset {
+                .Some(arg) => arg.value,
+                .None => bloodglot.ir.EXPR_NONE,
+            }
+            let length_expr = match length {
+                .Some(arg) => arg.value,
+                .None => bloodglot.ir.EXPR_NONE,
+            }
+            add_slice(mut parser, mut store, value, offset_expr, length_expr, span)?
+        },
+        "replace" => {
+            let .Some(pattern) = take_argument(store, args, "sub", 1) else {
+                fail fault(.ArityInvalid, span, "ABAP function replace requires sub and with")
+            }
+            let .Some(replacement) = take_argument(store, args, "with", 2) else {
+                fail fault(.ArityInvalid, span, "ABAP function replace requires sub and with")
+            }
+            check_pattern(store, pattern.value, span)?
+            let pattern_text = to_characters(mut parser, mut store, pattern.value, span)?
+            let new_text = to_present_text(mut parser, mut store, replacement.value, span)?
+            let occurrence = match take_argument(store, args, "occ", 3) {
+                .None => 1,
+                .Some(arg) => match store.expr_at(arg.value) {
+                    .Some(.IntLit { value: count }) => count,
+                    _ => -1,
+                },
+            }
+            if occurrence == 0 {
+                return add_replace_all(mut parser, mut store, value, pattern_text, new_text, span)?
+            }
+            if occurrence != 1 {
+                fail fault(.FunctionUnsupported, span, "ABAP function replace supports occ = 0 and occ = 1 only")
+            }
+            add_replace_first(mut parser, mut store, value, pattern_text, new_text, span)?
+        },
+        "alpha_output" => add_alpha_output(mut parser, mut store, value, span)?,
+        "alpha_input" => {
+            let width = match take_argument(store, args, "width", 1) {
+                .None => field_width(parser, store, subject.first_token, subject.end_token, value),
+                .Some(arg) => match store.expr_at(arg.value) {
+                    .Some(.IntLit { value: size }) if size > 0 && size <= MAX_FIELD_WIDTH => size.to_u32(),
+                    _ => 0,
+                },
+            }
+            add_alpha_input(mut parser, mut store, value, width, .Keep, span)?
+        },
+        _ => {
+            let number = to_number(mut parser, mut store, value, span)?
+            let kind: bloodglot.ir.BuiltinFunc = match name {
+                "abs" => .Abs,
+                "ceil" => .Ceil,
+                "floor" => .Floor,
+                _ => .Trunc,
+            }
+            let result_kind: ValueKind = if facts_of(parser, number).kind == .Int { .Int } else { .Numeric }
+            add_builtin(mut parser, mut store, kind, [number], result_kind, span)?
+        },
+    }
+}
+

@@ -1,0 +1,214 @@
+/// SAP ABAP expression and BW field routine frontend entrypoint, options, and result.
+namespace bloodglot.frontend.abap
+
+/// Configuration options for SAP ABAP routine parsing and binding resolution.
+pub struct Options {
+    pub max_depth: u32
+    pub bindings: Vec<bloodglot.ir.Binding>
+    pub max_input_bytes: u64 = bloodglot.ir.MAX_INPUT_BYTES
+}
+
+/// Returns default ABAP frontend options with depth budget 256.
+pub fn Options.default() -> Options {
+    Options {
+        max_depth: 256
+        bindings: []
+        max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES
+    }
+}
+
+/// Three-state compilation result for an ABAP expression or BW field routine.
+pub struct Result {
+    pub status: bloodglot.ir.FrontendStatus
+    pub expr: Option<bloodglot.ir.ExprId>
+    pub stages: Vec<bloodglot.ir.StageRequirement>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub lex_steps: u64
+    pub parse_steps: u64
+}
+
+/// Normalizes an ABAP binding name by stripping angle brackets and folding dashes to dots.
+priv fn normalize_binding_name(text: view str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == '<' || b == '>' { continue }
+        out.push_byte(if b == '-' { '.' } else if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// Populates parser parameter and column type tables from caller-supplied bindings.
+priv fn register_bindings(mut parser: Parser, mut store: bloodglot.ir.Store, bindings: [bloodglot.ir.Binding]) {
+    for binding in bindings {
+        let symbol = store.interner.intern(normalize_binding_name(symbol_text(store, binding.name)))
+        if binding.kind == .LinkColumn || binding.kind == .StageVariable {
+            parser.column_types.insert(symbol.raw, binding.data_type)
+            continue
+        }
+        let is_secret = binding.secrecy == .Secret || match parser.parameters.lookup(symbol.raw) {
+            .Some(existing) => existing.secret,
+            .None => false,
+        }
+        parser.parameters.insert(symbol.raw, Parameter { name: binding.name, secret: is_secret })
+    }
+}
+
+/// Appends every expression handle in range onto the reachability worklist.
+priv fn push_range(store: bloodglot.ir.Store, mut work: Vec<bloodglot.ir.ExprId>, range: bloodglot.ir.ListRange) {
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        work.push(store.expr_lists[start + offset])
+    }
+}
+
+/// Appends direct operand expression handles of an IR node onto the reachability worklist.
+priv fn push_operands(store: bloodglot.ir.Store, mut work: Vec<bloodglot.ir.ExprId>, node: bloodglot.ir.ExprNode) {
+    match node {
+        .Unary { operand: inner, .. } | .IsNull { expr: inner, .. } | .IsBool { expr: inner, .. } | .Cast { expr: inner, .. } => {
+            work.push(inner)
+        },
+        .Binary { left, right, .. } | .NullIf { left, right } => {
+            work.push(left)
+            work.push(right)
+        },
+        .Trim { expr, chars, .. } => {
+            work.push(expr)
+            work.push(chars)
+        },
+        .Between { items: range, .. } | .Coalesce { args: range } | .Substring { args: range } | .Pad { args: range, .. } | .BuiltinCall { args: range, .. } | .VendorCall { args: range, .. } => {
+            push_range(store, mut work, range)
+        },
+        .Case { spec_idx } => {
+            let .Some(spec) = store.case_spec_at(spec_idx) else { return }
+            work.push(spec.else_expr)
+            let start = spec.branches.start.to_u64()
+            for offset in 0..spec.branches.len.to_u64() {
+                work.push(store.case_branches[start + offset].when_expr)
+                work.push(store.case_branches[start + offset].then_expr)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Filters collected stage requirements to those reachable from root via StageHole nodes.
+priv fn reachable_stages(
+    store: bloodglot.ir.Store,
+    stages: Vec<bloodglot.ir.StageRequirement>,
+    root: bloodglot.ir.ExprId,
+) -> Vec<bloodglot.ir.StageRequirement> {
+    if stages.is_empty() { return [] }
+    let visited = Vec.with_capacity<bool>(store.exprs.len())
+    for _ in 0..store.exprs.len() { visited.push(false) }
+    let is_used = Vec.with_capacity<bool>(stages.len())
+    for _ in 0..stages.len() { is_used.push(false) }
+
+    let work: Vec<bloodglot.ir.ExprId> = [root]
+    while (try work.pop()).ok() is .Some(id) {
+        if id.is_none() || visited[id.index()] { continue }
+        visited[id.index()] = true
+        let .Some(node) = store.expr_at(id) else { continue }
+        push_operands(store, mut work, node)
+
+        let .VendorCall { op_idx, .. } = node else { continue }
+        let .Some(.StageHole { stage_id }) = store.vendor_op_at(op_idx) else { continue }
+        is_used[stage_id.to_u64()] = true
+        if stages[stage_id.to_u64()] is .LookupJoin { key_expr, default_expr, .. } {
+            work.push(key_expr)
+            work.push(default_expr)
+        }
+    }
+
+    let kept: Vec<bloodglot.ir.StageRequirement> = []
+    for idx in 0..stages.len() {
+        if is_used[idx] { kept.push(stages[idx]) }
+    }
+    kept
+}
+
+/// Builds a FailedClosed result carrying stages, diagnostics, and step counts.
+priv fn failed(
+    move stages: Vec<bloodglot.ir.StageRequirement>,
+    move diagnostics: Vec<bloodglot.ir.Diagnostic>,
+    lex_steps: u64,
+    parse_steps: u64,
+) -> Result {
+    Result {
+        status: .FailedClosed
+        expr: .None
+        stages
+        diagnostics
+        lex_steps
+        parse_steps
+    }
+}
+
+/// Compiles an ABAP expression or BW field routine into canonical IR nodes and lookup stage requirements.
+/// ABAP has no NULL, so a SQL NULL operand counts as the initial value in comparisons, concatenation, and string templates.
+/// Arithmetic propagates NULL, and an unassigned RESULT without a known type is NULL.
+pub fn compile(source: [u8], options: Options, mut store: bloodglot.ir.Store) -> Result {
+    if bloodglot.ir.check_frontend_input_limit(source.len(), options.max_input_bytes) is .Some(diag) {
+        return failed([], [diag], 0, 0)
+    }
+
+    let (lexed, lex_diagnostics, lex_steps) = lex_abap(source, mut store)
+    if !lex_diagnostics.is_empty() {
+        return failed([], move lex_diagnostics, lex_steps, 0)
+    }
+
+    let is_routine = false
+    for tok in lexed {
+        if tok.kind == .Period { is_routine = true }
+    }
+    let expanded: Option<Vec<Tok>> = if is_routine { expand_chained_statements(lexed) } else { .Some(lexed.clone()) }
+    let .Some(tokens) = expanded else {
+        let span = bloodglot.ir.Span.new(0, source.len().to_u32())
+        return failed([], [fault(.LimitSteps, span, "ABAP chained statement expansion exceeded the step budget")], lex_steps, 0)
+    }
+
+    let budget = bloodglot.ir.OutputBudget.for_input(tokens.len())
+    if budget.limit > store.budget.limit { budget = bloodglot.ir.OutputBudget.with_limit(store.budget.limit) }
+    let parser = Parser {
+        max_steps: bloodglot.ir.frontend_step_budget(tokens.len())
+        tokens: tokens.clone()
+        cursor: 0
+        steps: 0
+        max_depth: bloodglot.ir.clamp_frontend_depth(options.max_depth)
+        budget
+        facts: []
+        variables: []
+        variable_index: Map.new()
+        undo: []
+        next_stamp: 0
+        parameters: Map.new()
+        column_types: Map.new()
+        stages: []
+        stage_weight: 0
+    }
+    register_bindings(mut parser, mut store, options.bindings)
+
+    let diagnostics: Vec<bloodglot.ir.Diagnostic> = []
+    let root: Option<bloodglot.ir.ExprId> = try {
+        .Some(if is_routine { parse_routine(mut parser, mut store)? } else { parse_fragment(mut parser, mut store)? })
+    } catch {
+        bloodglot.ir.Diagnostic { code, span, message } => {
+            diagnostics.push(bloodglot.ir.Diagnostic { code, span, message })
+            .None
+        },
+    }
+    let .Some(root_expr) = root else {
+        let is_budget = !diagnostics.is_empty() && (diagnostics[0].code == .LimitOutputNodes || diagnostics[0].code == .LimitSteps || diagnostics[0].code == .LimitDepth)
+        let kept_stages: Vec<bloodglot.ir.StageRequirement> = if is_budget { [] } else { move parser.stages }
+        return failed(move kept_stages, move diagnostics, lex_steps, parser.steps)
+    }
+    let stages = reachable_stages(store, parser.stages, root_expr)
+    Result {
+        status: if stages.is_empty() { .Compiled } else { .NeedsStage }
+        expr: root
+        stages
+        diagnostics: []
+        lex_steps
+        parse_steps: parser.steps
+    }
+}

@@ -1,0 +1,102 @@
+-- Measure: Filter Panel - Complete
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR SelectedCity = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR SelectedYear = SELECTEDVALUE('City Metrics'[Year], "All Years")
+
+RETURN
+"<style>body,html{overflow:hidden!important;margin:0;padding:0}*{overflow:hidden!important;scrollbar-width:none!important;box-sizing:border-box}::-webkit-scrollbar{display:none!important;width:0!important;height:0!important}</style>" &
+"<div style='font-family:system-ui,sans-serif;padding:0;background:transparent;height:700px;width:220px;display:flex;flex-direction:column;overflow:hidden!important;margin:0'>" &
+
+  "<!-- 🎯 HEADER SECTION -->" &
+  "<div style='padding:20px 18px 14px;border-bottom:1px solid rgba(255,255,255,0.1)'>" &
+    
+    "<!-- Main Title -->" &
+    "<div style='font-size:19px;font-weight:700;color:#FFFFFF;margin-bottom:5px;letter-spacing:-0.03em'>" &
+      "Filters & Settings" &
+    "</div>" &
+    
+    "<!-- Subtitle/Instructions -->" &
+    "<div style='font-size:11px;color:rgba(255,255,255,0.65);font-weight:400;line-height:1.4'>" &
+      "Select city and year to explore<br/>performance metrics across time" &
+    "</div>" &
+    
+  "</div>" &
+
+  "<!-- 🏙️ CITY FILTER SECTION -->" &
+  "<div style='padding:18px 18px 0'>" &
+    
+    "<!-- Label -->" &
+    "<div style='font-size:11px;font-weight:600;color:rgba(255,255,255,0.9);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:9px;display:flex;align-items:center'>" &
+      "<span style='display:inline-block;width:6px;height:6px;background:#66B2FF;border-radius:50%;margin-right:8px;flex-shrink:0'></span>City" &
+    "</div>" &
+    
+    "<!-- Dropdown Placeholder -->" &
+    "<div style='height:40px;background:transparent;margin-bottom:3px'></div>" &
+    
+    "<!-- Helper Text -->" &
+    "<div style='font-size:10px;color:rgba(255,255,255,0.5);font-weight:400;font-style:italic'>" &
+      "Compare individual city or view all" &
+    "</div>" &
+    
+  "</div>" &
+
+  "<!-- 📅 YEAR FILTER SECTION -->" &
+  "<div style='padding:18px 18px 0'>" &
+    
+    "<!-- Label -->" &
+    "<div style='font-size:11px;font-weight:600;color:rgba(255,255,255,0.9);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:9px;display:flex;align-items:center'>" &
+      "<span style='display:inline-block;width:6px;height:6px;background:#FFB74D;border-radius:50%;margin-right:8px;flex-shrink:0'></span>Year" &
+    "</div>" &
+    
+    "<!-- Dropdown Placeholder -->" &
+    "<div style='height:40px;background:transparent;margin-bottom:3px'></div>" &
+    
+    "<!-- Helper Text -->" &
+    "<div style='font-size:10px;color:rgba(255,255,255,0.5);font-weight:400;font-style:italic'>" &
+      "Historical data from 2015 to 2024" &
+    "</div>" &
+    
+  "</div>" &
+
+  "<!-- SPACER -->" &
+  "<div style='flex:1;min-height:0'></div>" &
+
+  "<!-- 📌 BOTTOM SECTION -->" &
+  "<div style='padding:13px 18px;display:flex;justify-content:space-between;align-items:flex-end;gap:16px'>" &
+    
+    "<!-- Active Filters (ESQUERDA) -->" &
+    "<div style='flex:1'>" &
+      
+      "<!-- Section Header -->" &
+      "<div style='font-size:9px;font-weight:600;color:rgba(255,255,255,0.5);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:8px'>" &
+        "Active Filters" &
+      "</div>" &
+      
+      "<!-- City Selection -->" &
+      "<div style='font-size:11px;color:rgba(255,255,255,0.85);margin-bottom:5px;font-weight:500;display:flex;align-items:center'>" &
+        "<svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='#66B2FF' stroke-width='3' stroke-linecap='round' stroke-linejoin='round' style='margin-right:6px;flex-shrink:0'><polyline points='20 6 9 17 4 12'/></svg>" &
+        "<span style='overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>" & SelectedCity & "</span>" &
+      "</div>" &
+      
+      "<!-- Year Selection -->" &
+      "<div style='font-size:11px;color:rgba(255,255,255,0.85);font-weight:500;display:flex;align-items:center'>" &
+        "<svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='#FFB74D' stroke-width='3' stroke-linecap='round' stroke-linejoin='round' style='margin-right:6px;flex-shrink:0'><polyline points='20 6 9 17 4 12'/></svg>" &
+        "<span style='overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>" & SelectedYear & "</span>" &
+      "</div>" &
+      
+    "</div>" &
+    
+    "<!-- Last Refreshed (DIREITA) -->" &
+    "<div style='flex-shrink:0'>" &
+      "<div style='font-size:8px;color:rgba(255,255,255,0.4);font-weight:400;line-height:1.4;text-align:right'>" &
+        "Last refreshed<br/>" &
+        "<span style='color:rgba(255,255,255,0.6);font-weight:500'>16/01/2026</span>" &
+      "</div>" &
+    "</div>" &
+    
+  "</div>" &
+
+"</div>"

@@ -1,0 +1,74 @@
+-- Measure: Page 4 - Green Space Peak Card
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City])
+
+VAR PeakYear = CALCULATE(MAXX(VALUES('City Metrics'[Year]), 'City Metrics'[Year]), TOPN(1, VALUES('City Metrics'[Year]), [Avg Green Space], DESC))
+VAR PeakValue = CALCULATE([Avg Green Space], 'City Metrics'[Year] = PeakYear)
+VAR LowYear = CALCULATE(MAXX(VALUES('City Metrics'[Year]), 'City Metrics'[Year]), TOPN(1, VALUES('City Metrics'[Year]), [Avg Green Space], ASC))
+VAR LowValue = CALCULATE([Avg Green Space], 'City Metrics'[Year] = LowYear)
+VAR Range = PeakValue - LowValue
+VAR CurrentValue = CALCULATE([Avg Green Space], 'City Metrics'[Year] = 2024)
+VAR IsImproving = CurrentValue >= PeakValue * 0.95
+VAR ActionPlan = IF(IsImproving, "Protect parks & create green corridors for biodiversity.", "Act: prevent loss, urban reforestation, pocket parks.")
+
+VAR HTMLCard = 
+"<div style='font-family:Segoe UI,sans-serif;background:#0A1628;border-radius:8px;padding:12px;height:100%;box-sizing:border-box;position:relative;overflow:hidden;cursor:pointer;'>" &
+
+  "<style>" &
+    ".card-content-p4-grn { transition: transform 0.4s cubic-bezier(0.165, 0.84, 0.44, 1); }" &
+    ".card-container-p4-grn:hover .card-content-p4-grn { transform: translateY(-100%); }" &
+    ".tooltip-overlay-p4-grn { " &
+        "position: absolute; top: 100%; left: 0; width: 100%; height: 100%; " &
+        "background: #0A1628; color: white; padding: 12px; " &
+        "transition: transform 0.4s cubic-bezier(0.165, 0.84, 0.44, 1); " &
+        "display: flex; flex-direction: column; justify-content: center; box-sizing: border-box;" &
+    "}" &
+    ".card-container-p4-grn:hover .tooltip-overlay-p4-grn { transform: translateY(-100%); }" &
+  "</style>" &
+
+  "<div class='card-container-p4-grn' style='position:relative;width:100%;height:100%;overflow:hidden;'>" &
+    
+    "<div class='card-content-p4-grn' style='height:100%;'>" &
+      "<div style='display:flex;align-items:center;gap:6px;margin-bottom:8px;'>" &
+        "<svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='#4A9B9B' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>" &
+          "<path d='M12 19V5M5 11l7-7 7 7M8 15l4-4 4 4M12 19h-1m1 0h1'></path>" &
+        "</svg>" &
+        "<div style='font-size:10px;font-weight:600;color:#8BA3B8;text-transform:uppercase;'>Green Space</div>" &
+      "</div>" &
+      "<div style='margin-bottom:6px;'>" &
+        "<div style='font-size:8px;color:#7D92A8;'>⭐ Peak</div>" &
+        "<div style='font-size:18px;font-weight:700;color:#FFFFFF;line-height:1;'>" & PeakYear & ": " & FORMAT(PeakValue, "0.0") & "%</div>" &
+      "</div>" &
+      "<div style='margin-bottom:6px;'>" &
+        "<div style='font-size:8px;color:#7D92A8;'>▼ Low</div>" &
+        "<div style='font-size:13px;font-weight:600;color:#C5D3E0;line-height:1;'>" & LowYear & ": " & FORMAT(LowValue, "0.0") & "%</div>" &
+      "</div>" &
+      "<div style='display:flex;justify-content:space-between;padding:6px 0;border-top:1px solid rgba(255,255,255,0.1);border-bottom:1px solid rgba(255,255,255,0.1);margin-bottom:8px;'>" &
+        "<div style='font-size:8px;font-weight:600;color:#7D92A8;text-transform:uppercase;'>RANGE</div>" &
+        "<div style='font-size:13px;font-weight:700;color:#FFFFFF;'>" & FORMAT(Range, "0.0") & "%</div>" &
+      "</div>" &
+      "<div style='background:rgba(74,155,155,0.12);border-radius:4px;padding:8px;border-left:2px solid #4A9B9B;'>" &
+        "<div style='font-size:7px;font-weight:600;color:#4A9B9B;margin-bottom:3px;text-transform:uppercase;letter-spacing:0.5px;'>Action</div>" &
+        "<div style='font-size:8px;line-height:1.35;color:#B8C9D9;'>" & ActionPlan & "</div>" &
+      "</div>" &
+    "</div>" &
+
+    "<div class='tooltip-overlay-p4-grn'>" &
+      "<div style='font-size:10px;font-weight:700;margin-bottom:6px;border-bottom:1px solid rgba(255,255,255,0.3);padding-bottom:4px;'>10-Year Analysis</div>" &
+      "<p style='font-size:8px;line-height:1.4;margin:0;font-weight:400;'>" &
+        "Peaked in <strong>" & PeakYear & "</strong> at <strong>" & FORMAT(PeakValue, "0.0") & "%</strong>. " &
+        "The <strong>" & FORMAT(Range, "0.0") & "% range</strong> indicates " &
+        IF(Range > 5, "significant changes", "stability") & " in urban greenery." &
+      "</p>" &
+      "<div style='margin-top:8px;font-size:8px;opacity:0.9;'>" &
+        "<strong>Status:</strong> " & IF(IsImproving, "Green cover maintained", "Urban expansion pressure") &
+      "</div>" &
+    "</div>" &
+
+  "</div>" &
+"</div>"
+
+RETURN IF(NOT(ISBLANK(CurrentCity)), HTMLCard, BLANK())

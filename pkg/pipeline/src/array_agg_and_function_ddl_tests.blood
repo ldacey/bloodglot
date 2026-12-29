@@ -1,0 +1,207 @@
+namespace bloodglot.pipeline
+
+test "strict integer-string try_cast guards fractional text on duckdb and snowflake" {
+    let cases: Vec<(str, str)> = [
+        ("databricks", "TRY_CAST('2.7' AS INT)"),
+        ("spark", "TRY_CAST('2.7' AS BIGINT)"),
+        ("tsql", "TRY_CAST('2.7' AS SMALLINT)"),
+        ("bigquery", "SAFE_CAST('2.7' AS INT64)"),
+        ("clickhouse", "toInt32OrNull('2.7')"),
+    ]
+    for (source, expr) in cases {
+        let out_duck: Outcome = compile(Request.sql(source, .DuckDb, "SELECT $expr FROM t"))
+        assert out_duck.status == .Compiled
+        assert out_duck.sql.contains("REGEXP_MATCHES")
+        assert out_duck.sql.contains("TRY_CAST(")
+
+        let out_sf: Outcome = compile(Request.sql(source, .Snowflake, "SELECT $expr FROM t"))
+        assert out_sf.status == .Compiled
+        assert out_sf.sql.contains("REGEXP_LIKE")
+        assert out_sf.sql.contains("^[[:space:]]*[+-]?[0-9]+[[:space:]]*$")
+        assert out_sf.sql.contains("TRY_CAST(")
+    }
+
+    let sf_to_duck: Outcome = compile(Request.sql("snowflake", .DuckDb, "SELECT TRY_CAST('2.7' AS INT) FROM t"))
+    assert sf_to_duck.status == .Compiled
+    assert sf_to_duck.sql == "SELECT TRY_CAST('2.7' AS INT) FROM t"
+
+    let native: Outcome = compile(Request.sql("duckdb", .DuckDb, "SELECT TRY_CAST('2.7' AS INT) FROM t"))
+    assert native.status == .Compiled
+    assert native.sql == "SELECT TRY_CAST('2.7' AS INT) FROM t"
+
+    let typed_req: Request = Request {
+        mode: "stmt"
+        source_lang: "databricks"
+        target_dialect: .DuckDb
+        text: "SELECT TRY_CAST(raw_code AS INT) FROM t"
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: [ColumnType { name: "raw_code", type_sql: "STRING" }]
+    }
+    let typed_out: Outcome = compile(typed_req)
+    assert typed_out.status == .Compiled
+    assert typed_out.sql.contains("REGEXP_MATCHES(CAST(raw_code AS VARCHAR)")
+}
+
+test "ordered array_agg and collect_list preserve null and ordering semantics" {
+    let cases: Vec<(str, bloodglot.dialect.Kind, str, str)> = [
+        (
+            "postgres",
+            .DuckDb,
+            "SELECT ARRAY_AGG(v ORDER BY k) AS a FROM t",
+            "SELECT ARRAY_AGG(v ORDER BY k) AS a FROM t",
+        ),
+        (
+            "postgres",
+            .DuckDb,
+            "SELECT ARRAY_AGG(v ORDER BY k DESC) AS a FROM t",
+            "SELECT ARRAY_AGG(v ORDER BY k DESC NULLS FIRST) AS a FROM t",
+        ),
+        (
+            "bigquery",
+            .DuckDb,
+            "SELECT ARRAY_AGG(v IGNORE NULLS ORDER BY k) AS a FROM t",
+            "SELECT ARRAY_AGG(v ORDER BY k NULLS FIRST) FILTER (WHERE v IS NOT NULL) AS a FROM t",
+        ),
+        (
+            "snowflake",
+            .DuckDb,
+            "SELECT ARRAY_AGG(v) WITHIN GROUP (ORDER BY k DESC) AS a FROM t",
+            "SELECT COALESCE(ARRAY_AGG(v ORDER BY k DESC NULLS FIRST) FILTER (WHERE v IS NOT NULL), []) AS a FROM t",
+        ),
+        (
+            "databricks",
+            .DuckDb,
+            "SELECT ARRAY_AGG(v) AS a FROM t",
+            "SELECT COALESCE(ARRAY_AGG(v) FILTER (WHERE v IS NOT NULL), []) AS a FROM t",
+        ),
+        (
+            "databricks",
+            .DuckDb,
+            "SELECT COLLECT_LIST(DISTINCT v) AS a FROM t",
+            "SELECT COALESCE(ARRAY_AGG(DISTINCT v) FILTER (WHERE v IS NOT NULL), []) AS a FROM t",
+        ),
+        (
+            "databricks",
+            .Snowflake,
+            "SELECT COLLECT_LIST(v) AS a FROM t",
+            "SELECT ARRAY_AGG(v) AS a FROM t",
+        ),
+        (
+            "snowflake",
+            .Databricks,
+            "SELECT ARRAY_AGG(DISTINCT v) AS a FROM t",
+            "SELECT ARRAY_AGG(DISTINCT v) AS a FROM t",
+        ),
+        (
+            "databricks",
+            .Spark,
+            "SELECT COLLECT_LIST(v) AS a FROM t",
+            "SELECT COLLECT_LIST(v) AS a FROM t",
+        ),
+    ]
+    for (source, target, sql, expected) in cases {
+        assert sql_text(source, target, sql) == expected
+    }
+
+    assert sql_text("bigquery", .DuckDb, "SELECT ARRAY_AGG(v ORDER BY k) FROM t") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Snowflake, "SELECT ARRAY_AGG(v ORDER BY k) FROM t") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .Databricks, "SELECT ARRAY_AGG(v) FROM t") == "failed: unsupported_construct"
+    assert sql_text("snowflake", .Databricks, "SELECT ARRAY_AGG(v) WITHIN GROUP (ORDER BY k) FROM t") == "failed: unsupported_construct"
+    assert sql_text("snowflake", .DuckDb, "SELECT ARRAY_AGG(DISTINCT v) WITHIN GROUP (ORDER BY k) FROM t") == "failed: unsupported_construct"
+    assert sql_text("databricks", .Databricks, "SELECT ARRAY_AGG(v ORDER BY k) FROM t") == "failed: unsupported_construct"
+
+    let lin: Outcome = compile(Request.sql(
+        "snowflake",
+        .DuckDb,
+        "SELECT o.dept, ARRAY_AGG(o.item) WITHIN GROUP (ORDER BY o.seq) AS items FROM orders AS o GROUP BY ALL"
+    ))
+    assert lin.status == .Compiled
+    assert lin.outputs.len() == 2
+    assert lin.outputs[1].name == "ITEMS"
+    assert lin.outputs[1].inputs.contains("ORDERS.ITEM")
+    assert lin.outputs[1].inputs.contains("ORDERS.SEQ")
+}
+
+test "dollar-quoted strings lex raw bytes and fail closed on unterminated delimiters" {
+    let pg: Outcome = compile(Request.sql("postgres", .DuckDb, r"SELECT $$a\n'b'$$, $tag$hello $$world$$$tag$"))
+    assert pg.status == .Compiled
+    assert pg.sql == r"SELECT 'a\n''b''', 'hello $$world$$'"
+
+    let dbx: Outcome = compile(Request.sql("databricks", .DuckDb, r"SELECT $$raw\ntext$$"))
+    assert dbx.status == .Compiled
+    assert dbx.sql == r"SELECT 'raw\ntext'"
+
+    let unclosed: Outcome = compile(Request.sql("postgres", .DuckDb, r"SELECT $tag$never closed"))
+    assert unclosed.status == .FailedClosed && unclosed.reason_code == .LexUnterminated
+
+    let yaml_view: Outcome = compile(Request.sql("databricks", .Databricks, r"CREATE VIEW yaml_metric_view LANGUAGE YAML AS $$ version: 1 $$"))
+    assert yaml_view.status == .FailedClosed && yaml_view.reason_code == .UnsupportedConstruct
+
+    let py_udf: Outcome = compile(Request.sql("databricks", .Databricks, r"CREATE FUNCTION main.default.greet(s STRING) RETURNS STRING LANGUAGE PYTHON AS $$ return s $$"))
+    assert py_udf.status == .FailedClosed && py_udf.reason_code == .UnsupportedStatement
+}
+
+test "sql create function compiles, lowers to duckdb macro, and scopes parameters" {
+    let area: Outcome = compile(Request.sql(
+        "databricks",
+        .DuckDb,
+        "CREATE OR REPLACE TEMPORARY FUNCTION area(x DOUBLE, y DOUBLE) RETURNS DOUBLE RETURN x * y"
+    ))
+    assert area.status == .Compiled
+    assert area.sql == "CREATE OR REPLACE TEMP MACRO area(x, y) AS (x * y)"
+    assert area.statements.len() == 1 && area.statements[0].kind == "create_function" && area.statements[0].target == "area"
+    assert area.physical_tables.is_empty()
+    assert area.used_columns.is_empty()
+    assert area.outputs.len() == 1 && area.outputs[0].kind == "no_columns"
+
+    let qual: Outcome = compile(Request.sql(
+        "databricks",
+        .DuckDb,
+        "CREATE FUNCTION scale_up(val INT) RETURNS INT RETURN scale_up.val * 10"
+    ))
+    assert qual.status == .Compiled
+    assert qual.sql == "CREATE MACRO scale_up(val) AS (val * 10)"
+    assert qual.used_columns.is_empty()
+
+    let bq: Outcome = compile(Request.sql(
+        "bigquery",
+        .DuckDb,
+        "CREATE TEMP FUNCTION add_two(a INT64, b INT64) RETURNS INT64 AS (a + b)"
+    ))
+    assert bq.status == .Compiled
+    assert bq.sql == "CREATE TEMP MACRO add_two(a, b) AS (a + b)"
+
+    let tvf: Outcome = compile(Request.sql(
+        "databricks",
+        .DuckDb,
+        "CREATE FUNCTION recent_orders(min_amt INT) RETURNS TABLE RETURN SELECT id, amount + min_amt AS total FROM orders WHERE amount > min_amt"
+    ))
+    assert tvf.status == .Compiled
+    assert tvf.sql == "CREATE MACRO recent_orders(min_amt) AS TABLE SELECT id, amount + min_amt AS total FROM orders WHERE amount > min_amt"
+    assert tvf.statements.len() == 1 && tvf.statements[0].kind == "create_function" && tvf.statements[0].target == "recent_orders"
+    assert tvf.physical_tables == ["orders"]
+    assert tvf.used_columns == ["amount", "id"]
+    assert tvf.row_columns == ["amount"]
+    assert tvf.outputs.len() == 2
+    assert tvf.outputs[0].inputs == ["orders.id"]
+    assert tvf.outputs[1].inputs == ["orders.amount"]
+    assert tvf.outputs[1].unresolved.is_empty()
+
+    let conflict: Outcome = compile(Request.sql(
+        "databricks",
+        .Databricks,
+        "CREATE OR REPLACE FUNCTION IF NOT EXISTS f(x INT) RETURNS INT RETURN x"
+    ))
+    assert conflict.status == .FailedClosed && conflict.reason_code == .UnsupportedConstruct
+
+    let catalog_duck: Outcome = compile(Request.sql(
+        "databricks",
+        .DuckDb,
+        "CREATE FUNCTION cat.sch.f(x INT) RETURNS INT RETURN x + 1"
+    ))
+    assert catalog_duck.status == .FailedClosed && catalog_duck.reason_code == .UnsupportedConstruct
+}

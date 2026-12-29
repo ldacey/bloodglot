@@ -1,0 +1,368 @@
+/// Pratt infix operator climbing and SQL predicate parsing (IS, IN, BETWEEN, LIKE).
+namespace bloodglot.syntax
+
+/// Reports whether a dialect supports PostgreSQL/DuckDB `->` and `->>` JSON arrows.
+priv fn has_json_arrows(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .DuckDb || kind == .Postgres
+}
+
+/// Reports whether a dialect supports the postfix `COLLATE` operator.
+priv fn has_collate_operator(kind: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .Databricks | .Spark | .DuckDb | .Postgres | .TSql | .SQLite | .MySQL | .Oracle => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a dialect supports schema- or catalog-qualified scalar functions.
+priv fn has_schema_functions(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Databricks || kind == .Spark || kind == .Snowflake || kind == .TSql
+}
+
+/// Reports whether an expression is a valid JSON path key operand for `->`.
+priv fn is_json_key(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(id) {
+        .Some(.StringLit { .. }) | .Some(.IntLit { .. }) | .Some(.Param { .. }) => true,
+        .Some(.Unary { op: .Neg, operand }) => store.expr_at(operand) is .Some(.IntLit { .. }),
+        _ => false,
+    }
+}
+
+/// Reports whether an expression has the syntactic shape of lambda parameter names.
+priv fn names_lambda_parameters(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let current = id
+    while store.expr_at(current) is .Some(.Group { inner }) { current = inner }
+    match store.expr_at(current) {
+        .Some(.Ident { .. }) | .Some(.Tuple { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Returns `(left_bp, right_bp, BinaryOp)` for a standard infix operator token.
+priv fn infix_bp(source: [u8], tok: Token, spec: bloodglot.dialect.Spec) -> Option<(u8, u8, bloodglot.ir.BinaryOp)> {
+    match tok.kind {
+        .PipePipe => if spec.kind == .MySQL { .Some((10, 11, .Or)) } else { .Some((40, 41, .Concat)) },
+        .Arrow => if has_json_arrows(spec.kind) { .Some((40, 41, .JsonGet)) } else { .None },
+        .LongArrow => if has_json_arrows(spec.kind) { .Some((40, 41, .JsonGetText)) } else { .None },
+        .Plus => .Some((50, 51, .Add)),
+        .Minus => .Some((50, 51, .Sub)),
+        .Star => .Some((60, 61, .Mul)),
+        .Slash => .Some((60, 61, .Div)),
+        .SlashSlash => .Some((60, 61, .IntDiv)),
+        .Percent => .Some((60, 61, .Mod)),
+        .Eq => .Some((30, 31, .Eq)),
+        .Neq => .Some((30, 31, .Neq)),
+        .Lt => if spec.kind == .SQLite { .Some((32, 33, .Lt)) } else { .Some((30, 31, .Lt)) },
+        .Lte => if spec.kind == .SQLite { .Some((32, 33, .Lte)) } else { .Some((30, 31, .Lte)) },
+        .Gt => if spec.kind == .SQLite { .Some((32, 33, .Gt)) } else { .Some((30, 31, .Gt)) },
+        .Gte => if spec.kind == .SQLite { .Some((32, 33, .Gte)) } else { .Some((30, 31, .Gte)) },
+        .Ident => match token_upper(source, tok) {
+            "OR" => .Some((10, 11, .Or)),
+            "AND" => .Some((20, 21, .And)),
+            "DIV" => if spec.kind == .Databricks || spec.kind == .Spark || spec.kind == .MySQL || spec.kind == .Hive {
+                .Some((60, 61, .IntDiv))
+            } else {
+                .None
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Returns the left binding power of `IS` predicates for a dialect.
+priv fn is_predicate_bp(kind: bloodglot.dialect.Kind) -> u8 {
+    if kind == .Redshift || kind == .Snowflake { 32 } else { 30 }
+}
+
+/// Returns the right binding power for the operand of `IS [NOT] DISTINCT FROM`.
+priv fn distinct_operand_bp(kind: bloodglot.dialect.Kind) -> u8 {
+    match kind {
+        .DuckDb | .Oracle | .Postgres | .Databricks | .Spark => 30,
+        .Redshift | .Snowflake => 33,
+        _ => 31,
+    }
+}
+
+/// Parses `IS [NOT] NULL|TRUE|FALSE|DISTINCT FROM` or SQLite `IS [NOT] expr`.
+priv fn parse_is_predicate(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    acc: bloodglot.ir.ExprId,
+    left_span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    state.cursor += 1
+    let negated = false
+    if token_is_keyword(source, peek(state, tokens), "NOT") {
+        state.cursor += 1
+        negated = true
+    }
+    let next_tok = peek(state, tokens)
+    let sqlite_rhs_continues = if state.spec.kind == .SQLite {
+        let after_next = peek_offset(state, tokens, 1)
+        if after_next.kind == .ColonColon {
+            true
+        } else if infix_bp(source, after_next, state.spec) is .Some((after_lbp, _, _)) {
+            after_lbp > 30
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let next_span = bloodglot.ir.Span.new(left_span.start, next_tok.start + next_tok.len)
+    if !sqlite_rhs_continues && token_is_keyword(source, next_tok, "NULL") {
+        state.cursor += 1
+        return .Some(store.push_expr(.IsNull { expr: acc, negated }, next_span))
+    }
+    if !sqlite_rhs_continues && (token_is_keyword(source, next_tok, "TRUE") || token_is_keyword(source, next_tok, "FALSE")) {
+        let expected = token_is_keyword(source, next_tok, "TRUE")
+        state.cursor += 1
+        return .Some(store.push_expr(.IsBool { expr: acc, expected, negated }, next_span))
+    }
+    if token_is_keyword(source, next_tok, "DISTINCT") {
+        state.cursor += 1
+        if !token_is_keyword(source, peek(state, tokens), "FROM") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected FROM after IS DISTINCT")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(first_rhs) = parse_expr_bp(mut state, mut store, source, tokens, distinct_operand_bp(state.spec.kind), depth + 1) else { return .None }
+        let rhs = first_rhs
+        while state.spec.kind == .Hive {
+            let .Some((_, order_rbp, order_op)) = infix_bp(source, peek(state, tokens), state.spec) else { break }
+            if order_op != .Lt && order_op != .Lte && order_op != .Gt && order_op != .Gte { break }
+            state.cursor += 1
+            let .Some(bound) = parse_expr_bp(mut state, mut store, source, tokens, order_rbp, depth + 1) else { return .None }
+            rhs = store.push_expr(.Binary { op: order_op, left: rhs, right: bound }, left_span)
+        }
+        let right_span = store.expr_span_at(rhs) ?? left_span
+        return .Some(store.push_expr(.IsDistinctFrom { left: acc, right: rhs, negated }, bloodglot.ir.Span.new(left_span.start, right_span.end)))
+    }
+    if state.spec.kind == .SQLite {
+        let .Some(rhs) = parse_expr_bp(mut state, mut store, source, tokens, 31, depth + 1) else { return .None }
+        let right_span = store.expr_span_at(rhs) ?? left_span
+        return .Some(store.push_expr(.IsDistinctFrom { left: acc, right: rhs, negated: !negated }, bloodglot.ir.Span.new(left_span.start, right_span.end)))
+    }
+    fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected NULL, TRUE, FALSE, or DISTINCT after IS")
+    .None
+}
+
+/// Parses `[NOT] IN (list | subquery)` or DuckDB `[NOT] IN list_expr`.
+priv fn parse_in_predicate(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    acc: bloodglot.ir.ExprId,
+    left_span: bloodglot.ir.Span,
+    negated: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    state.cursor += 1
+    if peek(state, tokens).kind != .LParen && state.spec.kind == .DuckDb {
+        return parse_membership(mut state, mut store, source, tokens, acc, negated, depth)
+    }
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected '(' after IN")
+        return .None
+    }
+    state.cursor += 1
+    let inside_tok = peek(state, tokens)
+    let is_signed_values = starts_signed_values(state, source, tokens)
+    if token_is_keyword(source, inside_tok, "SELECT") || token_is_keyword(source, inside_tok, "WITH") || starts_values(state, source, tokens) {
+        let .Some(rel) = parse_query(mut state, mut store, source, tokens, depth + 1) else { return .None }
+        let close = peek(state, tokens)
+        if close.kind != .RParen {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing IN subquery")
+            return .None
+        }
+        state.cursor += 1
+        return .Some(store.push_expr(.InSubquery { expr: acc, rel, negated }, bloodglot.ir.Span.new(left_span.start, close.start + close.len)))
+    }
+
+    let items: Vec<bloodglot.ir.ExprId> = [acc]
+    if peek(state, tokens).kind != .RParen {
+        loop {
+            let .Some(item) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            items.push(item)
+            if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+        }
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing IN list")
+        return .None
+    }
+    if is_signed_values && items.len() == 2 {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "VALUES before a sign can be a row or a column name")
+        return .None
+    }
+    state.cursor += 1
+    let range = store.push_expr_list(items)
+    .Some(store.push_expr(.InList { items: range, negated }, bloodglot.ir.Span.new(left_span.start, close.start + close.len)))
+}
+
+/// Parses `[NOT] IN`, `[NOT] BETWEEN`, or `[NOT] LIKE/ILIKE` predicates.
+priv fn parse_keyword_predicate(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    acc: bloodglot.ir.ExprId,
+    left_span: bloodglot.ir.Span,
+    op_tok: Token,
+    negated: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if token_is_keyword(source, op_tok, "IN") {
+        return parse_in_predicate(mut state, mut store, source, tokens, acc, left_span, negated, depth)
+    }
+    if token_is_keyword(source, op_tok, "BETWEEN") {
+        state.cursor += 1
+        let .Some(low) = parse_expr_bp(mut state, mut store, source, tokens, 35, depth + 1) else { return .None }
+        if !token_is_keyword(source, peek(state, tokens), "AND") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected AND inside BETWEEN")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(high) = parse_expr_bp(mut state, mut store, source, tokens, 35, depth + 1) else { return .None }
+        let high_span = store.expr_span_at(high) ?? left_span
+        let bounds = store.push_expr_list([acc, low, high])
+        return .Some(store.push_expr(.Between { items: bounds, negated }, bloodglot.ir.Span.new(left_span.start, high_span.end)))
+    }
+    let is_ilike = token_is_keyword(source, op_tok, "ILIKE")
+    state.cursor += 1
+    let .Some(pattern) = parse_expr_bp(mut state, mut store, source, tokens, 31, depth + 1) else { return .None }
+    let escape_expr = bloodglot.ir.EXPR_NONE
+    let end_span = store.expr_span_at(pattern) ?? left_span
+    if token_is_keyword(source, peek(state, tokens), "ESCAPE") {
+        state.cursor += 1
+        let .Some(esc) = parse_expr_bp(mut state, mut store, source, tokens, 31, depth + 1) else { return .None }
+        escape_expr = esc
+        end_span = store.expr_span_at(esc) ?? end_span
+    }
+    .Some(store.push_like(
+        bloodglot.ir.LikeSpec { expr: acc, pattern, escape: escape_expr, ilike: is_ilike, negated },
+        bloodglot.ir.Span.new(left_span.start, end_span.end)
+    ))
+}
+
+/// Parses an expression with Pratt precedence climbing starting from minimum binding power min_bp.
+priv fn parse_expr_bp(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    min_bp: u8,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if !check_depth(mut state, tokens, depth) { return .None }
+    let .Some(lhs) = parse_prefix(mut state, mut store, source, tokens, depth) else { return .None }
+    parse_expr_infix(mut state, mut store, source, tokens, lhs, min_bp, depth)
+}
+
+/// Parses postfix and infix operators onto an already-parsed left-hand expression.
+priv fn parse_expr_infix(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    lhs: bloodglot.ir.ExprId,
+    min_bp: u8,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    loop (acc: bloodglot.ir.ExprId = lhs) {
+        if !charge_step(mut state, tokens) { break .None }
+        let look = peek(state, tokens)
+        let left_span = store.expr_span_at(acc) ?? bloodglot.ir.Span.new(0, 0)
+
+        if look.kind == .LBracket {
+            if !bloodglot.dialect.has_subscripts(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "array subscript syntax is not yet modeled")
+                break .None
+            }
+            let .Some(access) = parse_subscript(mut state, mut store, source, tokens, acc, depth + 1) else { break .None }
+            continue(access)
+        }
+        if look.kind == .Dot && bloodglot.dialect.has_field_access(state.spec.kind) {
+            let .Some(access) = parse_field_access(mut state, mut store, source, tokens, acc) else { break .None }
+            continue(access)
+        }
+        if look.kind == .ColonColon && 80 >= min_bp {
+            state.cursor += 1
+            let .Some(target_type) = parse_data_type(mut state, mut store, source, tokens, depth) else { break .None }
+            continue(store.push_expr(.Cast { expr: acc, target_type, try_cast: false }, bloodglot.ir.Span.new(left_span.start, peek(state, tokens).start)))
+        }
+        if 66 >= min_bp && is_at_time_zone(state, source, tokens) {
+            state.cursor += 3
+            let .Some(zone) = parse_expr_bp(mut state, mut store, source, tokens, 67, depth + 1) else { break .None }
+            let zone_span = store.expr_span_at(zone) ?? left_span
+            continue(store.push_expr(.AtTimeZone { expr: acc, zone }, bloodglot.ir.Span.new(left_span.start, zone_span.end)))
+        }
+        if token_is_keyword(source, look, "COLLATE") && has_collate_operator(state.spec.kind) && 80 >= min_bp {
+            state.cursor += 1
+            let .Some((collation, quoted, name_span)) = parse_ident_sym(mut state, mut store, source, tokens, false) else {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected collation name after COLLATE")
+                break .None
+            }
+            continue(store.push_expr(.Collate { expr: acc, collation, quoted }, bloodglot.ir.Span.new(left_span.start, name_span.end)))
+        }
+        if state.spec.kind == .Postgres && look.kind == .Ident && 30 >= min_bp
+            && (token_is_keyword(source, look, "ISNULL") || token_is_keyword(source, look, "NOTNULL")) {
+            let negated = token_is_keyword(source, look, "NOTNULL")
+            state.cursor += 1
+            continue(store.push_expr(.IsNull { expr: acc, negated }, bloodglot.ir.Span.new(left_span.start, look.start + look.len)))
+        }
+        if look.kind == .Ident && 30 >= min_bp {
+            let negated = token_is_keyword(source, look, "NOT")
+            let op_tok = if negated { peek_offset(state, tokens, 1) } else { look }
+            if op_tok.kind == .Ident && bloodglot.dialect.has_regex_operator(state.spec.kind, token_upper(source, op_tok)) {
+                state.cursor += if negated { 2 } else { 1 }
+                let .Some(pattern) = parse_expr_bp(mut state, mut store, source, tokens, 31, depth + 1) else { break .None }
+                let pattern_span = store.expr_span_at(pattern) ?? left_span
+                let op: bloodglot.ir.BinaryOp = if negated { .NotRegexMatch } else { .RegexMatch }
+                continue(store.push_expr(.Binary { op, left: acc, right: pattern }, bloodglot.ir.Span.new(left_span.start, pattern_span.end)))
+            }
+        }
+        if look.kind == .NullSafeEq && 30 >= min_bp {
+            state.cursor += 1
+            let .Some(rhs) = parse_expr_bp(mut state, mut store, source, tokens, 31, depth + 1) else { break .None }
+            let right_span = store.expr_span_at(rhs) ?? left_span
+            continue(store.push_expr(.IsDistinctFrom { left: acc, right: rhs, negated: true }, bloodglot.ir.Span.new(left_span.start, right_span.end)))
+        }
+        if token_is_keyword(source, look, "IS") && is_predicate_bp(state.spec.kind) >= min_bp {
+            let .Some(pred) = parse_is_predicate(mut state, mut store, source, tokens, acc, left_span, depth) else { break .None }
+            continue(pred)
+        }
+        if 30 >= min_bp && (token_is_keyword(source, look, "IN") || token_is_keyword(source, look, "BETWEEN")
+            || token_is_keyword(source, look, "LIKE") || token_is_keyword(source, look, "ILIKE") || token_is_keyword(source, look, "NOT")) {
+            let negated = token_is_keyword(source, look, "NOT")
+            let op_tok = if negated { peek_offset(state, tokens, 1) } else { look }
+            let is_kw_pred = token_is_keyword(source, op_tok, "IN") || token_is_keyword(source, op_tok, "BETWEEN")
+                || token_is_keyword(source, op_tok, "LIKE") || token_is_keyword(source, op_tok, "ILIKE")
+            if !is_kw_pred { break .Some(acc) }
+            if negated { state.cursor += 1 }
+            let .Some(pred) = parse_keyword_predicate(mut state, mut store, source, tokens, acc, left_span, op_tok, negated, depth) else { break .None }
+            continue(pred)
+        }
+
+        let .Some((lbp, rbp, op)) = infix_bp(source, look, state.spec) else { break .Some(acc) }
+        if lbp < min_bp { break .Some(acc) }
+        state.cursor += 1
+        let .Some(rhs) = parse_expr_bp(mut state, mut store, source, tokens, rbp, depth + 1) else { break .None }
+        let right_span = store.expr_span_at(rhs) ?? left_span
+        if op == .JsonGet && state.spec.kind == .DuckDb && names_lambda_parameters(store, acc) && !is_json_key(store, rhs) {
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span: bloodglot.ir.Span.new(look.start, look.start + look.len)
+                message: "arrow lambda syntax is not yet modeled"
+            })
+            break .None
+        }
+        continue(store.push_expr(.Binary { op, left: acc, right: rhs }, bloodglot.ir.Span.new(left_span.start, right_span.end)))
+    }
+}

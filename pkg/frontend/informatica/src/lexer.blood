@@ -1,0 +1,281 @@
+/// Lexer, token definitions, and literal decoding for Informatica PowerCenter expressions.
+namespace bloodglot.frontend.informatica
+
+/// Token kind produced by the Informatica PowerCenter lexer.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum TokKind {
+    Int
+    Number
+    String
+    Param
+    Ident
+    Dot
+    Colon
+    Comma
+    LParen
+    RParen
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Concat
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    Invalid
+    Eof
+}
+
+/// Compact token record stored in the token vector.
+@derive(Copy, Eq, Show)
+priv struct Tok {
+    pub kind: TokKind
+    pub start: u32
+    pub len: u32
+}
+
+/// Scans a `/* ... */` block comment starting at pos, returning None if unterminated.
+priv fn scan_block_comment_end(source: [u8], pos: u64) -> Option<u64> {
+    let total = source.len()
+    loop (c: u64 = pos + 2) {
+        if c + 1 >= total { return .None }
+        if source[c] == '*' && source[c + 1] == '/' { return .Some(c + 2) }
+        continue(c + 1)
+    }
+}
+
+/// Scans a single-quoted Informatica string literal, returning None if unterminated.
+priv fn scan_string_end(source: [u8], pos: u64) -> Option<u64> {
+    let total = source.len()
+    loop (c: u64 = pos + 1) {
+        if c >= total { return .None }
+        if source[c] == '\'' {
+            if c + 1 < total && source[c + 1] == '\'' { continue(c + 2) }
+            return .Some(c + 1)
+        }
+        continue(c + 1)
+    }
+}
+
+/// Scans an integer or floating-point decimal literal (including leading `.5`) starting at pos.
+priv fn scan_number(source: [u8], pos: u64) -> (TokKind, u64) {
+    let total = source.len()
+    let is_float = source[pos] == '.'
+    let end = if is_float {
+        loop (c: u64 = pos + 2) {
+            if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+            continue(c + 1)
+        }
+    } else {
+        let int_end = loop (c: u64 = pos + 1) {
+            if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+            continue(c + 1)
+        }
+        if int_end + 1 < total && source[int_end] == '.' && bloodglot.ir.is_ascii_digit(source[int_end + 1]) {
+            is_float = true
+            loop (c: u64 = int_end + 2) {
+                if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+                continue(c + 1)
+            }
+        } else {
+            int_end
+        }
+    }
+    if end < total && (source[end] == 'e' || source[end] == 'E') {
+        let exp_pos = end + 1
+        if exp_pos < total && (source[exp_pos] == '+' || source[exp_pos] == '-') { exp_pos += 1 }
+        if exp_pos < total && bloodglot.ir.is_ascii_digit(source[exp_pos]) {
+            is_float = true
+            end = loop (c: u64 = exp_pos + 1) {
+                if c >= total || !bloodglot.ir.is_ascii_digit(source[c]) { break c }
+                continue(c + 1)
+            }
+        }
+    }
+    (if is_float { .Number } else { .Int }, end)
+}
+
+/// Matches a two-character Informatica operator at pos.
+priv fn match_two_char(source: [u8], pos: u64) -> Option<TokKind> {
+    if pos + 1 >= source.len() { return .None }
+    let a = source[pos]
+    let b = source[pos + 1]
+    if a == '|' && b == '|' { return .Some(.Concat) }
+    if (a == '!' && b == '=') || (a == '<' && b == '>') || (a == '^' && b == '=') { return .Some(.Neq) }
+    if a == '<' && b == '=' { return .Some(.Lte) }
+    if a == '>' && b == '=' { return .Some(.Gte) }
+    .None
+}
+
+/// Maps a single punctuation or operator byte to its token kind.
+priv fn single_char_kind(b: u8) -> TokKind {
+    match b {
+        '.' => .Dot,
+        ':' => .Colon,
+        ',' => .Comma,
+        '(' => .LParen,
+        ')' => .RParen,
+        '+' => .Plus,
+        '-' => .Minus,
+        '*' => .Star,
+        '/' => .Slash,
+        '%' => .Percent,
+        '=' => .Eq,
+        '<' => .Lt,
+        '>' => .Gt,
+        _ => .Invalid,
+    }
+}
+
+/// Appends an unterminated-lexeme diagnostic and EOF token before aborting tokenization.
+priv fn lex_unterminated(
+    move tokens: Vec<Tok>,
+    move diags: Vec<bloodglot.ir.Diagnostic>,
+    pos: u64,
+    total: u64,
+    steps: u64,
+    message: str,
+) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let span = bloodglot.ir.Span.new(pos.to_u32(), total.to_u32())
+    diags.push(bloodglot.ir.Diagnostic.new(.LexUnterminated, span, message))
+    tokens.push(Tok { kind: .Eof, start: total.to_u32(), len: 0 })
+    (tokens, diags, steps + (total - pos))
+}
+
+/// Tokenizes an Informatica PowerCenter expression into a token vector.
+priv fn lex_informatica(source: [u8]) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
+    let tokens = Vec.with_capacity<Tok>(source.len() / 2 + 2)
+    let diags: Vec<bloodglot.ir.Diagnostic> = []
+    let total = source.len()
+    let steps: u64 = 0
+
+    loop (pos: u64 = 0) {
+        if pos >= total {
+            steps += 1
+            tokens.push(Tok { kind: .Eof, start: total.to_u32(), len: 0 })
+            break
+        }
+        let b = source[pos]
+        if bloodglot.ir.is_ascii_space(b) {
+            let end = loop (c: u64 = pos + 1) {
+                if c >= total || !bloodglot.ir.is_ascii_space(source[c]) { break c }
+                continue(c + 1)
+            }
+            steps += (end - pos); continue(end)
+        }
+        if (b == '-' && pos + 1 < total && source[pos + 1] == '-') || (b == '/' && pos + 1 < total && source[pos + 1] == '/') {
+            let end = loop (c: u64 = pos + 2) {
+                if c >= total || source[c] == '\n' { break c }
+                continue(c + 1)
+            }
+            steps += (end - pos); continue(end)
+        }
+        if b == '/' && pos + 1 < total && source[pos + 1] == '*' {
+            let .Some(end) = scan_block_comment_end(source, pos) else {
+                return lex_unterminated(move tokens, move diags, pos, total, steps, "unterminated block comment in Informatica expression")
+            }
+            steps += (end - pos); continue(end)
+        }
+        if b == '\'' {
+            let .Some(end) = scan_string_end(source, pos) else {
+                return lex_unterminated(move tokens, move diags, pos, total, steps, "unterminated string literal in Informatica expression")
+            }
+            steps += (end - pos)
+            tokens.push(Tok { kind: .String, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if b == '$' {
+            let name_start = if pos + 1 < total && source[pos + 1] == '$' { pos + 2 } else { pos + 1 }
+            if name_start < total && bloodglot.ir.is_ascii_ident_start(source[name_start]) {
+                let end = loop (c: u64 = name_start + 1) {
+                    if c >= total || !bloodglot.ir.is_ascii_ident_continue(source[c]) { break c }
+                    continue(c + 1)
+                }
+                steps += (end - pos)
+                tokens.push(Tok { kind: .Param, start: pos.to_u32(), len: (end - pos).to_u32() })
+                continue(end)
+            }
+            steps += 1
+            let span = bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32())
+            diags.push(bloodglot.ir.Diagnostic.new(.LexInvalidChar, span, "expected parameter or variable name after '$' in Informatica expression"))
+            tokens.push(Tok { kind: .Invalid, start: pos.to_u32(), len: 1 })
+            continue(pos + 1)
+        }
+        if bloodglot.ir.is_ascii_digit(b) || (b == '.' && pos + 1 < total && bloodglot.ir.is_ascii_digit(source[pos + 1])) {
+            let (kind, end) = scan_number(source, pos)
+            steps += (end - pos)
+            tokens.push(Tok { kind, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if bloodglot.ir.is_ascii_ident_start(b) {
+            let end = loop (c: u64 = pos + 1) {
+                if c >= total || !bloodglot.ir.is_ascii_ident_continue(source[c]) { break c }
+                continue(c + 1)
+            }
+            steps += (end - pos)
+            tokens.push(Tok { kind: .Ident, start: pos.to_u32(), len: (end - pos).to_u32() })
+            continue(end)
+        }
+        if match_two_char(source, pos) is .Some(kind) {
+            steps += 2
+            tokens.push(Tok { kind, start: pos.to_u32(), len: 2 })
+            continue(pos + 2)
+        }
+        steps += 1
+        let kind = single_char_kind(b)
+        if kind == .Invalid {
+            let span = bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32())
+            diags.push(bloodglot.ir.Diagnostic.new(.LexInvalidChar, span, "unexpected character in Informatica expression"))
+        }
+        tokens.push(Tok { kind, start: pos.to_u32(), len: 1 })
+        continue(pos + 1)
+    }
+
+    (tokens, diags, steps)
+}
+
+/// Extracts the raw UTF-8 slice corresponding to a token.
+priv fn tok_text(source: [u8], tok: Tok) -> str {
+    let s = tok.start.to_u64()
+    bloodglot.ir.slice_utf8(source, s, s + tok.len.to_u64())
+}
+
+/// Strips one or more leading '$' characters from an Informatica parameter name.
+priv fn strip_leading_dollars(text: view str) -> str {
+    let raw: [u8] = text
+    let idx: u64 = 0
+    while idx < raw.len() && raw[idx] == '$' { idx += 1 }
+    if idx > 0 { return std.text.from_utf8_slice(raw[idx..raw.len()]) ?? "" }
+    text.to_owned()
+}
+
+/// Decodes a single-quoted Informatica string literal with doubled-quote unescaping.
+priv fn decode_string(source: [u8], tok: Tok) -> str {
+    let s = tok.start.to_u64()
+    let l = tok.len.to_u64()
+    if l < 2 || s + l > source.len() { return "" }
+    let end = s + l - 1
+    let out = std.bytes.Bytes.with_capacity(l)
+    loop (c: u64 = s + 1) {
+        if c >= end { break }
+        if source[c] == '\'' && c + 1 < end && source[c + 1] == '\'' {
+            out.push_byte('\'')
+            continue(c + 2)
+        }
+        out.push_byte(source[c])
+        continue(c + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses an integer token into a non-negative i64 when within range.
+priv fn parse_i64(source: [u8], tok: Tok) -> Option<i64> {
+    let s = tok.start.to_u64()
+    let e = s + tok.len.to_u64()
+    if e > source.len() { return .None }
+    bloodglot.ir.parse_decimal_i64(source[s..e])
+}

@@ -1,0 +1,228 @@
+namespace bloodglot.frontend.dax
+
+priv fn reason_for(text: str) -> bloodglot.ir.ReasonCode {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    if out.diagnostics.is_empty() { return .None }
+    assert out.status == .FailedClosed
+    out.diagnostics[0].code
+}
+
+priv fn compiles(text: str) -> bool {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(text, Options.default(), mut store)
+    out.status == .Compiled && bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "dax parses comments, strings, quoted tables, and column references" {
+    let expr: str = "-- header\n/* block */\n'Sales Orders'[Net Amount] + Sales[Tax] + [Discount] // tail"
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(expr, Options.default(), mut store)
+    assert out.status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    let escaped: str = "'O''Brien Sales'[Unit [Price]]] & \"say \"\"hi\"\"\""
+    assert compiles(escaped)
+}
+
+test "dax rejects unterminated literals, tables, brackets, and comments" {
+    assert reason_for("\"unterminated") == .LexUnterminated
+    assert reason_for("'unterminated table") == .LexUnterminated
+    assert reason_for("[unterminated col") == .LexUnterminated
+    assert reason_for("/* unterminated comment") == .LexUnterminated
+}
+
+test "dax resolves secret bindings on bare brackets and parameters" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let opts: Options = Options {
+        max_depth: 256
+        bindings: [
+            bloodglot.ir.Binding {
+                name: store.interner.intern("ApiToken")
+                kind: .JobParameter
+                data_type: .Varchar { max_len: 0 }
+                secrecy: .Secret
+            }
+        ]
+    }
+    let out: Result = compile("\"Bearer \" & [ApiToken]", opts, mut store)
+    assert out.status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    let found_secret: bool = false
+    for node in store.exprs {
+        if node is .Param { name, style } {
+            if style == .SecretRef && store.interner.resolve(name) == .Some("ApiToken") {
+                found_secret = true
+            }
+        }
+    }
+    assert found_secret
+}
+
+test "dax enforces sequential var scoping, cycle checks, and output node budgets" {
+    assert compiles("VAR x = [Sales] VAR y = x * 2 RETURN y + 1")
+    assert compiles("VAR x = 1 RETURN (VAR x = x + 2 RETURN x * 3)")
+    assert compiles("IF([flag], VAR a = [x] + 1 RETURN a * 2, 0)")
+    assert compiles("VAR a = (VAR t = 1 RETURN t) RETURN a")
+    assert compiles("VAR Total = [x] VAR Adj = IF(Total > 0, VAR r = Total * 2 RETURN r, 0) RETURN Adj")
+
+    let shadow_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let shadow_out: Result = compile("VAR t = 100 RETURN (VAR a = (VAR t = 1 RETURN t) VAR b = 2 RETURN t)", Options.default(), mut shadow_store)
+    let .Some(shadow_root) = shadow_out.expr else { assert false }
+    assert shadow_out.status == .Compiled
+    let .Some(.Group { inner: shadow_inner }) = shadow_store.expr_at(shadow_root) else { assert false }
+    assert shadow_store.expr_at(shadow_inner) == .Some(.IntLit { value: 100 })
+
+    assert reason_for("VAR a = (VAR t = 1 RETURN t) RETURN t") == .NameUnresolved
+    assert reason_for("VAR a = a + 1 RETURN a") == .DependencyCycle
+    assert reason_for("VAR a = b VAR b = 1 RETURN a") == .NameUnresolved
+    assert reason_for("VAR a = 1 VAR a = 2 RETURN a") == .NameAmbiguous
+    assert reason_for("unbound_bare_ident + 1") == .NameUnresolved
+
+    let doubling: str = "VAR a0 = [x]\n"
+    for i in 1..28 {
+        let prev: u64 = i - 1
+        doubling.push("VAR a$i = a$prev & a$prev\n")
+    }
+    doubling.push("RETURN a27")
+    assert reason_for(doubling) == .LimitOutputNodes
+}
+
+test "dax lowers strict equality, blank equality, and logical operators" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let strict_out: Result = compile("[x] == BLANK()", Options.default(), mut store)
+    let .Some(strict_root) = strict_out.expr else { assert false }
+    assert store.expr_at(strict_root) is .Some(.IsDistinctFrom { negated: true, .. })
+
+    let blank_out: Result = compile("[x] = BLANK()", Options.default(), mut store)
+    let .Some(blank_root) = blank_out.expr else { assert false }
+    assert store.expr_at(blank_root) is .Some(.IsNull { negated: false, .. })
+
+    let neq_blank_out: Result = compile("[x] <> BLANK()", Options.default(), mut store)
+    let .Some(neq_blank_root) = neq_blank_out.expr else { assert false }
+    assert store.expr_at(neq_blank_root) is .Some(.IsNull { negated: true, .. })
+
+    let not_bracket_out: Result = compile("NOT [flag]", Options.default(), mut store)
+    let .Some(not_bracket_root) = not_bracket_out.expr else { assert false }
+    assert store.expr_at(not_bracket_root) is .Some(.Unary { op: .Not, .. })
+
+    let not_cmp_out: Result = compile("NOT [x] = 5", Options.default(), mut store)
+    let .Some(not_cmp_root) = not_cmp_out.expr else { assert false }
+    let .Some(.Unary { op: .Not, operand: not_cmp_inner }) = store.expr_at(not_cmp_root) else { assert false }
+    assert store.expr_at(not_cmp_inner) is .Some(.Binary { op: .Eq, .. })
+
+    let sum_null_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let sum_null_out: Result = compile("[a] + [b]", Options.default(), mut sum_null_store)
+    let .Some(sum_null_root) = sum_null_out.expr else { assert false }
+    assert sum_null_store.expr_at(sum_null_root) is .Some(.Case { .. })
+
+    let temporal_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let temporal_opts: Options = Options {
+        max_depth: 256
+        bindings: [
+            bloodglot.ir.Binding {
+                name: temporal_store.interner.intern("started")
+                kind: .LinkColumn
+                data_type: .Timestamp
+                secrecy: .Public
+            }
+        ]
+    }
+    let temporal_out: Result = compile("[started] + 1", temporal_opts, mut temporal_store)
+    assert temporal_out.status == .FailedClosed && temporal_out.diagnostics[0].code == .UnsupportedConstruct
+    assert reason_for("TODAY() + 1") == .UnsupportedConstruct
+    assert reason_for("NOW() - 1") == .UnsupportedConstruct
+
+    assert compiles("[x] = 0 && [s] = \"\" || NOT([b] = FALSE())")
+    assert compiles("AND([x] <> 5, OR(NOT [flag], 'Store'[Code] IN {\"1\", \"2\", \"4\"}))")
+    assert compiles("'Op'[Name] IN ({\"A\", \"B\"})")
+    assert reason_for("AND([a], [b], [c])") == .ArityInvalid
+    assert reason_for("OR([a])") == .ArityInvalid
+}
+
+test "dax lowers scalar text, math, date, and aggregate builtins" {
+    assert compiles("TRIM([s])")
+    assert compiles("LEN([s]) + FIND(\"a\", [s])")
+    assert compiles("UPPER(LEFT([s], 3)) & LOWER(RIGHT([s], 2)) & MID([s], 2, 4)")
+    assert compiles("SUBSTITUTE(REPT([s], 2), \"x\", \"y\")")
+    assert compiles("CONCATENATE(\"hi \", BLANK())")
+    assert compiles("ABS([x]) + ROUND([x], 2) + TRUNC([x], 1) + ROUNDDOWN([x], 0) + INT([x])")
+    assert compiles("CEILING([x], 1) + FLOOR([x], 1) + MOD([x], 3) + DIVIDE([a], [b], 0)")
+    assert compiles("YEAR([d]) + MONTH([d]) + DAY([d]) + HOUR([d]) + MINUTE([d]) + SECOND([d])")
+    assert compiles("EOMONTH([d], 0)")
+    assert compiles("EOMONTH([d], 2)")
+    assert compiles("DATEDIFF([d1], [d2], DAY) + DATEDIFF([d1], [d2], MONTH)")
+    assert compiles("TODAY()")
+    assert compiles("NOW()")
+    assert compiles("SUM('Sales'[Amount]) + AVERAGE('Sales'[Price]) + MIN('Sales'[Qty]) + MAX('Sales'[Qty]) + COUNT('Sales'[Id]) + DISTINCTCOUNT('Sales'[CustomerId])")
+    assert compiles("SWITCH(TRUE(), [x] > 10, \"high\", [x] > 0, \"low\", \"none\")")
+    assert compiles("SWITCH([code], 0, \"zero\", 1, \"one\")")
+    assert compiles("COALESCE([a], [b], 0)")
+}
+
+test "dax emits needs_stage for related and calculate" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let rel_out: Result = compile("RELATED('DimProduct'[Category])", Options.default(), mut store)
+    assert rel_out.status == .NeedsStage
+    assert rel_out.stages.len() == 1
+    assert bloodglot.ir.verify_ir(store).is_ok()
+    assert rel_out.stages[0] is .LookupJoin { .. }
+
+    let calc_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let calc_out: Result = compile("CALCULATE(SUM('Sales'[Amount]), 'Date'[Year] = 2024, 'Region'[Code] IN {\"US\", \"CA\"})", Options.default(), mut calc_store)
+    assert calc_out.status == .NeedsStage
+    assert calc_out.stages.len() == 1
+    assert bloodglot.ir.verify_ir(calc_store).is_ok()
+    assert calc_out.stages[0] is .FilteredMeasure { .. }
+
+    assert reason_for("RELATED([Unqualified])") == .UnsupportedConstruct
+}
+
+test "dax fails closed on unsupported functions, arities, and excessive depth" {
+    for unsupported in [
+        "SUMX('Sales', 'Sales'[Qty] * 'Sales'[Price])",
+        "AVERAGEX('Sales', [Amount])",
+        "FILTER('Sales', 'Sales'[Amount] > 0)",
+        "ALL('Date'[Year])",
+        "ALLEXCEPT('Sales', 'Sales'[Region])",
+        "REMOVEFILTERS('Sales')",
+        "VALUES('Date'[Year])",
+        "TOTALYTD(SUM('Sales'[Amount]), 'Date'[Date])",
+        "DATESYTD('Date'[Date])",
+        "SAMEPERIODLASTYEAR('Date'[Date])",
+        "USERELATIONSHIP('Sales'[ShipDate], 'Date'[Date])",
+        "CALCULATE([Sales], ALL('Date'[Year]))",
+        "SUBSTITUTE([s], \"a\", \"b\", 1)",
+        "FIND(\"a\", [s], 1)",
+        "FIND(\"a\", [s], 1, 0)",
+        "CEILING([x], 5)",
+        "FLOOR([x], 0.5)",
+        "SQRT([x])",
+        "SIGN([x])",
+    ] {
+        assert reason_for(unsupported) == .FunctionUnsupported
+    }
+
+    let deep: str = "1"
+    for _ in 0..300 { deep = "($deep)" }
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let opts: Options = Options { max_depth: 10_000, bindings: [] }
+    let out: Result = compile(deep, opts, mut store)
+    assert out.status == .FailedClosed && out.diagnostics[0].code == .LimitDepth
+}
+
+test "dax compares text without case" {
+    for text in ["[a] = \"ABC\"", "[a] <> \"ABC\"", "[a] < \"ABC\"", "[a] == \"ABC\"", "[a] IN {\"ABC\", \"D\"}"] {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: Result = compile(text, Options.default(), mut store)
+        assert out.status == .Compiled
+        let folds_column: bool = false
+        let folds_literal: bool = false
+        for node in store.exprs {
+            if node is .BuiltinCall { kind: .Lower, .. } { folds_column = true }
+            if node is .StringLit { text: symbol, .. } && store.interner.resolve(symbol) == .Some("abc") { folds_literal = true }
+        }
+        assert folds_column && folds_literal
+    }
+}

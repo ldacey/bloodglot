@@ -1,0 +1,23 @@
+-- Measure: Alt Text - Page 1 Card Livability
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CurrentCity = SELECTEDVALUE('City Lookup'[City], "All Cities")
+VAR SelectedYear = SELECTEDVALUE('City Metrics'[Year], 2024)
+VAR CurrentValue = [Avg Livability Score]
+VAR AllCitiesAvg = [All Cities Avg Livability]
+VAR Gap = [Gap Absolute]
+VAR GapDirection = IF(Gap >= 0, "above", "below")
+
+VAR AltText = 
+    "Card showing Livability Score for " & CurrentCity & " in " & SelectedYear & ". " &
+    "Current score is " & FORMAT(CurrentValue, "0.0") & ", representing overall quality of life including safety, healthcare, and culture. " &
+    "All Cities average is " & FORMAT(AllCitiesAvg, "0.0") & ". " &
+    "Gap is " & FORMAT(ABS(Gap), "0.0") & " points " & GapDirection & " the average, indicating " & 
+    IF(Gap >= 0, "above-average", "below-average") & " performance. " &
+    "A people icon represents livability. The card includes a hover tooltip with detailed guidance. " &
+    "Higher values indicate better livability."
+
+RETURN
+AltText

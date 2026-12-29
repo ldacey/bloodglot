@@ -1,0 +1,493 @@
+/// ABAP Pratt expression parser, COND/SWITCH/CONV constructors, and string templates.
+namespace bloodglot.frontend.abap
+
+/// Handles ABAP infix of.
+priv fn infix_of(store: bloodglot.ir.Store, tok: Tok) -> Option<(u8, Infix)> {
+    match tok.kind {
+        .Concat => .Some((40, .Concat)),
+        .Plus => .Some((50, .Arithmetic { op: .Add })),
+        .Minus => .Some((50, .Arithmetic { op: .Sub })),
+        .Star => .Some((60, .Arithmetic { op: .Mul })),
+        .Slash => .Some((60, .Arithmetic { op: .Div })),
+        .Power => .Some((65, .Unsupported)),
+        .Eq => .Some((30, .Compare { op: .Eq })),
+        .Neq => .Some((30, .Compare { op: .Neq })),
+        .Lt => .Some((30, .Compare { op: .Lt })),
+        .Lte => .Some((30, .Compare { op: .Lte })),
+        .Gt => .Some((30, .Compare { op: .Gt })),
+        .Gte => .Some((30, .Compare { op: .Gte })),
+        .Ident => {
+            match word_of(store, tok) {
+                "or" => .Some((10, .Or)),
+                "and" => .Some((20, .And)),
+                "eq" => .Some((30, .Compare { op: .Eq })),
+                "ne" => .Some((30, .Compare { op: .Neq })),
+                "lt" => .Some((30, .Compare { op: .Lt })),
+                "le" => .Some((30, .Compare { op: .Lte })),
+                "gt" => .Some((30, .Compare { op: .Gt })),
+                "ge" => .Some((30, .Compare { op: .Gte })),
+                "is" => .Some((30, .Is)),
+                "between" => .Some((30, .Between)),
+                "not" => .Some((30, .NotBetween)),
+                "div" => .Some((60, .Arithmetic { op: .IntDiv })),
+                "mod" => .Some((60, .Arithmetic { op: .Mod })),
+                "co" | "cn" | "ca" | "na" | "cs" | "ns" | "cp" | "np" | "in" | "equiv" => .Some((30, .Unsupported)),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Handles ABAP parse initial predicate.
+priv fn parse_initial_predicate(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let negated = accept_word(mut parser, store, "not")
+    if !at_word(parser, store, "initial") {
+        fail fault(.UnsupportedConstruct, span_of(peek(parser)), "only IS INITIAL and IS NOT INITIAL predicates are supported")
+    }
+    let span = bloodglot.ir.Span.new((store.expr_span_at(subject) ?? span_of(peek(parser))).start, peek(parser).end)
+    advance(mut parser)
+    add_initial_test(mut parser, mut store, subject, negated, span)?
+}
+
+/// Handles ABAP parse expr.
+priv fn parse_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    min_power: u8,
+    depth: u32,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    charge_steps(mut parser, 1)?
+    check_depth(parser, depth)?
+    let acc = parse_prefix(mut parser, mut store, depth)?
+
+    loop {
+        charge_steps(mut parser, 1)?
+        let tok = peek(parser)
+        let .Some((power, infix)) = infix_of(store, tok) else { break }
+        if power < min_power { break }
+        advance(mut parser)
+
+        match infix {
+            .Unsupported => {
+                fail fault(.UnsupportedConstruct, span_of(tok), "unsupported ABAP operator")
+            },
+            .Is => {
+                acc = parse_initial_predicate(mut parser, mut store, acc)?
+            },
+            .Between | .NotBetween => {
+                let negated = infix == .NotBetween
+                if negated && !accept_word(mut parser, store, "between") {
+                    fail fault(.UnsupportedConstruct, span_of(tok), "unsupported negated ABAP operator")
+                }
+                let low = parse_expr(mut parser, mut store, VALUE_POWER, depth + 1)?
+                expect_word(mut parser, store, "and")?
+                let high = parse_expr(mut parser, mut store, VALUE_POWER, depth + 1)?
+                let span = span_between(store, acc, high)
+                let between = add_between(mut parser, mut store, acc, low, high, span)?
+                acc = if negated { add_not(mut parser, mut store, between, span)? } else { between }
+            },
+            .Concat => {
+                let parts: Vec<bloodglot.ir.ExprId> = [acc]
+                loop {
+                    parts.push(parse_expr(mut parser, mut store, power + 1, depth + 1)?)
+                    if !accept(mut parser, .Concat) { break }
+                }
+                let span = span_between(store, acc, parts[parts.len() - 1])
+                let texts: Vec<bloodglot.ir.ExprId> = []
+                for part in parts {
+                    texts.push(concat_operand(mut parser, mut store, part, store.expr_span_at(part) ?? span)?)
+                }
+                acc = join_text(mut parser, mut store, texts, span)?
+            },
+            .Arithmetic { op } => {
+                let right = parse_expr(mut parser, mut store, power + 1, depth + 1)?
+                acc = add_arithmetic(mut parser, mut store, op, acc, right, span_between(store, acc, right))?
+            },
+            .Compare { op } => {
+                let right = parse_expr(mut parser, mut store, power + 1, depth + 1)?
+                acc = add_comparison(mut parser, mut store, op, acc, right, span_between(store, acc, right))?
+            },
+            .And | .Or => {
+                let right = parse_expr(mut parser, mut store, power + 1, depth + 1)?
+                let op: bloodglot.ir.BinaryOp = if infix == .And { .And } else { .Or }
+                acc = add_logical(mut parser, mut store, op, acc, right, span_between(store, acc, right))?
+            },
+        }
+    }
+    acc
+}
+
+/// Handles ABAP parse value.
+priv fn parse_value(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let value = parse_expr(mut parser, mut store, VALUE_POWER, depth)?
+    if facts_of(parser, value).kind == .Bool {
+        fail fault(.ParseUnexpectedToken, store.expr_span_at(value) ?? span_of(peek(parser)), "ABAP condition used where a value is required")
+    }
+    value
+}
+
+/// Handles ABAP parse condition.
+priv fn parse_condition(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let condition = parse_expr(mut parser, mut store, 0, depth)?
+    if facts_of(parser, condition).kind != .Bool {
+        fail unexpected(parser, "expected an ABAP comparison or predicate")
+    }
+    condition
+}
+
+/// Handles ABAP opens constructor.
+priv fn opens_constructor(parser: Parser) -> bool {
+    let next = peek_ahead(parser, 1)
+    if next.kind == .Hash { return true }
+    if next.kind != .Ident { return false }
+    let after = peek_ahead(parser, 2).kind
+    after == .LParen || after == .TightParen
+}
+
+/// Handles ABAP parse prefix.
+priv fn parse_prefix(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let tok = peek(parser)
+    let span = span_of(tok)
+    match tok.kind {
+        .Int => {
+            advance(mut parser)
+            add_number(mut parser, mut store, symbol_text(store, tok.raw), false, span)?
+        },
+        .Quote => {
+            advance(mut parser)
+            let raw = symbol_text(store, tok.raw)
+            let id = add_text(mut parser, mut store, trim_trailing_blanks(raw), span)?
+            let facts = facts_of(parser, id)
+            facts.fixed = char_count(raw)
+            parser.facts[id.index()] = facts
+            id
+        },
+        .Backtick => {
+            advance(mut parser)
+            add_text(mut parser, mut store, symbol_text(store, tok.raw), span)?
+        },
+        .TemplateOpen => parse_template(mut parser, mut store, depth)?,
+        .Plus | .Minus => {
+            advance(mut parser)
+            let operand = parse_expr(mut parser, mut store, 70, depth + 1)?
+            let number = to_number(mut parser, mut store, operand, span)?
+            if tok.kind == .Plus { return number }
+            add_negation(mut parser, mut store, number, span_since(parser, tok))?
+        },
+        .LParen | .TightParen => {
+            advance(mut parser)
+            let inner = parse_expr(mut parser, mut store, 0, depth + 1)?
+            let _ = expect(mut parser, .RParen, "expected ')' in ABAP expression")?
+            inner
+        },
+        .At => {
+            advance(mut parser)
+            check_depth(parser, depth + 1)?
+            parse_prefix(mut parser, mut store, depth + 1)?
+        },
+        .FieldSymbol => parse_reference(mut parser, mut store, depth)?,
+        .Ident => {
+            let word = word_of(store, tok)
+            if word == "not" {
+                advance(mut parser)
+                let condition = parse_expr(mut parser, mut store, 25, depth + 1)?
+                return add_not(mut parser, mut store, condition, span_since(parser, tok))?
+            }
+            if opens_constructor(parser) {
+                match word {
+                    "cond" => { return parse_cond(mut parser, mut store, depth)? },
+                    "switch" => { return parse_switch(mut parser, mut store, depth)? },
+                    "conv" => { return parse_conv(mut parser, mut store, depth)? },
+                    "value" | "new" | "ref" | "cast" | "exact" | "reduce" | "filter" | "corresponding" => {
+                        fail fault(.UnsupportedConstruct, span, "unsupported ABAP constructor expression")
+                    },
+                    _ => {},
+                }
+            }
+            parse_reference(mut parser, mut store, depth)?
+        },
+        .Eof => { fail fault(.ParseIncomplete, span, "unexpected end of ABAP source") },
+        _ => { fail fault(.ParseUnexpectedToken, span, "unexpected token in ABAP expression") },
+    }
+}
+
+/// Handles ABAP resolve type.
+priv fn resolve_type(name: view str, length: u32, decimals: u32) -> VariableType {
+    match name {
+        "c" => .Text { width: if length == 0 { 1 } else { length } },
+        "string" => .Text { width: 0 },
+        "i" | "int1" | "int2" | "int4" | "int8" | "b" | "s" => .Integer,
+        "p" => {
+            let bytes: u32 = if length == 0 { 8 } else if length > 16 { 16 } else { length }
+            let precision = bytes * 2 - 1
+            if decimals > precision || decimals > 14 { return .Unsupported }
+            .Packed { precision: precision.to_u8(), scale: decimals.to_u8() }
+        },
+        "f" | "decfloat" | "decfloat16" | "decfloat34" => .Float,
+        "d" => .Date,
+        "n" | "t" | "x" | "xstring" | "utclong" | "any" | "data" => .Unsupported,
+        _ => {
+            if !name.starts_with("char") { return .Unknown }
+            let raw: [u8] = name
+            let digits = std.text.from_utf8_slice(raw[4..raw.len()]) ?? ""
+            match parse_int_text(digits) {
+                .Some(value) if value > 0 && value <= MAX_FIELD_WIDTH => .Text { width: value.to_u32() },
+                _ => .Unknown,
+            }
+        },
+    }
+}
+
+/// Handles ABAP open constructor.
+priv fn open_constructor(mut parser: Parser, mut store: bloodglot.ir.Store) -> VariableType fails { bloodglot.ir.Diagnostic } {
+    advance(mut parser)
+    let name = peek(parser)
+    advance(mut parser)
+    if !accept(mut parser, .LParen) && !accept(mut parser, .TightParen) {
+        fail unexpected(parser, "expected '(' after ABAP constructor operator")
+    }
+    if at_word(parser, store, "let") {
+        fail fault(.UnsupportedConstruct, span_of(peek(parser)), "LET is not supported in ABAP constructor expressions")
+    }
+    let type_name = word_of(store, name)
+    if type_name == "c" || type_name == "p" {
+        fail fault(.TypeUnsupported, span_of(name), "ABAP constructor operators require a complete data type")
+    }
+    if name.kind == .Hash { .Unknown } else { resolve_type(type_name, 0, 0) }
+}
+
+/// Handles ABAP parse branch value.
+priv fn parse_branch_value(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    target: VariableType,
+    depth: u32,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if at_word(parser, store, "throw") {
+        fail fault(.UnsupportedConstruct, span_of(peek(parser)), "THROW is not supported in ABAP conditional expressions")
+    }
+    let value = parse_value(mut parser, mut store, depth + 1)?
+    convert_value(mut parser, mut store, value, target, store.expr_span_at(value) ?? span_of(peek(parser)))?
+}
+
+/// Handles ABAP finish branches.
+priv fn finish_branches(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    first: Tok,
+    branches: Vec<bloodglot.ir.CaseBranch>,
+    target: VariableType,
+    depth: u32,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    if branches.is_empty() {
+        fail unexpected(parser, "expected WHEN in ABAP conditional expression")
+    }
+    let else_expr = if accept_word(mut parser, store, "else") {
+        parse_branch_value(mut parser, mut store, target, depth)?
+    } else {
+        initial_value(mut parser, mut store, target, span_of(first))?
+    }
+    let _ = expect(mut parser, .RParen, "expected ')' closing ABAP conditional expression")?
+    add_case(mut parser, mut store, branches, else_expr, span_since(parser, first))?
+}
+
+/// Handles ABAP parse cond.
+priv fn parse_cond(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let first = peek(parser)
+    let target = open_constructor(mut parser, mut store)?
+    let branches: Vec<bloodglot.ir.CaseBranch> = []
+    while accept_word(mut parser, store, "when") {
+        let when_expr = parse_condition(mut parser, mut store, depth + 1)?
+        expect_word(mut parser, store, "then")?
+        let then_expr = parse_branch_value(mut parser, mut store, target, depth)?
+        branches.push(bloodglot.ir.CaseBranch { when_expr, then_expr })
+    }
+    finish_branches(mut parser, mut store, first, branches, target, depth)?
+}
+
+/// Handles ABAP parse match values.
+priv fn parse_match_values(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    subject: bloodglot.ir.ExprId,
+    depth: u32,
+) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let matched = bloodglot.ir.EXPR_NONE
+    loop {
+        let value = parse_value(mut parser, mut store, depth + 1)?
+        let span = store.expr_span_at(value) ?? span_of(peek(parser))
+        let matches = add_comparison(mut parser, mut store, .Eq, subject, value, span)?
+        matched = if matched.is_none() {
+            matches
+        } else {
+            add_logical(mut parser, mut store, .Or, matched, matches, span)?
+        }
+        if !accept_word(mut parser, store, "or") { break }
+    }
+    matched
+}
+
+/// Handles ABAP parse switch.
+priv fn parse_switch(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let first = peek(parser)
+    let target = open_constructor(mut parser, mut store)?
+    let subject = parse_value(mut parser, mut store, depth + 1)?
+    let branches: Vec<bloodglot.ir.CaseBranch> = []
+    while accept_word(mut parser, store, "when") {
+        let when_expr = parse_match_values(mut parser, mut store, subject, depth)?
+        expect_word(mut parser, store, "then")?
+        let then_expr = parse_branch_value(mut parser, mut store, target, depth)?
+        branches.push(bloodglot.ir.CaseBranch { when_expr, then_expr })
+    }
+    finish_branches(mut parser, mut store, first, branches, target, depth)?
+}
+
+/// Handles ABAP parse conv.
+priv fn parse_conv(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let first = peek(parser)
+    let target = open_constructor(mut parser, mut store)?
+    let value = parse_value(mut parser, mut store, depth + 1)?
+    let _ = expect(mut parser, .RParen, "expected ')' closing ABAP CONV expression")?
+    convert_value(mut parser, mut store, value, target, span_since(parser, first))?
+}
+
+/// Handles ABAP field width.
+priv fn field_width(
+    parser: Parser,
+    store: bloodglot.ir.Store,
+    first_token: u64,
+    end_token: u64,
+    value: bloodglot.ir.ExprId,
+) -> u32 {
+    if end_token == first_token + 1 {
+        let tok = parser.tokens[first_token]
+        if tok.kind == .Ident {
+            if parser.variable_index.lookup(tok.text.raw) is .Some(idx) {
+                return type_width(parser.variables[idx].value_type)
+            }
+        }
+    }
+    facts_of(parser, value).fixed
+}
+
+/// Handles ABAP type width.
+priv fn type_width(value_type: VariableType) -> u32 {
+    match value_type {
+        .Text { width } => width,
+        .Date => 8,
+        _ => 0,
+    }
+}
+
+/// Handles ABAP parse template.
+priv fn parse_template(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let first = peek(parser)
+    advance(mut parser)
+    let parts: Vec<bloodglot.ir.ExprId> = []
+    loop {
+        charge_steps(mut parser, 1)?
+        let tok = peek(parser)
+        advance(mut parser)
+        match tok.kind {
+            .TemplateText => {
+                parts.push(add_text(mut parser, mut store, symbol_text(store, tok.raw), span_of(tok))?)
+            },
+            .SlotOpen => {
+                parts.push(parse_template_slot(mut parser, mut store, depth)?)
+            },
+            .TemplateClose => { break },
+            _ => { fail fault(.ParseUnexpectedToken, span_of(tok), "unexpected token in ABAP string template") },
+        }
+    }
+    join_text(mut parser, mut store, parts, span_since(parser, first))?
+}
+
+/// Handles ABAP parse template slot.
+priv fn parse_template_slot(mut parser: Parser, mut store: bloodglot.ir.Store, depth: u32) -> bloodglot.ir.ExprId fails { bloodglot.ir.Diagnostic } {
+    let first = peek(parser)
+    let first_token = parser.cursor
+    let value = parse_value(mut parser, mut store, depth + 1)?
+    let span = span_since(parser, first)
+    let operand_width = field_width(parser, store, first_token, parser.cursor, value)
+
+    let alpha = "raw"
+    let letter_case = "raw"
+    let date_format = "raw"
+    let alignment = "left"
+    let pad = " "
+    let width: u32 = 0
+    while peek(parser).kind == .Ident && peek_ahead(parser, 1).kind == .Eq {
+        let option = word_of(store, peek(parser))
+        advance(mut parser)
+        advance(mut parser)
+        let setting = peek(parser)
+        let word = word_of(store, setting)
+        advance(mut parser)
+        let supported = match option {
+            "alpha" => {
+                alpha = word.clone()
+                word == "in" || word == "out" || word == "raw"
+            },
+            "case" => {
+                letter_case = word.clone()
+                word == "upper" || word == "lower" || word == "raw"
+            },
+            "date" => {
+                date_format = word.clone()
+                word == "raw" || (word == "iso" && facts_of(parser, value).kind == .Temporal)
+            },
+            "align" => {
+                alignment = word.clone()
+                word == "left" || word == "right"
+            },
+            "pad" => {
+                pad = symbol_text(store, setting.raw)
+                (setting.kind == .Quote || setting.kind == .Backtick) && char_count(pad) == 1
+            },
+            "width" => {
+                let size: i64 = if setting.kind == .Int { parse_int_text(symbol_text(store, setting.raw)) ?? 0 } else { 0 }
+                let in_range = size > 0 && size <= MAX_FIELD_WIDTH
+                if in_range { width = size.to_u32() }
+                in_range
+            },
+            _ => false,
+        }
+        if !supported {
+            fail fault(.UnsupportedConstruct, span_of(setting), "unsupported ABAP string template format option")
+        }
+    }
+    let _ = expect(mut parser, .SlotClose, "expected '}' closing ABAP string template expression")?
+
+    let text = value
+    if date_format == "iso" {
+        text = add_cast(mut parser, mut store, value, .Varchar { max_len: 0 }, .String, span)?
+    }
+    if alpha == "in" {
+        text = add_alpha_input(mut parser, mut store, text, if width > 0 { width } else { operand_width }, .Strip, span)?
+    } else if alpha == "out" {
+        text = add_alpha_output(mut parser, mut store, text, span)?
+    }
+    if letter_case != "raw" {
+        let characters = to_characters(mut parser, mut store, text, span)?
+        text = add_letter_case(mut parser, mut store, characters, letter_case == "upper", span)?
+    }
+    let present = to_present_text(mut parser, mut store, text, span)?
+    if width == 0 || alpha == "in" { return present }
+
+    let size = add_builtin(mut parser, mut store, .Length, [present], .Int, span)?
+    let limit = add_int(mut parser, mut store, width.to_i64(), span)?
+    let is_short = add_binary(mut parser, mut store, .Lt, size, limit, .Bool, span)?
+    let filler = add_text(mut parser, mut store, pad, span)?
+    let facts = facts_of(parser, present)
+    facts.weight += 3
+    facts.width = width
+    let range = store.push_expr_list([present, limit, filler])
+    let padded = add_node(mut parser, mut store, .Pad { args: range, is_left: alignment == "right" }, facts, span)?
+    add_case(mut parser, mut store, [bloodglot.ir.CaseBranch { when_expr: is_short, then_expr: padded }], present, span)?
+}
+

@@ -1,0 +1,621 @@
+/// End-to-end pure compiler pipeline orchestrating parsing, lineage, fingerprinting, lowering, and emission.
+namespace bloodglot.pipeline
+
+/// Optional column type binding supplied by the caller for typed disambiguation.
+pub struct ColumnType {
+    pub name: str
+    pub type_sql: str
+}
+
+/// Table name in source dialect syntax with its columns in order, supplied by the caller for lineage.
+pub struct TableSchema {
+    pub name: str
+    pub columns: Vec<str>
+}
+
+/// End-to-end compilation request consumed by pure pipeline, C-ABI, Wasm32, and CLI entrypoints.
+pub struct Request {
+    pub mode: str
+    pub source_lang: str
+    pub target_dialect: bloodglot.dialect.Kind
+    pub text: str
+    pub rtrim_comparisons: bool
+    pub collapse_tabs: bool
+    pub max_depth: u32
+    pub param_names: Vec<str>
+    pub secret_param_names: Vec<str>
+    pub column_types: Vec<ColumnType>
+    pub schemas: Vec<TableSchema> = []
+    pub strict_collation: bool = false
+    pub max_input_bytes: u64 = bloodglot.ir.MAX_INPUT_BYTES
+    pub allow_unverified_target: bool = false
+}
+
+/// Returns a default SQL statement compilation request.
+pub fn Request.sql(source_dialect: str, target_dialect: bloodglot.dialect.Kind, text: str) -> Request {
+    Request {
+        mode: "stmt"
+        source_lang: source_dialect.clone()
+        target_dialect
+        text: text.clone()
+        rtrim_comparisons: false
+        collapse_tabs: true
+        max_depth: 256
+        param_names: []
+        secret_param_names: []
+        column_types: []
+        max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES
+    }
+}
+
+/// Actionable summary of an unresolved relational stage emitted under NeedsStage.
+@derive(Eq, Show)
+pub struct StageSummary {
+    pub stage_id: u32
+    pub kind: str
+    pub relation: str
+    pub key_sql: str
+    pub default_sql: str
+    pub return_sql: str = ""
+    pub span_start: u32 = 0
+    pub span_end: u32 = 0
+}
+
+/// Lineage of one output column, with proven inputs kept apart from unresolved names.
+@derive(Eq, Show)
+pub struct OutputSummary {
+    pub name: str
+    pub kind: str
+    pub inputs: Vec<str>
+    pub unresolved: Vec<str>
+    pub missing: Vec<str>
+    pub excluded: Vec<str>
+}
+
+/// Per-statement classification, status, SQL, fingerprint, source location, and lineage facts.
+@derive(Eq, Show)
+pub struct StatementSummary {
+    pub kind: str
+    pub target: str
+    pub status: str = "compiled"
+    pub reason_code: str = ""
+    pub span_start: u32 = 0
+    pub span_end: u32 = 0
+    pub line: u32 = 1
+    pub col: u32 = 1
+    pub sql: str = ""
+    pub fingerprint_sha256: str = ""
+    pub physical_tables: Vec<str> = []
+    pub used_columns: Vec<str> = []
+    pub row_columns: Vec<str> = []
+    pub outputs: Vec<OutputSummary> = []
+}
+
+/// Complete structured output from a compilation run.
+pub struct Outcome {
+    pub status: bloodglot.ir.FrontendStatus
+    pub sql: str
+    pub statements: Vec<StatementSummary>
+    pub table_functions: Vec<TableFunctionSummary>
+    pub fingerprint_sha256: str
+    pub fingerprint_blake3: str
+    pub physical_tables: Vec<str>
+    pub used_columns: Vec<str>
+    pub row_columns: Vec<str>
+    pub row_tables: Vec<str>
+    pub outputs: Vec<OutputSummary>
+    pub stages: Vec<StageSummary>
+    pub reason_code: bloodglot.ir.ReasonCode
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub line_index: bloodglot.ir.LineIndex
+}
+
+/// Converts ASCII uppercase letters in text to lowercase.
+priv fn ascii_lower(text: view str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Maps a request mode string to its syntax ParseTarget.
+priv fn parse_target_from_mode(mode: view str) -> bloodglot.syntax.ParseTarget {
+    match ascii_lower(mode) {
+        "expr" | "expression" => .Expr,
+        "datatype" | "type" => .DataType,
+        "table" => .Table,
+        "column" => .Column,
+        _ => .Stmt,
+    }
+}
+
+/// Converts a lineage OutputColumn into its serializable OutputSummary form.
+priv fn summarize_output(output: bloodglot.lineage.OutputColumn) -> OutputSummary {
+    let missing = if output.provenance is .Missing { missing: names, .. } { names.clone() } else { Vec.with_capacity<str>(0) }
+    let (kind, inputs, unresolved): (str, Vec<str>, Vec<str>) = match output.provenance {
+        .Exact { table, column } => ("exact", ["$table.$column"], []),
+        .Derived { inputs } => ("derived", inputs.clone(), []),
+        .Partial { inputs, unresolved } => ("partial", inputs.clone(), unresolved.clone()),
+        .Missing { inputs, unresolved, .. } => ("missing", inputs.clone(), unresolved.clone()),
+        .Ambiguous { candidates } => ("ambiguous", [], candidates.clone()),
+        .UnexpandedStar { relation } => ("star", [], ["$relation.*"]),
+        .ExternalParam { name } => ("param", [], [name.clone()]),
+        .NoColumns => ("no_columns", [], []),
+        .Unknown => ("unknown", [], []),
+    }
+    OutputSummary { name: output.name.clone(), kind, inputs, unresolved, missing, excluded: output.excluded.clone() }
+}
+
+/// Extracts statement kind and normalized target object name for one IR statement.
+priv fn statement_kind_and_target(
+    store: bloodglot.ir.Store,
+    stmt_id: bloodglot.ir.StmtId,
+    spec: bloodglot.dialect.Spec,
+) -> (str, str) {
+    match store.stmt_at(stmt_id) {
+        .Some(.Write { spec_idx, .. }) | .Some(.CreateNamespace { spec_idx }) => {
+            if store.write_spec_at(spec_idx) is .Some(written) {
+                return (written.kind.as_str(), bloodglot.resolve.scan_name(store, written.target, spec))
+            }
+            ("unsupported", "")
+        },
+        .Some(.CreateFunction { spec_idx }) => {
+            if store.function_spec_at(spec_idx) is .Some(fn_spec) {
+                return ("create_function", bloodglot.resolve.scan_name(store, fn_spec.target, spec))
+            }
+            ("unsupported", "")
+        },
+        .Some(.Query { .. }) => ("query", ""),
+        .Some(.ExprFragment { .. }) => ("expression", ""),
+        .Some(.TypeFragment { .. }) => ("type", ""),
+        .Some(.TableFragment { .. }) => ("table", ""),
+        _ => ("unsupported", ""),
+    }
+}
+
+/// Builds a FailedClosed Outcome when compilation fails before any IR statements exist.
+priv fn failed_outcome(
+    move diags: Vec<bloodglot.ir.Diagnostic>,
+    fallback: bloodglot.ir.ReasonCode,
+    move line_index: bloodglot.ir.LineIndex,
+) -> Outcome {
+    let out_diags = move diags
+    if out_diags.is_empty() {
+        out_diags.push(bloodglot.ir.Diagnostic {
+            code: fallback
+            span: bloodglot.ir.Span.new(0, 0)
+            message: "compilation failed closed"
+        })
+    }
+    let code = out_diags[0].code
+    Outcome {
+        status: .FailedClosed
+        sql: ""
+        statements: []
+        table_functions: []
+        fingerprint_sha256: ""
+        fingerprint_blake3: ""
+        physical_tables: []
+        used_columns: []
+        row_columns: []
+        row_tables: []
+        outputs: []
+        stages: []
+        reason_code: code
+        diagnostics: out_diags
+        line_index
+    }
+}
+
+/// Builds a schema catalog from caller-supplied TableSchema declarations.
+priv fn build_catalog(
+    schemas: Vec<TableSchema>,
+    source_spec: bloodglot.dialect.Spec,
+    key: std.crypto.SipKey,
+) -> Result<bloodglot.lineage.Catalog, str> {
+    let catalog = bloodglot.lineage.Catalog.with_key(key)
+    for schema in schemas {
+        catalog.add_table(schema.name, schema.columns, source_spec)?
+    }
+    .Ok(catalog)
+}
+
+/// Finds the first diagnostic reason code whose span falls inside a statement byte span.
+priv fn primary_reason_in_span(
+    diags: Vec<bloodglot.ir.Diagnostic>,
+    span: bloodglot.ir.Span,
+    fallback: bloodglot.ir.ReasonCode,
+) -> str {
+    for diag in diags {
+        if diag.span.start >= span.start && diag.span.start <= span.end {
+            return diag.code.as_str()
+        }
+    }
+    fallback.as_str()
+}
+
+/// Sorts a UniqueStrs collection into a deterministic deduplicated vector.
+priv fn sorted_unique(move items: bloodglot.ir.UniqueStrs) -> Vec<str> {
+    let vec = items.into_vec()
+    vec.sort()
+    vec
+}
+
+/// Builds the fail-closed diagnostic emitted when a source-only SQL dialect is targeted without opt-in.
+pub fn unverified_target_message(target: bloodglot.dialect.Kind) -> str {
+    "target dialect '${target.as_str()}' is source-only and not verified against a live engine; verified targets are databricks, duckdb, spark, and snowflake (pass --allow-unverified-target or allow_unverified_target to emit unverified SQL)"
+}
+
+/// Runs target lowering and emission for one parsed statement, returning (status, reason_code, sql).
+priv fn lower_and_emit_statement(
+    mut store: bloodglot.ir.Store,
+    sid: bloodglot.ir.StmtId,
+    phase: ParsePhase,
+    target_spec: bloodglot.dialect.Spec,
+    rewrite_opts: bloodglot.rewrite.Options,
+    col_schema: std.SecureMap<str, bloodglot.ir.DataType>,
+    stage_failed: bool,
+    target_blocked: bool,
+    mut all_errors: Vec<bloodglot.ir.Diagnostic>,
+    mut all_warnings: Vec<bloodglot.ir.Diagnostic>,
+) -> (str, str, str) {
+    if target_blocked {
+        return ("failed_closed", "unsupported_dialect", "")
+    }
+    if !phase.is_sql && phase.frontend_status == .FailedClosed {
+        let code = if !phase.diagnostics.is_empty() { phase.diagnostics[0].code.as_str() } else { "parse_unexpected_token" }
+        return ("failed_closed", code, "")
+    }
+    if stage_failed {
+        let code = if !all_errors.is_empty() { all_errors[0].code.as_str() } else { "limit_output_nodes" }
+        return ("failed_closed", code, "")
+    }
+    let stmt_warnings = Vec.with_capacity<bloodglot.ir.Diagnostic>(0)
+    let stmt_errors = Vec.with_capacity<bloodglot.ir.Diagnostic>(0)
+    let lowered = bloodglot.rewrite.rewrite_stmt_collecting(mut store, sid, rewrite_opts, col_schema, mut stmt_warnings, mut stmt_errors)
+    for w in stmt_warnings { all_warnings.push(w.clone()) }
+    if !stmt_errors.is_empty() {
+        let code = stmt_errors[0].code.as_str()
+        for e in stmt_errors { all_errors.push(e.clone()) }
+        return ("failed_closed", code, "")
+    }
+    let buf = std.bytes.Bytes.with_capacity(128)
+    match bloodglot.emit.emit_stmt_into(store, lowered, target_spec, mut buf) {
+        .Ok(()) => {
+            if phase.is_sql {
+                ("compiled", "", buf.to_str() ?? "")
+            } else {
+                let reason = if phase.frontend_status == .NeedsStage { phase.extra_reason.as_str() } else { "" }
+                (phase.frontend_status.as_str(), reason, buf.to_str() ?? "")
+            }
+        },
+        .Err(ediag) => {
+            let code = ediag.code.as_str()
+            all_errors.push(ediag)
+            ("failed_closed", code, "")
+        },
+    }
+}
+
+/// Evaluates one parsed IR statement for lineage, fingerprint, lowering, and target SQL emission.
+priv fn evaluate_statement(
+    mut store: bloodglot.ir.Store,
+    sid: bloodglot.ir.StmtId,
+    phase: ParsePhase,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    catalog: bloodglot.lineage.Catalog,
+    rewrite_opts: bloodglot.rewrite.Options,
+    col_schema: std.SecureMap<str, bloodglot.ir.DataType>,
+    line_index: bloodglot.ir.LineIndex,
+    stage_failed: bool,
+    target_blocked: bool,
+    stage_tables: Vec<str>,
+    stage_cols: Vec<str>,
+    mut all_physical: bloodglot.ir.UniqueStrs,
+    mut all_used: bloodglot.ir.UniqueStrs,
+    mut all_row_cols: bloodglot.ir.UniqueStrs,
+    mut all_row_tables: bloodglot.ir.UniqueStrs,
+    mut all_outputs: Vec<OutputSummary>,
+    mut all_errors: Vec<bloodglot.ir.Diagnostic>,
+    mut all_warnings: Vec<bloodglot.ir.Diagnostic>,
+) -> StatementSummary {
+    let (kind, target) = statement_kind_and_target(store, sid, source_spec)
+    let span = store.stmt_spans.get_cloned(sid.index()) ?? bloodglot.ir.Span.new(0, 0)
+    let loc = line_index.locate(span.start)
+
+    if store.stmt_at(sid) is .Some(.Unsupported { .. }) {
+        return StatementSummary {
+            kind: "unsupported"
+            target: ""
+            status: "failed_closed"
+            reason_code: primary_reason_in_span(phase.diagnostics, span, .UnsupportedStatement)
+            span_start: span.start
+            span_end: span.end
+            line: loc.line
+            col: loc.col
+        }
+    }
+
+    let report = bloodglot.lineage.extract_stmt_with_catalog(store, sid, source_spec, catalog)
+    let stmt_tables = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    let stmt_used = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    let stmt_row_cols = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    stmt_tables.extend(report.physical_tables)
+    stmt_used.extend(report.used_columns)
+    stmt_row_cols.extend(report.row_columns)
+    if !phase.is_sql {
+        stmt_tables.extend(stage_tables)
+        stmt_used.extend(stage_cols)
+    }
+
+    all_physical.extend(report.physical_tables)
+    all_used.extend(report.used_columns)
+    all_row_cols.extend(report.row_columns)
+    all_row_tables.extend(report.row_tables)
+    let stmt_outputs = Vec.with_capacity<OutputSummary>(report.outputs.len())
+    for output in report.outputs {
+        let summarized = summarize_output(output)
+        all_outputs.push(summarized.clone())
+        stmt_outputs.push(summarized)
+    }
+
+    let stmt_fp = if !phase.is_sql && phase.frontend_status == .FailedClosed {
+        ""
+    } else {
+        let fp_stages = if phase.is_sql { Vec.with_capacity<bloodglot.ir.StageRequirement>(0) } else { phase.raw_stages.clone() }
+        bloodglot.ir.fingerprint_program_sha256(store, [sid], fp_stages, source_spec.ident_folding, source_spec.quoted_ident_case_sensitive)
+    }
+
+    let (stmt_status, stmt_reason, stmt_sql) = lower_and_emit_statement(
+        mut store, sid, phase, target_spec, rewrite_opts, col_schema, stage_failed, target_blocked, mut all_errors, mut all_warnings
+    )
+
+    StatementSummary {
+        kind
+        target
+        status: stmt_status
+        reason_code: stmt_reason
+        span_start: span.start
+        span_end: span.end
+        line: loc.line
+        col: loc.col
+        sql: stmt_sql
+        fingerprint_sha256: stmt_fp
+        physical_tables: sorted_unique(move stmt_tables)
+        used_columns: sorted_unique(move stmt_used)
+        row_columns: sorted_unique(move stmt_row_cols)
+        outputs: stmt_outputs
+    }
+}
+
+/// Assembles the final Outcome enforcing the top-level all-or-nothing SQL safety invariant.
+priv fn build_final_outcome(
+    phase: ParsePhase,
+    move statements: Vec<StatementSummary>,
+    move table_functions: Vec<TableFunctionSummary>,
+    move fp_sha256: str,
+    move fp_blake3: str,
+    move physical_tables: bloodglot.ir.UniqueStrs,
+    move used_columns: bloodglot.ir.UniqueStrs,
+    move row_columns: bloodglot.ir.UniqueStrs,
+    move row_tables: bloodglot.ir.UniqueStrs,
+    move outputs: Vec<OutputSummary>,
+    move stages: Vec<StageSummary>,
+    move all_errors: Vec<bloodglot.ir.Diagnostic>,
+    move all_warnings: Vec<bloodglot.ir.Diagnostic>,
+    move line_index: bloodglot.ir.LineIndex,
+) -> Outcome {
+    let any_failed = !all_errors.is_empty() || phase.stmt_ids.is_empty()
+    if any_failed {
+        let out_errors = move all_errors
+        if out_errors.is_empty() {
+            out_errors.push(bloodglot.ir.Diagnostic {
+                code: .ParseUnexpectedToken
+                span: bloodglot.ir.Span.new(0, 0)
+                message: "compilation failed closed"
+            })
+        }
+        let primary_code = out_errors[0].code
+        return Outcome {
+            status: .FailedClosed
+            sql: ""
+            statements
+            table_functions
+            fingerprint_sha256: fp_sha256
+            fingerprint_blake3: fp_blake3
+            physical_tables: sorted_unique(move physical_tables)
+            used_columns: sorted_unique(move used_columns)
+            row_columns: sorted_unique(move row_columns)
+            row_tables: sorted_unique(move row_tables)
+            outputs
+            stages
+            reason_code: primary_code
+            diagnostics: out_errors
+            line_index
+        }
+    }
+
+    let out_buf = std.bytes.Bytes.with_capacity(128)
+    for idx in 0..statements.len() {
+        if idx > 0 { out_buf.push_str(";\n") }
+        out_buf.push_str(statements[idx].sql)
+    }
+
+    Outcome {
+        status: phase.frontend_status
+        sql: out_buf.to_str() ?? ""
+        statements
+        table_functions
+        fingerprint_sha256: fp_sha256
+        fingerprint_blake3: fp_blake3
+        physical_tables: sorted_unique(move physical_tables)
+        used_columns: sorted_unique(move used_columns)
+        row_columns: sorted_unique(move row_columns)
+        row_tables: sorted_unique(move row_tables)
+        outputs
+        stages
+        reason_code: phase.extra_reason
+        diagnostics: all_warnings
+        line_index
+    }
+}
+
+/// Resolves the SQL dialect kind for a source language name, mapping Tier 3 frontends to DuckDb.
+priv fn resolve_source_kind(lang: view str, expr_frontend: Option<ExpressionFrontend>) -> Result<bloodglot.dialect.Kind, bloodglot.ir.Diagnostic> {
+    if expr_frontend.is_some() { return .Ok(.DuckDb) }
+    if bloodglot.dialect.Kind.from_name(lang) is .Some(kind) { return .Ok(kind) }
+    .Err(bloodglot.ir.Diagnostic {
+        code: .UnsupportedDialect
+        span: bloodglot.ir.Span.new(0, 0)
+        message: "unsupported source dialect or language: $lang"
+    })
+}
+
+/// Summarizes all FROM table functions recorded in the IR store.
+priv fn summarize_table_functions(store: bloodglot.ir.Store, source_spec: bloodglot.dialect.Spec) -> Vec<TableFunctionSummary> {
+    let table_functions = Vec.with_capacity<TableFunctionSummary>(store.table_functions.len())
+    for index in 0..store.table_functions.len() {
+        if summarize_table_function(store, index.to_u32(), source_spec) is .Some(summary) { table_functions.push(summary) }
+    }
+    table_functions
+}
+
+/// Evaluates all parsed statements and stages into a final Outcome.
+priv fn evaluate_parsed_phase(
+    mut store: bloodglot.ir.Store,
+    phase: ParsePhase,
+    req: Request,
+    source_kind: bloodglot.dialect.Kind,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    catalog: bloodglot.lineage.Catalog,
+    col_schema: std.SecureMap<str, bloodglot.ir.DataType>,
+    move line_index: bloodglot.ir.LineIndex,
+    key: std.crypto.SipKey,
+) -> Outcome {
+    let (fp_sha256, fp_blake3) = if phase.all_parsed_cleanly {
+        (
+            bloodglot.ir.fingerprint_program_sha256(store, phase.stmt_ids, phase.raw_stages, source_spec.ident_folding, source_spec.quoted_ident_case_sensitive),
+            bloodglot.ir.fingerprint_program_blake3(store, phase.stmt_ids, phase.raw_stages, source_spec.ident_folding, source_spec.quoted_ident_case_sensitive),
+        )
+    } else {
+        ("", "")
+    }
+    let rewrite_opts = bloodglot.rewrite.Options {
+        source_dialect: source_kind
+        target_dialect: req.target_dialect
+        rtrim_comparisons: req.rtrim_comparisons
+        budget_limit: 0
+        native_passthrough: phase.is_sql && source_kind == req.target_dialect
+        reads_sql: phase.is_sql
+        strict_collation: req.strict_collation
+    }
+    let physical_tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let used_columns = bloodglot.ir.UniqueStrs.with_key(key)
+    let row_columns = bloodglot.ir.UniqueStrs.with_key(key)
+    let row_tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let outputs = Vec.with_capacity<OutputSummary>(0)
+    let statements = Vec.with_capacity<StatementSummary>(phase.stmt_ids.len())
+    let table_functions = summarize_table_functions(store, source_spec)
+
+    let target_blocked = !req.target_dialect.is_supported_target() && !req.allow_unverified_target
+    let all_errors = Vec.with_capacity<bloodglot.ir.Diagnostic>(phase.diagnostics.len() + 1)
+    if target_blocked {
+        all_errors.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedDialect
+            span: bloodglot.ir.Span.new(0, 0)
+            message: unverified_target_message(req.target_dialect)
+        })
+    }
+    for diag in phase.diagnostics { all_errors.push(diag.clone()) }
+    let all_warnings = Vec.with_capacity<bloodglot.ir.Diagnostic>(0)
+    let stage_errors = Vec.with_capacity<bloodglot.ir.Diagnostic>(0)
+    let stages = summarize_stages(
+        mut store, phase.raw_stages, phase.is_atl, source_spec, target_spec,
+        rewrite_opts, col_schema, target_blocked, mut physical_tables, mut used_columns, mut stage_errors
+    )
+    for se in stage_errors { all_errors.push(se.clone()) }
+    if !phase.is_sql && phase.stmt_ids.is_empty() { collect_store_expr_columns(store, source_spec, mut used_columns) }
+
+    let stage_tables_vec = physical_tables.items_view().to_vec()
+    let stage_cols_vec = used_columns.items_view().to_vec()
+    let stage_failed = !stage_errors.is_empty()
+    for sid in phase.stmt_ids {
+        statements.push(evaluate_statement(
+            mut store, sid, phase, source_spec, target_spec, catalog, rewrite_opts, col_schema,
+            line_index, stage_failed, target_blocked, stage_tables_vec, stage_cols_vec,
+            mut physical_tables, mut used_columns, mut row_columns, mut row_tables,
+            mut outputs, mut all_errors, mut all_warnings
+        ))
+    }
+    if !target_blocked && bloodglot.ir.verify_ir(store) is .Err(vdiag) { all_errors.push(vdiag) }
+
+    build_final_outcome(
+        phase, move statements, move table_functions, move fp_sha256, move fp_blake3,
+        move physical_tables, move used_columns, move row_columns, move row_tables,
+        move outputs, move stages, move all_errors, move all_warnings, move line_index
+    )
+}
+
+/// Runs the full pure compiler pipeline with an explicit SipHash key and IR verification.
+pub fn compile_with_key(req: Request, key: std.crypto.SipKey) -> Outcome {
+    let line_index = bloodglot.ir.LineIndex.build(req.text)
+    let input_limit = bloodglot.ir.effective_max_input_bytes(req.max_input_bytes)
+    if req.text.len() > input_limit {
+        let diag = bloodglot.ir.Diagnostic {
+            code: .LimitInput
+            span: bloodglot.ir.Span.new(0, 0)
+            message: "input size ${req.text.len()} bytes exceeds maximum limit of $input_limit bytes"
+        }
+        return failed_outcome([move diag], .LimitInput, move line_index)
+    }
+
+    let store = bloodglot.ir.Store.with_key(key)
+    let lang = ascii_lower(req.source_lang)
+    let depth_limit = if req.max_depth == 0 || req.max_depth > 256 { 256u32 } else { req.max_depth }
+    let target_spec = bloodglot.dialect.spec_for(req.target_dialect)
+    let expr_frontend = ExpressionFrontend.from_name(lang)
+    let source_kind_res = resolve_source_kind(lang, expr_frontend)
+    let .Ok(source_kind) = source_kind_res else {
+        let diag = source_kind_res.err() ?? bloodglot.ir.Diagnostic { code: .UnsupportedDialect, span: bloodglot.ir.Span.new(0, 0), message: "unsupported source dialect" }
+        return failed_outcome([move diag], .UnsupportedDialect, move line_index)
+    }
+
+    let source_spec = bloodglot.dialect.spec_for(source_kind)
+    let schema_res = build_column_schema(req.column_types, source_spec, depth_limit, key)
+    let .Ok(col_schema) = schema_res else {
+        return failed_outcome([schema_res.err() ?? invalid_column_types()], .TypeUnsupported, move line_index)
+    }
+
+    let phase = if expr_frontend is .Some(fe) {
+        parse_expression_frontend(mut store, fe, req, col_schema, depth_limit, input_limit)
+    } else {
+        parse_sql_source(mut store, source_kind, req, depth_limit, input_limit)
+    }
+    if bloodglot.ir.verify_ir(store) is .Err(vdiag) {
+        let code = vdiag.code
+        return failed_outcome([move vdiag], code, move line_index)
+    }
+    let catalog_result = build_catalog(req.schemas, source_spec, key)
+    let .Ok(catalog) = catalog_result else {
+        let message = catalog_result.err() ?? "invalid schemas"
+        return failed_outcome([bloodglot.ir.Diagnostic { code: .InvalidRequest, span: bloodglot.ir.Span.new(0, 0), message }], .InvalidRequest, move line_index)
+    }
+
+    evaluate_parsed_phase(
+        mut store, phase, req, source_kind, source_spec, target_spec,
+        catalog, col_schema, move line_index, key
+    )
+}
+
+/// Runs the full pure compiler pipeline with a deterministic SipHash key.
+pub fn compile(req: Request) -> Outcome {
+    let key = std.crypto.SipKey.from_bytes([
+        0x62, 0x6c, 0x6f, 0x6f, 0x64, 0x67, 0x6c, 0x6f,
+        0x74, 0x5f, 0x70, 0x69, 0x70, 0x65, 0x5f, 0x31
+    ])
+    compile_with_key(req, key)
+}

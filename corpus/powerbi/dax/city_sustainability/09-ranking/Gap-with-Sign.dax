@@ -1,0 +1,9 @@
+-- Measure: Gap with Sign
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR Gap = [Gap Absolute]
+VAR Sign = IF(Gap >= 0, "+", "")
+RETURN
+Sign & FORMAT(Gap, "0.0")

@@ -1,0 +1,26 @@
+-- Measure: Analysis - Years Above Avg (Transit)
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR CitySelected = SELECTEDVALUE('City Lookup'[City])
+
+VAR YearsAbove = 
+    COUNTROWS(
+        FILTER(
+            VALUES('City Metrics'[Year]),
+            VAR CityScore = 
+                CALCULATE(
+                    [Avg Transit Score],
+                    'City Lookup'[City] = CitySelected
+                )
+            VAR GlobalAvg = 
+                CALCULATE(
+                    [Avg Transit Score],
+                    ALL('City Lookup'[City])
+                )
+            RETURN CityScore > GlobalAvg
+        )
+    )
+
+RETURN YearsAbove

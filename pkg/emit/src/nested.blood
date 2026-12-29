@@ -1,0 +1,166 @@
+/// Emission helpers for nested types, list/struct literals, subscripts, and membership.
+namespace bloodglot.emit
+
+/// Pushes a dialect-formatted STRUCT/ROW/OBJECT type definition onto the worklist.
+priv fn push_struct_type(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    fields: bloodglot.ir.ListRange,
+    style: bloodglot.dialect.NestedTypeStyle,
+    spec: bloodglot.dialect.Spec,
+) {
+    work.push(.Text { text: if style == .Angle { ">" } else { ")" } })
+    let start = fields.start.to_u64()
+    loop (rem: u64 = fields.len.to_u64()) {
+        if rem == 0 { break }
+        let field = store.struct_fields[start + rem - 1]
+        work.push(.DataType { id: field.dtype })
+        work.push(.Text { text: if bloodglot.dialect.struct_field_uses_colon(spec.kind) { ": " } else { " " } })
+        work.push(.Ident { symbol: field.name, quoted: field.quoted })
+        if rem > 1 { work.push(.Text { text: ", " }) }
+        continue(rem - 1)
+    }
+    work.push(.Text { text: if style == .Angle { "<" } else { "(" } })
+    work.push(.Text { text: bloodglot.dialect.struct_type_name(spec.kind) })
+}
+
+/// Pushes a nested or native type onto the worklist, returning false for scalar types.
+priv fn push_nested_type(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    dtype: bloodglot.ir.DataType,
+    spec: bloodglot.dialect.Spec,
+) -> bool {
+    let style = bloodglot.dialect.nested_type_style(spec.kind)
+    match dtype {
+        .Native { name } => { work.push(.RawIdent { symbol: name }) },
+        .List { element } => {
+            if style == .Suffix {
+                work.push(.Text { text: "[]" })
+                work.push(.DataType { id: element })
+            } else {
+                work.push(.Text { text: if style == .Angle { ">" } else { ")" } })
+                work.push(.DataType { id: element })
+                work.push(.Text { text: if style == .Angle { "ARRAY<" } else { "ARRAY(" } })
+            }
+        },
+        .FixedList { element, size } => {
+            work.push(.Text { text: "[$size]" })
+            work.push(.DataType { id: element })
+        },
+        .Map { key, value } => {
+            work.push(.Text { text: if style == .Angle { ">" } else { ")" } })
+            work.push(.DataType { id: value })
+            work.push(.Text { text: ", " })
+            work.push(.DataType { id: key })
+            work.push(.Text { text: if style == .Angle { "MAP<" } else { "MAP(" } })
+        },
+        .Struct { fields } => { push_struct_type(store, mut work, fields, style, spec) },
+        _ => { return false },
+    }
+    true
+}
+
+/// Pushes an ARRAY/list literal onto the worklist using the target dialect's syntax.
+priv fn push_list_literal(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    items: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) {
+    let is_function = spec.kind == .Databricks || spec.kind == .Spark || spec.kind == .Hive
+    work.push(.Text { text: if is_function { ")" } else { "]" } })
+    push_comma_exprs(store, mut work, items)
+    let open = if is_function {
+        "ARRAY("
+    } else if bloodglot.dialect.has_bracket_lists(spec.kind) {
+        "["
+    } else {
+        "ARRAY["
+    }
+    work.push(.Text { text: open })
+}
+
+/// Pushes a brace-delimited struct or map literal onto the worklist.
+priv fn push_brace_literal(
+    store: bloodglot.ir.Store,
+    mut work: Vec<Work>,
+    entries: bloodglot.ir.ListRange,
+    is_map: bool,
+) {
+    work.push(.Text { text: "}" })
+    let start = entries.start.to_u64()
+    loop (rem: u64 = entries.len.to_u64()) {
+        if rem < 2 { break }
+        work.push(.Expr { id: store.expr_lists[start + rem - 1], parent_prec: 0 })
+        work.push(.Text { text: ": " })
+        work.push(.Expr { id: store.expr_lists[start + rem - 2], parent_prec: 0 })
+        if rem > 2 { work.push(.Text { text: ", " }) }
+        continue(rem - 2)
+    }
+    work.push(.Text { text: if is_map { "MAP {" } else { "{" } })
+}
+
+/// Reports whether an expression needs parentheses before a postfix `.` or `[...]`.
+priv fn needs_postfix_parens(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(id) {
+        .Some(.Unary { .. } | .Case { .. } | .Interval { .. } | .Collate { .. } | .Window { .. } | .AggFilter { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Pushes the base expression of a postfix field access or subscript.
+priv fn push_postfix_operand(store: bloodglot.ir.Store, mut work: Vec<Work>, id: bloodglot.ir.ExprId) {
+    let wrap = needs_postfix_parens(store, id)
+    if wrap { work.push(.Text { text: ")" }) }
+    work.push(.Expr { id, parent_prec: if wrap { 0 } else { 90 } })
+    if wrap { work.push(.Text { text: "(" }) }
+}
+
+/// Pushes an index or slice subscript access onto the worklist.
+priv fn push_subscript(store: bloodglot.ir.Store, mut work: Vec<Work>, access: bloodglot.ir.SubscriptSpec) {
+    work.push(.Text { text: "]" })
+    if access.is_slice {
+        if !access.step.is_none() {
+            work.push(.Expr { id: access.step, parent_prec: 0 })
+            work.push(.Text { text: if access.upper.is_none() { "-:" } else { ":" } })
+        }
+        if !access.upper.is_none() { work.push(.Expr { id: access.upper, parent_prec: 0 }) }
+        work.push(.Text { text: ":" })
+    }
+    if !access.lower.is_none() { work.push(.Expr { id: access.lower, parent_prec: 0 }) }
+    work.push(.Text { text: "[" })
+    push_postfix_operand(store, mut work, access.expr)
+}
+
+/// Pushes an `element IN list` binary membership expression onto the worklist.
+priv fn push_membership(
+    mut work: Vec<Work>,
+    element: bloodglot.ir.ExprId,
+    list: bloodglot.ir.ExprId,
+    parent_prec: u8,
+) {
+    let need_parens = op_prec(.InList) < parent_prec
+    if need_parens { work.push(.Text { text: ")" }) }
+    work.push(.Expr { id: list, parent_prec: op_prec(.InList) + 1 })
+    work.push(.Text { text: " IN " })
+    work.push(.Expr { id: element, parent_prec: op_prec(.InList) })
+    if need_parens { work.push(.Text { text: "(" }) }
+}
+
+/// Pushes a `STRUCT(val AS field, ...)` literal onto the worklist.
+priv fn push_aliased_struct(store: bloodglot.ir.Store, mut work: Vec<Work>, entries: bloodglot.ir.ListRange) {
+    work.push(.Text { text: ")" })
+    let start = entries.start.to_u64()
+    loop (rem: u64 = entries.len.to_u64()) {
+        if rem < 2 { break }
+        if store.expr_at(store.expr_lists[start + rem - 2]) is .Some(.StringLit { text, .. }) {
+            work.push(.Ident { symbol: text, quoted: false })
+            work.push(.Text { text: " AS " })
+        }
+        work.push(.Expr { id: store.expr_lists[start + rem - 1], parent_prec: 0 })
+        if rem > 2 { work.push(.Text { text: ", " }) }
+        continue(rem - 2)
+    }
+    work.push(.Text { text: "STRUCT(" })
+}

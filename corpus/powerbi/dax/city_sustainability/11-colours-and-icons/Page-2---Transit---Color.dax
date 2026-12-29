@@ -1,0 +1,13 @@
+-- Measure: Page 2 - Transit - Color
+-- Report: City Sustainability Scorecard (Power BI World Championship 2026 (Round I))
+-- Table: _Measures
+
+
+VAR TrendValue = [Analysis - Trend Direction (Transit)]
+RETURN
+    SWITCH(
+        TrendValue,
+        "improving", "#4A9B9B",
+        "declining", "#C75B5B",
+        "#666666"
+    )
