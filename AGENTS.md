@@ -1,6 +1,6 @@
 # bloodglot
 
-`bloodglot` is an MIT-licensed pure-Blood (`v0.0.26`) multi-dialect SQL and legacy expression compiler, scope resolver, lineage extractor, AST fingerprinter, C11 shared library, and freestanding WebAssembly module targeting Databricks, DuckDB, Spark, and Snowflake. Python in `tests/` and `benchmarks/` is the external differential test and benchmark harness only and must never become a shipped runtime package; read [docs/architecture.md](docs/architecture.md) for architecture decisions.
+`bloodglot` is an MIT-licensed pure-Blood (`v0.0.26`) multi-dialect SQL and legacy expression compiler, scope resolver, lineage extractor, AST fingerprinter, C11 shared library, and freestanding WebAssembly module targeting Databricks, DuckDB, Spark, and Snowflake. Python in `tests/` and `benchmarks/` is the external differential test and benchmark harness only and must never become a shipped runtime package (see [docs/architecture.md](docs/architecture.md) for architecture decisions).
 
 ## Package Layer DAG
 
@@ -46,7 +46,7 @@ Preserve the strict downward dependency graph. Higher layers may import lower la
 
 ## Verification
 
-- Run native `blood` commands (`blood check`, `blood lint --dead`, `blood test`, `blood test --fuzz 5s`) during development, and run `just check` before considering any change finished. The `just check` gate runs `blood check`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just corpus-verify`, and `just pytest`.
+- Run native `blood` commands (`blood check`, `blood lint --dead`, `blood test`, `blood test --fuzz 5s`) during development, and run `just check` before considering any change finished. The `just check` gate runs `blood check`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just corpus-verify`, `just coverage-check`, and `just pytest`.
 - Differential tests against reference engines (`sqlglot[c]`, DuckDB live execution, PySpark via `just pytest-spark`, independent vendor reference evaluators in `tests/`, and recorded Databricks and Snowflake snapshots) verify AST parsing, lineage, and value semantics outside the compiler.
 - Never store client company names, client paths, report IDs, or client object names anywhere in this repository.
 
@@ -54,14 +54,14 @@ Preserve the strict downward dependency graph. Higher layers may import lower la
 
 | Trap | Required Pattern |
 |---|---|
-| `std.SecureMap.new()` needs `.Random` | Use `std.SecureMap.with_key(key)` in `caps: []` packages; pass `SipKey.random()` from host entrypoints. |
+| `std.SecureMap.new()` needs `.Random` | Use `std.SecureMap.with_key(key)` in `caps: []` packages and pass `SipKey.random()` from host entrypoints. |
 | `caps: []` allows parametric `needs` | Gate zero-capability purity with `just wasm` (`wasm32-unknown-unknown`). |
 | `@export` requires `ffi.symbols` | Keep `@export` inside `pkg/cabi` with `ffi: Ffi { symbols: ["bloodglot_*"] }`. |
 | `view T` does not auto-deref | Use `get_cloned_str` for `Copy` handles and `Token.SoA.view_of()` slices for indexed token reads. |
 | Lexicon stutter (`lex_stutter_type`) | Avoid repeating the package name inside type names (`ir.Store`, `dialect.Spec`, `emit.Writer`). |
 | `try expr` wraps one error type | Narrow each layer to one error type or handle multiple errors inside `try { ... } catch { ... }`. |
 | `str.clear()` taints pure tests | Reuse `std.bytes.Bytes` with `buf.clear()` in formatting and emit loops. |
-| `std.hash.Blake3` and `std.crypto.Sha256` | Pre-alpha unaudited crypto; use for deterministic AST content fingerprinting only. |
+| `std.hash.Blake3` and `std.crypto.Sha256` | Pre-alpha unaudited crypto used for deterministic AST content fingerprinting only. |
 
 ## Commits
 

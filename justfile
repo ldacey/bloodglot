@@ -28,6 +28,7 @@ check:
     just cabi
     just cli
     just corpus-verify
+    just coverage-check
     just pytest
 
 wasm:
@@ -82,6 +83,15 @@ coverage: cli
         uv run --with pytest --with duckdb --with "sqlglot[c]" python tests/coverage_report.py
     else
         python3 tests/coverage_report.py
+    fi
+
+coverage-check: cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v uv >/dev/null 2>&1; then
+        uv run --with pytest --with duckdb --with "sqlglot[c]" python tests/coverage_report.py --check
+    else
+        python3 tests/coverage_report.py --check
     fi
 
 corpus-verify:

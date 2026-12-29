@@ -17,6 +17,7 @@ just check
 | Freestanding Wasm | `just wasm` | Clang 16+ (`wasm32-unknown-unknown`, zero host imports) |
 | Native targets | `just cabi && just cli` | Clang 16+ |
 | Corpus checksums | `just corpus-verify` | Python 3 (`corpus/corpus_manifest.json` SHA-256 verification) |
+| Coverage freshness | `just coverage-check` | `uv` (checks `docs/coverage.md` against live corpus rates, refreshed via `just coverage`) |
 | Differential tests | `just pytest` | `uv` (or Python `pytest` with `duckdb`, `polars`, and `sqlglot[c]`) |
 
 When changing hot lexing, parsing, resolution, lineage, lowering, or emission code (`pkg/syntax`, `pkg/resolve`, `pkg/lineage`, `pkg/rewrite`, `pkg/emit`, or `pkg/cabi`), run `just bench` to check release throughput and resident memory against `sqlglot` and `sqlglot[c]`.

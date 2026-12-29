@@ -103,7 +103,7 @@ printf '%s\n' \
 
 ## Languages
 
-`bloodglot` supports 25 languages grouped into three tiers. By default, SQL emission targets the 4 target dialects (`databricks`, `duckdb`, `spark`, `snowflake`); targeting one of the 14 source-only SQL dialects returns `unsupported_dialect` while still reporting parsed source lineage and fingerprints unless `--allow-unverified-target` is passed. Run `./build/bloodglot languages` or see [docs/cli-and-language-reference.md](docs/cli-and-language-reference.md#language-catalog) for accepted aliases.
+`bloodglot` supports 25 languages grouped into three tiers. By default, SQL emission targets the 4 target dialects (`databricks`, `duckdb`, `spark`, `snowflake`), while targeting one of the 14 source-only SQL dialects returns `unsupported_dialect` (preserving parsed source lineage and fingerprints) unless `--allow-unverified-target` is passed. Run `./build/bloodglot languages` or see [docs/cli-and-language-reference.md](docs/cli-and-language-reference.md#language-catalog) for accepted aliases.
 
 | Tier | Direction | Modes | Count | Languages |
 |---|---|---|---:|---|

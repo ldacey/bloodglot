@@ -14,7 +14,7 @@ description: >-
 
 ## 1. Pick the Right Surface First
 
-Check `command -v bloodglot` first (or `./build/bloodglot` inside a `bloodglot` checkout; build with `just release` before large batches).
+Check `command -v bloodglot` first (or `./build/bloodglot` inside a `bloodglot` checkout, building with `just release` before large batches).
 
 | Task | Fastest Path | Avoid |
 |---|---|---|
@@ -62,7 +62,7 @@ Build the enclosing SQL query by adding one `LEFT JOIN <relation>` per `lookup_j
 - **Multi-statement SQL scripts (`SET`, `GO`, `EXEC`, `MERGE`, `DECLARE`)**: Top-level `sql` is `""` whenever any statement in a script fails closed. Always check `statements[]` on `failed_closed` script responses: `bloodglot` recovers at top-level `;` and `GO` boundaries, so every supported `SELECT`, `CREATE VIEW`, `CREATE TABLE AS`, `INSERT`, or pure SQL `CREATE FUNCTION` inside the script still carries its own `"status": "compiled"`, target `statement.sql`, 1-based `line` and `col` span, `fingerprint_sha256`, and per-statement lineage.
 - **Lineage on uncompilable queries**: Whenever source parsing succeeds, `failed_closed` responses still populate `physical_tables`, `used_columns`, `row_columns`, `row_tables`, `table_functions` (with file URIs in `locations` for `read_parquet` / `OPENROWSET`), `outputs`, and `fingerprint_sha256`.
 - **Collation and trailing spaces**: Lowering case-insensitive T-SQL or MySQL text comparisons to case-sensitive targets (`duckdb`, `databricks`, `spark`, `snowflake`) returns `"status": "compiled"` with a `"severity": "warning"` entry in `diagnostics[]`. Pass `--strict-collation` (`"strict_collation": true`) to fail closed instead, and pass `--rtrim` (`"rtrim_comparisons": true`) when migrating `PAD SPACE` trailing-space comparison semantics.
-- **Tier 2 target opt-in**: Targeting one of the 14 source-only SQL dialects fails closed with `unsupported_dialect` by default; pass `--allow-unverified-target` (`"allow_unverified_target": true`) only when unverified SQL emission to a Tier 2 dialect is explicitly wanted.
+- **Tier 2 target opt-in**: Targeting one of the 14 source-only SQL dialects fails closed with `unsupported_dialect` by default, so pass `--allow-unverified-target` (`"allow_unverified_target": true`) only when unverified SQL emission to a Tier 2 dialect is explicitly wanted.
 
 ## 3. Columnar Audits with `batch --ipc`
 

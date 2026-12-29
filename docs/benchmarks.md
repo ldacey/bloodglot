@@ -150,14 +150,14 @@ Peak resident set size in an isolated child process running all 294 TPC-DS trans
 
 | Dimension | `bloodglot` | `sqlglot` and `sqlglot[c]` |
 |---|---|---|
-| Compilation model | Fail-closed compiler with closed `ReasonCode` values; stops when cross-dialect equivalence cannot be proven | Permissive best-effort SQL parser, transpiler, and AST toolkit; falls back to `Command` nodes and best-effort rewrites |
+| Compilation model | Fail-closed compiler with closed `ReasonCode` values that stops when cross-dialect equivalence cannot be proven | Permissive best-effort SQL parser, transpiler, and AST toolkit that falls back to `Command` nodes and best-effort rewrites |
 | Dialect coverage | 25 languages in 3 tiers: 4 SQL targets (`databricks`, `duckdb`, `spark`, `snowflake`), 14 source-only SQL dialects, and 7 legacy ETL/BI expression frontends | 31+ bidirectional SQL dialects covering DDL, DML, and administrative statements |
 | Legacy expression frontends | Native frontends for DataStage, Power Query M, SAP Data Services ATL, Informatica PowerCenter, SSIS, Power BI DAX, and SAP ABAP with `needs_stage` lookup and filter decomposition | SQL dialects only |
 | Verification | Differential tests against live DuckDB execution, independent pure-Python vendor evaluators, `sqlglot[c]`, PySpark 4.3 on demand, and recorded Databricks SQL 2026.49 and Snowflake 10.44 snapshots | Unit test suite of dialect string pairs and optimizer tests |
 | Schema-bound column lineage | Single-pass extraction of `physical_tables`, `used_columns`, `row_columns`, and per-output `outputs` with `ambiguous`, `partial`, `missing`, and `star` states | Python `sqlglot.lineage` and `sqlglot.optimizer.scope` APIs with interactive AST node inspection |
 | Secret isolation | Tracks `secret_params` with `Secrecy.Secret` and emits `SECRET('<name>')` placeholders so credential values never appear in SQL or diagnostics | Not built into the parser or emitter |
 | Safety budgets | Hard `1 MiB` input cap, depth ceiling `256`, parser step budget `16 * tokens + 256`, and rewrite `OutputBudget` `64 * input_nodes + 1024` | Unbounded Python recursion and memory growth on deeply nested SQL |
-| AST rewriting and optimization | Bounded lowering passes for semantic preservation across targets; fixed JSON, Arrow IPC, and C-ABI surface | Python AST manipulation API (`exp.*`, `.transform()`, `optimizer.optimize`, custom rules, `sqlglot.diff`, SQL executor) |
+| AST rewriting and optimization | Bounded lowering passes for semantic preservation across targets with a fixed JSON, Arrow IPC, and C-ABI surface | Python AST manipulation API (`exp.*`, `.transform()`, `optimizer.optimize`, custom rules, `sqlglot.diff`, SQL executor) |
 | Deployment artifacts | 2.96 MiB native CLI, 2.94 MiB C11 shared library (`libc`-only), and 2.71 MiB WebAssembly module (`wasm32-unknown-unknown`, no host imports) | Python wheel (`pip` / `uv`), optional 61.08 MiB `mypyc` compiled extension wheel (`sqlglot[c]`) |
 
 ### Trade-offs

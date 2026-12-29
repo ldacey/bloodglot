@@ -31,7 +31,7 @@ Secrets listed in `secret_params` are tracked with `Secrecy.Secret` on their bin
 
 | Surface | Artifact | Call Path | Isolation |
 |---|---|---|---|
-| In-process C11 FFI | `build/libbloodglot.so` + `build/bloodglot.h` | Direct `ctypes` or C call with caller-owned buffers | Shares host process address space; deterministic `SipKey`; thread-local arenas |
+| In-process C11 FFI | `build/libbloodglot.so` + `build/bloodglot.h` | Direct `ctypes` or C call with caller-owned buffers | Shares host process address space with a deterministic `SipKey` and thread-local arenas |
 | WebAssembly | `build/bloodglot.wasm` | In-process call with linear memory copy | Wasm linear memory sandbox with no WASI or host imports |
 | Subprocess JSONL or IPC Stream | `build/bloodglot batch` | One persistent child process over stdin and stdout | Separate OS process boundary with per-process randomized `SipKey` |
 
@@ -132,7 +132,7 @@ The four raw SQL functions (`bloodglot_transpile_into`, `bloodglot_fingerprint_i
 | `4` | `tsql` | `10` | `bigquery` | `16` | `sqlite` |
 | `5` | `oracle` | `11` | `redshift` | `17` | `netezza` |
 
-Any tag outside `0..17` returns `-2`. For `bloodglot_transpile_into` and `bloodglot_transpile_sql`, `target_dialect_tag` must be one of the four target dialects (`0..3`: `duckdb`, `databricks`, `spark`, `snowflake`); passing a source-only target tag (`4..17`) returns `-2`. All source tags `0..17` are accepted by `bloodglot_fingerprint_into`, `bloodglot_fingerprint_len`, and as `source_dialect_tag` in transpilation calls. To emit SQL to a source-only target, call `bloodglot_eval_json_into` with `"allow_unverified_target": true`.
+Any tag outside `0..17` returns `-2`. For `bloodglot_transpile_into` and `bloodglot_transpile_sql`, `target_dialect_tag` must be one of the four target dialects (`0..3`: `duckdb`, `databricks`, `spark`, `snowflake`), and passing a source-only target tag (`4..17`) returns `-2`. All source tags `0..17` are accepted by `bloodglot_fingerprint_into`, `bloodglot_fingerprint_len`, and as `source_dialect_tag` in transpilation calls. To emit SQL to a source-only target, call `bloodglot_eval_json_into` with `"allow_unverified_target": true`.
 
 ### Return Codes
 
@@ -333,7 +333,7 @@ The module exports one linear memory (`17` initial 64 KiB pages, unbounded growt
 | Export Name | Kind | Wasm Signature | Role |
 |---|---|---|---|
 | `memory` | `memory` | `min: 17 pages` | Linear memory shared between host and Bloodglot. |
-| `__wasm_call_ctors` | `func` | `() -> ()` | Runs module static constructors; call once right after instantiation. |
+| `__wasm_call_ctors` | `func` | `() -> ()` | Runs module static constructors (call once right after instantiation). |
 | `blood_alloc` | `func` | `(size: i32, align: i32) -> i32` | Allocates `size` bytes aligned to `align` inside linear memory. |
 | `blood_free` | `func` | `(ptr: i32, size: i32) -> ()` | Releases a buffer previously allocated by `blood_alloc`. |
 | `__blood_last_trap_ptr` | `func` | `() -> i32` | Returns the linear memory offset of the trap record (first `i32` holds the trap code). |
@@ -348,7 +348,7 @@ The module exports one linear memory (`17` initial 64 KiB pages, unbounded growt
 ### Memory Protocol
 
 1. **Initialize once**: Instantiate `build/bloodglot.wasm` with `{}` and call `exports.__wasm_call_ctors()` once before any allocation or evaluation call.
-2. **Allocate disjoint buffers**: Allocate an input buffer with `blood_alloc(inputCapacity, 1)` and a separate output buffer with `blood_alloc(outputCapacity, 1)`. Never pass overlapping pointers into any `*_into` function; aliased pointers trap in WebAssembly with `WebAssembly.RuntimeError: unreachable` and write trap code `9` into the `Int32` word at `__blood_last_trap_ptr()`.
+2. **Allocate disjoint buffers**: Allocate an input buffer with `blood_alloc(inputCapacity, 1)` and a separate output buffer with `blood_alloc(outputCapacity, 1)`. Never pass overlapping pointers into any `*_into` function, because aliased pointers trap in WebAssembly with `WebAssembly.RuntimeError: unreachable` and write trap code `9` into the `Int32` word at `__blood_last_trap_ptr()`.
 3. **Always construct fresh typed-array views**: Any `blood_alloc` or evaluation call can grow `exports.memory`, which detaches previous `ArrayBuffer` references in JavaScript. Always construct `new Uint8Array(exports.memory.buffer, ptr, len)` immediately before copying input bytes or decoding output bytes.
 4. **Handle `BigInt` return codes**: Because `bloodglot_eval_json_into`, `bloodglot_transpile_into`, and `bloodglot_fingerprint_into` return `i64`, JavaScript receives a `BigInt`. When `written < -1000n`, compute `const needed = Number(-written - 1000n)`, free the undersized output buffer with `blood_free(outputPtr, outputCapacity)`, allocate `blood_alloc(needed, 1)`, and retry.
 5. **Reuse buffers across calls**: Hold persistent input and output buffers on a wrapper object and reallocate only when a request or response exceeds the current capacity. Calling `blood_free` on old buffers before reallocation and on disposal prevents linear memory growth across repeated calls.

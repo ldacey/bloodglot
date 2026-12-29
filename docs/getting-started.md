@@ -101,7 +101,7 @@ Use `just` for artifact builds into `build/`, external test suites, coverage rep
 | `just cabi` | `build/libbloodglot.so`, `build/bloodglot.h` | Builds the C11 shared library and generates the C header. |
 | `just wasm` | `build/bloodglot.wasm` | Builds `bloodglot.cabi` for `wasm32-unknown-unknown` with no host imports. |
 | `just release` | Release artifacts | Builds optimized (`--release --opt 3 --lto thin`) CLI, C11 shared library and header, and WebAssembly module. |
-| `just check` | Full offline gate | Runs `blood check`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just corpus-verify`, and `just pytest`. |
+| `just check` | Full offline gate | Runs `blood check`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just corpus-verify`, `just coverage-check`, and `just pytest`. |
 | `just pytest` | Differential test suite | Runs pytest suites in `tests/` against DuckDB, `sqlglot[c]`, Polars Arrow IPC, vendor reference evaluators, and recorded Databricks and Snowflake snapshots. |
 | `just pytest-spark` | PySpark 4.3 suite | Runs local PySpark 4.3 execution checks on demand. |
 | `just bench` | Benchmark suite | Builds release artifacts and runs `benchmarks/bench_sqlglot.py`. |

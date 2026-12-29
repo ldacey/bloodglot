@@ -7,6 +7,7 @@ from coverage_report import (
     count_cells,
     format_rate,
     format_reason_breakdown,
+    normalize_version_banner,
     render_defects,
     render_table,
     summarize_file_responses,
@@ -111,3 +112,18 @@ def test_summarize_pair_responses_and_reason_breakdown() -> None:
         limit=2,
     )
     assert formatted == "`a` (10), `b` (5), other (2)"
+
+
+def test_normalize_version_banner_ignores_tool_versions_only() -> None:
+    """Checks that freshness comparisons ignore sqlglot/DuckDB version stamps but detect count drift."""
+    baseline = (
+        "# Corpus Coverage\n\n"
+        "`just coverage` writes this page. Do not edit it by hand. "
+        "Measured with `sqlglot` 30.41.0 and DuckDB 2.0.1.\n\n"
+        "| Input | Compiled | Total | Rate |\n|---|---:|---:|---:|\n| TPC | 483 | 484 | 99.7% |\n"
+    )
+    upgraded_tools = baseline.replace("30.41.0", "30.42.0").replace("2.0.1", "2.1.0")
+    changed_counts = baseline.replace("483", "484").replace("99.7%", "100.0%")
+
+    assert normalize_version_banner(baseline) == normalize_version_banner(upgraded_tools)
+    assert normalize_version_banner(baseline) != normalize_version_banner(changed_counts)

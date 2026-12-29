@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import logging
+import re
 import sys
 from collections import Counter
 from typing import NamedTuple
@@ -541,7 +543,7 @@ def build_report() -> str:
 
 `just coverage` writes this page. Do not edit it by hand. Measured with `sqlglot` {sqlglot.__version__} and DuckDB {duckdb.__version__}.
 
-A compiled input is one that bloodglot translated. Every other input failed closed with a reason code or needs a stage. Whole-file counts require every statement in a SQL file to compile; per-statement counts reflect individual statements returned in `statements[]`. Rates are rounded down.
+A compiled input is one that bloodglot translated. Every other input failed closed with a reason code or needs a stage. Whole-file counts require every statement in a SQL file to compile, while per-statement counts reflect individual statements returned in `statements[]`. Rates are rounded down.
 
 ## Summary
 
@@ -593,13 +595,56 @@ These pairs compile to DuckDB, but the output fails there or returns other rows 
 """
 
 
-def main() -> None:
-    """Writes the coverage page and prints it."""
+def normalize_version_banner(report_markdown: str) -> str:
+    """Replaces tool version numbers in the generated header banner for freshness checks.
+
+    Args:
+        report_markdown: Rendered Markdown text of docs/coverage.md.
+    """
+    return re.sub(
+        r"Measured with `sqlglot` [^\s]+ and DuckDB [^\s]+\.",
+        "Measured with `sqlglot` <version> and DuckDB <version>.",
+        report_markdown,
+        count=1,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Writes docs/coverage.md or checks that the tracked file matches live corpus counts.
+
+    Args:
+        argv: Optional CLI argument list overriding sys.argv.
+    """
+    parser = argparse.ArgumentParser(
+        description="Generate or verify docs/coverage.md from corpus sweeps."
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify docs/coverage.md matches live corpus rates without modifying the file.",
+    )
+    arguments = parser.parse_args(argv)
+
     logging.getLogger("sqlglot").setLevel(logging.ERROR)
     report = build_report()
+
+    if arguments.check:
+        if not COVERAGE_PATH.is_file():
+            sys.stderr.write("error: docs/coverage.md is missing, run 'just coverage'\n")
+            return 1
+        existing = COVERAGE_PATH.read_text(encoding="utf-8")
+        if normalize_version_banner(existing) != normalize_version_banner(report):
+            sys.stderr.write(
+                "error: docs/coverage.md is out of date, run 'just coverage' to refresh it\n"
+            )
+            return 1
+        sys.stdout.write("verified docs/coverage.md matches live corpus coverage\n")
+        return 0
+
     COVERAGE_PATH.write_text(report, encoding="utf-8")
     sys.stdout.write(report)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
