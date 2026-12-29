@@ -403,7 +403,15 @@ def test_sqlite_transpilation_live_sqlite3_and_duckdb_parity(
     assert "NULLS FIRST" in sq_to_duck["sql"]
     _assert_sqlglot_parses_cleanly(sq_to_duck["sql"], "duckdb")
 
-    expected_rows = sq_conn.execute(sq_query).fetchall()
+    sqlite_reference_query = (
+        sq_query
+        if sqlite3.sqlite_version_info >= (3, 48, 0)
+        else sq_query.replace(
+            "IIF([id] == 1, 'only_one')",
+            "IIF([id] == 1, 'only_one', NULL)",
+        )
+    )
+    expected_rows = sq_conn.execute(sqlite_reference_query).fetchall()
     actual_rows = duck_conn.execute(sq_to_duck["sql"]).fetchall()
     assert actual_rows == expected_rows
     assert actual_rows[0][0] == 2
