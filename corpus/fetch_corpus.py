@@ -1351,7 +1351,7 @@ def extract_atl_records(corpus_path: str, payload: bytes) -> list[dict]:
 
     try:
         return extract_atl_statements(decode_text(payload))
-    except IndexError, ValueError:
+    except (IndexError, ValueError):
         return []
 
 

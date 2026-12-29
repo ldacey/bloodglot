@@ -4365,7 +4365,7 @@ def _sweep_sqlglot_self(pairs: list[dict[str, str]]) -> SweepCounts:
             )
             if key not in SQLGLOT_MISREAD_PAIRS:
                 _assert_same_meaning(source_sql, response["sql"], dialect, label)
-        except AssertionError, sqlglot.errors.ParseError:
+        except (AssertionError, sqlglot.errors.ParseError):
             if key not in KNOWN_ROUND_TRIP_DEFECTS:
                 raise
             seen_defects.add(key)
