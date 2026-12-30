@@ -423,7 +423,7 @@ def test_insert_of_fractions_fails_closed_because_duckdb_rounds(
             "unsupported_construct",
         ),
         ("snowflake", "databricks", "CREATE DATABASE d", "unsupported_construct"),
-        ("databricks", "databricks", "CREATE TABLE t (a INT)", "unsupported_statement"),
+        ("databricks", "databricks", "CREATE TABLE t LIKE u", "unsupported_statement"),
         (
             "databricks",
             "databricks",

@@ -543,13 +543,19 @@ priv fn evaluate_parsed_phase(
     let stage_tables_vec = physical_tables.items_view().to_vec()
     let stage_cols_vec = used_columns.items_view().to_vec()
     let stage_failed = !stage_errors.is_empty()
+    let env = new_catalog_env(catalog, col_schema, key)
     for sid in phase.stmt_ids {
-        statements.push(evaluate_statement(
-            mut store, sid, phase, source_spec, target_spec, catalog, rewrite_opts, col_schema,
+        let effective_schema = effective_col_schema(env, store, sid, source_spec)
+        let summary = evaluate_statement(
+            mut store, sid, phase, source_spec, target_spec, env.catalog, rewrite_opts, effective_schema,
             line_index, stage_failed, target_blocked, stage_tables_vec, stage_cols_vec,
             mut physical_tables, mut used_columns, mut row_columns, mut row_tables,
             mut outputs, mut all_errors, mut all_warnings
-        ))
+        )
+        if phase.is_sql {
+            apply_catalog_statement(mut env, store, sid, summary.outputs, source_spec)
+        }
+        statements.push(summary)
     }
     if !target_blocked && bloodglot.ir.verify_ir(store) is .Err(vdiag) { all_errors.push(vdiag) }
 

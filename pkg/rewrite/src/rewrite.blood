@@ -50,7 +50,16 @@ pub fn rewrite_stmt_collecting(
 
     let stack: Vec<WalkVertex> = []
     match stmt {
-        .Query { rel } | .TableFragment { rel } | .Write { query: rel, .. } => { stack.push(.Rel { id: rel, post: false }) },
+        .Query { rel } | .TableFragment { rel } => { stack.push(.Rel { id: rel, post: false }) },
+        .Write { spec_idx, query } => {
+            if !query.is_none() {
+                stack.push(.Rel { id: query, post: false })
+            } else if store.write_spec_at(spec_idx) is .Some(spec) {
+                let col_exprs: Vec<bloodglot.ir.ExprId> = []
+                store.collect_column_def_exprs(spec.column_defs, mut col_exprs)
+                for expr_id in col_exprs { stack.push(.Expr { id: expr_id, post: false }) }
+            }
+        },
         .ExprFragment { expr } => { stack.push(.Expr { id: expr, post: false }) },
         .TypeFragment { dtype } => {
             let declared_dt = store.type_at(dtype) ?? .Unknown

@@ -166,3 +166,53 @@ test "rewrite casts null and string operands in postgres year datediff" {
     assert store.expr_at(arg1) is .Some(.Cast { target_type: t1, .. }) && store.type_at(t1) is .Some(.Timestamp)
     assert store.expr_at(arg2) is .Some(.Cast { target_type: t2, .. }) && store.type_at(t2) is .Some(.Timestamp)
 }
+
+test "rewrite lowers translate across targets and fails closed on mysql and sqlite" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let s: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("s"), quoted: false }, span)
+    let from_c: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("ab"), national: false }, span)
+    let to_c: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("12"), national: false }, span)
+    let call: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Translate, distinct: false, args: store.push_expr_list([s, from_c, to_c]) }, span)
+
+    assert rewrite_expr(mut store, call, Options.for_target(.Postgres, .DuckDb)).is_ok()
+    assert rewrite_expr(mut store, call, Options.for_target(.Postgres, .BigQuery)).is_ok()
+    assert rewrite_expr(mut store, call, Options.for_target(.Postgres, .MySQL)) is .Err(d1) && d1.code == .FunctionUnsupported
+    assert rewrite_expr(mut store, call, Options.for_target(.Postgres, .SQLite)) is .Err(d2) && d2.code == .FunctionUnsupported
+
+    let dup_from: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("aab"), national: false }, span)
+    let dup_call: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Translate, distinct: false, args: store.push_expr_list([s, dup_from, to_c]) }, span)
+    let bq_dedup: Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> = rewrite_expr(mut store, dup_call, Options.for_target(.Postgres, .BigQuery))
+    let .Ok(bq_id) = bq_dedup else { assert false }
+    let .Some(.BuiltinCall { kind: .Translate, args: bq_args, .. }) = store.expr_at(bq_id) else { assert false }
+    let out_from: bloodglot.ir.ExprId = store.expr_lists[bq_args.start.to_u64() + 1]
+    let out_to: bloodglot.ir.ExprId = store.expr_lists[bq_args.start.to_u64() + 2]
+    assert store.expr_at(out_from) is .Some(.StringLit { text: f_sym, .. }) && store.interner.resolve(f_sym) == .Some("ab")
+    assert store.expr_at(out_to) is .Some(.StringLit { text: t_sym, .. }) && store.interner.resolve(t_sym) == .Some("1")
+
+    let dyn_from: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("from_col"), quoted: false }, span)
+    let dyn_call: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Translate, distinct: false, args: store.push_expr_list([s, dyn_from, to_c]) }, span)
+    assert rewrite_expr(mut store, dyn_call, Options.for_target(.Postgres, .BigQuery)) is .Err(d3) && d3.code == .FunctionUnsupported
+
+    let dyn_to: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("to_col"), quoted: false }, span)
+    let dup_dyn_to: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Translate, distinct: false, args: store.push_expr_list([s, dup_from, dyn_to]) }, span)
+    assert rewrite_expr(mut store, dup_dyn_to, Options.for_target(.Postgres, .BigQuery)) is .Err(d4) && d4.code == .FunctionUnsupported
+
+    let clean_dyn_to: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Translate, distinct: false, args: store.push_expr_list([s, from_c, dyn_to]) }, span)
+    assert rewrite_expr(mut store, clean_dyn_to, Options.for_target(.Postgres, .BigQuery)).is_ok()
+}
+
+test "rewrite applies space-only rtrim for typed char columns from postgres" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let col: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("c"), quoted: false }, span)
+    let lit: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("ab"), national: false }, span)
+    let eq: bloodglot.ir.ExprId = store.push_expr(.Binary { op: .Eq, left: col, right: lit }, span)
+
+    let col_types: std.SecureMap<str, bloodglot.ir.DataType> = std.SecureMap.with_key<str, bloodglot.ir.DataType>(store.sip_key())
+    col_types.insert("c", .Char { len: 4 })
+    let lowered: Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> = rewrite_expr_with_schema(mut store, eq, Options.for_target(.Postgres, .BigQuery), col_types)
+    let .Ok(out_id) = lowered else { assert false }
+    let .Some(.Binary { op: .Eq, left: l_out, .. }) = store.expr_at(out_id) else { assert false }
+    assert store.expr_at(l_out) is .Some(.Trim { mode: .Trailing, chars, .. }) && !chars.is_none()
+}

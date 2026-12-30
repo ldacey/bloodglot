@@ -57,6 +57,7 @@ priv fn builtin_sql_name(kind: bloodglot.ir.BuiltinFunc, spec: bloodglot.dialect
         .Left => "LEFT",
         .Right => "RIGHT",
         .Replace => if spec.kind == .Teradata { "OREPLACE" } else { "REPLACE" },
+        .Translate => "TRANSLATE",
         .RegexpReplace => "REGEXP_REPLACE",
         .Repeat => if spec.kind == .TSql { "REPLICATE" } else { "REPEAT" },
         .Concat => "CONCAT",
@@ -420,6 +421,16 @@ priv fn push_string_or_math_builtin(
         work.push(.Expr { id: if needle_first { needle } else { haystack }, parent_prec: 0 })
         work.push(.Text { text: "(" })
         work.push(.Text { text: builtin_sql_name(kind, spec) })
+        return true
+    }
+    if kind == .Translate && count == 3 && spec.kind == .Db2 {
+        work.push(.Text { text: ", '')" })
+        work.push(.Expr { id: store.expr_lists[start + 1], parent_prec: 0 })
+        work.push(.Text { text: ", " })
+        work.push(.Expr { id: store.expr_lists[start + 2], parent_prec: 0 })
+        work.push(.Text { text: ", " })
+        work.push(.Expr { id: store.expr_lists[start], parent_prec: 0 })
+        work.push(.Text { text: "TRANSLATE(" })
         return true
     }
     if (kind == .Left || kind == .Right) && count == 2 && (spec.kind == .Oracle || spec.kind == .Trino || spec.kind == .Hive || spec.kind == .SQLite) {

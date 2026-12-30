@@ -47,10 +47,18 @@ priv fn write_verb(target: bloodglot.ir.WriteSpec, kind: bloodglot.dialect.Kind)
                 _ => "CREATE OR REPLACE VIEW ",
             },
         },
-        .CreateTable => match target.mode {
-            .Plain => "CREATE TABLE ",
-            .IfNotExists => "CREATE TABLE IF NOT EXISTS ",
-            .Replace => "CREATE OR REPLACE TABLE ",
+        .CreateTable => if target.temporary {
+            match target.mode {
+                .Plain => "CREATE TEMPORARY TABLE ",
+                .IfNotExists => "CREATE TEMPORARY TABLE IF NOT EXISTS ",
+                .Replace => "CREATE OR REPLACE TEMPORARY TABLE ",
+            }
+        } else {
+            match target.mode {
+                .Plain => "CREATE TABLE ",
+                .IfNotExists => "CREATE TABLE IF NOT EXISTS ",
+                .Replace => "CREATE OR REPLACE TABLE ",
+            }
         },
         .CreateSchema => match target.mode {
             .Plain => "CREATE SCHEMA ",
@@ -64,6 +72,9 @@ priv fn write_verb(target: bloodglot.ir.WriteSpec, kind: bloodglot.dialect.Kind)
         },
         .InsertInto => "INSERT INTO ",
         .InsertOverwrite => if kind == .Snowflake { "INSERT OVERWRITE INTO " } else { "INSERT OVERWRITE TABLE " },
+        .DropTable => if target.if_exists { "DROP TABLE IF EXISTS " } else { "DROP TABLE " },
+        .DropView => if target.if_exists { "DROP VIEW IF EXISTS " } else { "DROP VIEW " },
+        .TruncateTable => "TRUNCATE TABLE ",
     }
 }
 
@@ -103,6 +114,60 @@ priv fn append_columns(
     header.push(.Text { text: ")" })
 }
 
+/// Appends a parenthesized list of CREATE TABLE column definitions and table constraints.
+priv fn append_column_defs_and_constraints(
+    store: bloodglot.ir.Store,
+    mut header: Vec<Work>,
+    column_defs: bloodglot.ir.ListRange,
+    constraints: bloodglot.ir.ListRange,
+    spec: bloodglot.dialect.Spec,
+) {
+    header.push(.Text { text: " (" })
+    let col_start = column_defs.start.to_u64()
+    for offset in 0..column_defs.len.to_u64() {
+        if offset > 0 { header.push(.Text { text: ", " }) }
+        let col = store.column_defs[col_start + offset]
+        header.push(.Ident { symbol: col.name, quoted: col.quoted })
+        header.push(.Text { text: " " })
+        header.push(.ColumnType { id: col.dtype })
+        match col.nullability {
+            .NotNull => { header.push(.Text { text: " NOT NULL" }) },
+            .Null => { header.push(.Text { text: " NULL" }) },
+            .Unspecified => {},
+        }
+        if !col.default_expr.is_none() {
+            header.push(.Text { text: " DEFAULT " })
+            header.push(.Expr { id: col.default_expr, parent_prec: 0 })
+        }
+        if col.primary_key { header.push(.Text { text: " PRIMARY KEY" }) }
+        if col.unique { header.push(.Text { text: " UNIQUE" }) }
+        if !col.comment.is_none() {
+            if spec.kind == .BigQuery {
+                header.push(.Text { text: " OPTIONS (description = " })
+                append_literal(store, mut header, col.comment)
+                header.push(.Text { text: ")" })
+            } else {
+                header.push(.Text { text: " COMMENT " })
+                append_literal(store, mut header, col.comment)
+            }
+        }
+    }
+
+    let c_start = constraints.start.to_u64()
+    for offset in 0..constraints.len.to_u64() {
+        if column_defs.len > 0 || offset > 0 { header.push(.Text { text: ", " }) }
+        let tc = store.table_constraints[c_start + offset]
+        if !tc.name.is_none() {
+            header.push(.Text { text: "CONSTRAINT " })
+            header.push(.Ident { symbol: tc.name, quoted: tc.name_quoted })
+            header.push(.Text { text: " " })
+        }
+        header.push(.Text { text: if tc.kind == .PrimaryKey { "PRIMARY KEY" } else { "UNIQUE" } })
+        append_columns(store, mut header, tc.columns, bloodglot.ir.LIST_EMPTY)
+    }
+    header.push(.Text { text: ")" })
+}
+
 /// Appends a single DDL option clause to a forward-ordered statement header.
 priv fn append_option(
     store: bloodglot.ir.Store,
@@ -110,6 +175,35 @@ priv fn append_option(
     option: bloodglot.ir.WriteOption,
     kind: bloodglot.dialect.Kind,
 ) {
+    if kind == .BigQuery {
+        match option {
+            .Comment { text } => {
+                header.push(.Text { text: " OPTIONS (description = " })
+                append_literal(store, mut header, text)
+                header.push(.Text { text: ")" })
+                return
+            },
+            .ClusterBy { columns } => {
+                header.push(.Text { text: " CLUSTER BY " })
+                let start = columns.start.to_u64()
+                for offset in 0..columns.len.to_u64() {
+                    if offset > 0 { header.push(.Text { text: ", " }) }
+                    header.push(.Expr { id: store.expr_lists[start + offset], parent_prec: 0 })
+                }
+                return
+            },
+            .PartitionedBy { columns } => {
+                header.push(.Text { text: " PARTITION BY " })
+                let start = columns.start.to_u64()
+                for offset in 0..columns.len.to_u64() {
+                    if offset > 0 { header.push(.Text { text: ", " }) }
+                    header.push(.Expr { id: store.expr_lists[start + offset], parent_prec: 0 })
+                }
+                return
+            },
+            _ => {},
+        }
+    }
     header.push(.Text { text: " " })
     header.push(.Text { text: option.clause() })
     match option {
@@ -145,7 +239,7 @@ priv fn append_option(
     }
 }
 
-/// Builds the forward-ordered header work items for a CREATE or INSERT statement.
+/// Builds the forward-ordered header work items for a CREATE, DROP, TRUNCATE, or INSERT statement.
 priv fn write_header(
     store: bloodglot.ir.Store,
     target: bloodglot.ir.WriteSpec,
@@ -157,7 +251,11 @@ priv fn write_header(
         push_qualified_name(mut name, target.target)
     }
     append_in_order(mut header, mut name)
-    if target.columns.len > 0 { append_columns(store, mut header, target.columns, target.column_comments) }
+    if target.column_defs.len > 0 {
+        append_column_defs_and_constraints(store, mut header, target.column_defs, target.constraints, spec)
+    } else if target.columns.len > 0 {
+        append_columns(store, mut header, target.columns, target.column_comments)
+    }
 
     let start = target.options.start.to_u64()
     for offset in 0..target.options.len.to_u64() {
@@ -166,7 +264,7 @@ priv fn write_header(
     header
 }
 
-/// Pushes a CREATE VIEW/TABLE or INSERT statement onto the worklist.
+/// Pushes a CREATE VIEW/TABLE, DROP, TRUNCATE, or INSERT statement onto the worklist.
 priv fn push_write_stmt(
     store: bloodglot.ir.Store,
     mut work: Vec<Work>,
@@ -175,6 +273,10 @@ priv fn push_write_stmt(
     spec: bloodglot.dialect.Spec,
 ) {
     let header = write_header(store, target, spec)
+    if query.is_none() {
+        append_in_order(mut work, mut header)
+        return
+    }
     let is_insert = target.kind == .InsertInto || target.kind == .InsertOverwrite
     header.push(.Text { text: if is_insert { " " } else { " AS " } })
 

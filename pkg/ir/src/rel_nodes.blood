@@ -112,7 +112,7 @@ pub enum SetOpKind {
     Except
 }
 
-/// Statement form that stores a query definition or its rows under a target name.
+/// Statement form that stores a query definition, creates/alters table schema, or clears a target.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum WriteKind {
     CreateView
@@ -121,6 +121,9 @@ pub enum WriteKind {
     InsertOverwrite
     CreateSchema
     CreateDatabase
+    DropTable
+    DropView
+    TruncateTable
 }
 
 /// Returns the statement kind name used in compiler output.
@@ -132,7 +135,47 @@ pub fn WriteKind.as_str(kind: WriteKind) -> str {
         .InsertOverwrite => "insert_overwrite",
         .CreateSchema => "create_schema",
         .CreateDatabase => "create_database",
+        .DropTable => "drop_table",
+        .DropView => "drop_view",
+        .TruncateTable => "truncate_table",
     }
+}
+
+/// Explicit column nullability constraint on a CREATE TABLE column definition.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ColumnNullability {
+    Unspecified
+    NotNull
+    Null
+}
+
+/// Single column definition in a schema-carrying CREATE TABLE statement.
+@derive(Copy, Eq, Hash, Show)
+pub struct ColumnDef {
+    pub name: SymId
+    pub quoted: bool
+    pub dtype: TypeId
+    pub nullability: ColumnNullability
+    pub default_expr: ExprId
+    pub primary_key: bool
+    pub unique: bool
+    pub comment: ExprId
+}
+
+/// Kind of table-level constraint inside a schema-carrying CREATE TABLE statement.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TableConstraintKind {
+    PrimaryKey
+    Unique
+}
+
+/// Table-level PRIMARY KEY or UNIQUE constraint inside a CREATE TABLE statement.
+@derive(Copy, Eq, Hash, Show)
+pub struct TableConstraint {
+    pub name: SymId
+    pub name_quoted: bool
+    pub kind: TableConstraintKind
+    pub columns: ListRange
 }
 
 /// Rule that a CREATE statement follows when the target name already exists.
@@ -179,26 +222,34 @@ pub fn WriteOption.clause(option: WriteOption) -> str {
     }
 }
 
-/// Out-of-line write target with its columns, column comments, and options.
-@derive(Copy, Eq, Hash, Show)
+/// Out-of-line write or DDL target with its columns, schema definitions, constraints, and options.
+@derive(Eq, Hash, Show)
 pub struct WriteSpec {
     pub kind: WriteKind
     pub mode: CreateMode
+    pub temporary: bool
+    pub if_exists: bool
     pub target: TableScanSpec
     pub columns: ListRange
     pub column_comments: ListRange
+    pub column_defs: ListRange
+    pub constraints: ListRange
     pub options: ListRange
     pub leading_with: bool
 }
 
-/// Returns a write target without columns or options.
+/// Returns a write target without columns, definitions, constraints, or options.
 pub fn WriteSpec.for_target(kind: WriteKind, mode: CreateMode, target: TableScanSpec) -> WriteSpec {
     WriteSpec {
         kind
         mode
+        temporary: false
+        if_exists: false
         target
         columns: LIST_EMPTY
         column_comments: LIST_EMPTY
+        column_defs: LIST_EMPTY
+        constraints: LIST_EMPTY
         options: LIST_EMPTY
         leading_with: false
     }

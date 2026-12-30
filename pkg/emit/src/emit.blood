@@ -11,6 +11,7 @@ priv enum Work {
     EscapeLit { symbol: bloodglot.ir.SymId }
     RawIdent { symbol: bloodglot.ir.SymId }
     DataType { id: bloodglot.ir.TypeId }
+    ColumnType { id: bloodglot.ir.TypeId }
 }
 
 /// Drains the explicit worklist stack into out while enforcing the step budget.
@@ -53,6 +54,11 @@ priv fn run_worklist(
             .DataType { id } => {
                 if store.type_at(id) is .Some(dt) && !push_nested_type(store, mut work, dt, spec) {
                     emit_type_into(mut out, dt, spec)?
+                }
+            },
+            .ColumnType { id } => {
+                if store.type_at(id) is .Some(dt) && !push_nested_type(store, mut work, dt, spec) {
+                    emit_column_type_into(mut out, dt, spec)?
                 }
             },
             .Expr { id, parent_prec } => {

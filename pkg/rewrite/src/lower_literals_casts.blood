@@ -719,7 +719,7 @@ priv fn lower_pad_expr(
     for offset in 0..count {
         let orig_item = store.expr_lists[start + offset]
         let item_raw = map_expr(ctx.expr_map, orig_item)
-        let item = if offset == 0 && ctx.opts.source_dialect == .Postgres && ctx.opts.target_dialect != .Postgres && is_char_cast(store, orig_item) {
+        let item = if offset == 0 && ctx.opts.source_dialect == .Postgres && ctx.opts.target_dialect != .Postgres && is_fixed_char_expr(store, ctx, orig_item) {
             ensure_rtrim(mut store, item_raw, ctx.opts.target_dialect, span, mut ctx.weights)?
         } else {
             item_raw

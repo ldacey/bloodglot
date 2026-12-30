@@ -190,6 +190,7 @@ pub enum BuiltinFunc {
     Left
     Right
     Replace
+    Translate
     RegexpReplace
     Repeat
     Concat

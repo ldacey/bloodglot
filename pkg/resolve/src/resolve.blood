@@ -148,6 +148,7 @@ pub fn cte_is_self_recursive(
 /// Resolved scope graph separating physical table scans from CTEs and derived subqueries.
 pub struct ScopeGraph {
     pub physical_tables: Vec<str>
+    pub table_scans: Vec<bloodglot.ir.TableScanSpec>
     pub cte_names: Vec<str>
     pub alias_to_table: std.SecureMap<str, str>
     pub used_columns: Vec<str>
@@ -246,6 +247,7 @@ priv enum RelWork {
 /// Mutable state accumulated while resolving a relational scope graph.
 priv struct ScopeState {
     physical_tables: bloodglot.ir.UniqueStrs
+    table_scans: Vec<bloodglot.ir.TableScanSpec>
     cte_names: bloodglot.ir.UniqueStrs
     active_ctes: Vec<str>
     alias_to_table: std.SecureMap<str, str>
@@ -320,6 +322,7 @@ priv fn visit_table_scan_scope(
 
     let full_name = format_table_name(store, ts, spec)
     let _ = state.physical_tables.push(full_name)
+    state.table_scans.push(ts)
     if depth == 0 {
         if store.interner.resolve(ts.alias) is .Some(a) {
             let anorm = normalize_ident_for_spec(a, ts.alias_quoted, spec)
@@ -466,6 +469,7 @@ pub fn resolve_rel(
     let key = store.sip_key()
     let state = ScopeState {
         physical_tables: bloodglot.ir.UniqueStrs.with_key(key)
+        table_scans: []
         cte_names: bloodglot.ir.UniqueStrs.with_key(key)
         active_ctes: []
         alias_to_table: std.SecureMap.with_key<str, str>(key)
@@ -508,6 +512,7 @@ pub fn resolve_rel(
 
     ScopeGraph {
         physical_tables: out_physical
+        table_scans: state.table_scans
         cte_names: out_ctes
         alias_to_table: state.alias_to_table
         used_columns: out_used
@@ -548,6 +553,7 @@ pub fn is_function_param_name(name: view str, params: std.SecureMap<str, bool>, 
 priv fn empty_scope(key: std.crypto.SipKey) -> ScopeGraph {
     ScopeGraph {
         physical_tables: []
+        table_scans: []
         cte_names: []
         alias_to_table: std.SecureMap.with_key<str, str>(key)
         used_columns: []
@@ -563,6 +569,7 @@ priv fn resolve_expr_scope(
 ) -> ScopeGraph {
     let key = store.sip_key()
     let physical_tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let table_scans: Vec<bloodglot.ir.TableScanSpec> = []
     let cte_names = bloodglot.ir.UniqueStrs.with_key(key)
     let alias_to_table = std.SecureMap.with_key<str, str>(key)
     let used_columns = bloodglot.ir.UniqueStrs.with_key(key)
@@ -572,6 +579,7 @@ priv fn resolve_expr_scope(
     for sub_rel in subqueries {
         let sub_scope = resolve_rel(store, sub_rel, spec)
         physical_tables.extend(sub_scope.physical_tables)
+        for ts in sub_scope.table_scans { table_scans.push(ts) }
         cte_names.extend(sub_scope.cte_names)
         used_columns.extend(sub_scope.used_columns)
         star_tables.extend(sub_scope.star_tables)
@@ -586,6 +594,7 @@ priv fn resolve_expr_scope(
     out_stars.sort()
     ScopeGraph {
         physical_tables: out_physical
+        table_scans
         cte_names: out_ctes
         alias_to_table
         used_columns: out_used
@@ -619,6 +628,7 @@ pub fn resolve_stmt(
             }
             ScopeGraph {
                 physical_tables: raw_scope.physical_tables
+                table_scans: raw_scope.table_scans
                 cte_names: raw_scope.cte_names
                 alias_to_table: raw_scope.alias_to_table
                 used_columns: filtered_cols

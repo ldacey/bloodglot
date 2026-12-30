@@ -116,7 +116,7 @@ priv fn check_default_text_cast(
 priv fn text_operands(store: bloodglot.ir.Store, node: bloodglot.ir.ExprNode) -> Vec<bloodglot.ir.ExprId> {
     match node {
         .BuiltinCall { kind, args, .. } => match kind {
-            .Upper | .Lower | .Length | .Left | .Right | .Replace | .RegexpReplace | .Repeat | .Concat | .ConcatWs | .SplitPart | .StrPosition => list_items(store, args),
+            .Upper | .Lower | .Length | .Left | .Right | .Replace | .Translate | .RegexpReplace | .Repeat | .Concat | .ConcatWs | .SplitPart | .StrPosition => list_items(store, args),
             _ => [],
         },
         .Substring { args } | .Pad { args, .. } | .VendorCall { args, .. } => list_items(store, args),

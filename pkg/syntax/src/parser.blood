@@ -389,7 +389,13 @@ priv fn parse_single_stmt(
         return parse_create_function(mut state, mut store, source, tokens, header)
     }
     if create_header_at(state, source, tokens) is .Some(header) {
+        if header.is_table_ddl {
+            return parse_create_table_ddl(mut state, mut store, source, tokens, header)
+        }
         return parse_create_query(mut state, mut store, source, tokens, header)
+    }
+    if drop_or_truncate_header_at(state, source, tokens) is .Some(header) {
+        return parse_drop_or_truncate(mut state, mut store, source, tokens, header)
     }
     if insert_header_at(state, source, tokens) is .Some(header) {
         return parse_insert_query(mut state, mut store, source, tokens, header)

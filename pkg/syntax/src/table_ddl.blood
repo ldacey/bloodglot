@@ -1,0 +1,411 @@
+/// Parsing helpers for schema-carrying CREATE TABLE (...), DROP TABLE/VIEW, and TRUNCATE TABLE.
+namespace bloodglot.syntax
+
+/// Reports whether a CREATE TABLE statement has a parenthesized column/constraint list.
+priv fn is_table_ddl_body(source: [u8], tokens: Token.SoA, position: u64) -> bool {
+    let name_start = if has_if_not_exists(source, tokens, position) { position + 3 } else { position }
+    let after_name = skip_target_name(tokens, name_start)
+    token_at(tokens, after_name).kind == .LParen
+}
+
+/// Reports whether an uppercase identifier names a common SQL data type head.
+priv fn is_common_type_head(upper: view str) -> bool {
+    match upper {
+        "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT"
+        | "INT2" | "INT4" | "INT8" | "INT16" | "INT32" | "INT64" | "LONG"
+        | "FLOAT" | "FLOAT4" | "FLOAT8" | "FLOAT32" | "FLOAT64" | "REAL" | "DOUBLE"
+        | "DECIMAL" | "NUMERIC" | "DEC" | "NUMBER" | "MONEY" | "SMALLMONEY"
+        | "VARCHAR" | "NVARCHAR" | "VARCHAR2" | "NVARCHAR2" | "CHAR" | "NCHAR"
+        | "CHARACTER" | "NATIONAL" | "TEXT" | "STRING" | "FIXEDSTRING"
+        | "VARBINARY" | "BINARY" | "BYTES" | "BYTEA" | "BLOB"
+        | "BOOLEAN" | "BOOL" | "BIT" | "DATE" | "DATE32" | "TIME"
+        | "TIMESTAMP" | "TIMESTAMPTZ" | "TIMESTAMP_TZ" | "TIMESTAMP_NTZ" | "TIMESTAMP_NS"
+        | "DATETIME" | "DATETIME2" | "SMALLDATETIME" | "DATETIMEOFFSET"
+        | "UUID" | "UNIQUEIDENTIFIER" | "ARRAY" | "MAP" | "STRUCT" | "ROW" | "JSON" | "VARIANT" => true,
+        _ => false,
+    }
+}
+
+/// Parses a BigQuery `OPTIONS (description = '<string>')` clause after the OPTIONS keyword.
+priv fn parse_bigquery_description_option(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ExprId> {
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected '(' after OPTIONS")
+        return .None
+    }
+    state.cursor += 1
+    let key_tok = peek(state, tokens)
+    if key_tok.kind != .Ident || token_upper(source, key_tok) != "DESCRIPTION" {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "BigQuery OPTIONS key is not modeled")
+        return .None
+    }
+    state.cursor += 1
+    if peek(state, tokens).kind != .Eq {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected '=' after description in OPTIONS")
+        return .None
+    }
+    state.cursor += 1
+    let .Some(text) = parse_option_text(mut state, mut store, source, tokens) else { return .None }
+    if peek(state, tokens).kind == .Comma {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "multiple BigQuery OPTIONS entries are not modeled")
+        return .None
+    }
+    if peek(state, tokens).kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing OPTIONS")
+        return .None
+    }
+    state.cursor += 1
+    .Some(text)
+}
+
+/// Reports whether the current token begins a table-level constraint or unmodeled table element.
+priv fn starts_table_constraint(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    let tok = peek(state, tokens)
+    if tok.kind != .Ident { return false }
+    let upper = token_upper(source, tok)
+    let next = peek_offset(state, tokens, 1)
+    let third = peek_offset(state, tokens, 2)
+    match upper {
+        "CONSTRAINT" => true,
+        "PRIMARY" => token_is_keyword(source, next, "KEY"),
+        "FOREIGN" => token_is_keyword(source, next, "KEY"),
+        "UNIQUE" => next.kind == .LParen || token_is_keyword(source, next, "KEY") || token_is_keyword(source, next, "INDEX"),
+        "CHECK" => next.kind == .LParen,
+        "EXCLUDE" => token_is_keyword(source, next, "USING") || next.kind == .LParen,
+        "PERIOD" => token_is_keyword(source, next, "FOR"),
+        "FULLTEXT" | "SPATIAL" => token_is_keyword(source, next, "KEY") || token_is_keyword(source, next, "INDEX"),
+        "INDEX" => next.kind == .LParen || (next.kind == .Ident && !is_common_type_head(token_upper(source, next)) && third.kind == .LParen),
+        "KEY" => next.kind == .LParen || (next.kind == .Ident && !is_common_type_head(token_upper(source, next)) && third.kind == .LParen),
+        "LIKE" => next.kind == .Ident || next.kind == .QuotedIdent,
+        _ => false,
+    }
+}
+
+/// Parses one table-level PRIMARY KEY or UNIQUE constraint, failing closed on unmodeled constraints.
+priv fn parse_table_constraint(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.TableConstraint> {
+    let name = bloodglot.ir.SYM_NONE
+    let name_quoted = false
+    if token_is_keyword(source, peek(state, tokens), "CONSTRAINT") {
+        state.cursor += 1
+        let .Some((cn, cq, _)) = parse_ident_sym(mut state, mut store, source, tokens, false) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected constraint name after CONSTRAINT")
+            return .None
+        }
+        name = cn
+        name_quoted = cq
+    }
+
+    let tok = peek(state, tokens)
+    let kind: bloodglot.ir.TableConstraintKind = if token_is_keyword(source, tok, "PRIMARY") && token_is_keyword(source, peek_offset(state, tokens, 1), "KEY") {
+        state.cursor += 2
+        .PrimaryKey
+    } else if token_is_keyword(source, tok, "UNIQUE") {
+        state.cursor += 1
+        if token_is_keyword(source, peek(state, tokens), "KEY") || token_is_keyword(source, peek(state, tokens), "INDEX") {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "UNIQUE KEY/INDEX table constraint is not modeled")
+            return .None
+        }
+        .Unique
+    } else {
+        let label = token_upper(source, tok)
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "table constraint $label is not modeled")
+        return .None
+    }
+
+    if !bloodglot.dialect.supports_table_constraints_source(state.spec.kind) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support table constraints in CREATE TABLE")
+        return .None
+    }
+    let .Some((columns, _)) = parse_target_columns(mut state, mut store, source, tokens, false) else { return .None }
+    let after = peek(state, tokens).kind
+    if after != .Comma && after != .RParen {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "table constraint modifier is not modeled")
+        return .None
+    }
+    .Some(bloodglot.ir.TableConstraint { name, name_quoted, kind, columns })
+}
+
+/// Iteratively reports whether an expression subtree contains any subquery or IN-subquery node.
+priv fn expr_contains_subquery(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId) -> bool {
+    if root.is_none() { return false }
+    let work: Vec<bloodglot.ir.ExprId> = [root]
+    while (try work.pop()).ok() is .Some(curr) {
+        match store.expr_at(curr) {
+            .Some(.Subquery { .. }) | .Some(.InSubquery { .. }) => { return true },
+            _ => { store.collect_child_exprs(curr, mut work) },
+        }
+    }
+    false
+}
+
+/// Parses one column definition and its modifiers inside CREATE TABLE (...).
+priv fn parse_column_def(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ColumnDef> {
+    let .Some((name, quoted, _)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name in CREATE TABLE")
+        return .None
+    }
+    let .Some(dtype) = parse_data_type(mut state, mut store, source, tokens, 1) else { return .None }
+
+    let nullability: bloodglot.ir.ColumnNullability = .Unspecified
+    let default_expr = bloodglot.ir.EXPR_NONE
+    let primary_key = false
+    let unique = false
+    let comment = bloodglot.ir.EXPR_NONE
+
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let tok = peek(state, tokens)
+        if tok.kind == .Comma || tok.kind == .RParen || tok.kind == .Eof { break }
+
+        if token_is_keyword(source, tok, "NOT") && token_is_keyword(source, peek_offset(state, tokens, 1), "NULL") {
+            if !bloodglot.dialect.supports_table_not_null(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support NOT NULL in CREATE TABLE")
+                return .None
+            }
+            if nullability != .Unspecified {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate nullability modifier on column")
+                return .None
+            }
+            nullability = .NotNull
+            state.cursor += 2
+            continue
+        }
+        if token_is_keyword(source, tok, "NULL") {
+            if nullability != .Unspecified {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate nullability modifier on column")
+                return .None
+            }
+            nullability = .Null
+            state.cursor += 1
+            continue
+        }
+        if token_is_keyword(source, tok, "DEFAULT") {
+            if !bloodglot.dialect.supports_table_default_source(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support DEFAULT in CREATE TABLE")
+                return .None
+            }
+            if !default_expr.is_none() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate DEFAULT modifier on column")
+                return .None
+            }
+            state.cursor += 1
+            let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return .None }
+            if expr_contains_subquery(store, expr) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "subquery inside column DEFAULT expression is not modeled")
+                return .None
+            }
+            default_expr = expr
+            continue
+        }
+        if token_is_keyword(source, tok, "PRIMARY") && token_is_keyword(source, peek_offset(state, tokens, 1), "KEY") {
+            if !bloodglot.dialect.supports_table_constraints_source(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support PRIMARY KEY in CREATE TABLE")
+                return .None
+            }
+            if primary_key {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate PRIMARY KEY modifier on column")
+                return .None
+            }
+            primary_key = true
+            state.cursor += 2
+            continue
+        }
+        if token_is_keyword(source, tok, "UNIQUE") {
+            if !bloodglot.dialect.supports_table_constraints_source(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support UNIQUE in CREATE TABLE")
+                return .None
+            }
+            if token_is_keyword(source, peek_offset(state, tokens, 1), "KEY") {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "UNIQUE KEY column modifier is not modeled")
+                return .None
+            }
+            if unique {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate UNIQUE modifier on column")
+                return .None
+            }
+            unique = true
+            state.cursor += 1
+            continue
+        }
+        if token_is_keyword(source, tok, "COMMENT") {
+            if !bloodglot.dialect.supports_column_comment(state.spec.kind) || state.spec.kind == .BigQuery {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support inline column COMMENT")
+                return .None
+            }
+            if !comment.is_none() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate COMMENT modifier on column")
+                return .None
+            }
+            state.cursor += 1
+            let .Some(text) = parse_option_text(mut state, mut store, source, tokens) else { return .None }
+            comment = text
+            continue
+        }
+        if state.spec.kind == .BigQuery && token_is_keyword(source, tok, "OPTIONS") {
+            if !comment.is_none() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate OPTIONS modifier on column")
+                return .None
+            }
+            state.cursor += 1
+            let .Some(text) = parse_bigquery_description_option(mut state, mut store, source, tokens) else { return .None }
+            comment = text
+            continue
+        }
+
+        let label = token_upper(source, tok)
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "column modifier $label is not modeled")
+        return .None
+    }
+
+    .Some(bloodglot.ir.ColumnDef {
+        name
+        quoted
+        dtype
+        nullability
+        default_expr
+        primary_key
+        unique
+        comment
+    })
+}
+
+/// Parses a schema-carrying `CREATE [OR REPLACE] [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] t (...)` statement.
+priv fn parse_create_table_ddl(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    header: WriteHeader,
+) -> Option<bloodglot.ir.StmtId> {
+    let start_tok = peek(state, tokens)
+    if header.temporary && !bloodglot.dialect.supports_temp_table(state.spec.kind) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support TEMPORARY tables")
+        return .None
+    }
+    let .Some(mode) = parse_create_mode(mut state, source, tokens, header) else { return .None }
+    let .Some(target) = parse_target_name(mut state, mut store, source, tokens) else { return .None }
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected '(' starting CREATE TABLE column list")
+        return .None
+    }
+    state.cursor += 1
+    if peek(state, tokens).kind == .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "CREATE TABLE requires at least one column definition")
+        return .None
+    }
+
+    let col_defs: Vec<bloodglot.ir.ColumnDef> = []
+    let constraints: Vec<bloodglot.ir.TableConstraint> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        if starts_table_constraint(state, source, tokens) {
+            let .Some(tc) = parse_table_constraint(mut state, mut store, source, tokens) else { return .None }
+            constraints.push(tc)
+        } else {
+            let .Some(col) = parse_column_def(mut state, mut store, source, tokens) else { return .None }
+            col_defs.push(col)
+        }
+        match peek(state, tokens).kind {
+            .Comma => { state.cursor += 1 },
+            .RParen => {
+                state.cursor += 1
+                break
+            },
+            _ => {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ',' or ')' in CREATE TABLE definition")
+                return .None
+            },
+        }
+    }
+
+    if col_defs.is_empty() {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "CREATE TABLE requires at least one column definition")
+        return .None
+    }
+
+    let .Some(options) = parse_write_options(mut state, mut store, source, tokens, .CreateTable, true) else { return .None }
+    let spec = bloodglot.ir.WriteSpec.for_target(.CreateTable, mode, target)
+    spec.temporary = header.temporary
+    spec.column_defs = store.push_column_defs(col_defs)
+    spec.constraints = store.push_table_constraints(constraints)
+    spec.options = options
+    .Some(store.push_write(spec, bloodglot.ir.REL_NONE, bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)))
+}
+
+/// Recognizes a DROP TABLE, DROP VIEW, or TRUNCATE [TABLE] header at the cursor.
+priv fn drop_or_truncate_header_at(state: State, source: [u8], tokens: Token.SoA) -> Option<WriteHeader> {
+    let first = peek(state, tokens)
+    let second = peek_offset(state, tokens, 1)
+    let dialect_kind = state.spec.kind
+    if token_is_keyword(source, first, "DROP") {
+        let kind: bloodglot.ir.WriteKind = if token_is_keyword(source, second, "TABLE") {
+            .DropTable
+        } else if token_is_keyword(source, second, "VIEW") {
+            .DropView
+        } else {
+            return .None
+        }
+        if !bloodglot.dialect.supports_write_kind(dialect_kind, kind) { return .None }
+        return .Some(WriteHeader { kind, mode: .Plain, temporary: false, is_table_ddl: false, token_count: 2 })
+    }
+    if token_is_keyword(source, first, "TRUNCATE") {
+        if !bloodglot.dialect.supports_write_kind(dialect_kind, .TruncateTable) { return .None }
+        if token_is_keyword(source, second, "TABLE") {
+            return .Some(WriteHeader { kind: .TruncateTable, mode: .Plain, temporary: false, is_table_ddl: false, token_count: 2 })
+        }
+        if (second.kind == .Ident || second.kind == .QuotedIdent) && peek_offset(state, tokens, 2).kind != .LParen {
+            return .Some(WriteHeader { kind: .TruncateTable, mode: .Plain, temporary: false, is_table_ddl: false, token_count: 1 })
+        }
+    }
+    .None
+}
+
+/// Parses a `DROP TABLE [IF EXISTS] t`, `DROP VIEW [IF EXISTS] v`, or `TRUNCATE [TABLE] t` statement.
+priv fn parse_drop_or_truncate(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    header: WriteHeader,
+) -> Option<bloodglot.ir.StmtId> {
+    let start_tok = peek(state, tokens)
+    state.cursor += header.token_count
+
+    let if_exists = false
+    if (header.kind == .DropTable || header.kind == .DropView)
+        && token_is_keyword(source, peek(state, tokens), "IF")
+        && token_is_keyword(source, peek_offset(state, tokens, 1), "EXISTS") {
+        if_exists = true
+        state.cursor += 2
+    }
+
+    let .Some(target) = parse_target_name(mut state, mut store, source, tokens) else { return .None }
+    if !ends_statement(state, source, tokens) {
+        let trailing = peek(state, tokens)
+        if trailing.kind == .Comma {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "multi-table DROP or TRUNCATE is not modeled")
+        } else {
+            let label = token_upper(source, trailing)
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "DROP/TRUNCATE modifier $label is not modeled")
+        }
+        return .None
+    }
+
+    let spec = bloodglot.ir.WriteSpec.for_target(header.kind, .Plain, target)
+    spec.if_exists = if_exists
+    .Some(store.push_write(spec, bloodglot.ir.REL_NONE, bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)))
+}

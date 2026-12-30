@@ -116,6 +116,7 @@ priv fn builtin_tag(kind: BuiltinFunc) -> u32 {
         .Left => 4,
         .Right => 5,
         .Replace => 6,
+        .Translate => 60,
         .RegexpReplace => 7,
         .Repeat => 38,
         .Concat => 8,

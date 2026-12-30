@@ -1,10 +1,10 @@
 /// Dialect rules for DDL and DML statement forms, options, and function macros.
 namespace bloodglot.dialect
 
-/// Reports whether a dialect has a statement that writes a query in this form.
+/// Reports whether a dialect has a statement that writes a query or manages a table/view in this form.
 pub fn supports_write_kind(kind: Kind, write: bloodglot.ir.WriteKind) -> bool {
     match write {
-        .CreateView | .InsertInto => kind != .SapOpenSql,
+        .CreateView | .InsertInto | .DropTable | .DropView => kind != .SapOpenSql,
         .CreateTable => match kind {
             .TSql | .Teradata | .SapOpenSql | .Db2 | .ClickHouse => false,
             _ => true,
@@ -21,6 +21,78 @@ pub fn supports_write_kind(kind: Kind, write: bloodglot.ir.WriteKind) -> bool {
             .Databricks | .Spark | .Hive | .Snowflake | .ClickHouse | .MySQL | .Postgres | .Redshift | .TSql => true,
             _ => false,
         },
+        .TruncateTable => match kind {
+            .SQLite | .Teradata | .SapOpenSql => false,
+            _ => true,
+        },
+    }
+}
+
+/// Reports whether a dialect supports schema-carrying CREATE TABLE (...) DDL.
+pub fn supports_create_table_ddl(kind: Kind) -> bool {
+    kind != .SapOpenSql && kind != .ClickHouse
+}
+
+/// Reports whether a source dialect parses CREATE [TEMP|TEMPORARY] TABLE syntax.
+pub fn supports_temp_table(kind: Kind) -> bool {
+    match kind {
+        .Trino | .TSql | .Db2 | .SapOpenSql => false,
+        _ => true,
+    }
+}
+
+/// Reports whether a target dialect safely executes CREATE TEMPORARY TABLE DDL.
+pub fn supports_temp_table_target(kind: Kind) -> bool {
+    match kind {
+        .Trino | .Databricks | .Spark | .Hive | .TSql | .Db2 | .SapOpenSql => false,
+        _ => true,
+    }
+}
+
+/// Reports whether a dialect accepts NOT NULL column constraints in CREATE TABLE DDL.
+pub fn supports_table_not_null(kind: Kind) -> bool {
+    kind != .Trino && kind != .SapOpenSql
+}
+
+/// Reports whether a target dialect accepts explicit NULL column annotations in CREATE TABLE DDL.
+pub fn supports_explicit_null_col(kind: Kind) -> bool {
+    match kind {
+        .Databricks | .Spark | .Hive | .Trino | .BigQuery | .ClickHouse | .SapOpenSql => false,
+        _ => true,
+    }
+}
+
+/// Reports whether a source dialect accepts DEFAULT expressions on CREATE TABLE columns.
+pub fn supports_table_default_source(kind: Kind) -> bool {
+    kind != .Trino && kind != .SapOpenSql
+}
+
+/// Reports whether a target dialect supports DEFAULT expressions on CREATE TABLE columns without feature flags.
+pub fn supports_table_default_target(kind: Kind) -> bool {
+    match kind {
+        .Trino | .Databricks | .Spark | .Hive | .SapOpenSql => false,
+        _ => true,
+    }
+}
+
+/// Reports whether a source dialect accepts PRIMARY KEY or UNIQUE constraints in CREATE TABLE DDL.
+pub fn supports_table_constraints_source(kind: Kind) -> bool {
+    kind != .Trino && kind != .SapOpenSql
+}
+
+/// Reports whether a target dialect enforces PRIMARY KEY and UNIQUE table constraints.
+pub fn supports_enforced_table_constraints(kind: Kind) -> bool {
+    match kind {
+        .Trino | .BigQuery | .Databricks | .Spark | .Hive | .ClickHouse | .SapOpenSql => false,
+        _ => true,
+    }
+}
+
+/// Reports whether a dialect supports inline column comments inside CREATE TABLE (...).
+pub fn supports_column_comment(kind: Kind) -> bool {
+    match kind {
+        .Databricks | .Spark | .Hive | .Snowflake | .Trino | .BigQuery | .MySQL | .ClickHouse => true,
+        _ => false,
     }
 }
 
@@ -59,11 +131,11 @@ pub fn supports_create_mode(kind: Kind, write: bloodglot.ir.WriteKind, mode: blo
             }
         },
         .CreateTable => match kind {
-            .Databricks | .Spark | .DuckDb | .Snowflake | .BigQuery | .Trino => true,
-            .Hive | .Postgres | .MySQL | .SQLite => mode == .IfNotExists,
+            .Databricks | .Spark | .DuckDb | .Snowflake | .BigQuery => true,
+            .Trino | .Hive | .Postgres | .MySQL | .SQLite | .Redshift | .ClickHouse => mode == .IfNotExists,
             _ => false,
         },
-        .InsertInto | .InsertOverwrite => false,
+        .InsertInto | .InsertOverwrite | .DropTable | .DropView | .TruncateTable => false,
         .CreateSchema | .CreateDatabase => if mode == .Replace {
             kind == .Snowflake
         } else {
@@ -88,9 +160,10 @@ pub fn supports_write_option(kind: Kind, write: bloodglot.ir.WriteKind, option: 
     }
     if write != .CreateView && write != .CreateTable { return false }
     match option {
-        .Comment { .. } => is_lakehouse || kind == .Hive || kind == .Snowflake || kind == .Trino,
+        .Comment { .. } => is_lakehouse || kind == .Hive || kind == .Snowflake || kind == .Trino || kind == .BigQuery,
         .Properties { .. } => is_lakehouse,
-        .Using { .. } | .PartitionedBy { .. } | .ClusterBy { .. } | .Location { .. } => is_lakehouse && write == .CreateTable,
+        .Using { .. } | .Location { .. } => is_lakehouse && write == .CreateTable,
+        .PartitionedBy { .. } | .ClusterBy { .. } => (is_lakehouse || kind == .BigQuery) && write == .CreateTable,
         .ClusterByAuto => kind == .Databricks && write == .CreateTable,
         .SchemaBinding => kind == .TSql && write == .CreateView,
     }

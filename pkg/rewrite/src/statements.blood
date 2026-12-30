@@ -100,7 +100,7 @@ priv fn lower_namespace(
 ) -> Result<bloodglot.ir.WriteSpec, bloodglot.ir.Diagnostic> {
     let source = options.source_dialect
     let target = options.target_dialect
-    if source == target { return .Ok(declared) }
+    if source == target { return .Ok(declared.clone()) }
 
     let is_database = declared.kind == .CreateDatabase
     if is_database && !bloodglot.dialect.database_holds_tables(source) {
@@ -108,7 +108,7 @@ priv fn lower_namespace(
     }
     let keeps_database = bloodglot.dialect.database_holds_tables(target)
         && (is_database || !bloodglot.dialect.supports_write_kind(target, .CreateSchema))
-    let lowered = declared
+    let lowered = declared.clone()
     lowered.kind = if keeps_database { .CreateDatabase } else { .CreateSchema }
 
     if !bloodglot.dialect.supports_write_kind(target, lowered.kind) { return .Err(no_equivalent(span, declared.kind.as_str())) }
@@ -148,16 +148,17 @@ priv fn add_default_format(
     mut store: bloodglot.ir.Store,
     options: bloodglot.ir.ListRange,
     span: bloodglot.ir.Span,
-) -> bloodglot.ir.ListRange {
-    let format = store.push_expr(.Ident { name: store.interner.intern("DELTA"), quoted: false }, span)
-    let items: Vec<bloodglot.ir.WriteOption> = [.Using { format }]
+) -> Result<bloodglot.ir.ListRange, bloodglot.ir.Diagnostic> {
     let start = options.start.to_u64()
     for offset in 0..options.len.to_u64() {
-        let option = store.write_options[start + offset]
-        if option is .Using { .. } { return options }
-        items.push(option)
+        if store.write_options[start + offset] is .Using { .. } { return .Ok(options) }
     }
-    store.push_write_options(items)
+    let format = store.push_expr_budgeted(.Ident { name: store.interner.intern("DELTA"), quoted: false }, span)?
+    let items: Vec<bloodglot.ir.WriteOption> = [.Using { format }]
+    for offset in 0..options.len.to_u64() {
+        items.push(store.write_options[start + offset])
+    }
+    .Ok(store.push_write_options(items))
 }
 
 /// Lowers CREATE TABLE/VIEW and INSERT write target specifications across dialects.
@@ -173,7 +174,7 @@ priv fn lower_write_target(
 ) -> Result<bloodglot.ir.WriteSpec, bloodglot.ir.Diagnostic> {
     let source = options.source_dialect
     let target = options.target_dialect
-    if source == target { return .Ok(declared) }
+    if source == target { return .Ok(declared.clone()) }
 
     if !bloodglot.dialect.supports_write_kind(target, declared.kind) { return .Err(no_equivalent(span, declared.kind.as_str())) }
     if !bloodglot.dialect.supports_create_mode(target, declared.kind, declared.mode) { return .Err(no_equivalent(span, declared.mode.as_str())) }
@@ -186,11 +187,14 @@ priv fn lower_write_target(
         if !bloodglot.dialect.supports_write_option(target, declared.kind, option) {
             return .Err(no_equivalent(span, option.clause()))
         }
+        if target == .BigQuery && option is .PartitionedBy { columns } && columns.len != 1 {
+            return .Err(no_equivalent(span, "multi-column PARTITIONED BY on BigQuery"))
+        }
     }
 
-    let lowered = declared
+    let lowered = declared.clone()
     if declared.kind == .CreateTable && source == .Databricks && target == .Spark {
-        lowered.options = add_default_format(mut store, declared.options, span)
+        lowered.options = add_default_format(mut store, declared.options, span)?
     }
     if declared.kind != .InsertInto && declared.kind != .InsertOverwrite { return .Ok(lowered) }
 
@@ -213,6 +217,116 @@ priv fn lower_write_target(
         if lowered.leading_with && target_shadows_cte(store, declared.target, ctes) {
             return .Err(bloodglot.ir.Diagnostic { code: .NameAmbiguous, span, message: "INSERT target has the name of a CTE" })
         }
+    }
+    .Ok(lowered)
+}
+
+/// Rewrites one CREATE TABLE column data type handle across dialects with BigQuery precision handling.
+priv fn rewrite_table_column_type(
+    mut store: bloodglot.ir.Store,
+    dtype_id: bloodglot.ir.TypeId,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.TypeId, bloodglot.ir.Diagnostic> {
+    if !store.budget.charge(1) {
+        return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output node budget exceeded while lowering CREATE TABLE column" })
+    }
+    let declared_dt = store.type_at(dtype_id) ?? .Unknown
+    let orig_dt = if target_spec.kind == .TSql || target_spec.kind == .Netezza { declared_dt } else { declared_dt.to_plain_character() }
+    let new_dt = rewrite_data_type(orig_dt, source_spec, target_spec, span)?
+    if source_spec.kind != .BigQuery && target_spec.kind == .BigQuery {
+        if new_dt is .Decimal { precision, scale } && (scale > 9 || precision.to_u64() > 29 + scale.to_u64()) {
+            new_dt = .Native { name: store.interner.intern("BIGNUMERIC($precision, $scale)") }
+        }
+    }
+    .Ok(store.push_type(new_dt))
+}
+
+/// Lowers query-less DDL statements: schema-carrying CREATE TABLE (...), DROP TABLE/VIEW, and TRUNCATE TABLE.
+priv fn lower_ddl_write_spec(
+    mut store: bloodglot.ir.Store,
+    declared: bloodglot.ir.WriteSpec,
+    expr_map: Vec<bloodglot.ir.ExprId>,
+    options: Options,
+    source_spec: bloodglot.dialect.Spec,
+    target_spec: bloodglot.dialect.Spec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.WriteSpec, bloodglot.ir.Diagnostic> {
+    let source = options.source_dialect
+    let target = options.target_dialect
+    if declared.kind == .DropTable || declared.kind == .DropView || declared.kind == .TruncateTable {
+        if !bloodglot.dialect.supports_write_kind(target, declared.kind) {
+            return .Err(no_equivalent(span, declared.kind.as_str()))
+        }
+        if !store.budget.charge(1) {
+            return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output node budget exceeded" })
+        }
+        return .Ok(declared.clone())
+    }
+
+    if !bloodglot.dialect.supports_create_table_ddl(target) { return .Err(no_equivalent(span, "CREATE TABLE")) }
+    if !bloodglot.dialect.supports_create_mode(target, .CreateTable, declared.mode) {
+        return .Err(no_equivalent(span, declared.mode.as_str()))
+    }
+    if declared.temporary && !bloodglot.dialect.supports_temp_table_target(target) {
+        return .Err(no_equivalent(span, "TEMPORARY TABLE"))
+    }
+    if declared.constraints.len > 0 && !bloodglot.dialect.supports_enforced_table_constraints(target) {
+        return .Err(no_equivalent(span, "PRIMARY KEY or UNIQUE table constraint"))
+    }
+
+    let opt_start = declared.options.start.to_u64()
+    for offset in 0..declared.options.len.to_u64() {
+        let option = store.write_options[opt_start + offset]
+        if !bloodglot.dialect.supports_write_option(target, .CreateTable, option) {
+            return .Err(no_equivalent(span, option.clause()))
+        }
+        if target == .BigQuery && option is .PartitionedBy { columns } && columns.len != 1 {
+            return .Err(no_equivalent(span, "multi-column PARTITIONED BY on BigQuery"))
+        }
+    }
+
+    let new_cols: Vec<bloodglot.ir.ColumnDef> = []
+    let col_start = declared.column_defs.start.to_u64()
+    for offset in 0..declared.column_defs.len.to_u64() {
+        let col = store.column_defs[col_start + offset]
+        if col.nullability == .NotNull && !bloodglot.dialect.supports_table_not_null(target) {
+            return .Err(no_equivalent(span, "NOT NULL column constraint"))
+        }
+        if (col.primary_key || col.unique) && !bloodglot.dialect.supports_enforced_table_constraints(target) {
+            return .Err(no_equivalent(span, if col.primary_key { "PRIMARY KEY constraint" } else { "UNIQUE constraint" }))
+        }
+        if !col.default_expr.is_none() && !bloodglot.dialect.supports_table_default_target(target) {
+            return .Err(no_equivalent(span, "DEFAULT column value"))
+        }
+        if !col.comment.is_none() && !bloodglot.dialect.supports_column_comment(target) {
+            return .Err(no_equivalent(span, "inline column COMMENT"))
+        }
+        let new_nullability = if col.nullability == .Null && !bloodglot.dialect.supports_explicit_null_col(target) {
+            bloodglot.ir.ColumnNullability.Unspecified
+        } else {
+            col.nullability
+        }
+        let new_dtype = rewrite_table_column_type(mut store, col.dtype, source_spec, target_spec, span)?
+        let new_default = if col.default_expr.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(expr_map, col.default_expr) }
+        let new_comment = if col.comment.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(expr_map, col.comment) }
+        new_cols.push(bloodglot.ir.ColumnDef {
+            name: col.name
+            quoted: col.quoted
+            dtype: new_dtype
+            nullability: new_nullability
+            default_expr: new_default
+            primary_key: col.primary_key
+            unique: col.unique
+            comment: new_comment
+        })
+    }
+
+    let lowered = declared.clone()
+    lowered.column_defs = store.push_column_defs(new_cols)
+    if source == .Databricks && target == .Spark {
+        lowered.options = add_default_format(mut store, declared.options, span)?
     }
     .Ok(lowered)
 }

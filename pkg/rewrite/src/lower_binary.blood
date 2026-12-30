@@ -436,8 +436,8 @@ priv fn lower_binary_expr(
 
     let bpchar_source = (ctx.opts.source_dialect == .Postgres || ctx.opts.source_dialect == .Trino) && ctx.opts.target_dialect != ctx.opts.source_dialect
     if op == .Concat && bpchar_source {
-        if is_char_cast(store, left) { l_new = ensure_rtrim(mut store, l_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
-        if is_char_cast(store, right) { r_new = ensure_rtrim(mut store, r_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
+        if is_fixed_char_expr(store, ctx, left) { l_new = ensure_rtrim(mut store, l_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
+        if is_fixed_char_expr(store, ctx, right) { r_new = ensure_rtrim(mut store, r_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
     }
 
     let is_cmp_op = op == .Eq || op == .Neq || op == .Lt || op == .Lte || op == .Gt || op == .Gte
@@ -449,9 +449,9 @@ priv fn lower_binary_expr(
         rk = get_kind(ctx.kinds, r_new)
     }
     if is_cmp_op { check_text_collation_drift([l_new, r_new], ctx.opts, ctx.kinds, span, mut ctx.warnings)? }
-    if is_cmp_op && bpchar_source && (is_char_cast(store, left) || is_char_cast(store, right)) {
-        if is_char_cast(store, left) { l_new = ensure_rtrim(mut store, l_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
-        if is_char_cast(store, right) { r_new = ensure_rtrim(mut store, r_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
+    if is_cmp_op && bpchar_source && (is_fixed_char_expr(store, ctx, left) || is_fixed_char_expr(store, ctx, right)) {
+        if is_fixed_char_expr(store, ctx, left) { l_new = ensure_rtrim(mut store, l_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
+        if is_fixed_char_expr(store, ctx, right) { r_new = ensure_rtrim(mut store, r_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
     }
     if ctx.opts.rtrim_comparisons && is_cmp_op && !has_trino_temporal(ctx, [l_new, r_new]) && !is_non_string_literal(store, l_new) && !is_non_string_literal(store, r_new) {
         let lt = ensure_rtrim(mut store, l_new, ctx.opts.target_dialect, span, mut ctx.weights)?

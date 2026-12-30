@@ -66,17 +66,33 @@ priv fn table_function_ok(store: Store, spec: TableFunctionSpec) -> bool {
     true
 }
 
-/// Validates handles and option ranges inside a DDL/DML write specification.
+/// Validates handles, column definitions, constraints, and option ranges inside a write specification.
 priv fn write_spec_ok(store: Store, spec: WriteSpec) -> bool {
     let sym_count = store.interner.len()
     let expr_count = store.exprs.len()
+    let type_count = store.types.len()
     let list_len = store.expr_lists.len()
     let target = spec.target
     if !sym_id_ok(target.catalog, sym_count, true) || !sym_id_ok(target.schema, sym_count, true) { return false }
     if !sym_id_ok(target.table, sym_count, false) || !target.alias.is_none() { return false }
     if !range_in_bounds(spec.columns, list_len) || !range_in_bounds(spec.column_comments, list_len) { return false }
     if spec.column_comments.len > 0 && spec.column_comments.len != spec.columns.len { return false }
+    if !range_in_bounds(spec.column_defs, store.column_defs.len()) { return false }
+    if !range_in_bounds(spec.constraints, store.table_constraints.len()) { return false }
     if !range_in_bounds(spec.options, store.write_options.len()) { return false }
+
+    let c_start = spec.column_defs.start.to_u64()
+    for offset in 0..spec.column_defs.len.to_u64() {
+        let col = store.column_defs[c_start + offset]
+        if !sym_id_ok(col.name, sym_count, false) || !type_id_ok(col.dtype, type_count, false) { return false }
+        if !expr_id_ok(col.default_expr, expr_count, true) || !expr_id_ok(col.comment, expr_count, true) { return false }
+    }
+
+    let k_start = spec.constraints.start.to_u64()
+    for offset in 0..spec.constraints.len.to_u64() {
+        let tc = store.table_constraints[k_start + offset]
+        if !sym_id_ok(tc.name, sym_count, true) || tc.columns.len == 0 || !range_in_bounds(tc.columns, list_len) { return false }
+    }
 
     let start = spec.options.start.to_u64()
     for offset in 0..spec.options.len.to_u64() {
@@ -416,7 +432,16 @@ priv fn verify_stmt_node(store: Store, stmt: StmtNode) -> Result<(), Diagnostic>
         },
         .Write { spec_idx, query } => {
             let .Some(spec) = store.write_spec_at(spec_idx) else { return invariant_err("write spec index out of bounds") }
-            if !write_spec_ok(store, spec) || !rel_id_ok(query, rel_count, false) { return invariant_err("write statement handle out of bounds") }
+            if !write_spec_ok(store, spec) { return invariant_err("write statement handle out of bounds") }
+            let is_ddl_no_query = spec.kind == .DropTable
+                || spec.kind == .DropView
+                || spec.kind == .TruncateTable
+                || (spec.kind == .CreateTable && spec.column_defs.len > 0)
+            if is_ddl_no_query {
+                if !query.is_none() { return invariant_err("DDL statement without query cannot carry a relation handle") }
+            } else if !rel_id_ok(query, rel_count, false) {
+                return invariant_err("write statement handle out of bounds")
+            }
         },
         .CreateNamespace { spec_idx } => {
             let .Some(spec) = store.write_spec_at(spec_idx) else { return invariant_err("namespace spec index out of bounds") }

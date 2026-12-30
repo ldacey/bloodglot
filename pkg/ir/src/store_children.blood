@@ -246,6 +246,16 @@ priv fn push_combined_children(store: Store, vertex: u64, expr_count: u64, mut o
     push_rel_children(store, node, expr_count, mut out)
 }
 
+/// Collects the default and comment expressions of every column definition in a range.
+pub fn Store.collect_column_def_exprs(store: Store, defs: ListRange, mut out: Vec<ExprId>) {
+    let start = defs.start.to_u64()
+    for offset in 0..defs.len.to_u64() {
+        let col = store.column_defs[start + offset]
+        if !col.default_expr.is_none() { out.push(col.default_expr) }
+        if !col.comment.is_none() { out.push(col.comment) }
+    }
+}
+
 /// Collects the direct child expressions of an expression, without subqueries.
 pub fn Store.collect_child_exprs(store: Store, id: ExprId, mut out: Vec<ExprId>) {
     let expr_count = store.exprs.len()

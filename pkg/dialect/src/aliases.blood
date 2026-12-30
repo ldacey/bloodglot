@@ -176,6 +176,10 @@ priv fn resolve_gated_builtin_alias(kind: Kind, upper_name: view str) -> Functio
             .Databricks | .Spark | .Snowflake => .Builtin { func: .ArrayCompact },
             _ => .Dynamic,
         },
+        "TRANSLATE" => match kind {
+            .DuckDb | .Postgres | .Trino | .BigQuery | .Snowflake | .Databricks | .Spark | .Oracle | .Redshift | .TSql | .Hive | .Db2 | .Netezza => .Builtin { func: .Translate },
+            _ => .Dynamic,
+        },
         "REPEAT" => if kind == .Trino { .Dynamic } else { .Builtin { func: .Repeat } },
         "LENGTH" => if kind == .MySQL || kind == .ClickHouse { .Dynamic } else { .Builtin { func: .Length } },
         "LENGTHUTF8" => if kind == .ClickHouse { .Builtin { func: .Length } } else { .Dynamic },

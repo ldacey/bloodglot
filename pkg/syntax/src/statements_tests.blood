@@ -56,8 +56,6 @@ test "parser keeps statements without a query on the unsupported node" {
         (.ClickHouse, "CREATE SCHEMA s"),
         (.Databricks, r"CREATE FUNCTION f(s STRING) RETURNS STRING LANGUAGE PYTHON AS $$ return s $$"),
         (.Databricks, "CREATE FUNCTION f AS 'SimpleUdf' USING JAR '/tmp/SimpleUdf.jar'"),
-        (.Databricks, "CREATE TABLE t (a INT)"),
-        (.Databricks, "CREATE TABLE IF NOT EXISTS t (a INT) USING delta"),
         (.Databricks, "CREATE TABLE t LIKE u"),
         (.Databricks, "CREATE TEMPORARY VIEW v AS SELECT 1 AS a"),
         (.Databricks, "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE"),
@@ -154,6 +152,64 @@ test "parser reads value rows with one width" {
         (.MySQL, "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 2", .ParseIncomplete),
         (.Postgres, "INSERT INTO t VALUES (1) RETURNING a", .ParseIncomplete),
         (.Oracle, "INSERT INTO t VALUES (1), (2)", .UnsupportedConstruct),
+    ]
+    for (kind, sql, code) in cases { assert first_code(kind, sql) == .Some(code) }
+}
+
+test "parser reads schema-carrying create table, drop, truncate, and translate" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let ddl: str = "CREATE OR REPLACE TEMPORARY TABLE s.orders (id INT NOT NULL DEFAULT 0 PRIMARY KEY, key VARCHAR(32) UNIQUE, CONSTRAINT uq_code UNIQUE (key)) COMMENT = 'orders'"
+    let out: ParseOutput = parse(ddl, bloodglot.dialect.spec_for(.Snowflake), ParseOptions.default(), mut store)
+    assert out.diagnostics.is_empty() && out.stmts.len() == 1 && bloodglot.ir.verify_ir(store).is_ok()
+    let .Some(.Write { spec_idx, query }) = store.stmt_at(out.stmts[0]) else { assert false }
+    assert query.is_none()
+    let .Some(spec) = store.write_spec_at(spec_idx) else { assert false }
+    assert spec.kind == .CreateTable && spec.mode == .Replace && spec.temporary && spec.column_defs.len == 2 && spec.constraints.len == 1
+
+    let bq_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let bq_out: ParseOutput = parse("CREATE TABLE d.t (id INT64 NOT NULL OPTIONS (description = 'pk'), d DATE) PARTITION BY d CLUSTER BY id, d OPTIONS (description = 'tbl')", bloodglot.dialect.spec_for(.BigQuery), ParseOptions.default(), mut bq_store)
+    assert bq_out.diagnostics.is_empty() && bloodglot.ir.verify_ir(bq_store).is_ok()
+
+    for (kind, sql, expected) in [
+        (bloodglot.dialect.Kind.DuckDb, "DROP TABLE IF EXISTS s.t", bloodglot.ir.WriteKind.DropTable),
+        (bloodglot.dialect.Kind.Postgres, "DROP VIEW v", bloodglot.ir.WriteKind.DropView),
+        (bloodglot.dialect.Kind.Trino, "TRUNCATE TABLE s.t", bloodglot.ir.WriteKind.TruncateTable),
+        (bloodglot.dialect.Kind.Postgres, "TRUNCATE s.t", bloodglot.ir.WriteKind.TruncateTable),
+    ] {
+        let s: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let parsed: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut s)
+        assert parsed.diagnostics.is_empty() && bloodglot.ir.verify_ir(s).is_ok()
+        let .Some(.Write { spec_idx: idx, query: q }) = s.stmt_at(parsed.stmts[0]) else { assert false }
+        assert q.is_none() && s.write_spec_at(idx) is .Some(ws) && ws.kind == expected
+    }
+
+    let tr_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let tr_out: ParseOutput = parse("TRANSLATE(s, 'ab', '12')", bloodglot.dialect.spec_for(.DuckDb), ParseOptions.for_target(.Expr), mut tr_store)
+    assert tr_out.diagnostics.is_empty() && bloodglot.ir.verify_ir(tr_store).is_ok()
+    let .Some(.ExprFragment { expr }) = tr_store.stmt_at(tr_out.stmts[0]) else { assert false }
+    assert tr_store.expr_at(expr) is .Some(.BuiltinCall { kind: .Translate, .. })
+}
+
+test "parser fails closed on unmodeled ddl constraints, modifiers, and cascade clauses" {
+    let cases: Vec<(bloodglot.dialect.Kind, str, bloodglot.ir.ReasonCode)> = [
+        (.Postgres, "CREATE TABLE t (id INT REFERENCES u(id))", .UnsupportedConstruct),
+        (.Postgres, "CREATE TABLE t (id INT CHECK (id > 0))", .UnsupportedConstruct),
+        (.Postgres, "CREATE TABLE t (id INT, FOREIGN KEY (id) REFERENCES u(id))", .UnsupportedConstruct),
+        (.Postgres, "CREATE TABLE t (id INT, CHECK (id > 0))", .UnsupportedConstruct),
+        (.Postgres, "CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY)", .UnsupportedConstruct),
+        (.MySQL, "CREATE TABLE t (id INT AUTO_INCREMENT) ENGINE = InnoDB", .UnsupportedConstruct),
+        (.SQLite, "CREATE TABLE t (id INT) WITHOUT ROWID", .UnsupportedConstruct),
+        (.BigQuery, "CREATE TABLE t (id INT64, PRIMARY KEY (id) NOT ENFORCED)", .UnsupportedConstruct),
+        (.BigQuery, "CREATE TABLE t (id INT64 OPTIONS (expiration_timestamp = '2030-01-01'))", .UnsupportedConstruct),
+        (.Trino, "CREATE TABLE t (id INT NOT NULL)", .UnsupportedConstruct),
+        (.Trino, "CREATE TEMPORARY TABLE t (id INT)", .UnsupportedConstruct),
+        (.Postgres, "DROP TABLE t CASCADE", .UnsupportedConstruct),
+        (.Postgres, "DROP TABLE a, b", .UnsupportedConstruct),
+        (.Postgres, "TRUNCATE TABLE t RESTART IDENTITY", .UnsupportedConstruct),
+        (.Postgres, "CREATE TABLE t (id SERIAL)", .TypeUnsupported),
+        (.Postgres, "CREATE TABLE t (a INT DEFAULT (SELECT 1))", .UnsupportedConstruct),
+        (.Postgres, "CREATE TABLE t (a BOOLEAN DEFAULT EXISTS (SELECT 1))", .UnsupportedConstruct),
+        (.Postgres, "CREATE TABLE t (a BOOLEAN DEFAULT 1 IN (SELECT 1))", .UnsupportedConstruct),
     ]
     for (kind, sql, code) in cases { assert first_code(kind, sql) == .Some(code) }
 }

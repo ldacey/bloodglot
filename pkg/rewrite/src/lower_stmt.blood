@@ -533,11 +533,18 @@ priv fn init_lower_ctx(
     let weights = Vec.with_capacity<u64>(orig_expr_count + 32)
     let kinds = Vec.with_capacity<ValueKind>(orig_expr_count + 32)
     let scales = Vec.with_capacity<Option<DecimalScale>>(orig_expr_count + 32)
+    let fixed_char = Vec.with_capacity<bool>(orig_expr_count + 32)
     for i in 0..orig_expr_count {
         weights.push(1)
         let eid = bloodglot.ir.ExprId { raw: i.to_u32() }
         kinds.push(infer_leaf_kind(store, eid, store.exprs[i], effective_col_types, derived_aliases, ident_from_derived, source_spec))
         scales.push(infer_leaf_scale(store, eid, store.exprs[i], effective_col_types, derived_aliases, ident_from_derived, source_spec))
+        let is_fc = if lookup_column_data_type(store, eid, store.exprs[i], effective_col_types, derived_aliases, ident_from_derived, source_spec) is .Some(dt) {
+            is_fixed_char_data_type(dt)
+        } else {
+            false
+        }
+        fixed_char.push(is_fc)
     }
 
     let ctx = LowerCtx {
@@ -552,6 +559,7 @@ priv fn init_lower_ctx(
         weights
         kinds
         scales
+        fixed_char
         numeric_ctx
         window_fn
         derived_aliases
@@ -668,6 +676,9 @@ priv fn run_lowering_worklist(
                         },
                     }
                     record_rel_outputs(store, id, node, ctx.expr_map, ctx.kinds, ctx.scales, mut ctx.rel_outputs)
+                    if node is .SubqueryScan { rel, alias, .. } && !alias.is_none() {
+                        bind_cte_outputs(store, alias, rel, ctx.rel_outputs, mut ctx.derived_col_types)
+                    }
                     rel_done[id.index()] = true
                 }
             },
@@ -689,6 +700,10 @@ priv fn finalize_lowered_stmt(
         .TableFragment { rel } => .Ok(store.push_stmt(.TableFragment { rel: ctx.rel_map.get_cloned(rel.index()) ?? rel }, span)),
         .Write { spec_idx, query } => {
             let .Some(declared) = store.write_spec_at(spec_idx) else { return .Ok(stmt_id) }
+            if query.is_none() {
+                let lowered = lower_ddl_write_spec(mut store, declared, ctx.expr_map, ctx.opts, ctx.source_spec, ctx.target_spec, span)?
+                return .Ok(store.push_write(lowered, bloodglot.ir.REL_NONE, span))
+            }
             let new_query = ctx.rel_map.get_cloned(query.index()) ?? query
             let lowered = lower_write_target(mut store, declared, query, ctx.kinds, ctx.opts, ctx.source_spec, ctx.target_spec, span)?
             if store.rel_at(new_query) is .Some(.Values { rows, width }) {

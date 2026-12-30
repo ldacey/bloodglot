@@ -83,37 +83,10 @@ priv fn lookup_column_scale(
     ident_from_derived: Vec<bool>,
     spec: bloodglot.dialect.Spec,
 ) -> Option<DecimalScale> {
-    if column_types.is_empty() { return .None }
-    match node {
-        .Ident { name, quoted } => {
-            if ident_from_derived.get_cloned(expr_id.index()) ?? false { return .None }
-            if store.interner.resolve(name) is .Some(n) {
-                let norm = bloodglot.resolve.normalize_ident_for_spec(n, quoted, spec)
-                if column_types.get_cloned_str(norm) is .Some(dt) { return scale_from_data_type(dt, spec) }
-                let lower = bloodglot.resolve.normalize_ident(n, .FoldLower)
-                if column_types.get_cloned_str(lower) is .Some(dt) { return scale_from_data_type(dt, spec) }
-            }
-            .None
-        },
-        .ColumnRef { ref_idx } => {
-            if store.col_ref_at(ref_idx) is .Some(cr) {
-                if store.interner.resolve(cr.column) is .Some(c) {
-                    let col_lower = bloodglot.resolve.normalize_ident(c, .FoldLower)
-                    let qual_is_derived = false
-                    if store.interner.resolve(cr.qualifier) is .Some(q) {
-                        let q_lower = bloodglot.resolve.normalize_ident(q, .FoldLower)
-                        if column_types.get_cloned_str("$q_lower.$col_lower") is .Some(dt) { return scale_from_data_type(dt, spec) }
-                        if derived_aliases.contains(q_lower) { qual_is_derived = true }
-                    }
-                    if !qual_is_derived {
-                        if column_types.get_cloned_str(col_lower) is .Some(dt) { return scale_from_data_type(dt, spec) }
-                    }
-                }
-            }
-            .None
-        },
-        _ => .None,
+    if lookup_column_data_type(store, expr_id, node, column_types, derived_aliases, ident_from_derived, spec) is .Some(dt) {
+        return scale_from_data_type(dt, spec)
     }
+    .None
 }
 
 /// Infers initial DecimalScale for a leaf literal or column reference expression.

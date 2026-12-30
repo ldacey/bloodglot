@@ -1,11 +1,13 @@
 /// Parsing helpers for CREATE VIEW, CREATE TABLE AS, CREATE SCHEMA/DATABASE, and INSERT statements.
 namespace bloodglot.syntax
 
-/// Leading tokens of a statement that writes a query to a target.
+/// Leading tokens of a statement that writes a query or defines/drops a target object.
 @derive(Copy)
 priv struct WriteHeader {
     pub kind: bloodglot.ir.WriteKind
     pub mode: bloodglot.ir.CreateMode
+    pub temporary: bool
+    pub is_table_ddl: bool
     pub token_count: u64
 }
 
@@ -62,12 +64,12 @@ priv fn is_table_from_query(source: [u8], tokens: Token.SoA, position: u64) -> b
     }
 }
 
-/// Recognizes a CREATE VIEW or CREATE TABLE AS header at the cursor.
+/// Recognizes a CREATE VIEW, CREATE TABLE AS, or schema-carrying CREATE TABLE (...) header at the cursor.
 priv fn create_header_at(state: State, source: [u8], tokens: Token.SoA) -> Option<WriteHeader> {
     let kind = state.spec.kind
     let second = peek_offset(state, tokens, 1)
     if kind == .Teradata && token_is_keyword(source, peek(state, tokens), "REPLACE") && token_is_keyword(source, second, "VIEW") {
-        return .Some(WriteHeader { kind: .CreateView, mode: .Replace, token_count: 2 })
+        return .Some(WriteHeader { kind: .CreateView, mode: .Replace, temporary: false, is_table_ddl: false, token_count: 2 })
     }
     if !token_is_keyword(source, peek(state, tokens), "CREATE") { return .None }
 
@@ -75,17 +77,28 @@ priv fn create_header_at(state: State, source: [u8], tokens: Token.SoA) -> Optio
     let replaces = kind != .Teradata
         && token_is_keyword(source, second, "OR")
         && token_is_keyword(source, peek_offset(state, tokens, 2), replace_word)
-    let token_count: u64 = if replaces { 4 } else { 2 }
-    let object = peek_offset(state, tokens, token_count - 1)
+    let cursor_offset: u64 = if replaces { 3 } else { 1 }
     let mode: bloodglot.ir.CreateMode = if replaces { .Replace } else { .Plain }
 
-    if token_is_keyword(source, object, "VIEW") && bloodglot.dialect.supports_write_kind(kind, .CreateView) {
-        return .Some(WriteHeader { kind: .CreateView, mode, token_count })
+    let maybe_temp = peek_offset(state, tokens, cursor_offset)
+    let temporary = token_is_keyword(source, maybe_temp, "TEMP") || token_is_keyword(source, maybe_temp, "TEMPORARY")
+    if temporary { cursor_offset += 1 }
+    let object = peek_offset(state, tokens, cursor_offset)
+    let token_count = cursor_offset + 1
+
+    if !temporary && token_is_keyword(source, object, "VIEW") && bloodglot.dialect.supports_write_kind(kind, .CreateView) {
+        return .Some(WriteHeader { kind: .CreateView, mode, temporary: false, is_table_ddl: false, token_count })
     }
-    if token_is_keyword(source, object, "TABLE")
-        && bloodglot.dialect.supports_write_kind(kind, .CreateTable)
-        && is_table_from_query(source, tokens, state.cursor + token_count) {
-        return .Some(WriteHeader { kind: .CreateTable, mode, token_count })
+    if token_is_keyword(source, object, "TABLE") {
+        if !temporary
+            && bloodglot.dialect.supports_write_kind(kind, .CreateTable)
+            && is_table_from_query(source, tokens, state.cursor + token_count) {
+            return .Some(WriteHeader { kind: .CreateTable, mode, temporary: false, is_table_ddl: false, token_count })
+        }
+        if bloodglot.dialect.supports_create_table_ddl(kind)
+            && is_table_ddl_body(source, tokens, state.cursor + token_count) {
+            return .Some(WriteHeader { kind: .CreateTable, mode, temporary, is_table_ddl: true, token_count })
+        }
     }
     .None
 }
@@ -104,7 +117,7 @@ priv fn namespace_header_at(state: State, source: [u8], tokens: Token.SoA) -> Op
         return .None
     }
     if !bloodglot.dialect.supports_write_kind(state.spec.kind, kind) { return .None }
-    .Some(WriteHeader { kind, mode: if replaces { .Replace } else { .Plain }, token_count })
+    .Some(WriteHeader { kind, mode: if replaces { .Replace } else { .Plain }, temporary: false, is_table_ddl: false, token_count })
 }
 
 /// Recognizes an INSERT INTO or INSERT OVERWRITE header followed by VALUES or a query.
@@ -140,7 +153,7 @@ priv fn insert_header_at(state: State, source: [u8], tokens: Token.SoA) -> Optio
     let query_start = if has_columns { skip_parenthesized(tokens, after_name) } else { after_name }
     let has_values = token_is_keyword(source, token_at(tokens, query_start), "VALUES")
     if !has_values && !starts_query(source, tokens, query_start) { return .None }
-    .Some(WriteHeader { kind, mode: .Plain, token_count })
+    .Some(WriteHeader { kind, mode: .Plain, temporary: false, is_table_ddl: false, token_count })
 }
 
 /// Pushes a parser diagnostic anchored at the current cursor token.
@@ -402,8 +415,16 @@ priv fn parse_cluster_by(
         fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name after CLUSTER BY")
         return .None
     }
-    let column = store.push_expr(.Ident { name, quoted }, span)
-    .Some(.ClusterBy { columns: store.push_expr_list([column]) })
+    let cols: Vec<bloodglot.ir.ExprId> = [store.push_expr(.Ident { name, quoted }, span)]
+    while state.spec.kind == .BigQuery && peek(state, tokens).kind == .Comma {
+        state.cursor += 1
+        let .Some((next_name, next_quoted, next_span)) = parse_ident_sym(mut state, mut store, source, tokens, false) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name in BigQuery CLUSTER BY")
+            return .None
+        }
+        cols.push(store.push_expr(.Ident { name: next_name, quoted: next_quoted }, next_span))
+    }
+    .Some(.ClusterBy { columns: store.push_expr_list(cols) })
 }
 
 /// Parses one CREATE option clause (COMMENT, LOCATION, TBLPROPERTIES, USING, etc.).
@@ -416,10 +437,32 @@ priv fn parse_write_option(
     let tok = peek(state, tokens)
     let second = peek_offset(state, tokens, 1)
     if token_is_keyword(source, tok, "COMMENT") {
+        if state.spec.kind == .BigQuery {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "BigQuery uses OPTIONS (description = '...') instead of COMMENT")
+            return .None
+        }
         state.cursor += 1
         if state.spec.kind == .Snowflake && second.kind == .Eq { state.cursor += 1 }
         let .Some(text) = parse_option_text(mut state, mut store, source, tokens) else { return .None }
         return .Some(.Comment { text })
+    }
+    if state.spec.kind == .BigQuery && token_is_keyword(source, tok, "OPTIONS") {
+        state.cursor += 1
+        let .Some(text) = parse_bigquery_description_option(mut state, mut store, source, tokens) else { return .None }
+        return .Some(.Comment { text })
+    }
+    if state.spec.kind == .BigQuery && token_is_keyword(source, tok, "PARTITION") && token_is_keyword(source, second, "BY") {
+        state.cursor += 2
+        let .Some((name, quoted, span)) = parse_ident_sym(mut state, mut store, source, tokens, false) else {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "BigQuery PARTITION BY expression is not modeled")
+            return .None
+        }
+        if peek(state, tokens).kind == .LParen || peek(state, tokens).kind == .Comma {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "BigQuery PARTITION BY expression is not modeled")
+            return .None
+        }
+        let col = store.push_expr(.Ident { name, quoted }, span)
+        return .Some(.PartitionedBy { columns: store.push_expr_list([col]) })
     }
     if token_is_keyword(source, tok, "LOCATION") {
         state.cursor += 1
@@ -460,21 +503,21 @@ priv fn ends_statement(state: State, source: [u8], tokens: Token.SoA) -> bool {
     tok.kind == .Eof || tok.kind == .Semicolon || is_batch_separator(source, tok, state.spec)
 }
 
-/// Parses all DDL options up to `AS` or the end of a namespace statement.
+/// Parses all DDL options up to `AS` or the end of a statement without a query.
 priv fn parse_write_options(
     mut state: State,
     mut store: bloodglot.ir.Store,
     source: [u8],
     tokens: Token.SoA,
     kind: bloodglot.ir.WriteKind,
+    stops_at_end: bool,
 ) -> Option<bloodglot.ir.ListRange> {
     let options: Vec<bloodglot.ir.WriteOption> = []
     let clauses: Vec<str> = []
-    let is_namespace = kind == .CreateSchema || kind == .CreateDatabase
     loop {
         if !charge_step(mut state, tokens) { return .None }
-        if is_namespace && ends_statement(state, source, tokens) { break }
-        if !is_namespace && token_is_keyword(source, peek(state, tokens), "AS") {
+        if stops_at_end && ends_statement(state, source, tokens) { break }
+        if !stops_at_end && token_is_keyword(source, peek(state, tokens), "AS") {
             state.cursor += 1
             break
         }
@@ -536,7 +579,7 @@ priv fn parse_namespace(
     }
 
     let spec = bloodglot.ir.WriteSpec.for_target(header.kind, mode, target)
-    let .Some(options) = parse_write_options(mut state, mut store, source, tokens, header.kind) else { return .None }
+    let .Some(options) = parse_write_options(mut state, mut store, source, tokens, header.kind, true) else { return .None }
     spec.options = options
     .Some(store.push_namespace(spec, bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)))
 }
@@ -559,7 +602,7 @@ priv fn parse_create_query(
         spec.columns = columns
         spec.column_comments = column_comments
     }
-    let .Some(options) = parse_write_options(mut state, mut store, source, tokens, header.kind) else { return .None }
+    let .Some(options) = parse_write_options(mut state, mut store, source, tokens, header.kind, false) else { return .None }
     spec.options = options
 
     let .Some(query) = parse_query(mut state, mut store, source, tokens, 1) else { return .None }

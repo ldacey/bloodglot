@@ -193,6 +193,55 @@ priv fn serialize_expr_list_into(
     }
 }
 
+/// Serializes a list range of CREATE TABLE column definitions into the fingerprint buffer.
+priv fn serialize_column_defs_into(
+    store: Store,
+    range: ListRange,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    append_u32_le(mut out, range.len)
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        let col = store.column_defs[start + offset]
+        append_symbol(mut out, store.interner, col.name, col.quoted, folding, quoted_case_sensitive)
+        append_type_tree(mut out, store, col.dtype, folding, quoted_case_sensitive)
+        out.push_byte(match col.nullability {
+            .Unspecified => 0,
+            .NotNull => 1,
+            .Null => 2,
+        })
+        out.push_byte(if col.primary_key { 1 } else { 0 })
+        out.push_byte(if col.unique { 1 } else { 0 })
+        let d_stack: Vec<WorkItem> = [.Expr { id: col.default_expr }]
+        serialize_worklist_into(store, mut d_stack, folding, quoted_case_sensitive, mut out)
+        let c_stack: Vec<WorkItem> = [.Expr { id: col.comment }]
+        serialize_worklist_into(store, mut c_stack, folding, quoted_case_sensitive, mut out)
+    }
+}
+
+/// Serializes a list range of CREATE TABLE constraints into the fingerprint buffer.
+priv fn serialize_table_constraints_into(
+    store: Store,
+    range: ListRange,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    append_u32_le(mut out, range.len)
+    let start = range.start.to_u64()
+    for offset in 0..range.len.to_u64() {
+        let tc = store.table_constraints[start + offset]
+        append_symbol(mut out, store.interner, tc.name, tc.name_quoted, folding, quoted_case_sensitive)
+        out.push_byte(match tc.kind {
+            .PrimaryKey => 1,
+            .Unique => 2,
+        })
+        serialize_expr_list_into(store, tc.columns, folding, quoted_case_sensitive, mut out)
+    }
+}
+
 /// Serializes a DDL/DML write specification and its option clauses.
 priv fn serialize_write_spec_into(
     store: Store,
@@ -204,11 +253,15 @@ priv fn serialize_write_spec_into(
     let target = spec.target
     append_text(mut out, spec.kind.as_str())
     append_text(mut out, spec.mode.as_str())
+    out.push_byte(if spec.temporary { 1 } else { 0 })
+    out.push_byte(if spec.if_exists { 1 } else { 0 })
     append_symbol(mut out, store.interner, target.catalog, target.catalog_quoted, folding, quoted_case_sensitive)
     append_symbol(mut out, store.interner, target.schema, target.schema_quoted, folding, quoted_case_sensitive)
     append_symbol(mut out, store.interner, target.table, target.table_quoted, folding, quoted_case_sensitive)
     serialize_expr_list_into(store, spec.columns, folding, quoted_case_sensitive, mut out)
     serialize_expr_list_into(store, spec.column_comments, folding, quoted_case_sensitive, mut out)
+    serialize_column_defs_into(store, spec.column_defs, folding, quoted_case_sensitive, mut out)
+    serialize_table_constraints_into(store, spec.constraints, folding, quoted_case_sensitive, mut out)
 
     append_u32_le(mut out, spec.options.len)
     let start = spec.options.start.to_u64()

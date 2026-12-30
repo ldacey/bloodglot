@@ -407,6 +407,59 @@ priv fn lower_operator_or_string_alias(
     }
 }
 
+/// Lowers Db2 TRANSLATE(expr, to, from, pad) into the (expr, from, to) order with the padding applied.
+priv fn lower_db2_translate(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() == 1 { return .Some(store.push_expr(.BuiltinCall { kind: .Upper, distinct: false, args: store.push_expr_list(args) }, span)) }
+    if args.len() != 3 && args.len() != 4 {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "Db2 TRANSLATE requires 1, 3, or 4 arguments" })
+        return .None
+    }
+
+    let pad: Option<str> = if args.len() == 3 { .Some(" ") } else { string_literal_text(store, args[3]) }
+    let to_alphabet = args[1]
+    if fit_db2_alphabet(string_literal_text(store, args[1]), string_literal_text(store, args[2]), pad) is .Some(text) {
+        to_alphabet = store.push_expr(.StringLit { text: store.interner.intern(text), national: false }, span)
+    } else if (pad ?? " ") != "" {
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .FunctionUnsupported
+            span
+            message: "Db2 TRANSLATE pads a short to-string, so both alphabets and the pad character must be literals"
+        })
+    }
+    .Some(store.push_expr(.BuiltinCall { kind: .Translate, distinct: false, args: store.push_expr_list([args[0], args[2], to_alphabet]) }, span))
+}
+
+/// Returns the text of a string literal expression.
+priv fn string_literal_text(store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId) -> Option<str> {
+    let .Some(.StringLit { text, .. }) = store.expr_at(expr) else { return .None }
+    let .Some(resolved) = store.interner.resolve(text) else { return .None }
+    .Some(resolved.to_owned())
+}
+
+/// Cuts or pads a Db2 to-string to the length of its from-string.
+priv fn fit_db2_alphabet(to_text: Option<str>, from_text: Option<str>, pad_text: Option<str>) -> Option<str> {
+    let .Some(replacements) = to_text else { return .None }
+    let .Some(sources) = from_text else { return .None }
+    let .Some(pad) = pad_text else { return .None }
+    if std.text.char_count(pad) > 1 { return .None }
+
+    let fitted = std.text.Builder.new()
+    let remaining = replacements.chars()
+    for _ in sources.chars() {
+        if remaining.next() is .Some(replacement) {
+            fitted.push_char(replacement)
+        } else {
+            fitted.push_str(pad)
+        }
+    }
+    .Some(fitted.finish())
+}
+
 /// Lowers a resolved FunctionAlias into its canonical IR expression node.
 priv fn lower_function_alias(
     mut state: State,
@@ -435,6 +488,7 @@ priv fn lower_function_alias(
             .Some(store.push_expr(.ListLit { items: store.push_expr_list(args) }, span))
         },
         .Builtin { func } => {
+            if func == .Translate && state.spec.kind == .Db2 && !distinct { return lower_db2_translate(mut state, mut store, args, span) }
             let final_func = func
             if state.spec.kind == .SQLite && !distinct && args.len() >= 2 {
                 final_func = match func {

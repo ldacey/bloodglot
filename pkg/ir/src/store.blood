@@ -93,6 +93,8 @@ pub struct Store {
     pub declared_columns: Vec<DeclaredColumn>
     pub write_specs: Vec<WriteSpec>
     pub write_options: Vec<WriteOption>
+    pub column_defs: Vec<ColumnDef>
+    pub table_constraints: Vec<TableConstraint>
     pub function_specs: Vec<FunctionSpec>
     pub function_params: Vec<FunctionParam>
     pub join_specs: Vec<JoinSpec>
@@ -144,6 +146,8 @@ pub fn Store.with_key(key: std.crypto.SipKey) -> Store {
         declared_columns: []
         write_specs: []
         write_options: []
+        column_defs: []
+        table_constraints: []
         function_specs: []
         function_params: []
         join_specs: []
@@ -396,14 +400,14 @@ pub fn Store.push_stmt(mut store: Store, node: StmtNode, span: Span) -> StmtId {
 /// Pushes a statement that writes a query to a target.
 pub fn Store.push_write(mut store: Store, spec: WriteSpec, query: RelId, span: Span) -> StmtId {
     let spec_idx = store.write_specs.len().to_u32()
-    store.write_specs.push(spec)
+    store.write_specs.push(spec.clone())
     store.push_stmt(.Write { spec_idx, query }, span)
 }
 
 /// Pushes a statement that creates a schema or a database.
 pub fn Store.push_namespace(mut store: Store, spec: WriteSpec, span: Span) -> StmtId {
     let spec_idx = store.write_specs.len().to_u32()
-    store.write_specs.push(spec)
+    store.write_specs.push(spec.clone())
     store.push_stmt(.CreateNamespace { spec_idx }, span)
 }
 
@@ -411,6 +415,20 @@ pub fn Store.push_namespace(mut store: Store, spec: WriteSpec, span: Span) -> St
 pub fn Store.push_write_options(mut store: Store, items: [WriteOption]) -> ListRange {
     let start = store.write_options.len().to_u32()
     for item in items { store.write_options.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of CREATE TABLE column definitions into the contiguous pool.
+pub fn Store.push_column_defs(mut store: Store, items: [ColumnDef]) -> ListRange {
+    let start = store.column_defs.len().to_u32()
+    for item in items { store.column_defs.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of CREATE TABLE constraints into the contiguous pool.
+pub fn Store.push_table_constraints(mut store: Store, items: [TableConstraint]) -> ListRange {
+    let start = store.table_constraints.len().to_u32()
+    for item in items { store.table_constraints.push(item) }
     ListRange { start, len: items.len().to_u32() }
 }
 

@@ -1,0 +1,206 @@
+/// Sequential whole-script catalog environment tracking DDL table/view columns and types across statements.
+namespace bloodglot.pipeline
+
+/// Lowercase column name paired with its canonical IR DataType.
+priv struct TypedColumn {
+    pub name: str
+    pub dtype: bloodglot.ir.DataType
+}
+
+/// Mutable whole-script catalog threading lineage table schemas and typed DDL columns across statements.
+priv struct CatalogEnv {
+    pub catalog: bloodglot.lineage.Catalog
+    pub table_types: std.SecureMap<str, Vec<TypedColumn>>
+    pub base_col_schema: std.SecureMap<str, bloodglot.ir.DataType>
+    priv key: std.crypto.SipKey
+}
+
+/// Initializes a script CatalogEnv from caller-supplied lineage schemas and column type hints.
+priv fn new_catalog_env(
+    catalog: bloodglot.lineage.Catalog,
+    base_col_schema: std.SecureMap<str, bloodglot.ir.DataType>,
+    key: std.crypto.SipKey,
+) -> CatalogEnv {
+    CatalogEnv {
+        catalog: catalog.clone()
+        table_types: std.SecureMap.with_key<str, Vec<TypedColumn>>(key)
+        base_col_schema: base_col_schema.clone()
+        key
+    }
+}
+
+/// Splits a dotted table.column reference at its final dot separator.
+priv fn split_last_dot(text: view str) -> Option<(str, str)> {
+    let raw: [u8] = text
+    let found: Option<u64> = .None
+    for idx in 0..raw.len() {
+        if raw[idx] == '.' { found = .Some(idx) }
+    }
+    let .Some(pos) = found else { return .None }
+    if pos == 0 || pos + 1 >= raw.len() { return .None }
+    let left = std.text.from_utf8_slice(raw[0..pos]) ?? ""
+    let right = std.text.from_utf8_slice(raw[(pos + 1)..raw.len()]) ?? ""
+    .Some((left, right))
+}
+
+/// Inserts a DDL-derived column type binding, dropping the key on conflicting types.
+priv fn merge_ddl_binding(
+    mut bindings: std.SecureMap<str, bloodglot.ir.DataType>,
+    mut conflicts: std.SecureMap<str, bool>,
+    key: str,
+    dtype: bloodglot.ir.DataType,
+) {
+    if conflicts.contains_str(key) { return }
+    if bindings.get_cloned_str(key) is .Some(prev) {
+        if prev != dtype {
+            let _ = bindings.remove(key)
+            conflicts.insert(key.clone(), true)
+        }
+    } else {
+        bindings.insert(key.clone(), dtype)
+    }
+}
+
+/// Builds the statement-scoped column type map combining caller hints with active DDL table types.
+priv fn effective_col_schema(
+    env: CatalogEnv,
+    store: bloodglot.ir.Store,
+    sid: bloodglot.ir.StmtId,
+    source_spec: bloodglot.dialect.Spec,
+) -> std.SecureMap<str, bloodglot.ir.DataType> {
+    if env.table_types.is_empty() { return env.base_col_schema.clone() }
+    let merged = env.base_col_schema.clone()
+    let scope = bloodglot.resolve.resolve_stmt(store, sid, source_spec)
+    if scope.table_scans.is_empty() { return merged }
+
+    let ddl_bindings = std.SecureMap.with_key<str, bloodglot.ir.DataType>(env.key)
+    let conflicts = std.SecureMap.with_key<str, bool>(env.key)
+    let has_unknown_scan = false
+
+    for ts in scope.table_scans {
+        let tkey = bloodglot.resolve.scan_name(store, ts, source_spec)
+        let .Some(cols) = env.table_types.get_cloned_str(tkey) else {
+            has_unknown_scan = true
+            continue
+        }
+        let alias_lower = if store.interner.resolve(ts.alias) is .Some(a) { ascii_lower(a) } else { "" }
+        let table_lower = if store.interner.resolve(ts.table) is .Some(t) { ascii_lower(t) } else { "" }
+        let schema_lower = if store.interner.resolve(ts.schema) is .Some(s) { ascii_lower(s) } else { "" }
+        for tc in cols {
+            if !alias_lower.is_empty() {
+                merge_ddl_binding(mut ddl_bindings, mut conflicts, "$alias_lower.${tc.name}", tc.dtype)
+            } else if !table_lower.is_empty() {
+                merge_ddl_binding(mut ddl_bindings, mut conflicts, "$table_lower.${tc.name}", tc.dtype)
+                if !schema_lower.is_empty() {
+                    merge_ddl_binding(mut ddl_bindings, mut conflicts, "$schema_lower.$table_lower.${tc.name}", tc.dtype)
+                }
+            }
+        }
+    }
+
+    if !has_unknown_scan {
+        for ts in scope.table_scans {
+            let tkey = bloodglot.resolve.scan_name(store, ts, source_spec)
+            let .Some(cols) = env.table_types.get_cloned_str(tkey) else { continue }
+            for tc in cols {
+                merge_ddl_binding(mut ddl_bindings, mut conflicts, tc.name, tc.dtype)
+            }
+        }
+    }
+
+    for k in ddl_bindings.keys_view() {
+        if !merged.contains_str(k) {
+            if ddl_bindings.get_cloned_str(k) is .Some(dt) {
+                merged.insert(k.clone(), dt)
+            }
+        }
+    }
+    merged
+}
+
+/// Looks up a column's DataType from an already-registered table in table_types.
+priv fn lookup_registered_col_type(
+    table_types: std.SecureMap<str, Vec<TypedColumn>>,
+    table_key: view str,
+    col_lower: view str,
+) -> Option<bloodglot.ir.DataType> {
+    let .Some(cols) = table_types.get_cloned_str(table_key) else { return .None }
+    for tc in cols {
+        if tc.name == col_lower { return .Some(tc.dtype) }
+    }
+    .None
+}
+
+/// Updates CatalogEnv after evaluating a DDL statement (CREATE TABLE, CREATE VIEW, DROP TABLE/VIEW).
+priv fn apply_catalog_statement(
+    mut env: CatalogEnv,
+    store: bloodglot.ir.Store,
+    sid: bloodglot.ir.StmtId,
+    outputs: Vec<OutputSummary>,
+    source_spec: bloodglot.dialect.Spec,
+) {
+    let .Some(.Write { spec_idx, query }) = store.stmt_at(sid) else { return }
+    let .Some(spec) = store.write_spec_at(spec_idx) else { return }
+    let tkey = bloodglot.resolve.scan_name(store, spec.target, source_spec)
+
+    if spec.kind == .DropTable || spec.kind == .DropView {
+        env.catalog.remove_table_from_spec(store, spec.target, source_spec)
+        let _ = env.table_types.remove(tkey)
+        return
+    }
+
+    let already_exists = env.catalog.has_table_from_spec(store, spec.target, source_spec)
+        || env.table_types.contains_str(tkey)
+    if spec.mode == .IfNotExists && already_exists { return }
+
+    if spec.kind == .CreateTable && query.is_none() && spec.column_defs.len > 0 {
+        let col_names: Vec<str> = []
+        let typed_cols: Vec<TypedColumn> = []
+        let start = spec.column_defs.start.to_u64()
+        for offset in 0..spec.column_defs.len.to_u64() {
+            let col = store.column_defs[start + offset]
+            let norm_name = bloodglot.resolve.normalized_symbol(store, col.name, col.quoted, source_spec)
+            col_names.push(norm_name.clone())
+            let dt = store.type_at(col.dtype) ?? .Unknown
+            if !dt.needs_store() && dt != .Unknown {
+                typed_cols.push(TypedColumn { name: ascii_lower(norm_name), dtype: dt })
+            }
+        }
+        env.catalog.set_table_from_spec(store, spec.target, move col_names, source_spec)
+        env.table_types.insert(move tkey, move typed_cols)
+        return
+    }
+
+    if spec.kind == .CreateView || (spec.kind == .CreateTable && !query.is_none()) {
+        let exact_columns = !outputs.is_empty()
+        for out in outputs {
+            if out.name == "*" || out.kind == "star" {
+                exact_columns = false
+                break
+            }
+        }
+        if !exact_columns {
+            env.catalog.remove_table_from_spec(store, spec.target, source_spec)
+            let _ = env.table_types.remove(tkey)
+            return
+        }
+        let col_names: Vec<str> = []
+        let typed_cols: Vec<TypedColumn> = []
+        for out in outputs {
+            col_names.push(out.name.clone())
+            if out.kind == "exact" && out.inputs.len() == 1 {
+                if split_last_dot(out.inputs[0]) is .Some((src_tbl, src_col)) {
+                    if lookup_registered_col_type(env.table_types, src_tbl, ascii_lower(src_col)) is .Some(dt) {
+                        typed_cols.push(TypedColumn { name: ascii_lower(out.name), dtype: dt })
+                    }
+                }
+            }
+        }
+        env.catalog.set_table_from_spec(store, spec.target, move col_names, source_spec)
+        if !typed_cols.is_empty() {
+            env.table_types.insert(move tkey, move typed_cols)
+        } else {
+            let _ = env.table_types.remove(tkey)
+        }
+    }
+}

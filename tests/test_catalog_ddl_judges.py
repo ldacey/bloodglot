@@ -1,0 +1,641 @@
+"""Differential and live-execution judges for schema-carrying DDL, TRANSLATE, and script CatalogEnv."""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import cast
+
+import duckdb
+import pytest
+import sqlglot
+from conftest import compile_sql
+from sqlglot import exp
+from test_external_judges import BatchEvaluatorClient
+
+TIER1_TARGETS = (
+    "duckdb",
+    "databricks",
+    "spark",
+    "snowflake",
+    "postgres",
+    "trino",
+    "bigquery",
+)
+
+COMMENT_DDL_TARGETS = (
+    "databricks",
+    "spark",
+    "snowflake",
+    "trino",
+    "bigquery",
+)
+
+FULL_CONSTRAINT_TARGETS = (
+    "duckdb",
+    "snowflake",
+    "postgres",
+)
+
+
+def _compile_ok(
+    evaluator: BatchEvaluatorClient,
+    source: str,
+    target: str,
+    sql: str,
+) -> dict[str, object]:
+    """Compiles a SQL program that must succeed and returns the response payload.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+        source: Source SQL dialect name.
+        target: Target SQL dialect name.
+        sql: Input SQL text.
+    """
+    response = compile_sql(evaluator, source, target, sql)
+    assert response["status"] == "compiled", (source, target, sql, response["diagnostics"])
+    return response
+
+
+@pytest.mark.parametrize("target", TIER1_TARGETS)
+def test_basic_create_drop_truncate_ddl_across_all_tier1_targets(
+    evaluator: BatchEvaluatorClient,
+    target: str,
+) -> None:
+    """Verifies portable CREATE TABLE, DROP TABLE, DROP VIEW, and TRUNCATE TABLE across all 7 targets.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+        target: Verified Tier 1 target SQL dialect.
+    """
+    script = (
+        "CREATE TABLE IF NOT EXISTS analytics.orders (id BIGINT, amount DECIMAL(12, 2), label VARCHAR);\n"
+        "TRUNCATE TABLE analytics.orders;\n"
+        "DROP VIEW IF EXISTS analytics.orders_v;\n"
+        "DROP TABLE IF EXISTS analytics.orders"
+    )
+    response = _compile_ok(evaluator, "duckdb", target, script)
+    statements = cast("list[dict[str, object]]", response["statements"])
+    assert [stmt["kind"] for stmt in statements] == [
+        "create_table",
+        "truncate_table",
+        "drop_view",
+        "drop_table",
+    ]
+    assert [str(stmt["target"]).lower() for stmt in statements] == [
+        "analytics.orders",
+        "analytics.orders",
+        "analytics.orders_v",
+        "analytics.orders",
+    ]
+
+    parsed = sqlglot.parse(cast("str", response["sql"]), read=target)
+    assert len(parsed) == 4
+    assert isinstance(parsed[0], exp.Create) and parsed[0].kind == "TABLE"
+    assert isinstance(parsed[1], exp.TruncateTable)
+    assert isinstance(parsed[2], exp.Drop) and parsed[2].args.get("kind") == "VIEW"
+    assert isinstance(parsed[3], exp.Drop) and parsed[3].args.get("kind") == "TABLE"
+
+
+@pytest.mark.parametrize("target", FULL_CONSTRAINT_TARGETS)
+def test_constrained_create_table_parses_on_enforcing_targets(
+    evaluator: BatchEvaluatorClient,
+    target: str,
+) -> None:
+    """Verifies NOT NULL, NULL, DEFAULT, PRIMARY KEY, UNIQUE, and TEMPORARY on enforcing targets.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+        target: Enforcing Tier 1 target dialect.
+    """
+    sql = (
+        "CREATE TEMPORARY TABLE IF NOT EXISTS accounts ("
+        "id BIGINT NOT NULL DEFAULT 0, "
+        "email VARCHAR(120) UNIQUE, "
+        "note VARCHAR NULL, "
+        "CONSTRAINT pk_accounts PRIMARY KEY (id)"
+        ")"
+    )
+    response = _compile_ok(evaluator, "postgres", target, sql)
+    parsed = sqlglot.parse_one(cast("str", response["sql"]), read=target)
+    assert isinstance(parsed, exp.Create)
+    col_names = [col.name.lower() for col in parsed.find_all(exp.ColumnDef)]
+    assert col_names == ["id", "email", "note"]
+
+
+@pytest.mark.parametrize("target", COMMENT_DDL_TARGETS)
+def test_column_and_table_comments_lower_across_comment_targets(
+    evaluator: BatchEvaluatorClient,
+    target: str,
+) -> None:
+    """Verifies column and table comments including BigQuery OPTIONS(description=...) lowering.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+        target: Target dialect supporting inline column and table comments.
+    """
+    sql = "CREATE TABLE events (id BIGINT COMMENT 'event id', name VARCHAR) COMMENT 'raw events'"
+    response = _compile_ok(evaluator, "databricks", target, sql)
+    emitted = cast("str", response["sql"])
+    parsed = sqlglot.parse_one(emitted, read=target)
+    assert isinstance(parsed, exp.Create)
+    if target == "bigquery":
+        assert "OPTIONS (description = 'event id')" in emitted
+        assert "OPTIONS (description = 'raw events')" in emitted
+    else:
+        assert "COMMENT 'event id'" in emitted
+
+
+def test_bigquery_ddl_round_trip_options_cluster_and_partition(
+    evaluator: BatchEvaluatorClient,
+) -> None:
+    """Verifies BigQuery OPTIONS(description=...), PARTITION BY, and bare CLUSTER BY round-trip.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+    """
+    sql = (
+        "CREATE OR REPLACE TEMP TABLE d.events ("
+        "id INT64 NOT NULL DEFAULT 1 OPTIONS (description = 'pk'), "
+        "event_date DATE"
+        ") PARTITION BY event_date CLUSTER BY id, event_date OPTIONS (description = 'event log')"
+    )
+    response = _compile_ok(evaluator, "bigquery", "bigquery", sql)
+    emitted = cast("str", response["sql"])
+    parsed = sqlglot.parse_one(emitted, read="bigquery")
+    assert isinstance(parsed, exp.Create)
+    assert "CLUSTER BY id, event_date" in emitted
+    assert "PARTITION BY event_date" in emitted
+    assert "OPTIONS (description = 'pk')" in emitted
+    assert "OPTIONS (description = 'event log')" in emitted
+
+
+def test_emitted_duckdb_ddl_executes_live_with_constraints_and_defaults(
+    evaluator: BatchEvaluatorClient,
+) -> None:
+    """Verifies emitted DuckDB CREATE TABLE, INSERT, TRUNCATE, DROP VIEW, and DROP TABLE live.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+    """
+    script = (
+        "CREATE TABLE items ("
+        "id INT NOT NULL PRIMARY KEY, "
+        "code VARCHAR UNIQUE, "
+        "status VARCHAR DEFAULT 'open'"
+        ");\n"
+        "CREATE VIEW open_items AS SELECT id, code, status FROM items;\n"
+        "INSERT INTO items (id, code) VALUES (1, 'A'), (2, 'B');\n"
+        "TRUNCATE TABLE items;\n"
+        "INSERT INTO items (id, code) VALUES (3, 'C');\n"
+        "SELECT id, code, status FROM open_items ORDER BY id"
+    )
+    response = _compile_ok(evaluator, "postgres", "duckdb", script)
+    con = duckdb.connect()
+    try:
+        statements = cast("list[dict[str, object]]", response["statements"])
+        for stmt in statements[:-1]:
+            con.execute(cast("str", stmt["sql"]))
+        rows = con.execute(cast("str", statements[-1]["sql"])).fetchall()
+        assert rows == [(3, "C", "open")]
+
+        teardown = _compile_ok(
+            evaluator,
+            "postgres",
+            "duckdb",
+            "DROP VIEW IF EXISTS open_items; DROP TABLE IF EXISTS items",
+        )
+        for stmt in cast("list[dict[str, object]]", teardown["statements"]):
+            con.execute(cast("str", stmt["sql"]))
+        remaining = con.execute("SHOW TABLES").fetchall()
+        assert remaining == []
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "sql", "expected_code"),
+    [
+        ("postgres", "trino", "CREATE TABLE t (a INT NOT NULL)", "unsupported_construct"),
+        ("postgres", "trino", "CREATE TABLE t (a INT DEFAULT 1)", "unsupported_construct"),
+        ("postgres", "trino", "CREATE TABLE t (a INT PRIMARY KEY)", "unsupported_construct"),
+        ("postgres", "trino", "CREATE TABLE t (a INT UNIQUE)", "unsupported_construct"),
+        ("postgres", "trino", "CREATE TEMPORARY TABLE t (a INT)", "unsupported_construct"),
+        ("duckdb", "trino", "CREATE OR REPLACE TABLE t (a INT)", "unsupported_construct"),
+        ("postgres", "bigquery", "CREATE TABLE t (a INT PRIMARY KEY)", "unsupported_construct"),
+        ("postgres", "bigquery", "CREATE TABLE t (a INT, UNIQUE (a))", "unsupported_construct"),
+        (
+            "bigquery",
+            "bigquery",
+            "CREATE TABLE t (a INT64, PRIMARY KEY (a) NOT ENFORCED)",
+            "unsupported_construct",
+        ),
+        (
+            "bigquery",
+            "bigquery",
+            "CREATE TABLE t (a INT64 OPTIONS (rounding_mode = 'ROUND_HALF_EVEN'))",
+            "unsupported_construct",
+        ),
+        ("duckdb", "postgres", "CREATE OR REPLACE TABLE t (a INT)", "unsupported_construct"),
+        ("snowflake", "postgres", "CREATE TABLE t (a INT COMMENT 'c')", "unsupported_construct"),
+        ("snowflake", "postgres", "CREATE TABLE t (a INT) COMMENT = 'c'", "unsupported_construct"),
+        ("snowflake", "duckdb", "CREATE TABLE t (a INT COMMENT 'c')", "unsupported_construct"),
+        ("snowflake", "duckdb", "CREATE TABLE t (a INT) COMMENT = 'c'", "unsupported_construct"),
+        ("postgres", "spark", "CREATE TABLE t (a INT PRIMARY KEY)", "unsupported_construct"),
+        ("postgres", "spark", "CREATE TABLE t (a INT DEFAULT 1)", "unsupported_construct"),
+        ("postgres", "spark", "CREATE TEMPORARY TABLE t (a INT)", "unsupported_construct"),
+        ("postgres", "databricks", "CREATE TABLE t (a INT PRIMARY KEY)", "unsupported_construct"),
+        ("postgres", "databricks", "CREATE TABLE t (a INT UNIQUE)", "unsupported_construct"),
+        ("postgres", "databricks", "CREATE TABLE t (a INT DEFAULT 1)", "unsupported_construct"),
+        ("postgres", "databricks", "CREATE TEMPORARY TABLE t (a INT)", "unsupported_construct"),
+        (
+            "postgres",
+            "duckdb",
+            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u(a))",
+            "unsupported_construct",
+        ),
+        ("postgres", "duckdb", "CREATE TABLE t (a INT, CHECK (a > 0))", "unsupported_construct"),
+        ("postgres", "duckdb", "CREATE TABLE t (a INT CHECK (a > 0))", "unsupported_construct"),
+        (
+            "postgres",
+            "duckdb",
+            "CREATE TABLE t (a INT GENERATED ALWAYS AS IDENTITY)",
+            "unsupported_construct",
+        ),
+        (
+            "mysql",
+            "duckdb",
+            "CREATE TABLE t (a INT AUTO_INCREMENT) ENGINE = InnoDB",
+            "unsupported_construct",
+        ),
+        ("sqlite", "duckdb", "CREATE TABLE t (a INT) WITHOUT ROWID", "unsupported_construct"),
+        ("postgres", "duckdb", "CREATE TABLE t (a SERIAL)", "type_unsupported"),
+        ("postgres", "duckdb", "DROP TABLE t CASCADE", "unsupported_construct"),
+        ("postgres", "duckdb", "DROP VIEW v RESTRICT", "unsupported_construct"),
+        ("postgres", "duckdb", "DROP TABLE a, b", "unsupported_construct"),
+        ("postgres", "duckdb", "TRUNCATE TABLE t RESTART IDENTITY", "unsupported_construct"),
+        ("postgres", "duckdb", "TRUNCATE TABLE t CASCADE", "unsupported_construct"),
+    ],
+)
+def test_ddl_target_and_construct_fail_closed_boundaries(
+    evaluator: BatchEvaluatorClient,
+    source: str,
+    target: str,
+    sql: str,
+    expected_code: str,
+) -> None:
+    """Verifies every unverified target capability and unmodeled DDL modifier fails closed.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+        source: Source SQL dialect name.
+        target: Target SQL dialect name.
+        sql: Input DDL statement.
+        expected_code: Expected bloodglot fail-closed reason code.
+    """
+    response = compile_sql(evaluator, source, target, sql)
+    assert response["status"] == "failed_closed", (source, target, sql, response["sql"])
+    assert response["sql"] == ""
+    assert response["reason_code"] == expected_code
+
+
+def test_catalog_env_star_expansion_view_propagation_and_drop_invalidation(
+    evaluator: BatchEvaluatorClient,
+) -> None:
+    """Verifies sequential CatalogEnv lineage across CREATE TABLE, CREATE VIEW, and DROP.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+    """
+    script = (
+        "CREATE TABLE sales (order_id BIGINT, region VARCHAR, revenue DECIMAL(10, 2));\n"
+        "SELECT * FROM sales;\n"
+        "CREATE VIEW regional_sales AS SELECT * FROM sales;\n"
+        "SELECT * FROM regional_sales;\n"
+        "DROP TABLE sales;\n"
+        "SELECT * FROM sales;\n"
+        "DROP VIEW regional_sales;\n"
+        "SELECT * FROM regional_sales"
+    )
+    response = _compile_ok(evaluator, "duckdb", "duckdb", script)
+    statements = cast("list[dict[str, object]]", response["statements"])
+    assert len(statements) == 8
+
+    s_select = cast("list[dict[str, object]]", statements[1]["outputs"])
+    assert [(o["name"], o["kind"], o["inputs"]) for o in s_select] == [
+        ("order_id", "exact", ["sales.order_id"]),
+        ("region", "exact", ["sales.region"]),
+        ("revenue", "exact", ["sales.revenue"]),
+    ]
+
+    v_create = cast("list[dict[str, object]]", statements[2]["outputs"])
+    assert [o["name"] for o in v_create] == ["order_id", "region", "revenue"]
+
+    v_select = cast("list[dict[str, object]]", statements[3]["outputs"])
+    assert [(o["name"], o["kind"], o["inputs"]) for o in v_select] == [
+        ("order_id", "exact", ["regional_sales.order_id"]),
+        ("region", "exact", ["regional_sales.region"]),
+        ("revenue", "exact", ["regional_sales.revenue"]),
+    ]
+
+    after_drop_table = cast("list[dict[str, object]]", statements[5]["outputs"])
+    assert [(o["name"], o["kind"]) for o in after_drop_table] == [("*", "star")]
+
+    after_drop_view = cast("list[dict[str, object]]", statements[7]["outputs"])
+    assert [(o["name"], o["kind"]) for o in after_drop_view] == [("*", "star")]
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("databricks", "postgres"),
+        ("databricks", "trino"),
+        ("spark", "postgres"),
+        ("bigquery", "trino"),
+    ],
+)
+def test_catalog_env_type_directed_integer_division_with_and_without_alias(
+    evaluator: BatchEvaluatorClient,
+    source: str,
+    target: str,
+) -> None:
+    """Verifies CREATE TABLE column types disambiguate integer division including aliased tables.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+        source: Float-promoting source dialect.
+        target: Truncating-division target dialect.
+    """
+    int_type = "INT64" if source == "bigquery" else "INT"
+    script = (
+        f"CREATE TABLE metrics (a {int_type}, b {int_type});\n"
+        "SELECT a / b AS r1 FROM metrics;\n"
+        "SELECT m.a / m.b AS r2 FROM metrics AS m"
+    )
+    response = _compile_ok(evaluator, source, target, script)
+    statements = cast("list[dict[str, object]]", response["statements"])
+    cast_type = "DOUBLE PRECISION" if target == "postgres" else "DOUBLE"
+    assert f"CAST(a AS {cast_type}) / b" in cast("str", statements[1]["sql"])
+    assert f"CAST(m.a AS {cast_type}) / m.b" in cast("str", statements[2]["sql"])
+    parsed = sqlglot.parse(cast("str", response["sql"]), read=target)
+    assert len(parsed) == 3
+
+
+def test_catalog_env_char_rtrim_and_date_add_verified_live_in_duckdb(
+    evaluator: BatchEvaluatorClient,
+) -> None:
+    """Verifies CatalogEnv-driven CHAR(4) RTRIM and DATE_ADD DATE preservation live in DuckDB.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+    """
+    char_script = (
+        "CREATE TABLE codes (c CHAR(4));\n"
+        "SELECT c = 'ab' AS m1, x.c = 'ab' AS m2 FROM codes AS x"
+    )
+    char_resp = _compile_ok(evaluator, "postgres", "duckdb", char_script)
+    char_stmts = cast("list[dict[str, object]]", char_resp["statements"])
+    assert "RTRIM(c) = 'ab'" in cast("str", char_stmts[1]["sql"])
+    assert "RTRIM(x.c) = 'ab'" in cast("str", char_stmts[1]["sql"])
+
+    char_bq = _compile_ok(evaluator, "trino", "bigquery", char_script)
+    char_bq_stmts = cast("list[dict[str, object]]", char_bq["statements"])
+    assert "RTRIM(c, ' ') = 'ab'" in cast("str", char_bq_stmts[1]["sql"])
+    assert "RTRIM(x.c, ' ') = 'ab'" in cast("str", char_bq_stmts[1]["sql"])
+
+    date_script = (
+        "CREATE TABLE events (d DATE);\n"
+        "SELECT DATE_ADD(d, INTERVAL 5 DAY) AS next_d FROM events"
+    )
+    date_resp = _compile_ok(evaluator, "bigquery", "duckdb", date_script)
+    date_stmts = cast("list[dict[str, object]]", date_resp["statements"])
+    assert "AS DATE)" in cast("str", date_stmts[1]["sql"])
+
+    con = duckdb.connect()
+    try:
+        con.execute(cast("str", char_stmts[0]["sql"]))
+        con.execute("INSERT INTO codes VALUES ('ab  '), ('cd  ')")
+        char_rows = con.execute(cast("str", char_stmts[1]["sql"])).fetchall()
+        assert char_rows == [(True, True), (False, False)]
+
+        con.execute(cast("str", date_stmts[0]["sql"]))
+        con.execute("INSERT INTO events VALUES (DATE '2026-03-10')")
+        date_rows = con.execute(cast("str", date_stmts[1]["sql"])).fetchall()
+        assert date_rows == [(dt.date(2026, 3, 15),)]
+        assert type(date_rows[0][0]) is dt.date
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("target", TIER1_TARGETS)
+def test_translate_compiles_and_parses_across_all_tier1_targets(
+    evaluator: BatchEvaluatorClient,
+    target: str,
+) -> None:
+    """Verifies TRANSLATE(expr, from, to) compilation and AST parsing across all 7 targets.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+        target: Verified Tier 1 target SQL dialect.
+    """
+    sql = "SELECT TRANSLATE('hello world', 'lo', '12') AS t"
+    response = _compile_ok(evaluator, "postgres", target, sql)
+    emitted = cast("str", response["sql"])
+    assert "TRANSLATE('hello world', 'lo', '12')" in emitted
+    parsed = sqlglot.parse_one(emitted, read=target)
+    assert parsed is not None
+
+
+def test_translate_live_duckdb_value_parity(evaluator: BatchEvaluatorClient) -> None:
+    """Verifies TRANSLATE replacement, deletion, empty strings, and NULL propagation live in DuckDB.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+    """
+    cases = (
+        ("TRANSLATE('hello world', 'lo', '12')", "he112 w2r1d"),
+        ("TRANSLATE('hello world', 'lo', '1')", "he11 wr1d"),
+        ("TRANSLATE('hello world', 'lo', '')", "he wrd"),
+        ("TRANSLATE('hello world', '', '12')", "hello world"),
+        ("TRANSLATE('hello world', 'l', '123')", "he11o wor1d"),
+        ("TRANSLATE('hello', 'll', '12')", "he11o"),
+        ("TRANSLATE(NULL, 'ab', '12')", None),
+        ("TRANSLATE('abc', NULL, '12')", None),
+        ("TRANSLATE('abc', 'ab', NULL)", None),
+    )
+    con = duckdb.connect()
+    try:
+        for expr_sql, expected in cases:
+            response = _compile_ok(evaluator, "snowflake", "duckdb", f"SELECT {expr_sql}")
+            rows = con.execute(cast("str", response["sql"])).fetchall()
+            assert rows == [(expected,)], (expr_sql, rows, expected)
+    finally:
+        con.close()
+
+    bad = compile_sql(evaluator, "postgres", "duckdb", "SELECT TRANSLATE('abc', 'a')")
+    assert bad["status"] == "failed_closed"
+    assert bad["reason_code"] == "arity_invalid"
+
+
+def test_db2_translate_matches_the_ibm_reference_examples(evaluator: BatchEvaluatorClient) -> None:
+    """Runs the five TRANSLATE examples of the IBM Db2 11.5 SQL reference live in DuckDB.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+    """
+    examples = (
+        ("TRANSLATE('Hanauma Bay')", "HANAUMA BAY"),
+        ("TRANSLATE('Hanauma Bay', 'j', 'B')", "Hanauma jay"),
+        ("TRANSLATE('Hanauma Bay', 'ei', 'aa')", "Heneume Bey"),
+        ("TRANSLATE('Hanauma Bay', 'bA', 'Bay', '%')", "HAnAumA bA%"),
+        ("TRANSLATE('Hanauma Bay', 'r', 'Bu')", "Hana ma ray"),
+    )
+    with duckdb.connect() as connection:
+        for expression, expected in examples:
+            response = _compile_ok(evaluator, "db2", "duckdb", f"SELECT {expression}")
+            rows = connection.execute(cast("str", response["sql"])).fetchall()
+            assert rows == [(expected,)], (expression, response["sql"], rows)
+
+            emitted_db2 = _compile_ok(evaluator, "db2", "db2", f"SELECT {expression}")
+            reparsed = _compile_ok(evaluator, "db2", "duckdb", cast("str", emitted_db2["sql"]))
+            rows = connection.execute(cast("str", reparsed["sql"])).fetchall()
+            assert rows == [(expected,)], (expression, emitted_db2["sql"], rows)
+
+
+@pytest.mark.parametrize("target", TIER1_TARGETS)
+def test_db2_translate_reorders_arguments_or_fails_closed(
+    evaluator: BatchEvaluatorClient,
+    target: str,
+) -> None:
+    """Checks the Db2 argument order, its blank padding, and unprovable alphabets on every target.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+        target: Verified Tier 1 target SQL dialect.
+    """
+    expected = {
+        "SELECT TRANSLATE(code, 'XYZ', 'abc') FROM t": ["abc", "XYZ"],
+        "SELECT TRANSLATE(code, 'X', 'abc') FROM t": ["abc", "X  "],
+        "SELECT TRANSLATE(code, 'XYZ', 'ab', '') FROM t": ["ab", "XY"],
+    }
+    for sql, alphabets in expected.items():
+        response = _compile_ok(evaluator, "db2", target, sql)
+        parsed = sqlglot.parse_one(cast("str", response["sql"]), read=target)
+        assert [literal.this for literal in parsed.find_all(exp.Literal)] == alphabets
+
+    for sql in (
+        "SELECT TRANSLATE(code, to_alphabet, 'abc') FROM t",
+        "SELECT TRANSLATE(code, 'XYZ', from_alphabet) FROM t",
+        "SELECT TRANSLATE(code, 'X', 'abc', pad) FROM t",
+        "SELECT TRANSLATE(code, 'X', 'abc', '--') FROM t",
+    ):
+        response = compile_sql(evaluator, "db2", target, sql)
+        assert response["status"] == "failed_closed", response
+        assert response["reason_code"] == "function_unsupported", response
+
+
+def test_review_regressions_shadowing_if_not_exists_tsql_bigquery_translate_and_default_subquery(
+    evaluator: BatchEvaluatorClient,
+) -> None:
+    """Verifies CTE/subquery shadowing, IF NOT EXISTS preservation, T-SQL DATETIME, BigQuery TRANSLATE dedup, and DEFAULT subquery guards.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+    """
+    cte_char = _compile_ok(
+        evaluator,
+        "postgres",
+        "duckdb",
+        "CREATE TABLE codes (c CHAR(4));\n"
+        "WITH codes AS (SELECT CAST(c AS VARCHAR) AS c FROM codes) "
+        "SELECT codes.c = 'ab' AS q1, c = 'ab' AS q2 FROM codes",
+    )
+    cte_char_sql = cast("str", cast("list[dict[str, object]]", cte_char["statements"])[1]["sql"])
+    assert "RTRIM" not in cte_char_sql
+
+    sub_char = _compile_ok(
+        evaluator,
+        "postgres",
+        "duckdb",
+        "CREATE TABLE codes (c CHAR(4));\n"
+        "SELECT codes.c = 'ab' AS q1 FROM (SELECT CAST(c AS VARCHAR) AS c FROM codes) AS codes",
+    )
+    sub_char_sql = cast("str", cast("list[dict[str, object]]", sub_char["statements"])[1]["sql"])
+    assert "RTRIM" not in sub_char_sql
+
+    sub_div = _compile_ok(
+        evaluator,
+        "databricks",
+        "postgres",
+        "CREATE TABLE metrics (a INT, b INT);\n"
+        "SELECT metrics.a / metrics.b AS r FROM "
+        "(SELECT CAST(a AS DECIMAL(10, 2)) AS a, CAST(b AS DECIMAL(10, 2)) AS b FROM metrics) AS metrics",
+    )
+    sub_div_sql = cast("str", cast("list[dict[str, object]]", sub_div["statements"])[1]["sql"])
+    assert "DOUBLE PRECISION" not in sub_div_sql
+    assert "ROUND(" in sub_div_sql
+
+    if_not_exists_tbl = _compile_ok(
+        evaluator,
+        "databricks",
+        "postgres",
+        "CREATE TABLE metrics (a INT, b INT);\n"
+        "CREATE TABLE IF NOT EXISTS metrics (z VARCHAR);\n"
+        "SELECT * FROM metrics;\n"
+        "SELECT a / b FROM metrics",
+    )
+    ine_tbl_stmts = cast("list[dict[str, object]]", if_not_exists_tbl["statements"])
+    assert [o["name"] for o in cast("list[dict[str, object]]", ine_tbl_stmts[2]["outputs"])] == ["a", "b"]
+    assert "CAST(a AS DOUBLE PRECISION) / b" in cast("str", ine_tbl_stmts[3]["sql"])
+
+    if_not_exists_view = _compile_ok(
+        evaluator,
+        "databricks",
+        "duckdb",
+        "CREATE TABLE metrics (a INT, b INT);\n"
+        "CREATE VIEW v AS SELECT a, b FROM metrics;\n"
+        "CREATE VIEW IF NOT EXISTS v AS SELECT a FROM metrics;\n"
+        "SELECT * FROM v",
+    )
+    ine_view_stmts = cast("list[dict[str, object]]", if_not_exists_view["statements"])
+    assert [o["name"] for o in cast("list[dict[str, object]]", ine_view_stmts[3]["outputs"])] == ["a", "b"]
+
+    tsql_dt = compile_sql(
+        evaluator,
+        "tsql",
+        "duckdb",
+        "SELECT TRANSLATE(CAST('2024-01-01' AS DATETIME), '-', '/')",
+    )
+    assert tsql_dt["status"] == "failed_closed"
+    assert tsql_dt["reason_code"] == "unsupported_construct"
+
+    bq_dedup = _compile_ok(
+        evaluator,
+        "postgres",
+        "bigquery",
+        "SELECT TRANSLATE('abca', 'aab', '12') AS t1, TRANSLATE('abca', 'aba', '123') AS t2",
+    )
+    bq_sql = cast("str", bq_dedup["sql"])
+    assert "TRANSLATE('abca', 'ab', '1')" in bq_sql
+    assert "TRANSLATE('abca', 'ab', '12')" in bq_sql
+    assert sqlglot.parse_one(bq_sql, read="bigquery") is not None
+
+    for bad_bq in (
+        "SELECT TRANSLATE(s, from_col, '12') FROM t",
+        "SELECT TRANSLATE(s, 'aa', to_col) FROM t",
+    ):
+        resp = compile_sql(evaluator, "postgres", "bigquery", bad_bq)
+        assert resp["status"] == "failed_closed"
+        assert resp["reason_code"] == "function_unsupported"
+
+    clean_bq = _compile_ok(evaluator, "postgres", "bigquery", "SELECT TRANSLATE(s, 'ab', to_col) FROM t")
+    assert "TRANSLATE(s, 'ab', to_col)" in cast("str", clean_bq["sql"])
+
+    for bad_default in (
+        "CREATE TABLE t (a INT DEFAULT (SELECT 1))",
+        "CREATE TABLE t (a BOOLEAN DEFAULT EXISTS (SELECT 1))",
+        "CREATE TABLE t (a BOOLEAN DEFAULT 1 IN (SELECT 1))",
+    ):
+        resp = compile_sql(evaluator, "postgres", "duckdb", bad_default)
+        assert resp["status"] == "failed_closed"
+        assert resp["reason_code"] == "unsupported_construct"
+

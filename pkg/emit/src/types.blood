@@ -109,6 +109,7 @@ priv fn emit_string_type_into(mut out: std.bytes.Bytes, dtype: bloodglot.ir.Data
                 let name = match kind {
                     .BigQuery => "STRING",
                     .MySQL => "CHAR",
+                    .Oracle => "VARCHAR2",
                     _ => "VARCHAR",
                 }
                 push_sized_type(mut out, name, max_len)
@@ -224,6 +225,29 @@ priv fn emit_temporal_type_into(
         _ => {},
     }
     .Ok(())
+}
+
+/// Emits a DDL column DataType, using table-column spellings on MySQL instead of CAST-only types.
+priv fn emit_column_type_into(
+    mut out: std.bytes.Bytes,
+    dtype: bloodglot.ir.DataType,
+    spec: bloodglot.dialect.Spec,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if spec.kind == .MySQL {
+        match dtype {
+            .Bool => { out.push_str("BOOLEAN"); return .Ok(()) },
+            .Int8 => { out.push_str("TINYINT"); return .Ok(()) },
+            .TinyIntUnsigned | .Int16 => { out.push_str("SMALLINT"); return .Ok(()) },
+            .Int32 => { out.push_str("INT"); return .Ok(()) },
+            .Int64 => { out.push_str("BIGINT"); return .Ok(()) },
+            .Varchar { max_len } => {
+                if max_len == 0 { out.push_str("TEXT") } else { push_sized_type(mut out, "VARCHAR", max_len) }
+                return .Ok(())
+            },
+            _ => {},
+        }
+    }
+    emit_type_into(mut out, dtype, spec)
 }
 
 /// Emits a scalar SQL DataType into out, failing closed on unknown or nested types.

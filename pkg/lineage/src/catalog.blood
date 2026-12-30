@@ -40,6 +40,41 @@ pub fn Catalog.add_table(
     .Ok(())
 }
 
+/// Reports whether a table or view matching target is currently registered in the catalog.
+pub fn Catalog.has_table_from_spec(
+    catalog: Catalog,
+    store: bloodglot.ir.Store,
+    target: bloodglot.ir.TableScanSpec,
+    spec: bloodglot.dialect.Spec,
+) -> bool {
+    let key = scan_key(store, target, spec)
+    catalog.tables.contains_str(key)
+}
+
+/// Registers or replaces a table's ordered normalized column names from a parsed TableScanSpec.
+pub fn Catalog.set_table_from_spec(
+    mut catalog: Catalog,
+    store: bloodglot.ir.Store,
+    target: bloodglot.ir.TableScanSpec,
+    move columns: Vec<str>,
+    spec: bloodglot.dialect.Spec,
+) {
+    if columns.is_empty() { return }
+    let key = scan_key(store, target, spec)
+    catalog.tables.insert(move key, move columns)
+}
+
+/// Removes a table or view from the catalog using its parsed TableScanSpec.
+pub fn Catalog.remove_table_from_spec(
+    mut catalog: Catalog,
+    store: bloodglot.ir.Store,
+    target: bloodglot.ir.TableScanSpec,
+    spec: bloodglot.dialect.Spec,
+) {
+    let key = scan_key(store, target, spec)
+    let _ = catalog.tables.remove(key)
+}
+
 priv const PART_SEPARATOR: str = "\u{1F}"
 
 /// Returns the matching closing quote byte for a dialect identifier delimiter.

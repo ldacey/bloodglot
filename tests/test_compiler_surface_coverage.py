@@ -176,6 +176,9 @@ COMPILED_WITNESSES: dict[str, CompiledWitness] = {
     "BuiltinFunc.Repeat": CompiledWitness("tsql", "duckdb", "expr", "REPLICATE('ab', 3)", "REPEAT"),
     "BuiltinFunc.Replace": CompiledWitness("duckdb", "snowflake", "expr", "REPLACE('aba', 'a', 'x')", "REPLACE"),
     "BuiltinFunc.Right": CompiledWitness("duckdb", "snowflake", "expr", "RIGHT('abcdef', 2)", "RIGHT"),
+    "BuiltinFunc.Translate": CompiledWitness(
+        "duckdb", "snowflake", "expr", "TRANSLATE('hello', 'lo', '12')", "TRANSLATE"
+    ),
     "BuiltinFunc.Upper": CompiledWitness("duckdb", "snowflake", "expr", "UPPER('abc')", "UPPER"),
     "BuiltinFunc.Year": CompiledWitness("tsql", "duckdb", "expr", "YEAR(DATE '2024-05-15')", "YEAR"),
     "DataType.Bool": CompiledWitness("duckdb", "snowflake", "expr", "CAST(1 AS BOOLEAN)", "BOOLEAN"),

@@ -312,11 +312,13 @@ pub fn extract_stmt_with_catalog(
             work.push(rel)
         },
         .Write { spec_idx, query } => {
-            outputs = trace_query_with_catalog(store, query, spec, catalog)
-            if store.write_spec_at(spec_idx) is .Some(target) {
-                rename_view_outputs(store, target.columns, spec, mut outputs)
+            if !query.is_none() {
+                outputs = trace_query_with_catalog(store, query, spec, catalog)
+                if store.write_spec_at(spec_idx) is .Some(target) {
+                    rename_view_outputs(store, target.columns, spec, mut outputs)
+                }
+                work.push(query)
             }
-            work.push(query)
         },
         .CreateFunction { spec_idx } => {
             if store.function_spec_at(spec_idx) is .Some(fn_spec) {

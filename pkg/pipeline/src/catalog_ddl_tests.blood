@@ -1,0 +1,99 @@
+namespace bloodglot.pipeline
+
+test "script catalog env expands stars through create table, create view, and drop" {
+    let script: str = "CREATE TABLE t (k INT, a VARCHAR, b BIGINT);\nSELECT * FROM t;\nCREATE VIEW v AS SELECT * FROM t;\nSELECT * FROM v;\nDROP TABLE t;\nSELECT * FROM t;\nDROP VIEW v;\nSELECT * FROM v"
+    let out: Outcome = compile(Request.sql("duckdb", .DuckDb, script))
+    assert out.status == .Compiled && out.statements.len() == 8
+    assert out.statements[0].kind == "create_table" && out.statements[0].target == "t"
+    assert out.statements[1].outputs.len() == 3 && out.statements[1].outputs[0].name == "k" && out.statements[1].outputs[0].inputs == ["t.k"]
+    assert out.statements[2].kind == "create_view" && out.statements[2].outputs.len() == 3
+    assert out.statements[3].outputs.len() == 3 && out.statements[3].outputs[2].name == "b" && out.statements[3].outputs[2].inputs == ["v.b"]
+    assert out.statements[4].kind == "drop_table" && out.statements[4].target == "t"
+    assert out.statements[5].outputs.len() == 1 && out.statements[5].outputs[0].kind == "star"
+    assert out.statements[6].kind == "drop_view" && out.statements[6].target == "v"
+    assert out.statements[7].outputs.len() == 1 && out.statements[7].outputs[0].kind == "star"
+}
+
+test "script catalog env drives type-directed division, char rtrim, and date_add rewrites" {
+    let div_pg: Outcome = compile(Request.sql("databricks", .Postgres, "CREATE TABLE metrics (a INT, b INT);\nSELECT a / b FROM metrics;\nSELECT m.a / m.b FROM metrics AS m"))
+    assert div_pg.status == .Compiled
+    assert div_pg.statements[1].sql == "SELECT CAST(a AS DOUBLE PRECISION) / b FROM metrics"
+    assert div_pg.statements[2].sql == "SELECT CAST(m.a AS DOUBLE PRECISION) / m.b FROM metrics AS m"
+
+    let div_trino: Outcome = compile(Request.sql("bigquery", .Trino, "CREATE TABLE metrics (a INT64, b INT64);\nSELECT m.a / m.b FROM metrics AS m"))
+    assert div_trino.status == .Compiled
+    assert div_trino.statements[1].sql == "SELECT CAST(m.a AS DOUBLE) / m.b FROM metrics AS m"
+
+    let dropped_div: Outcome = compile(Request.sql("databricks", .Postgres, "CREATE TABLE metrics (a INT, b INT);\nDROP TABLE metrics;\nSELECT a / b FROM metrics"))
+    assert dropped_div.status == .FailedClosed && dropped_div.reason_code == .OperatorAmbiguous
+
+    let char_duck: Outcome = compile(Request.sql("postgres", .DuckDb, "CREATE TABLE codes (c CHAR(4));\nSELECT c = 'ab' FROM codes"))
+    assert char_duck.status == .Compiled && char_duck.statements[1].sql == "SELECT RTRIM(c) = 'ab' FROM codes"
+
+    let char_bq: Outcome = compile(Request.sql("trino", .BigQuery, "CREATE TABLE codes (c CHAR(4));\nSELECT x.c = 'ab' FROM codes AS x"))
+    assert char_bq.status == .Compiled && char_bq.statements[1].sql == "SELECT RTRIM(x.c, ' ') = 'ab' FROM codes AS x"
+
+    let date_duck: Outcome = compile(Request.sql("bigquery", .DuckDb, "CREATE TABLE events (d DATE);\nSELECT DATE_ADD(d, INTERVAL 5 DAY) FROM events"))
+    assert date_duck.status == .Compiled
+    assert date_duck.statements[1].sql == "SELECT CAST((d + CAST(5 AS BIGINT) * INTERVAL 1 DAY) AS DATE) FROM events"
+}
+
+test "schema-carrying ddl enforces target capability boundaries and translates" {
+    let blocked: Vec<(str, bloodglot.dialect.Kind, str)> = [
+        ("postgres", .Trino, "CREATE TABLE t (id INT NOT NULL)"),
+        ("postgres", .Trino, "CREATE TEMPORARY TABLE t (id INT)"),
+        ("postgres", .Trino, "CREATE TABLE t (id INT PRIMARY KEY)"),
+        ("duckdb", .Trino, "CREATE OR REPLACE TABLE t (id INT)"),
+        ("postgres", .BigQuery, "CREATE TABLE t (id INT PRIMARY KEY)"),
+        ("duckdb", .Postgres, "CREATE OR REPLACE TABLE t (id INT)"),
+        ("snowflake", .Postgres, "CREATE TABLE t (id INT COMMENT 'pk')"),
+        ("snowflake", .DuckDb, "CREATE TABLE t (id INT COMMENT 'pk')"),
+        ("postgres", .Spark, "CREATE TABLE t (id INT PRIMARY KEY)"),
+        ("postgres", .Databricks, "CREATE TABLE t (id INT UNIQUE)"),
+        ("postgres", .Databricks, "CREATE TABLE t (id INT DEFAULT 1)"),
+        ("postgres", .Spark, "CREATE TEMPORARY TABLE t (id INT)"),
+    ]
+    for (source, target, sql) in blocked {
+        let res: Outcome = compile(Request.sql(source, target, sql))
+        assert res.status == .FailedClosed && res.reason_code == .UnsupportedConstruct
+    }
+
+    let tr: Outcome = compile(Request.sql("postgres", .DuckDb, "SELECT TRANSLATE('hello', 'lo', '12')"))
+    assert tr.status == .Compiled && tr.sql == "SELECT TRANSLATE('hello', 'lo', '12')"
+    let tr_bad: Outcome = compile(Request.sql("postgres", .DuckDb, "SELECT TRANSLATE('hello', 'lo')"))
+    assert tr_bad.status == .FailedClosed && tr_bad.reason_code == .ArityInvalid
+
+    let tsql_dt: Outcome = compile(Request.sql("tsql", .DuckDb, "SELECT TRANSLATE(CAST('2024-01-01' AS DATETIME), '-', '/')"))
+    assert tsql_dt.status == .FailedClosed && tsql_dt.reason_code == .UnsupportedConstruct
+}
+
+test "derived cte and subquery aliases shadow base table ddl types" {
+    let cte_char: Outcome = compile(Request.sql("postgres", .DuckDb, "CREATE TABLE codes (c CHAR(4));\nWITH codes AS (SELECT CAST(c AS VARCHAR) AS c FROM codes) SELECT codes.c = 'ab', c = 'ab' FROM codes"))
+    assert cte_char.status == .Compiled && !cte_char.statements[1].sql.contains("RTRIM")
+
+    let sub_char: Outcome = compile(Request.sql("postgres", .DuckDb, "CREATE TABLE codes (c CHAR(4));\nSELECT codes.c = 'ab' FROM (SELECT CAST(c AS VARCHAR) AS c FROM codes) AS codes"))
+    assert sub_char.status == .Compiled && !sub_char.statements[1].sql.contains("RTRIM")
+
+    let sub_div: Outcome = compile(Request.sql("databricks", .Postgres, "CREATE TABLE metrics (a INT, b INT);\nSELECT metrics.a / metrics.b FROM (SELECT CAST(a AS DECIMAL(10, 2)) AS a, CAST(b AS DECIMAL(10, 2)) AS b FROM metrics) AS metrics"))
+    assert sub_div.status == .Compiled
+    assert !sub_div.statements[1].sql.contains("DOUBLE PRECISION")
+    assert sub_div.statements[1].sql.contains("ROUND(")
+
+    let cte_div: Outcome = compile(Request.sql("databricks", .Postgres, "CREATE TABLE metrics (a INT, b INT);\nWITH metrics AS (SELECT CAST(a AS DECIMAL(10, 2)) AS a, CAST(b AS DECIMAL(10, 2)) AS b FROM metrics) SELECT metrics.a / metrics.b FROM metrics"))
+    assert cte_div.status == .Compiled
+    assert !cte_div.statements[1].sql.contains("DOUBLE PRECISION")
+    assert cte_div.statements[1].sql.contains("ROUND(")
+}
+
+test "create table or view if not exists preserves existing catalog env entry" {
+    let tbl_script: str = "CREATE TABLE metrics (a INT, b INT);\nCREATE TABLE IF NOT EXISTS metrics (x VARCHAR);\nSELECT * FROM metrics;\nSELECT a / b FROM metrics"
+    let tbl_out: Outcome = compile(Request.sql("databricks", .Postgres, tbl_script))
+    assert tbl_out.status == .Compiled
+    assert tbl_out.statements[2].outputs.len() == 2 && tbl_out.statements[2].outputs[0].name == "a" && tbl_out.statements[2].outputs[1].name == "b"
+    assert tbl_out.statements[3].sql == "SELECT CAST(a AS DOUBLE PRECISION) / b FROM metrics"
+
+    let view_script: str = "CREATE TABLE metrics (a INT, b INT);\nCREATE VIEW v AS SELECT a, b FROM metrics;\nCREATE VIEW IF NOT EXISTS v AS SELECT a FROM metrics;\nSELECT * FROM v"
+    let view_out: Outcome = compile(Request.sql("databricks", .DuckDb, view_script))
+    assert view_out.status == .Compiled
+    assert view_out.statements[3].outputs.len() == 2 && view_out.statements[3].outputs[0].name == "a" && view_out.statements[3].outputs[1].name == "b"
+}

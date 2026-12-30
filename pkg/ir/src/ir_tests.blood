@@ -254,3 +254,42 @@ test "verify_ir rejects window handles that are out of bounds" {
     let _defs: ListRange = store.push_window_defs([WindowDef { name, quoted: false, spec_idx: 9 }])
     assert verify_ir(store) is .Err(diag) && diag.code == .InternalInvariant
 }
+
+test "schema-carrying create table verifies column defs, constraints, and fingerprints" {
+    let store: Store = Store.new()
+    let span: Span = Span.new(0, 1)
+    let int_t: TypeId = store.push_type(.Int32)
+    let str_t: TypeId = store.push_type(.Varchar { max_len: 32 })
+    let zero: ExprId = store.push_expr(.IntLit { value: 0 }, span)
+    let note: ExprId = store.push_expr(.StringLit { text: store.interner.intern("pk"), national: false }, span)
+    let id_col: ExprId = store.push_expr(.Ident { name: store.interner.intern("id"), quoted: false }, span)
+
+    let target: TableScanSpec = TableScanSpec {
+        catalog: SYM_NONE, catalog_quoted: false
+        schema: SYM_NONE, schema_quoted: false
+        table: store.interner.intern("orders"), table_quoted: false
+        alias: SYM_NONE, alias_quoted: false
+    }
+    let spec: WriteSpec = WriteSpec.for_target(.CreateTable, .IfNotExists, target)
+    spec.temporary = true
+    spec.column_defs = store.push_column_defs([
+        ColumnDef { name: store.interner.intern("id"), quoted: false, dtype: int_t, nullability: .NotNull, default_expr: zero, primary_key: true, unique: false, comment: note },
+        ColumnDef { name: store.interner.intern("code"), quoted: false, dtype: str_t, nullability: .Null, default_expr: EXPR_NONE, primary_key: false, unique: true, comment: EXPR_NONE },
+    ])
+    spec.constraints = store.push_table_constraints([
+        TableConstraint { name: store.interner.intern("pk_orders"), name_quoted: false, kind: .PrimaryKey, columns: store.push_expr_list([id_col]) },
+    ])
+    let s1: StmtId = store.push_write(spec, REL_NONE, span)
+    assert verify_ir(store).is_ok()
+
+    let spec2: WriteSpec = spec.clone()
+    spec2.temporary = false
+    let s2: StmtId = store.push_write(spec2, REL_NONE, span)
+    assert fingerprint_stmt_sha256(store, s1, .FoldLower) != fingerprint_stmt_sha256(store, s2, .FoldLower)
+
+    let drop_spec: WriteSpec = WriteSpec.for_target(.DropTable, .Plain, target)
+    drop_spec.if_exists = true
+    let s_drop: StmtId = store.push_write(drop_spec, REL_NONE, span)
+    assert verify_ir(store).is_ok()
+    assert fingerprint_stmt_sha256(store, s_drop, .FoldLower) != fingerprint_stmt_sha256(store, s2, .FoldLower)
+}

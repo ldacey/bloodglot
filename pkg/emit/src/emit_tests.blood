@@ -216,3 +216,41 @@ test "emitter renders window frames and filters" {
     let stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: window }, span)
     assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("SUM(v) FILTER (WHERE v) OVER (PARTITION BY v ORDER BY v DESC GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING)")
 }
+
+test "emitter formats schema-carrying ddl, bigquery options, drop, truncate, and translate" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let int_t: bloodglot.ir.TypeId = store.push_type(.Int64)
+    let comment_expr: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("key col"), national: false }, span)
+    let tbl_comment: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("orders"), national: false }, span)
+    let id_expr: bloodglot.ir.ExprId = store.push_expr(.Ident { name: store.interner.intern("id"), quoted: false }, span)
+    let target: bloodglot.ir.TableScanSpec = bloodglot.ir.TableScanSpec {
+        catalog: bloodglot.ir.SYM_NONE, catalog_quoted: false
+        schema: bloodglot.ir.SYM_NONE, schema_quoted: false
+        table: store.interner.intern("orders"), table_quoted: false
+        alias: bloodglot.ir.SYM_NONE, alias_quoted: false
+    }
+    let spec: bloodglot.ir.WriteSpec = bloodglot.ir.WriteSpec.for_target(.CreateTable, .Replace, target)
+    spec.temporary = true
+    spec.column_defs = store.push_column_defs([
+        bloodglot.ir.ColumnDef { name: store.interner.intern("id"), quoted: false, dtype: int_t, nullability: .NotNull, default_expr: bloodglot.ir.EXPR_NONE, primary_key: false, unique: false, comment: comment_expr },
+    ])
+    spec.options = store.push_write_options([
+        .ClusterBy { columns: store.push_expr_list([id_expr]) },
+        .Comment { text: tbl_comment },
+    ])
+    let create_stmt: bloodglot.ir.StmtId = store.push_write(spec, bloodglot.ir.REL_NONE, span)
+    assert emit_stmt(store, create_stmt, bloodglot.dialect.spec_for(.BigQuery)) == .Ok("CREATE OR REPLACE TEMPORARY TABLE orders (id INT64 NOT NULL OPTIONS (description = 'key col')) CLUSTER BY id OPTIONS (description = 'orders')")
+
+    let drop_spec: bloodglot.ir.WriteSpec = bloodglot.ir.WriteSpec.for_target(.DropTable, .Plain, target)
+    drop_spec.if_exists = true
+    assert emit_stmt(store, store.push_write(drop_spec, bloodglot.ir.REL_NONE, span), bloodglot.dialect.spec_for(.Postgres)) == .Ok("DROP TABLE IF EXISTS orders")
+
+    let trunc_spec: bloodglot.ir.WriteSpec = bloodglot.ir.WriteSpec.for_target(.TruncateTable, .Plain, target)
+    assert emit_stmt(store, store.push_write(trunc_spec, bloodglot.ir.REL_NONE, span), bloodglot.dialect.spec_for(.Trino)) == .Ok("TRUNCATE TABLE orders")
+
+    let from_c: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("ab"), national: false }, span)
+    let to_c: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("12"), national: false }, span)
+    let tr_expr: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .Translate, distinct: false, args: store.push_expr_list([id_expr, from_c, to_c]) }, span)
+    assert emit_stmt(store, store.push_stmt(.ExprFragment { expr: tr_expr }, span), bloodglot.dialect.spec_for(.Snowflake)) == .Ok("TRANSLATE(id, 'ab', '12')")
+}

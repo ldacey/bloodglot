@@ -141,9 +141,18 @@ priv fn check_cross_dialect_builtin(
                 return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "target dialect has no EXTRACT equivalent" })
             }
         },
-        .Replace | .SplitPart | .DateAdd | .DateDiff | .DateDiffElapsed | .SubstringIndex => {
+        .Replace | .Translate | .SplitPart | .DateAdd | .DateDiff | .DateDiffElapsed | .SubstringIndex => {
             if distinct || arg_count != 3 {
                 return .Err(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "unexpected argument count for 3-argument cross-dialect builtin" })
+            }
+            if kind == .Translate {
+                let target_has_translate = match target_spec.kind {
+                    .MySQL | .SQLite | .ClickHouse | .Teradata | .SapOpenSql => false,
+                    _ => true,
+                }
+                if !target_has_translate {
+                    return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "target dialect has no TRANSLATE equivalent" })
+                }
             }
             if kind == .SplitPart && target_spec.kind != .BigQuery && !supports_split_part(target_spec.kind) {
                 return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "target dialect has no SPLIT_PART equivalent" })
@@ -564,7 +573,7 @@ priv fn emit_coerced_builtin(
             ensure_cast(mut store, item, .DecimalBare, span, mut ctx.weights)?
         } else if ctx.opts.target_dialect == .Trino && kind == .Concat && store.expr_at(peel_groups(store, item)) is .Some(.NullLit) {
             ensure_cast(mut store, item, .Varchar { max_len: 0 }, span, mut ctx.weights)?
-        } else if ctx.is_duckdb && idx == 0 && (kind == .Upper || kind == .Lower || kind == .Length || kind == .Replace || kind == .RegexpReplace || kind == .Repeat || kind == .SplitPart || kind == .StrPosition) {
+        } else if ctx.is_duckdb && idx == 0 && (kind == .Upper || kind == .Lower || kind == .Length || kind == .Replace || kind == .Translate || kind == .RegexpReplace || kind == .Repeat || kind == .SplitPart || kind == .StrPosition) {
             ensure_cast(mut store, item, .Varchar { max_len: 0 }, span, mut ctx.weights)?
         } else if ctx.is_duckdb && kind == .Repeat && idx == 1 {
             ensure_cast(mut store, item, .Int64, span, mut ctx.weights)?
@@ -598,7 +607,7 @@ priv fn emit_coerced_builtin(
         && get_kind(ctx.kinds, mapped[2]) == .Date
         && (store.expr_at(mapped[0]) is .Some(.DatePartLit { part }) && moves_whole_days(part))
     let call_k: ValueKind = match kind {
-        .Upper | .Lower | .Left | .Right | .Replace | .RegexpReplace | .Repeat | .Concat | .ConcatWs | .SplitPart | .Chr => .String,
+        .Upper | .Lower | .Left | .Right | .Replace | .Translate | .RegexpReplace | .Repeat | .Concat | .ConcatWs | .SplitPart | .Chr => .String,
         .Length | .StrPosition | .Count | .Grouping | .Year | .Month | .Day | .DateDiff | .DateDiffElapsed | .Extract | .RowNumber | .Rank | .DenseRank => .Int,
         .StddevSamp => .Float,
         .Abs | .Ceil | .Floor | .Trunc | .Sum | .Min | .Max => arg0_k,
@@ -630,6 +639,68 @@ priv fn emit_coerced_builtin(
     .Ok(id)
 }
 
+/// Deduplicates BigQuery TRANSLATE source_characters using first-match semantics, failing closed on non-literal duplicates.
+priv fn lower_bigquery_translate_args(
+    mut store: bloodglot.ir.Store,
+    mut mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let from_node = store.expr_at(peel_groups(store, mapped[1]))
+    if from_node is .Some(.NullLit) { return .Ok(()) }
+    let .Some(.StringLit { text: from_sym, .. }) = from_node else {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .FunctionUnsupported
+            span
+            message: "BigQuery TRANSLATE errors on duplicate source characters; non-literal source_characters cannot be lowered safely"
+        })
+    }
+    let from_str = if store.interner.resolve(from_sym) is .Some(s) { s.to_owned() } else { "" }
+    let from_chars: Vec<std.text.Char> = []
+    for c in from_str.chars() { from_chars.push(c) }
+
+    let seen = std.SecureMap.with_key<u32, bool>(store.sip_key())
+    let kept_indices: Vec<u64> = []
+    let has_duplicate = false
+    for idx in 0..from_chars.len() {
+        let ch: u32 = from_chars[idx]
+        if seen.contains(ch) {
+            has_duplicate = true
+        } else {
+            seen.insert(ch, true)
+            kept_indices.push(idx)
+        }
+    }
+    if !has_duplicate { return .Ok(()) }
+
+    let to_node = store.expr_at(peel_groups(store, mapped[2]))
+    if to_node is .Some(.NullLit) {
+        let from_builder = std.text.Builder.new()
+        for idx in kept_indices { from_builder.push_char(from_chars[idx]) }
+        mapped[1] = push_text_literal(mut store, from_builder.finish(), span)?
+        return .Ok(())
+    }
+    let .Some(.StringLit { text: to_sym, .. }) = to_node else {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .FunctionUnsupported
+            span
+            message: "BigQuery TRANSLATE with duplicate source characters requires a literal target_characters argument"
+        })
+    }
+    let to_str = if store.interner.resolve(to_sym) is .Some(s) { s.to_owned() } else { "" }
+    let to_chars: Vec<std.text.Char> = []
+    for c in to_str.chars() { to_chars.push(c) }
+
+    let from_builder = std.text.Builder.new()
+    let to_builder = std.text.Builder.new()
+    for idx in kept_indices {
+        from_builder.push_char(from_chars[idx])
+        if idx < to_chars.len() { to_builder.push_char(to_chars[idx]) }
+    }
+    mapped[1] = push_text_literal(mut store, from_builder.finish(), span)?
+    mapped[2] = push_text_literal(mut store, to_builder.finish(), span)?
+    .Ok(())
+}
+
 /// Lowers any BuiltinCall IR node across dialect function maps, coercions, and type inference.
 priv fn lower_builtin_call(
     mut store: bloodglot.ir.Store,
@@ -641,7 +712,13 @@ priv fn lower_builtin_call(
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
     let mapped = map_list(store, ctx.expr_map, args)
+    if kind == .Translate && (distinct || mapped.len() != 3) {
+        return .Err(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "TRANSLATE requires exactly 3 arguments" })
+    }
     check_cross_dialect_builtin(kind, mapped.len(), distinct, ctx.source_spec, ctx.target_spec, span)?
+    if kind == .Translate && ctx.opts.target_dialect == .BigQuery && ctx.opts.source_dialect != .BigQuery {
+        lower_bigquery_translate_args(mut store, mut mapped, span)?
+    }
     if lower_function_map_builtin(mut store, mut ctx, kind, mapped, span)? is .Some(lowered) {
         return .Ok(lowered)
     }
@@ -651,7 +728,7 @@ priv fn lower_builtin_call(
     if lower_special_builtin(mut store, mut ctx, kind, distinct, mut mapped, in_window_fn, span)? is .Some(lowered) {
         return .Ok(lowered)
     }
-    if kind == .Length && mapped.len() == 1 && ctx.opts.source_dialect == .Postgres && ctx.opts.target_dialect != .Postgres && is_char_cast(store, store.expr_lists[args.start.to_u64()]) {
+    if kind == .Length && mapped.len() == 1 && ctx.opts.source_dialect == .Postgres && ctx.opts.target_dialect != .Postgres && is_fixed_char_expr(store, ctx, store.expr_lists[args.start.to_u64()]) {
         mapped[0] = ensure_rtrim(mut store, mapped[0], ctx.opts.target_dialect, span, mut ctx.weights)?
     }
     if kind == .Floor && mapped.len() == 1 { mapped[0] = peel_whole_second(store, mapped[0]) }
