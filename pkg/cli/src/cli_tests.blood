@@ -85,11 +85,11 @@ test "cli help, languages, and source-only expression target error formatting" {
     assert word_code == 0 && word_text == help_text
 
     let .Some((ver_code, ver_text)) = eval_info_command(["--version"]) else { assert false; return }
-    assert ver_code == 0 && ver_text == "bloodglot 0.1.0"
+    assert ver_code == 0 && ver_text == "bloodglot 0.2.0"
     let .Some((short_ver_code, short_ver_text)) = eval_info_command(["-V"]) else { assert false; return }
-    assert short_ver_code == 0 && short_ver_text == "bloodglot 0.1.0"
+    assert short_ver_code == 0 && short_ver_text == "bloodglot 0.2.0"
     let .Some((word_ver_code, word_ver_text)) = eval_info_command(["version"]) else { assert false; return }
-    assert word_ver_code == 0 && word_ver_text == "bloodglot 0.1.0"
+    assert word_ver_code == 0 && word_ver_text == "bloodglot 0.2.0"
 
     let .Some((lang_code, lang_text)) = eval_info_command(["languages"]) else { assert false; return }
     assert lang_code == 0

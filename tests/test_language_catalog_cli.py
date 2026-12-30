@@ -187,14 +187,14 @@ def test_cli_help_exits_zero_with_commands_and_flags(help_arg: str) -> None:
 
 @pytest.mark.parametrize("version_arg", ["--version", "-V", "version"])
 def test_cli_version_exits_zero_with_release_version(version_arg: str) -> None:
-    """Checks that version invocations exit zero and print bloodglot 0.1.0.
+    """Checks that version invocations exit zero and print bloodglot 0.2.0.
 
     Args:
         version_arg: Version command or flag passed to the CLI.
     """
     completed = _run_cli([version_arg])
     assert completed.returncode == 0
-    assert completed.stdout.strip() == "bloodglot 0.1.0"
+    assert completed.stdout.strip() == "bloodglot 0.2.0"
 
 
 @pytest.mark.parametrize("command", ["transpile", "lineage", "fingerprint"])

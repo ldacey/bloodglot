@@ -27,7 +27,7 @@ bloodglot --version | -V | version
 | `batch --ipc` (`batch-eval --ipc`) | Binary Apache Arrow IPC stream on `stdout` (default) or written to `--out <path>`. | Arrow IPC stream was evaluated and written cleanly. | Malformed Arrow IPC stream, unrecognized or unverified `--to` target dialect without `--allow-unverified-target`, unknown `--table`, or write failure. |
 | `languages [--json]` | Three-tier text catalog, or structured JSON catalog when `--json` is passed. | Catalog printed successfully. | Unknown flag passed to `languages`. |
 | `--help`, `-h`, `help` | Usage summary covering subcommands and flags. | Help text printed successfully. | Not applicable (passing zero arguments prints a one-line usage message and exits `1`). |
-| `--version`, `-V`, `version` | Release version string (`bloodglot 0.1.0`). | Version printed successfully. | Not applicable. |
+| `--version`, `-V`, `version` | Release version string (`bloodglot 0.2.0`). | Version printed successfully. | Not applicable. |
 
 Passing `--help` or `-h` after any subcommand prints the help text and exits `0`.
 
