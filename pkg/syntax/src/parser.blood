@@ -410,6 +410,15 @@ priv fn parse_single_stmt(
     if insert_header_at(state, source, tokens) is .Some(header) {
         return parse_insert_query(mut state, mut store, source, tokens, header)
     }
+    if token_is_keyword(source, tok, "UPDATE") && bloodglot.dialect.supports_dml_write(state.spec.kind) {
+        return parse_update_stmt(mut state, mut store, source, tokens)
+    }
+    if token_is_keyword(source, tok, "DELETE") && bloodglot.dialect.supports_dml_write(state.spec.kind) {
+        return parse_delete_stmt(mut state, mut store, source, tokens)
+    }
+    if alter_table_header_at(state, source, tokens) {
+        return parse_alter_table_stmt(mut state, mut store, source, tokens)
+    }
 
     let upper = token_upper(source, tok)
     if is_unsupported_command(upper) {

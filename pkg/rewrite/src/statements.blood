@@ -100,6 +100,9 @@ priv fn lower_namespace(
 ) -> Result<bloodglot.ir.WriteSpec, bloodglot.ir.Diagnostic> {
     let source = options.source_dialect
     let target = options.target_dialect
+    if declared.temporary && !(source == .BigQuery && target == .BigQuery) && !bloodglot.dialect.supports_temp_table_target(target) {
+        return .Err(no_equivalent(span, "TEMPORARY TABLE"))
+    }
     if source == target { return .Ok(declared.clone()) }
 
     let is_database = declared.kind == .CreateDatabase
@@ -174,6 +177,9 @@ priv fn lower_write_target(
 ) -> Result<bloodglot.ir.WriteSpec, bloodglot.ir.Diagnostic> {
     let source = options.source_dialect
     let target = options.target_dialect
+    if declared.temporary && !(source == .BigQuery && target == .BigQuery) && !bloodglot.dialect.supports_temp_table_target(target) {
+        return .Err(no_equivalent(span, "TEMPORARY TABLE"))
+    }
     if source == target { return .Ok(declared.clone()) }
 
     if !bloodglot.dialect.supports_write_kind(target, declared.kind) { return .Err(no_equivalent(span, declared.kind.as_str())) }
@@ -243,18 +249,264 @@ priv fn rewrite_table_column_type(
     .Ok(store.push_type(new_dt))
 }
 
+/// Reports whether an uppercase character set name is UTF-8 or 7-bit ASCII compatible.
+priv fn is_utf8_compatible_charset(upper: view str) -> bool {
+    match upper {
+        "UTF8" | "UTF8MB3" | "UTF8MB4" | "UTF_8" | "UTF-8" | "ASCII" | "US_ASCII" | "US-ASCII" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an uppercase collation name specifies exact UTF-8 binary codepoint ordering.
+priv fn is_utf8_binary_collation(upper: view str) -> bool {
+    match upper {
+        "UTF8_BIN" | "UTF8MB3_BIN" | "UTF8MB4_BIN" | "UTF8_BINARY" | "BINARY"
+        | "C" | "POSIX" | "UCS_BASIC" | "C.UTF-8" | "C.UTF8" | "UTF8" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an uppercase collation name explicitly selects a non-UTF8 character encoding.
+priv fn is_non_utf8_collation(upper: view str) -> bool {
+    upper.starts_with("LATIN")
+        || upper.starts_with("CP12")
+        || upper.starts_with("GBK")
+        || upper.starts_with("GB2312")
+        || upper.starts_with("SJIS")
+        || upper.starts_with("BIG5")
+        || upper.starts_with("EUC")
+        || upper.starts_with("UCS2")
+        || upper.starts_with("UTF16")
+        || upper.starts_with("UTF32")
+        || upper.starts_with("WIN12")
+}
+
+/// Validates a FOREIGN KEY specification and its ON DELETE / ON UPDATE actions for target.
+priv fn check_foreign_key_target(
+    store: bloodglot.ir.Store,
+    fk_idx: u32,
+    target: bloodglot.dialect.Kind,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if !bloodglot.dialect.supports_foreign_key_target(target) {
+        return .Err(no_equivalent(span, "FOREIGN KEY / REFERENCES constraint"))
+    }
+    let .Some(fk) = store.foreign_key_at(fk_idx) else { return .Ok(()) }
+    if !bloodglot.dialect.supports_referential_action_target(target, fk.on_delete) {
+        return .Err(no_equivalent(span, "FOREIGN KEY ON DELETE ${fk.on_delete.as_sql()}"))
+    }
+    if !bloodglot.dialect.supports_referential_action_target(target, fk.on_update) {
+        return .Err(no_equivalent(span, "FOREIGN KEY ON UPDATE ${fk.on_update.as_sql()}"))
+    }
+    .Ok(())
+}
+
+/// Builds the warning for an identity column whose behavior changes on the target.
+priv fn identity_warning(span: bloodglot.ir.Span, message: view str) -> bloodglot.ir.Diagnostic {
+    bloodglot.ir.Diagnostic {
+        code: .UnsupportedConstruct
+        span
+        message: message.to_owned()
+        severity: .Warning
+    }
+}
+
+/// Reports whether a source identity column rejects explicit values that the emitted target column accepts.
+priv fn loses_generated_only_identity(
+    source: bloodglot.dialect.Kind,
+    target: bloodglot.dialect.Kind,
+    mode: bloodglot.ir.IdentityMode,
+) -> bool {
+    let is_property = mode == .IdentityProp && (source == .TSql || source == .Redshift)
+    if source == target || !(mode == .GeneratedAlways || is_property) { return false }
+    match target {
+        .Snowflake | .MySQL | .SQLite => true,
+        .TSql | .Redshift => false,
+        _ => is_property,
+    }
+}
+
+/// Lowers one CREATE TABLE or ALTER TABLE ADD COLUMN definition across dialects.
+priv fn lower_one_column_def(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    col: bloodglot.ir.ColumnDef,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ColumnDef, bloodglot.ir.Diagnostic> {
+    let source = ctx.opts.source_dialect
+    let target = ctx.opts.target_dialect
+    let cnames = store.column_constraint_names_at(col.names_idx) ?? bloodglot.ir.ColumnConstraintNames {}
+    if col.nullability == .NotNull && !bloodglot.dialect.supports_table_not_null(target) {
+        return .Err(no_equivalent(span, "NOT NULL column constraint"))
+    }
+    if !cnames.nullability_name.is_none() && !bloodglot.dialect.supports_named_nullability_target(target) {
+        return .Err(no_equivalent(span, "named NOT NULL column constraint"))
+    }
+    if (col.primary_key || col.unique) && !bloodglot.dialect.preserves_key_constraints(source, target) {
+        return .Err(no_equivalent(span, if col.primary_key { "PRIMARY KEY constraint" } else { "UNIQUE constraint" }))
+    }
+    if !col.default_expr.is_none() && !bloodglot.dialect.supports_table_default_target(target) {
+        return .Err(no_equivalent(span, "DEFAULT column value"))
+    }
+    if !cnames.default_name.is_none() && !bloodglot.dialect.supports_named_default_target(target) {
+        return .Err(no_equivalent(span, "named DEFAULT column constraint"))
+    }
+    if col.checks.len > 0 && !bloodglot.dialect.supports_check_constraint_target(target) {
+        return .Err(no_equivalent(span, "CHECK column constraint"))
+    }
+    if col.fk_idx != bloodglot.ir.FK_NONE {
+        check_foreign_key_target(store, col.fk_idx, target, span)?
+    }
+    if !col.comment.is_none() && !bloodglot.dialect.supports_column_comment(target) {
+        return .Err(no_equivalent(span, "inline column COMMENT"))
+    }
+
+    let new_dtype = rewrite_table_column_type(mut store, col.dtype, ctx.source_spec, ctx.target_spec, span)?
+    let new_identity_idx = col.identity_idx
+    if col.identity_idx != bloodglot.ir.IDENTITY_NONE {
+        if !bloodglot.dialect.supports_identity_target(target) {
+            return .Err(no_equivalent(span, "identity / auto-increment column"))
+        }
+        if target == .Postgres {
+            let dt = store.type_at(new_dtype) ?? .Unknown
+            if dt != .Int16 && dt != .Int32 && dt != .Int64 {
+                return .Err(no_equivalent(span, "non-integer identity column on PostgreSQL"))
+            }
+        }
+        if target == .Databricks && store.type_at(new_dtype) != .Some(.Int64) {
+            new_dtype = store.push_type(.Int64)
+            ctx.warnings.push(identity_warning(span, "identity column type changed to BIGINT, the only identity type on Databricks"))
+        }
+        if store.identity_spec_at(col.identity_idx) is .Some(declared_spec) && loses_generated_only_identity(source, target, declared_spec.mode) {
+            ctx.warnings.push(identity_warning(span, "identity column rejects explicit values on the source dialect but accepts explicit values on the target dialect"))
+        }
+        if source != target {
+            if store.identity_spec_at(col.identity_idx) is .Some(id_spec) && id_spec.mode == .Serial {
+                new_identity_idx = store.push_identity_spec(bloodglot.ir.IdentitySpec {
+                    mode: .GeneratedByDefault
+                    has_seed: id_spec.has_seed
+                    has_increment: id_spec.has_increment
+                    seed: id_spec.seed
+                    increment: id_spec.increment
+                })
+            }
+        }
+    }
+
+    let new_charset = col.charset
+    let new_charset_is_string = col.charset_is_string
+    if !col.charset.is_none() && source != target {
+        let cs_upper = if store.interner.resolve(col.charset) is .Some(raw) { ascii_upper_str(raw) } else { "" }
+        if !is_utf8_compatible_charset(cs_upper) {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span
+                message: "non-UTF8 column CHARACTER SET '$cs_upper' cannot be lowered safely across dialects"
+            })
+        }
+        new_charset = bloodglot.ir.SYM_NONE
+        new_charset_is_string = false
+    }
+
+    let new_collation = col.collation
+    let new_collation_quoted = col.collation_quoted
+    let new_collation_is_string = col.collation_is_string
+    if !col.collation.is_none() && source != target {
+        let col_raw = if store.interner.resolve(col.collation) is .Some(raw) { raw.to_owned() } else { "" }
+        let col_upper = ascii_upper_str(col_raw)
+        if is_non_utf8_collation(col_upper) && !is_utf8_binary_collation(col_upper) {
+            if ctx.opts.strict_collation {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .UnsupportedConstruct
+                    span
+                    message: "non-UTF8 or locale-specific column COLLATE '$col_raw' is rejected under strict_collation"
+                })
+            }
+        }
+        if is_utf8_binary_collation(col_upper) {
+            new_collation = bloodglot.ir.SYM_NONE
+            new_collation_quoted = false
+            new_collation_is_string = false
+        } else if is_spark_family(source) && is_spark_family(target) && (col_upper == "UTF8_LCASE" || col_upper == "UNICODE") {
+            new_collation = col.collation
+        } else if ctx.opts.strict_collation {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span
+                message: "case-altering or locale column COLLATE '$col_raw' cannot be lowered across dialects under strict_collation"
+            })
+        } else {
+            ctx.warnings.push(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span
+                message: "column COLLATE '$col_raw' stripped on target dialect because default UTF-8 binary collation applies unless configured explicitly"
+                severity: .Warning
+            })
+            new_collation = bloodglot.ir.SYM_NONE
+            new_collation_quoted = false
+            new_collation_is_string = false
+        }
+    }
+
+    let new_nullability = if col.nullability == .Null && !bloodglot.dialect.supports_explicit_null_col(target) {
+        bloodglot.ir.ColumnNullability.Unspecified
+    } else {
+        col.nullability
+    }
+    let new_names_idx = if new_nullability == .Unspecified && !cnames.nullability_name.is_none() {
+        let updated_cnames = cnames
+        updated_cnames.nullability_name = bloodglot.ir.SYM_NONE
+        updated_cnames.nullability_name_quoted = false
+        store.push_column_constraint_names(updated_cnames)
+    } else {
+        col.names_idx
+    }
+    let new_default = if col.default_expr.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(ctx.expr_map, col.default_expr) }
+    let new_comment = if col.comment.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(ctx.expr_map, col.comment) }
+
+    let new_checks = if col.checks.len == 0 {
+        bloodglot.ir.LIST_EMPTY
+    } else {
+        let mapped_checks: Vec<bloodglot.ir.ColumnCheck> = []
+        let ck_start = col.checks.start.to_u64()
+        for ck_off in 0..col.checks.len.to_u64() {
+            let ck = store.column_checks[ck_start + ck_off]
+            let ck_mapped = coerce_numeric_condition(mut store, map_expr(ctx.expr_map, ck.expr), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+            mapped_checks.push(bloodglot.ir.ColumnCheck { name: ck.name, name_quoted: ck.name_quoted, expr: ck_mapped })
+        }
+        store.push_column_checks(mapped_checks)
+    }
+
+    .Ok(bloodglot.ir.ColumnDef {
+        name: col.name
+        quoted: col.quoted
+        dtype: new_dtype
+        nullability: new_nullability
+        default_expr: new_default
+        primary_key: col.primary_key
+        unique: col.unique
+        comment: new_comment
+        charset: new_charset
+        charset_is_string: new_charset_is_string
+        collation: new_collation
+        collation_quoted: new_collation_quoted
+        collation_is_string: new_collation_is_string
+        identity_idx: new_identity_idx
+        names_idx: new_names_idx
+        checks: new_checks
+        fk_idx: col.fk_idx
+    })
+}
+
 /// Lowers query-less DDL statements: schema-carrying CREATE TABLE (...), DROP TABLE/VIEW, and TRUNCATE TABLE.
 priv fn lower_ddl_write_spec(
     mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
     declared: bloodglot.ir.WriteSpec,
-    expr_map: Vec<bloodglot.ir.ExprId>,
-    options: Options,
-    source_spec: bloodglot.dialect.Spec,
-    target_spec: bloodglot.dialect.Spec,
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.WriteSpec, bloodglot.ir.Diagnostic> {
-    let source = options.source_dialect
-    let target = options.target_dialect
+    let source = ctx.opts.source_dialect
+    let target = ctx.opts.target_dialect
     if declared.kind == .DropTable || declared.kind == .DropView || declared.kind == .TruncateTable {
         if !bloodglot.dialect.supports_write_kind(target, declared.kind) {
             return .Err(no_equivalent(span, declared.kind.as_str()))
@@ -269,11 +521,8 @@ priv fn lower_ddl_write_spec(
     if !bloodglot.dialect.supports_create_mode(target, .CreateTable, declared.mode) {
         return .Err(no_equivalent(span, declared.mode.as_str()))
     }
-    if declared.temporary && !bloodglot.dialect.supports_temp_table_target(target) {
+    if declared.temporary && !(source == .BigQuery && target == .BigQuery) && !bloodglot.dialect.supports_temp_table_target(target) {
         return .Err(no_equivalent(span, "TEMPORARY TABLE"))
-    }
-    if declared.constraints.len > 0 && !bloodglot.dialect.supports_enforced_table_constraints(target) {
-        return .Err(no_equivalent(span, "PRIMARY KEY or UNIQUE table constraint"))
     }
 
     let opt_start = declared.options.start.to_u64()
@@ -291,40 +540,44 @@ priv fn lower_ddl_write_spec(
     let col_start = declared.column_defs.start.to_u64()
     for offset in 0..declared.column_defs.len.to_u64() {
         let col = store.column_defs[col_start + offset]
-        if col.nullability == .NotNull && !bloodglot.dialect.supports_table_not_null(target) {
-            return .Err(no_equivalent(span, "NOT NULL column constraint"))
+        new_cols.push(lower_one_column_def(mut store, mut ctx, col, span)?)
+    }
+
+    let new_constraints: Vec<bloodglot.ir.TableConstraint> = []
+    let k_start = declared.constraints.start.to_u64()
+    for offset in 0..declared.constraints.len.to_u64() {
+        let tc = store.table_constraints[k_start + offset]
+        match tc.kind {
+            .PrimaryKey | .Unique => {
+                if !bloodglot.dialect.preserves_key_constraints(ctx.opts.source_dialect, target) {
+                    return .Err(no_equivalent(span, "PRIMARY KEY or UNIQUE table constraint"))
+                }
+                new_constraints.push(tc)
+            },
+            .ForeignKey => {
+                check_foreign_key_target(store, tc.fk_idx, target, span)?
+                new_constraints.push(tc)
+            },
+            .Check => {
+                if !bloodglot.dialect.supports_check_constraint_target(target) {
+                    return .Err(no_equivalent(span, "CHECK table constraint"))
+                }
+                let ck_mapped = coerce_numeric_condition(mut store, map_expr(ctx.expr_map, tc.check_expr), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+                new_constraints.push(bloodglot.ir.TableConstraint {
+                    name: tc.name
+                    name_quoted: tc.name_quoted
+                    kind: .Check
+                    columns: bloodglot.ir.LIST_EMPTY
+                    fk_idx: bloodglot.ir.FK_NONE
+                    check_expr: ck_mapped
+                })
+            },
         }
-        if (col.primary_key || col.unique) && !bloodglot.dialect.supports_enforced_table_constraints(target) {
-            return .Err(no_equivalent(span, if col.primary_key { "PRIMARY KEY constraint" } else { "UNIQUE constraint" }))
-        }
-        if !col.default_expr.is_none() && !bloodglot.dialect.supports_table_default_target(target) {
-            return .Err(no_equivalent(span, "DEFAULT column value"))
-        }
-        if !col.comment.is_none() && !bloodglot.dialect.supports_column_comment(target) {
-            return .Err(no_equivalent(span, "inline column COMMENT"))
-        }
-        let new_nullability = if col.nullability == .Null && !bloodglot.dialect.supports_explicit_null_col(target) {
-            bloodglot.ir.ColumnNullability.Unspecified
-        } else {
-            col.nullability
-        }
-        let new_dtype = rewrite_table_column_type(mut store, col.dtype, source_spec, target_spec, span)?
-        let new_default = if col.default_expr.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(expr_map, col.default_expr) }
-        let new_comment = if col.comment.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(expr_map, col.comment) }
-        new_cols.push(bloodglot.ir.ColumnDef {
-            name: col.name
-            quoted: col.quoted
-            dtype: new_dtype
-            nullability: new_nullability
-            default_expr: new_default
-            primary_key: col.primary_key
-            unique: col.unique
-            comment: new_comment
-        })
     }
 
     let lowered = declared.clone()
     lowered.column_defs = store.push_column_defs(new_cols)
+    lowered.constraints = store.push_table_constraints(new_constraints)
     if source == .Databricks && target == .Spark {
         lowered.options = add_default_format(mut store, declared.options, span)?
     }
@@ -473,5 +726,188 @@ priv fn lower_function_spec(
         comment: bloodglot.ir.EXPR_NONE
         body_expr: new_body_expr
         body_query: new_body_query
+    })
+}
+
+/// Rejects an UPDATE that reads an earlier assigned column when only one dialect assigns in order.
+priv fn check_update_order(
+    store: bloodglot.ir.Store,
+    declared: bloodglot.ir.UpdateSpec,
+    ctx: LowerCtx,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if (ctx.opts.source_dialect == .MySQL) == (ctx.opts.target_dialect == .MySQL) { return .Ok(()) }
+
+    let assigned = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    let start = declared.assignments.start.to_u64()
+    for offset in 0..declared.assignments.len.to_u64() {
+        let assign = store.update_assigns[start + offset]
+        for name in read_column_names(store, assign.value, ctx.source_spec) {
+            if assigned.contains(name) {
+                return .Err(no_equivalent(span, "UPDATE assignment that reads the column '$name' set earlier in the same SET list"))
+            }
+        }
+        for name in read_column_names(store, assign.target_col, ctx.source_spec) { let _ = assigned.push(name) }
+    }
+    .Ok(())
+}
+
+/// Returns the lowercase column names that an expression and its subqueries read.
+priv fn read_column_names(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId, spec: bloodglot.dialect.Spec) -> Vec<str> {
+    let uses: Vec<bloodglot.resolve.ColumnUse> = []
+    let stars = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
+    let subqueries: Vec<bloodglot.ir.RelId> = []
+    bloodglot.resolve.collect_expr_uses(store, root, spec, mut uses, mut stars, mut subqueries)
+
+    let names: Vec<str> = []
+    for column_use in uses { names.push(bloodglot.resolve.normalize_ident(column_use.column, .FoldLower)) }
+    for subquery in subqueries {
+        for dotted in bloodglot.resolve.resolve_rel(store, subquery, spec).used_columns {
+            let parts = dotted.split(".")
+            names.push(bloodglot.resolve.normalize_ident(parts[parts.len() - 1], .FoldLower))
+        }
+    }
+    names
+}
+
+/// Lowers a single-table UPDATE statement across target dialects.
+priv fn lower_update_spec(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    declared: bloodglot.ir.UpdateSpec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.UpdateSpec, bloodglot.ir.Diagnostic> {
+    let source = ctx.opts.source_dialect
+    let target = ctx.opts.target_dialect
+    if !bloodglot.dialect.supports_dml_write(target) {
+        return .Err(no_equivalent(span, "UPDATE"))
+    }
+    if source != target && is_session_table(store, declared.target, source) {
+        return .Err(no_equivalent(span, "a session table as UPDATE target"))
+    }
+    if !declared.target.alias.is_none() && !bloodglot.dialect.supports_dml_target_alias(target) {
+        return .Err(no_equivalent(span, "a table alias on UPDATE"))
+    }
+    check_update_order(store, declared, ctx, span)?
+
+    let new_assigns: Vec<bloodglot.ir.UpdateAssign> = []
+    let start = declared.assignments.start.to_u64()
+    for offset in 0..declared.assignments.len.to_u64() {
+        let assign = store.update_assigns[start + offset]
+        let new_lhs = if source != target && store.expr_at(assign.target_col) is .Some(.ColumnRef { ref_idx }) {
+            if store.col_ref_at(ref_idx) is .Some(cr) {
+                store.push_expr_budgeted(.Ident { name: cr.column, quoted: cr.column_quoted }, span)?
+            } else {
+                assign.target_col
+            }
+        } else {
+            assign.target_col
+        }
+        let new_val = map_expr(ctx.expr_map, assign.value)
+        new_assigns.push(bloodglot.ir.UpdateAssign { target_col: new_lhs, value: new_val })
+    }
+
+    let new_pred = if !declared.predicate.is_none() {
+        coerce_numeric_condition(mut store, map_expr(ctx.expr_map, declared.predicate), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+    } else if source != .BigQuery && target == .BigQuery {
+        store.push_expr_budgeted(.BoolLit { value: true }, span)?
+    } else {
+        bloodglot.ir.EXPR_NONE
+    }
+
+    .Ok(bloodglot.ir.UpdateSpec {
+        target: declared.target
+        assignments: store.push_update_assigns(new_assigns)
+        predicate: new_pred
+    })
+}
+
+/// Lowers a single-table DELETE FROM statement across target dialects.
+priv fn lower_delete_spec(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    declared: bloodglot.ir.DeleteSpec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.DeleteSpec, bloodglot.ir.Diagnostic> {
+    let source = ctx.opts.source_dialect
+    let target = ctx.opts.target_dialect
+    if !bloodglot.dialect.supports_dml_write(target) {
+        return .Err(no_equivalent(span, "DELETE"))
+    }
+    if source != target && is_session_table(store, declared.target, source) {
+        return .Err(no_equivalent(span, "a session table as DELETE target"))
+    }
+    if !declared.target.alias.is_none() && !bloodglot.dialect.supports_dml_target_alias(target) {
+        return .Err(no_equivalent(span, "a table alias on DELETE"))
+    }
+
+    let new_pred = if !declared.predicate.is_none() {
+        coerce_numeric_condition(mut store, map_expr(ctx.expr_map, declared.predicate), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+    } else if source != .BigQuery && target == .BigQuery {
+        store.push_expr_budgeted(.BoolLit { value: true }, span)?
+    } else {
+        bloodglot.ir.EXPR_NONE
+    }
+
+    .Ok(bloodglot.ir.DeleteSpec {
+        target: declared.target
+        predicate: new_pred
+    })
+}
+
+/// Reports whether a target grammar accepts IF EXISTS after ALTER TABLE.
+priv fn supports_alter_table_if_exists(target: bloodglot.dialect.Kind) -> bool {
+    match target {
+        .Postgres | .DuckDb | .Snowflake | .Trino | .BigQuery => true,
+        _ => false,
+    }
+}
+
+/// Lowers a column-level ALTER TABLE statement across target dialects.
+priv fn lower_alter_table_spec(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    declared: bloodglot.ir.AlterTableSpec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.AlterTableSpec, bloodglot.ir.Diagnostic> {
+    let source = ctx.opts.source_dialect
+    let target = ctx.opts.target_dialect
+    if !bloodglot.dialect.supports_alter_table_column(target) {
+        return .Err(no_equivalent(span, "ALTER TABLE"))
+    }
+    if source != target && is_session_table(store, declared.target, source) {
+        return .Err(no_equivalent(span, "a session table as ALTER TABLE target"))
+    }
+    if declared.if_exists && source != target && !supports_alter_table_if_exists(target) {
+        return .Err(no_equivalent(span, "ALTER TABLE IF EXISTS"))
+    }
+
+    let new_action: bloodglot.ir.AlterTableAction = match declared.action {
+        .AddColumn { column_def_idx } => {
+            let .Some(col) = store.column_def_at(column_def_idx) else { return .Ok(declared) }
+            let lowered_col = lower_one_column_def(mut store, mut ctx, col, span)?
+            .AddColumn { column_def_idx: store.push_column_def_one(lowered_col) }
+        },
+        .DropColumn { name, quoted, if_exists } => {
+            if if_exists && source != target && (target == .Snowflake || target == .TSql || target == .MySQL || target == .SQLite || target == .Oracle || target == .Db2) {
+                return .Err(no_equivalent(span, "DROP COLUMN IF EXISTS"))
+            }
+            if !store.budget.charge(1) {
+                return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output node budget exceeded" })
+            }
+            .DropColumn { name, quoted, if_exists }
+        },
+        .RenameColumn { old_name, old_quoted, new_name, new_quoted } => {
+            if !store.budget.charge(1) {
+                return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output node budget exceeded" })
+            }
+            .RenameColumn { old_name, old_quoted, new_name, new_quoted }
+        },
+    }
+
+    .Ok(bloodglot.ir.AlterTableSpec {
+        if_exists: declared.if_exists
+        target: declared.target
+        action: new_action
     })
 }

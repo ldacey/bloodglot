@@ -270,6 +270,28 @@ priv fn lower_special_binary(
     if op == .Div && ctx.source_spec.int_div_mode == .TruncateToInt && ctx.target_spec.int_div_mode != .TruncateToInt {
         return .Ok(.Some(lower_truncating_div(mut store, mut ctx, l_new, r_new, lk, rk, span)?))
     }
+    if !ctx.opts.reads_sql && ctx.opts.target_dialect == .BigQuery && (op == .Eq || op == .Neq || op == .Lt || op == .Lte || op == .Gt || op == .Gte) && ((lk == .String && is_numeric_kind(rk)) || (rk == .String && is_numeric_kind(lk))) {
+        let f64_tid = store.push_type(.Float64)
+        let zero = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
+        let left_coerced = if lk == .String {
+            let try_f64 = store.push_expr_budgeted(.Cast { expr: l_new, target_type: f64_tid, try_cast: true }, span)?
+            store.push_expr_budgeted(.Coalesce { args: store.push_expr_list([try_f64, zero]) }, span)?
+        } else {
+            l_new
+        }
+        let right_coerced = if rk == .String {
+            let try_f64 = store.push_expr_budgeted(.Cast { expr: r_new, target_type: f64_tid, try_cast: true }, span)?
+            store.push_expr_budgeted(.Coalesce { args: store.push_expr_list([try_f64, zero]) }, span)?
+        } else {
+            r_new
+        }
+        let w = 4 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+        charge_tree_weight(mut store, w, span)?
+        let id = store.push_expr_budgeted(.Binary { op, left: left_coerced, right: right_coerced }, span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .Bool)
+        return .Ok(.Some(id))
+    }
     .Ok(.None)
 }
 

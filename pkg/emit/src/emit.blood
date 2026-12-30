@@ -127,6 +127,36 @@ pub fn emit_stmt_into(
             }
             push_function_stmt(store, mut work, fn_spec, spec)
         },
+        .Update { spec_idx } => {
+            let .Some(upd_spec) = store.update_spec_at(spec_idx) else {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .InternalInvariant
+                    span: bloodglot.ir.Span.new(0, 0)
+                    message: "update spec index out of bounds"
+                })
+            }
+            push_update_stmt(store, mut work, upd_spec, spec)
+        },
+        .Delete { spec_idx } => {
+            let .Some(del_spec) = store.delete_spec_at(spec_idx) else {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .InternalInvariant
+                    span: bloodglot.ir.Span.new(0, 0)
+                    message: "delete spec index out of bounds"
+                })
+            }
+            push_delete_stmt(mut work, del_spec, spec)
+        },
+        .AlterTable { spec_idx } => {
+            let .Some(alt_spec) = store.alter_table_spec_at(spec_idx) else {
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .InternalInvariant
+                    span: bloodglot.ir.Span.new(0, 0)
+                    message: "alter table spec index out of bounds"
+                })
+            }
+            push_alter_table_stmt(store, mut work, alt_spec, spec)
+        },
         .Unsupported { .. } => {
             return .Err(bloodglot.ir.Diagnostic {
                 code: .UnsupportedStatement

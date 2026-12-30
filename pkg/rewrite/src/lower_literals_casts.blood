@@ -116,6 +116,61 @@ priv fn check_cast_portability(
     .Ok(())
 }
 
+/// Reports whether an expression is a string literal that contains no hexadecimal prefix letter.
+priv fn string_lit_lacks_hex(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let .Some(.StringLit { text, .. }) = store.expr_at(peel_groups(store, id)) else { return false }
+    let .Some(resolved) = store.interner.resolve(text) else { return false }
+    !resolved.contains("x") && !resolved.contains("X")
+}
+
+/// Lowers BigQuery string-to-integer CAST or SAFE_CAST onto DuckDB with signed 0x hexadecimal support.
+priv fn lower_bigquery_duckdb_int_cast(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    e_new: bloodglot.ir.ExprId,
+    new_dt: bloodglot.ir.DataType,
+    try_cast: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let w = 18 + get_weight(ctx.weights, e_new) * 4
+    charge_tree_weight(mut store, w, span)?
+    let as_varchar = ensure_cast(mut store, e_new, .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    let trimmed = store.push_expr_budgeted(.Trim { expr: as_varchar, chars: bloodglot.ir.EXPR_NONE, mode: .Both }, span)?
+    let two_lit = store.push_expr_budgeted(.IntLit { value: 2 }, span)?
+    let unsigned_hex = store.push_expr_budgeted(.Substring { args: store.push_expr_list([trimmed, two_lit]) }, span)?
+    let neg_pat = push_text_literal(mut store, "^[ \\t\\r\\n]*-0[xX][0-9A-Fa-f]+[ \\t\\r\\n]*$", span)?
+    let neg_cond = push_target_call(mut store, "REGEXP_MATCHES", [as_varchar, neg_pat], span)?
+    let huge_tid = store.push_type(.Native { name: store.interner.intern("HUGEINT") })
+    let new_tid = store.push_type(new_dt)
+    let neg_huge = store.push_expr_budgeted(.Cast { expr: unsigned_hex, target_type: huge_tid, try_cast }, span)?
+    let negated = store.push_expr_budgeted(.Unary { op: .Neg, operand: neg_huge }, span)?
+    let neg_then = store.push_expr_budgeted(.Cast { expr: negated, target_type: new_tid, try_cast }, span)?
+    let pos_pat = push_text_literal(mut store, "^[ \\t\\r\\n]*\\+0[xX][0-9A-Fa-f]+[ \\t\\r\\n]*$", span)?
+    let pos_cond = push_target_call(mut store, "REGEXP_MATCHES", [as_varchar, pos_pat], span)?
+    let pos_then = store.push_expr_budgeted(.Cast { expr: unsigned_hex, target_type: new_tid, try_cast }, span)?
+    let branches_vec: Vec<bloodglot.ir.CaseBranch> = [
+        bloodglot.ir.CaseBranch { when_expr: neg_cond, then_expr: neg_then },
+        bloodglot.ir.CaseBranch { when_expr: pos_cond, then_expr: pos_then },
+    ]
+    let else_expr = if try_cast {
+        let valid_pat = push_text_literal(mut store, "^[ \\t\\r\\n]*([+-]?[0-9]+|0[xX][0-9A-Fa-f]+)[ \\t\\r\\n]*$", span)?
+        let valid_cond = push_target_call(mut store, "REGEXP_MATCHES", [as_varchar, valid_pat], span)?
+        let direct_try = store.push_expr_budgeted(.Cast { expr: e_new, target_type: new_tid, try_cast: true }, span)?
+        branches_vec.push(bloodglot.ir.CaseBranch { when_expr: valid_cond, then_expr: direct_try })
+        store.push_expr_budgeted(.NullLit, span)?
+    } else {
+        store.push_expr_budgeted(.Cast { expr: e_new, target_type: new_tid, try_cast: false }, span)?
+    }
+    if !store.budget.charge(1) {
+        return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output expression node budget exceeded" })
+    }
+    let branches = store.push_case_branches(branches_vec)
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr }, span)
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .Int)
+    .Ok(id)
+}
+
 /// Guards strict string-to-integer TRY_CAST on DuckDB and Snowflake with a regex integer check.
 priv fn lower_strict_int_try_cast(
     mut store: bloodglot.ir.Store,
@@ -316,6 +371,9 @@ priv fn lower_cast_expr(
     check_datetime_cast(store, e_new, e_kind, declared_dt, ctx.opts, span)?
     check_cast_portability(ctx, orig_dt, new_dt, e_kind, try_cast, span)?
 
+    if ctx.opts.source_dialect == .BigQuery && ctx.is_duckdb && is_integer_data_type(orig_dt) && e_kind == .String && !string_lit_lacks_hex(store, e_new) {
+        return lower_bigquery_duckdb_int_cast(mut store, mut ctx, e_new, new_dt, try_cast, span)
+    }
     let needs_strict_guard = try_cast
         && (ctx.opts.target_dialect == .DuckDb || ctx.opts.target_dialect == .Snowflake)
         && ctx.opts.source_dialect != ctx.opts.target_dialect
@@ -347,7 +405,7 @@ priv fn lower_cast_expr(
 
     if ctx.opts.source_dialect != .BigQuery && ctx.opts.target_dialect == .BigQuery {
         if new_dt is .Decimal { precision, scale } && (scale > 9 || precision.to_u64() > 29 + scale.to_u64()) {
-            new_dt = .Native { name: store.interner.intern("BIGNUMERIC($precision, $scale)") }
+            new_dt = .Native { name: store.interner.intern("BIGNUMERIC") }
         }
     }
     let new_tid = store.push_type(new_dt)

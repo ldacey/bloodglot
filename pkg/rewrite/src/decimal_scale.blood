@@ -255,17 +255,27 @@ priv fn wrap_decimal_scale(
     mut kinds: Vec<ValueKind>,
     mut scales: Vec<Option<DecimalScale>>,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let dec_dt: bloodglot.ir.DataType = if target_dialect == .BigQuery {
+        .Native {
+            name: store.interner.intern(
+                if target.scale > 9 || target.precision.to_u64() > 29 + target.scale.to_u64() { "BIGNUMERIC" } else { "NUMERIC" }
+            )
+        }
+    } else {
+        .Decimal { precision: target.precision, scale: target.scale }
+    }
     let round_subject = if target_dialect == .Postgres {
         ensure_cast(mut store, expr, .DecimalBare, span, mut weights)?
+    } else if target_dialect == .BigQuery {
+        ensure_cast(mut store, expr, dec_dt, span, mut weights)?
     } else {
         expr
     }
     let scale_lit = push_int(mut store, target.scale.to_i64(), span)?
     let rounded = push_builtin(mut store, .Round, [round_subject, scale_lit], .Decimal, span, mut weights, mut kinds)?
-    let dec_dt: bloodglot.ir.DataType = if target_dialect == .BigQuery && (target.scale > 9 || target.precision.to_u64() > 29 + target.scale.to_u64()) {
-        .Native { name: store.interner.intern("BIGNUMERIC(${target.precision}, ${target.scale})") }
-    } else {
-        .Decimal { precision: target.precision, scale: target.scale }
+    if target_dialect == .BigQuery {
+        set_scale(mut scales, rounded, .Some(target))
+        return .Ok(rounded)
     }
     let dec_tid = store.push_type(dec_dt)
     let weight = 2 + get_weight(weights, rounded)

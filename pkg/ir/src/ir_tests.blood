@@ -292,4 +292,69 @@ test "schema-carrying create table verifies column defs, constraints, and finger
     let s_drop: StmtId = store.push_write(drop_spec, REL_NONE, span)
     assert verify_ir(store).is_ok()
     assert fingerprint_stmt_sha256(store, s_drop, .FoldLower) != fingerprint_stmt_sha256(store, s2, .FoldLower)
+
+    let parent: TableScanSpec = TableScanSpec {
+        catalog: SYM_NONE, catalog_quoted: false
+        schema: SYM_NONE, schema_quoted: false
+        table: store.interner.intern("customers"), table_quoted: false
+        alias: SYM_NONE, alias_quoted: false
+    }
+    let fk1: u32 = store.push_foreign_key(ForeignKeySpec {
+        ref_table: parent
+        ref_columns: store.push_expr_list([id_col])
+        on_delete: .Cascade
+        on_update: .Unspecified
+    })
+    let fk2: u32 = store.push_foreign_key(ForeignKeySpec {
+        ref_table: parent
+        ref_columns: store.push_expr_list([id_col])
+        on_delete: .Restrict
+        on_update: .Unspecified
+    })
+    let pos_check: ExprId = store.push_expr(.Binary { op: .Gt, left: id_col, right: zero }, span)
+    let id_gen: u32 = store.push_identity_spec(IdentitySpec { mode: .GeneratedAlways, has_seed: true, has_increment: true, seed: 1, increment: 1 })
+    let cnames_idx: u32 = store.push_column_constraint_names(ColumnConstraintNames {
+        nullability_name: store.interner.intern("nn_id")
+    })
+    let fk_spec1: WriteSpec = WriteSpec.for_target(.CreateTable, .Plain, target)
+    fk_spec1.column_defs = store.push_column_defs([
+        ColumnDef {
+            name: store.interner.intern("id"), quoted: false, dtype: int_t
+            nullability: .NotNull, default_expr: EXPR_NONE, primary_key: true, unique: false, comment: EXPR_NONE
+            identity_idx: id_gen, names_idx: cnames_idx, fk_idx: fk1
+            checks: store.push_column_checks([ColumnCheck { name: SYM_NONE, name_quoted: false, expr: pos_check }])
+        },
+    ])
+    let fk_spec2: WriteSpec = WriteSpec.for_target(.CreateTable, .Plain, target)
+    fk_spec2.column_defs = store.push_column_defs([
+        ColumnDef {
+            name: store.interner.intern("id"), quoted: false, dtype: int_t
+            nullability: .NotNull, default_expr: EXPR_NONE, primary_key: true, unique: false, comment: EXPR_NONE
+            identity_idx: id_gen, names_idx: cnames_idx, fk_idx: fk2
+            checks: store.push_column_checks([ColumnCheck { name: SYM_NONE, name_quoted: false, expr: pos_check }])
+        },
+    ])
+    let s_fk1: StmtId = store.push_write(fk_spec1, REL_NONE, span)
+    let s_fk2: StmtId = store.push_write(fk_spec2, REL_NONE, span)
+    assert fingerprint_stmt_sha256(store, s_fk1, .FoldLower) != fingerprint_stmt_sha256(store, s_fk2, .FoldLower)
+
+    let s_upd: StmtId = store.push_update(
+        UpdateSpec {
+            target
+            assignments: store.push_update_assigns([UpdateAssign { target_col: id_col, value: zero }])
+            predicate: pos_check
+        },
+        span
+    )
+    let s_del: StmtId = store.push_delete(DeleteSpec { target, predicate: pos_check }, span)
+    let added_idx: u32 = store.push_column_def_one(
+        ColumnDef { name: store.interner.intern("flag"), quoted: false, dtype: int_t, nullability: .Unspecified, default_expr: EXPR_NONE, primary_key: false, unique: false, comment: EXPR_NONE }
+    )
+    let s_alt: StmtId = store.push_alter_table(
+        AlterTableSpec { if_exists: false, target, action: .AddColumn { column_def_idx: added_idx } },
+        span
+    )
+    assert verify_ir(store).is_ok()
+    assert fingerprint_stmt_sha256(store, s_upd, .FoldLower) != fingerprint_stmt_sha256(store, s_del, .FoldLower)
+    assert fingerprint_stmt_sha256(store, s_upd, .FoldLower) != fingerprint_stmt_sha256(store, s_alt, .FoldLower)
 }

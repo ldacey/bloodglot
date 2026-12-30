@@ -8,40 +8,40 @@ A compiled input is one that bloodglot translated. Every other input failed clos
 
 | Input | Compiled | Total | Rate |
 |---|---:|---:|---:|
-| SQL files to their own dialect (whole file) | 745 | 3256 | 22.8% |
-| SQL statements to their own dialect (per statement) | 4099 | 18562 | 22.0% |
-| SQL files to DuckDB (whole file) | 581 | 3256 | 17.8% |
-| SQL statements to DuckDB (per statement) | 3168 | 18562 | 17.0% |
-| `sqlglot` sources to their own dialect | 4311 | 7623 | 56.5% |
-| `sqlglot` pairs to another dialect | 932 | 4302 | 21.6% |
-| TPC queries from DuckDB to seven targets | 846 | 847 | 99.8% |
-| Extracted expressions to seven targets | 29878 | 52115 | 57.3% |
-| Power Query files, partitions, and row expressions | 128 | 1686 | 7.5% |
+| SQL files to their own dialect (whole file) | 785 | 3256 | 24.1% |
+| SQL statements to their own dialect (per statement) | 4410 | 18562 | 23.7% |
+| SQL files to DuckDB (whole file) | 600 | 3256 | 18.4% |
+| SQL statements to DuckDB (per statement) | 3391 | 18562 | 18.2% |
+| `sqlglot` sources to their own dialect | 4379 | 7623 | 57.4% |
+| `sqlglot` pairs to another dialect | 944 | 4302 | 21.9% |
+| TPC queries from DuckDB to seven targets | 847 | 847 | 100.0% |
+| Extracted expressions to seven targets | 29367 | 52115 | 56.3% |
+| Power Query files, partitions, and row expressions | 139 | 1686 | 8.2% |
 
 ## Analytic Queries and Modeled Statements vs Out-of-Scope DDL
 
-Out-of-scope DDL and administrative commands (`CREATE TABLE (...)`, `ALTER`, `DROP`, `GRANT`, `SET`, `EXEC`, `MERGE`, `UPDATE`, `DELETE`, `DECLARE`, and session commands) fail closed with `unsupported_statement` by design. Separating those statements shows coverage over analytic queries and modeled write or function statements.
+Out-of-scope administrative, index, and procedural commands (`CREATE INDEX`, `GRANT`, `REVOKE`, `SHOW`, `SET`, `EXEC`, `MERGE`, `DECLARE`, `CREATE PROCEDURE`, and unmodeled `ALTER` or `DROP` forms) fail closed with `unsupported_statement` by design. Separating those statements shows coverage over analytic queries and modeled DDL, DML, or function statements.
 
 | Sweep | Compiled | Analytic & Modeled | Modeled Rate | Out-of-Scope DDL & Admin | Total |
 |---|---:|---:|---:|---:|---:|
-| SQL fixture statements (own dialect) | 4099 | 9415 | 43.5% | 9147 | 18562 |
-| SQL fixture statements (to DuckDB) | 3168 | 9415 | 33.6% | 9147 | 18562 |
-| `sqlglot` sources (own dialect) | 4311 | 6478 | 66.5% | 1145 | 7623 |
-| `sqlglot` pairs (cross dialect) | 932 | 4205 | 22.1% | 97 | 4302 |
+| SQL fixture statements (own dialect) | 4410 | 10575 | 41.7% | 7987 | 18562 |
+| SQL fixture statements (to DuckDB) | 3391 | 10575 | 32.0% | 7987 | 18562 |
+| `sqlglot` sources (own dialect) | 4379 | 6720 | 65.1% | 903 | 7623 |
+| `sqlglot` pairs (cross dialect) | 944 | 4228 | 22.3% | 74 | 4302 |
 
 ## Fail-Closed Reason Code Breakdown
 
 | Sweep | Failed Closed | Top Reason Codes |
 |---|---:|---:|
-| SQL fixture files (own dialect, whole file) | 2511 | `unsupported_statement` (1210), `parse_unexpected_token` (412), `lex_invalid_character` (323), `unsupported_construct` (280), `parse_incomplete` (241), `type_unsupported` (41), other (4) |
-| SQL fixture statements (own dialect, per statement) | 14463 | `unsupported_statement` (9147), `parse_unexpected_token` (2422), `unsupported_construct` (1543), `parse_incomplete` (855), `lex_invalid_character` (323), `type_unsupported` (168), other (5) |
-| SQL fixture statements (to DuckDB, per statement) | 15394 | `unsupported_statement` (9147), `parse_unexpected_token` (2422), `unsupported_construct` (1942), `parse_incomplete` (855), `function_unsupported` (400), `lex_invalid_character` (323), other (305) |
-| `sqlglot` sources (own dialect) | 3312 | `unsupported_statement` (1145), `unsupported_construct` (625), `parse_unexpected_token` (607), `parse_incomplete` (432), `lex_invalid_character` (342), `type_unsupported` (144), other (17) |
-| `sqlglot` pairs (cross dialect) | 3370 | `function_unsupported` (1980), `unsupported_construct` (656), `parse_unexpected_token` (173), `parse_incomplete` (144), `type_unsupported` (104), `unsupported_statement` (97), other (216) |
-| TPC queries (to seven targets) | 1 | `operator_ambiguous` (1) |
-| Extracted expressions (to seven targets) | 16119 | `function_unsupported` (13268), `name_unresolved` (1225), `unsupported_construct` (1071), `parse_unexpected_token` (259), `operator_ambiguous` (124), `arity_invalid` (112), other (60) |
-| Power Query files (expr, to DuckDB) | 458 | `unsupported_construct` (300), `parse_unexpected_token` (79), `function_unsupported` (67), `lex_invalid_character` (10), `parse_incomplete` (2) |
-| Power Query files and partitions (stmt, to DuckDB) | 849 | `unsupported_construct` (398), `function_unsupported` (287), `parse_unexpected_token` (79), `parse_incomplete` (52), `lex_invalid_character` (33) |
+| SQL fixture files (own dialect, whole file) | 2471 | `unsupported_statement` (1108), `parse_unexpected_token` (424), `unsupported_construct` (328), `lex_invalid_character` (323), `parse_incomplete` (242), `type_unsupported` (42), other (4) |
+| SQL fixture statements (own dialect, per statement) | 14152 | `unsupported_statement` (7987), `parse_unexpected_token` (2499), `unsupported_construct` (2287), `parse_incomplete` (855), `lex_invalid_character` (323), `type_unsupported` (196), other (5) |
+| SQL fixture statements (to DuckDB, per statement) | 15171 | `unsupported_statement` (7987), `unsupported_construct` (2760), `parse_unexpected_token` (2499), `parse_incomplete` (855), `function_unsupported` (405), `lex_invalid_character` (323), other (342) |
+| `sqlglot` sources (own dialect) | 3244 | `unsupported_statement` (903), `unsupported_construct` (784), `parse_unexpected_token` (614), `parse_incomplete` (432), `lex_invalid_character` (350), `type_unsupported` (144), other (17) |
+| `sqlglot` pairs (cross dialect) | 3358 | `function_unsupported` (1980), `unsupported_construct` (666), `parse_unexpected_token` (173), `parse_incomplete` (144), `type_unsupported` (104), `lex_invalid_character` (92), other (199) |
+| TPC queries (to seven targets) | 4 | `operator_ambiguous` (4) |
+| Extracted expressions (to seven targets) | 6375 | `function_unsupported` (3104), `unsupported_construct` (1295), `name_unresolved` (1211), `arity_invalid` (399), `parse_unexpected_token` (133), `operator_ambiguous` (124), other (109) |
+| Power Query files (expr, to DuckDB) | 449 | `unsupported_construct` (304), `parse_unexpected_token` (78), `function_unsupported` (62), `parse_incomplete` (2), `lex_invalid_character` (2), `dependency_cycle` (1) |
+| Power Query files and partitions (stmt, to DuckDB) | 627 | `unsupported_construct` (445), `function_unsupported` (90), `parse_unexpected_token` (78), `parse_incomplete` (11), `lex_invalid_character` (2), `dependency_cycle` (1) |
 
 ## `sqlglot` Sources by Dialect
 
@@ -49,24 +49,24 @@ Out-of-scope DDL and administrative commands (`CREATE TABLE (...)`, `ALTER`, `DR
 
 | Dialect | Own dialect | Sources | Rate | As target | Pairs | Rate | Equal rows | Compared |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| athena | 26 | 55 | 47.2% | 0 | 3 | 0.0% | 0 | 0 |
-| bigquery | 475 | 753 | 63.0% | 71 | 380 | 18.6% | 21 | 21 |
+| athena | 28 | 55 | 50.9% | 0 | 3 | 0.0% | 0 | 0 |
+| bigquery | 483 | 753 | 64.1% | 71 | 380 | 18.6% | 21 | 21 |
 | clickhouse | 206 | 458 | 44.9% | 29 | 127 | 22.8% | 3 | 3 |
-| databricks | 126 | 243 | 51.8% | 44 | 174 | 25.2% | 1 | 1 |
+| databricks | 129 | 243 | 53.0% | 44 | 174 | 25.2% | 1 | 1 |
 | duckdb | 566 | 796 | 71.1% | 193 | 1147 | 16.8% | 0 | 0 |
 | hive | 90 | 194 | 46.3% | 65 | 264 | 24.6% | 6 | 6 |
-| mysql | 200 | 567 | 35.2% | 38 | 145 | 26.2% | 2 | 2 |
-| oracle | 93 | 282 | 32.9% | 13 | 63 | 20.6% | 1 | 1 |
-| postgres | 318 | 707 | 44.9% | 69 | 276 | 25.0% | 2 | 2 |
-| presto | 190 | 262 | 72.5% | 86 | 323 | 26.6% | 4 | 4 |
-| redshift | 98 | 193 | 50.7% | 8 | 61 | 13.1% | 2 | 2 |
-| snowflake | 1044 | 1577 | 66.2% | 61 | 348 | 17.5% | 49 | 49 |
-| spark | 273 | 406 | 67.2% | 153 | 547 | 27.9% | 13 | 14 |
+| mysql | 212 | 567 | 37.3% | 40 | 145 | 27.5% | 2 | 2 |
+| oracle | 94 | 282 | 33.3% | 13 | 63 | 20.6% | 1 | 1 |
+| postgres | 335 | 707 | 47.3% | 71 | 276 | 25.7% | 2 | 2 |
+| presto | 190 | 262 | 72.5% | 87 | 323 | 26.9% | 4 | 4 |
+| redshift | 99 | 193 | 51.2% | 8 | 61 | 13.1% | 2 | 2 |
+| snowflake | 1054 | 1577 | 66.8% | 63 | 348 | 18.1% | 49 | 49 |
+| spark | 274 | 406 | 67.4% | 153 | 547 | 27.9% | 13 | 14 |
 | spark2 | 12 | 15 | 80.0% | 15 | 48 | 31.2% | 0 | 0 |
-| sqlite | 128 | 219 | 58.4% | 26 | 135 | 19.2% | 1 | 1 |
-| teradata | 83 | 187 | 44.3% | 12 | 50 | 24.0% | 1 | 1 |
-| trino | 131 | 245 | 53.4% | 13 | 77 | 16.8% | 0 | 0 |
-| tsql | 252 | 464 | 54.3% | 36 | 134 | 26.8% | 3 | 3 |
+| sqlite | 132 | 219 | 60.2% | 29 | 135 | 21.4% | 1 | 1 |
+| teradata | 86 | 187 | 45.9% | 12 | 50 | 24.0% | 1 | 1 |
+| trino | 135 | 245 | 55.1% | 13 | 77 | 16.8% | 0 | 0 |
+| tsql | 254 | 464 | 54.7% | 38 | 134 | 28.3% | 3 | 3 |
 
 These counts leave out unique sources in languages that the SQL parser does not read: `dax` (11), `doris` (4), `dremio` (2), `drill` (4), `exasol` (1), `fabric` (47), `generic` (66), `singlestore` (1), `starrocks` (5), `tableau` (7).
 
@@ -75,55 +75,55 @@ These counts leave out unique sources in languages that the SQL parser does not 
 | Source | Own files | DuckDB files | Files | Own file rate | Own stmts | DuckDB stmts | Modeled stmts | DDL/Admin | Total stmts | Own modeled rate |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | analysis_services_tsql | 2 | 2 | 8 | 25.0% | 4 | 4 | 9 | 1 | 10 | 44.4% |
-| bigquery_utils | 19 | 1 | 55 | 34.5% | 36 | 13 | 77 | 28 | 105 | 46.7% |
+| bigquery_utils | 19 | 1 | 55 | 34.5% | 36 | 13 | 79 | 26 | 105 | 45.5% |
 | clickhouse_examples/clickhouse | 26 | 2 | 67 | 38.8% | 62 | 38 | 67 | 92 | 159 | 92.5% |
-| clickhouse_examples/postgres | 2 | 2 | 4 | 50.0% | 11 | 11 | 11 | 20 | 31 | 100.0% |
-| datafusion_sqlparser | 137 | 115 | 321 | 42.6% | 142 | 118 | 291 | 207 | 498 | 48.7% |
+| clickhouse_examples/postgres | 4 | 4 | 4 | 100.0% | 31 | 31 | 31 | 0 | 31 | 100.0% |
+| datafusion_sqlparser | 145 | 123 | 321 | 45.1% | 152 | 128 | 317 | 181 | 498 | 47.9% |
 | duckdb_benchmarks | 164 | 164 | 171 | 95.9% | 226 | 226 | 248 | 45 | 293 | 91.1% |
 | fabric_samples | 0 | 0 | 5 | 0.0% | 4 | 4 | 15 | 8 | 23 | 26.6% |
 | hive_metastore/hive | 0 | 0 | 4 | 0.0% | 41 | 24 | 43 | 76 | 119 | 95.3% |
-| hive_metastore/mysql | 0 | 0 | 4 | 0.0% | 16 | 16 | 100 | 43 | 143 | 16.0% |
-| hive_metastore/oracle | 0 | 0 | 4 | 0.0% | 72 | 29 | 100 | 185 | 285 | 72.0% |
-| hive_metastore/postgres | 0 | 0 | 4 | 0.0% | 90 | 90 | 100 | 187 | 287 | 90.0% |
-| hive_metastore/tsql | 0 | 0 | 4 | 0.0% | 75 | 75 | 99 | 192 | 291 | 75.7% |
+| hive_metastore/mysql | 0 | 0 | 4 | 0.0% | 22 | 21 | 111 | 32 | 143 | 19.8% |
+| hive_metastore/oracle | 1 | 0 | 4 | 25.0% | 84 | 34 | 205 | 80 | 285 | 40.9% |
+| hive_metastore/postgres | 1 | 0 | 4 | 25.0% | 105 | 99 | 214 | 73 | 287 | 49.0% |
+| hive_metastore/tsql | 1 | 0 | 4 | 25.0% | 91 | 87 | 102 | 189 | 291 | 89.2% |
 | ibis_schemas/clickhouse | 0 | 0 | 1 | 0.0% | 7 | 2 | 7 | 13 | 20 | 100.0% |
 | ibis_schemas/duckdb | 1 | 1 | 1 | 100.0% | 15 | 15 | 15 | 0 | 15 | 100.0% |
 | ibis_schemas/mysql | 0 | 0 | 1 | 0.0% | 12 | 11 | 19 | 0 | 19 | 63.1% |
 | ibis_schemas/oracle | 0 | 0 | 1 | 0.0% | 11 | 11 | 16 | 1 | 17 | 68.7% |
 | ibis_schemas/postgres | 0 | 0 | 1 | 0.0% | 21 | 16 | 45 | 20 | 65 | 46.6% |
 | ibis_schemas/snowflake | 1 | 0 | 1 | 100.0% | 17 | 9 | 17 | 0 | 17 | 100.0% |
-| ibis_schemas/sqlite | 0 | 0 | 1 | 0.0% | 17 | 17 | 19 | 0 | 19 | 89.4% |
+| ibis_schemas/sqlite | 0 | 0 | 1 | 0.0% | 18 | 18 | 19 | 0 | 19 | 94.7% |
 | ibis_schemas/trino | 0 | 0 | 1 | 0.0% | 20 | 15 | 28 | 1 | 29 | 71.4% |
 | ibis_schemas/tsql | 0 | 0 | 1 | 0.0% | 11 | 11 | 16 | 0 | 16 | 68.7% |
-| informatica_companion | 0 | 0 | 2 | 0.0% | 29 | 29 | 33 | 7 | 40 | 87.8% |
+| informatica_companion | 0 | 0 | 2 | 0.0% | 29 | 29 | 36 | 4 | 40 | 80.5% |
 | redshift_utils | 37 | 18 | 79 | 46.8% | 37 | 18 | 79 | 0 | 79 | 46.8% |
-| snowflake_quickstarts | 1 | 0 | 25 | 4.0% | 113 | 56 | 165 | 89 | 254 | 68.4% |
+| snowflake_quickstarts | 2 | 0 | 25 | 8.0% | 150 | 68 | 167 | 87 | 254 | 89.8% |
 | spark_sql_tests | 2 | 0 | 44 | 4.5% | 592 | 480 | 618 | 129 | 747 | 95.7% |
 | sqlc/bigquery | 0 | 0 | 2 | 0.0% | 0 | 0 | 2 | 0 | 2 | 0.0% |
 | sqlc/clickhouse | 0 | 0 | 2 | 0.0% | 3 | 2 | 3 | 2 | 5 | 100.0% |
 | sqlc/duckdb | 0 | 0 | 4 | 0.0% | 2 | 2 | 5 | 6 | 11 | 40.0% |
-| sqlc/mysql | 1 | 1 | 9 | 11.1% | 17 | 12 | 21 | 13 | 34 | 80.9% |
-| sqlc/postgres | 1 | 1 | 13 | 7.6% | 5 | 5 | 17 | 20 | 37 | 29.4% |
-| sqlc/sqlite | 1 | 1 | 9 | 11.1% | 14 | 11 | 21 | 13 | 34 | 66.6% |
-| sqlc/tsql | 0 | 0 | 2 | 0.0% | 2 | 2 | 3 | 2 | 5 | 66.6% |
-| sqlfluff/ansi | 111 | 111 | 217 | 51.1% | 207 | 207 | 281 | 122 | 403 | 73.6% |
-| sqlfluff/bigquery | 34 | 18 | 153 | 22.2% | 145 | 108 | 410 | 196 | 606 | 35.3% |
+| sqlc/mysql | 6 | 1 | 9 | 66.6% | 28 | 22 | 32 | 2 | 34 | 87.5% |
+| sqlc/postgres | 2 | 1 | 13 | 15.3% | 10 | 7 | 27 | 10 | 37 | 37.0% |
+| sqlc/sqlite | 6 | 1 | 9 | 66.6% | 26 | 19 | 32 | 2 | 34 | 81.2% |
+| sqlc/tsql | 1 | 0 | 2 | 50.0% | 4 | 3 | 4 | 1 | 5 | 100.0% |
+| sqlfluff/ansi | 117 | 117 | 217 | 53.9% | 221 | 221 | 296 | 107 | 403 | 74.6% |
+| sqlfluff/bigquery | 34 | 18 | 153 | 22.2% | 147 | 110 | 432 | 174 | 606 | 34.0% |
 | sqlfluff/clickhouse | 9 | 6 | 85 | 10.5% | 129 | 99 | 644 | 515 | 1159 | 20.0% |
-| sqlfluff/databricks | 8 | 5 | 119 | 6.7% | 94 | 63 | 305 | 630 | 935 | 30.8% |
-| sqlfluff/db2 | 6 | 6 | 34 | 17.6% | 41 | 36 | 141 | 263 | 404 | 29.0% |
-| sqlfluff/duckdb | 14 | 14 | 69 | 20.2% | 161 | 161 | 342 | 208 | 550 | 47.0% |
+| sqlfluff/databricks | 8 | 5 | 119 | 6.7% | 106 | 70 | 371 | 564 | 935 | 28.5% |
+| sqlfluff/db2 | 6 | 6 | 34 | 17.6% | 50 | 43 | 229 | 175 | 404 | 21.8% |
+| sqlfluff/duckdb | 14 | 14 | 69 | 20.2% | 170 | 170 | 348 | 202 | 550 | 48.8% |
 | sqlfluff/hive | 7 | 5 | 49 | 14.2% | 30 | 18 | 107 | 22 | 129 | 28.0% |
-| sqlfluff/mysql | 9 | 6 | 297 | 3.0% | 96 | 78 | 655 | 422 | 1077 | 14.6% |
-| sqlfluff/oracle | 9 | 4 | 110 | 8.1% | 91 | 65 | 399 | 259 | 658 | 22.8% |
-| sqlfluff/postgres | 18 | 14 | 244 | 7.3% | 201 | 131 | 698 | 1368 | 2066 | 28.7% |
-| sqlfluff/redshift | 9 | 7 | 92 | 9.7% | 107 | 89 | 344 | 421 | 765 | 31.1% |
-| sqlfluff/snowflake | 26 | 15 | 303 | 8.5% | 223 | 153 | 792 | 1658 | 2450 | 28.1% |
-| sqlfluff/sparksql | 31 | 20 | 146 | 21.2% | 286 | 193 | 547 | 357 | 904 | 52.2% |
-| sqlfluff/sqlite | 5 | 3 | 53 | 9.4% | 93 | 50 | 218 | 131 | 349 | 42.6% |
-| sqlfluff/teradata | 2 | 2 | 20 | 10.0% | 24 | 22 | 82 | 43 | 125 | 29.2% |
-| sqlfluff/trino | 13 | 6 | 40 | 32.5% | 70 | 41 | 105 | 131 | 236 | 66.6% |
-| sqlfluff/tsql | 15 | 9 | 220 | 6.8% | 186 | 93 | 666 | 983 | 1649 | 27.9% |
-| sqlglot | 1 | 1 | 29 | 3.4% | 167 | 167 | 244 | 18 | 262 | 68.4% |
+| sqlfluff/mysql | 10 | 6 | 297 | 3.3% | 113 | 88 | 779 | 298 | 1077 | 14.5% |
+| sqlfluff/oracle | 9 | 4 | 110 | 8.1% | 96 | 70 | 431 | 227 | 658 | 22.2% |
+| sqlfluff/postgres | 18 | 14 | 244 | 7.3% | 210 | 139 | 750 | 1316 | 2066 | 28.0% |
+| sqlfluff/redshift | 9 | 7 | 92 | 9.7% | 124 | 101 | 384 | 381 | 765 | 32.2% |
+| sqlfluff/snowflake | 27 | 16 | 303 | 8.9% | 245 | 170 | 986 | 1464 | 2450 | 24.8% |
+| sqlfluff/sparksql | 33 | 22 | 146 | 22.6% | 302 | 206 | 647 | 257 | 904 | 46.6% |
+| sqlfluff/sqlite | 8 | 3 | 53 | 15.0% | 106 | 58 | 247 | 102 | 349 | 42.9% |
+| sqlfluff/teradata | 2 | 2 | 20 | 10.0% | 28 | 26 | 87 | 38 | 125 | 32.1% |
+| sqlfluff/trino | 13 | 6 | 40 | 32.5% | 75 | 45 | 132 | 104 | 236 | 56.8% |
+| sqlfluff/tsql | 16 | 9 | 220 | 7.2% | 194 | 99 | 703 | 946 | 1649 | 27.5% |
+| sqlglot | 1 | 1 | 29 | 3.4% | 169 | 169 | 248 | 14 | 262 | 68.1% |
 | trino_sql_tests | 23 | 21 | 125 | 18.4% | 24 | 22 | 126 | 0 | 126 | 19.0% |
 
 ## TPC Queries
@@ -134,7 +134,7 @@ These counts leave out unique sources in languages that the SQL parser does not 
 | tpc-ds/databricks | 99 | 99 | 100.0% |
 | tpc-ds/duckdb | 99 | 99 | 100.0% |
 | tpc-ds/postgres | 99 | 99 | 100.0% |
-| tpc-ds/snowflake | 98 | 99 | 98.9% |
+| tpc-ds/snowflake | 99 | 99 | 100.0% |
 | tpc-ds/spark | 99 | 99 | 100.0% |
 | tpc-ds/trino | 99 | 99 | 100.0% |
 | tpc-h/bigquery | 22 | 22 | 100.0% |
@@ -170,13 +170,13 @@ These counts leave out unique sources in languages that the SQL parser does not 
 | datastage/snowflake | 167 | 171 | 97.6% | 0 |
 | datastage/spark | 167 | 171 | 97.6% | 0 |
 | datastage/trino | 167 | 171 | 97.6% | 0 |
-| dax/bigquery | 2511 | 5502 | 45.6% | 871 |
-| dax/databricks | 2511 | 5502 | 45.6% | 871 |
-| dax/duckdb | 2511 | 5502 | 45.6% | 871 |
-| dax/postgres | 2511 | 5502 | 45.6% | 871 |
-| dax/snowflake | 2511 | 5502 | 45.6% | 871 |
-| dax/spark | 2511 | 5502 | 45.6% | 871 |
-| dax/trino | 2511 | 5502 | 45.6% | 871 |
+| dax/bigquery | 2440 | 5502 | 44.3% | 2336 |
+| dax/databricks | 2440 | 5502 | 44.3% | 2336 |
+| dax/duckdb | 2440 | 5502 | 44.3% | 2336 |
+| dax/postgres | 2440 | 5502 | 44.3% | 2336 |
+| dax/snowflake | 2440 | 5502 | 44.3% | 2336 |
+| dax/spark | 2440 | 5502 | 44.3% | 2336 |
+| dax/trino | 2440 | 5502 | 44.3% | 2336 |
 | informatica/bigquery | 742 | 745 | 99.5% | 0 |
 | informatica/databricks | 742 | 745 | 99.5% | 0 |
 | informatica/duckdb | 742 | 745 | 99.5% | 0 |
@@ -184,13 +184,13 @@ These counts leave out unique sources in languages that the SQL parser does not 
 | informatica/snowflake | 742 | 745 | 99.5% | 0 |
 | informatica/spark | 742 | 745 | 99.5% | 0 |
 | informatica/trino | 742 | 745 | 99.5% | 0 |
-| sapopensql/bigquery | 177 | 324 | 54.6% | 0 |
-| sapopensql/databricks | 177 | 324 | 54.6% | 0 |
-| sapopensql/duckdb | 177 | 324 | 54.6% | 0 |
-| sapopensql/postgres | 177 | 324 | 54.6% | 0 |
-| sapopensql/snowflake | 177 | 324 | 54.6% | 0 |
-| sapopensql/spark | 177 | 324 | 54.6% | 0 |
-| sapopensql/trino | 177 | 324 | 54.6% | 0 |
+| sapopensql/bigquery | 175 | 324 | 54.0% | 0 |
+| sapopensql/databricks | 175 | 324 | 54.0% | 0 |
+| sapopensql/duckdb | 175 | 324 | 54.0% | 0 |
+| sapopensql/postgres | 175 | 324 | 54.0% | 0 |
+| sapopensql/snowflake | 175 | 324 | 54.0% | 0 |
+| sapopensql/spark | 175 | 324 | 54.0% | 0 |
+| sapopensql/trino | 175 | 324 | 54.0% | 0 |
 | ssis/bigquery | 658 | 662 | 99.3% | 0 |
 | ssis/databricks | 596 | 662 | 90.0% | 0 |
 | ssis/duckdb | 658 | 662 | 99.3% | 0 |
@@ -201,10 +201,10 @@ These counts leave out unique sources in languages that the SQL parser does not 
 
 | Power Query input | Compiled | Total | Rate | Needs a stage |
 |---|---:|---:|---:|---:|
-| extracted partition (stmt) | 4 | 441 | 0.9% | 47 |
-| file (expr) | 1 | 459 | 0.2% | 0 |
-| file (stmt) | 0 | 459 | 0.0% | 0 |
-| row expression | 123 | 327 | 37.6% | 0 |
+| extracted partition (stmt) | 5 | 441 | 1.1% | 255 |
+| file (expr) | 1 | 459 | 0.2% | 9 |
+| file (stmt) | 0 | 459 | 0.0% | 13 |
+| row expression | 133 | 327 | 40.6% | 0 |
 
 ## Known Round Trip Defects
 

@@ -3,13 +3,19 @@ namespace bloodglot.rewrite
 
 /// Maps ORDER BY keys for STRING_AGG or ARRAY_AGG and resolves cross-dialect NULL ordering.
 priv fn map_agg_sort_keys(
-    store: bloodglot.ir.Store,
+    mut store: bloodglot.ir.Store,
     ctx: LowerCtx,
     order_by: bloodglot.ir.ListRange,
+    non_null_val: Option<bloodglot.ir.ExprId>,
     span: bloodglot.ir.Span,
 ) -> Result<(Vec<bloodglot.ir.SortKey>, u64), bloodglot.ir.Diagnostic> {
     let mapped_keys: Vec<bloodglot.ir.SortKey> = []
     let extra_w: u64 = 0
+    let val_fp: Option<str> = if non_null_val is .Some(v) {
+        .Some(bloodglot.ir.fingerprint_expr_blake3(store, v, ctx.target_spec.ident_folding))
+    } else {
+        .None
+    }
     let o_start = order_by.start.to_u64()
     for offset in 0..order_by.len.to_u64() {
         let sk = store.sort_keys[o_start + offset]
@@ -19,6 +25,20 @@ priv fn map_agg_sort_keys(
             sk.null_order
         } else {
             resolve_null_order(sk.null_order, sk.descending, ctx.source_spec, ctx.target_spec, span)?
+        }
+        if ctx.opts.target_dialect == .BigQuery && resolved_null != .Default {
+            let matches_non_null = if val_fp is .Some(vfp) {
+                bloodglot.ir.fingerprint_expr_blake3(store, key_expr, ctx.target_spec.ident_folding) == vfp
+            } else {
+                false
+            }
+            if !matches_non_null {
+                let is_null_key = store.push_expr_budgeted(.IsNull { expr: key_expr, negated: false }, span)?
+                extra_w += 1 + get_weight(ctx.weights, key_expr)
+                mapped_keys.push(bloodglot.ir.SortKey { expr: is_null_key, descending: resolved_null == .NullsFirst, null_order: .Default })
+            }
+            mapped_keys.push(bloodglot.ir.SortKey { expr: key_expr, descending: sk.descending, null_order: .Default })
+            continue
         }
         mapped_keys.push(bloodglot.ir.SortKey { expr: key_expr, descending: sk.descending, null_order: resolved_null })
     }
@@ -110,7 +130,7 @@ priv fn lower_string_agg(
     }
     let val = map_expr(ctx.expr_map, spec.expr)
     let sep = if spec.separator.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(ctx.expr_map, spec.separator) }
-    let (mapped_keys, keys_w) = map_agg_sort_keys(store, ctx, spec.order_by, span)?
+    let (mapped_keys, keys_w) = map_agg_sort_keys(mut store, ctx, spec.order_by, .Some(val), span)?
     let w = 2 + get_weight(ctx.weights, val) + (if sep.is_none() { 0 } else { get_weight(ctx.weights, sep) }) + keys_w
 
     if ctx.opts.source_dialect == ctx.opts.target_dialect {
@@ -227,7 +247,8 @@ priv fn lower_array_agg(
         return .Err(bloodglot.ir.Diagnostic { code: .InternalInvariant, span, message: "missing array aggregation specification" })
     }
     let val = map_expr(ctx.expr_map, spec.expr)
-    let (mapped_keys, keys_w) = map_agg_sort_keys(store, ctx, spec.order_by, span)?
+    let non_null_val: Option<bloodglot.ir.ExprId> = if spec.null_treatment == .Ignore || ctx.opts.source_dialect != ctx.opts.target_dialect { .Some(val) } else { .None }
+    let (mapped_keys, keys_w) = map_agg_sort_keys(mut store, ctx, spec.order_by, non_null_val, span)?
     let w = 2 + get_weight(ctx.weights, val) + keys_w
 
     if ctx.opts.source_dialect == ctx.opts.target_dialect {

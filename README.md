@@ -73,12 +73,14 @@ bloodglot lineage --from duckdb --to duckdb \
   "SELECT o.order_id, region, c.* FROM raw.orders AS o JOIN raw.customers AS c ON o.customer_id = c.customer_id"
 ```
 
-### Fingerprint Queries and Stream Batches
+### Fingerprint Queries, Read Files, and Scan Directories
 
-`bloodglot fingerprint` prints a 64-character SHA-256 hash of the normalized query structure (ignoring comments, whitespace, and case-folded identifiers), and `bloodglot batch` processes newline-delimited JSON or Apache Arrow IPC streams (`--ipc`) over standard input:
+Pass `-f` / `--file` to `transpile`, `lineage`, or `fingerprint` to compile a `.sql`, `.pq`, `.m`, `.dax`, or `.abap` file directly from disk, or pass file and directory paths (`--dir`) to `bloodglot batch` alongside newline-delimited JSON or Apache Arrow IPC streams (`--ipc`):
 
 ```sh
+bloodglot transpile --from tsql --to databricks -f queries/orders.sql
 bloodglot fingerprint --from duckdb "SELECT o.ORDER_ID, SUM(o.AMOUNT) FROM DBO.ORDERS AS o GROUP BY o.ORDER_ID"
+bloodglot batch --to duckdb --dir queries/
 
 printf '%s\n' \
   '{"id":"q1","source_lang":"tsql","target_dialect":"databricks","text":"SELECT TOP 5 [id], ISNULL([amt], 0) AS amt FROM [dbo].[sales]"}' \

@@ -13,6 +13,7 @@ priv fn is_common_type_head(upper: view str) -> bool {
     match upper {
         "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT"
         | "INT2" | "INT4" | "INT8" | "INT16" | "INT32" | "INT64" | "LONG"
+        | "SERIAL" | "BIGSERIAL" | "SMALLSERIAL" | "SERIAL2" | "SERIAL4" | "SERIAL8"
         | "FLOAT" | "FLOAT4" | "FLOAT8" | "FLOAT32" | "FLOAT64" | "REAL" | "DOUBLE"
         | "DECIMAL" | "NUMERIC" | "DEC" | "NUMBER" | "MONEY" | "SMALLMONEY"
         | "VARCHAR" | "NVARCHAR" | "VARCHAR2" | "NVARCHAR2" | "CHAR" | "NCHAR"
@@ -22,6 +23,16 @@ priv fn is_common_type_head(upper: view str) -> bool {
         | "TIMESTAMP" | "TIMESTAMPTZ" | "TIMESTAMP_TZ" | "TIMESTAMP_NTZ" | "TIMESTAMP_NS"
         | "DATETIME" | "DATETIME2" | "SMALLDATETIME" | "DATETIMEOFFSET"
         | "UUID" | "UNIQUEIDENTIFIER" | "ARRAY" | "MAP" | "STRUCT" | "ROW" | "JSON" | "VARIANT" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an unquoted uppercase word begins a constraint body rather than naming a constraint.
+priv fn is_constraint_body_keyword(upper: view str) -> bool {
+    match upper {
+        "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK" | "NOT" | "NULL" | "DEFAULT"
+        | "REFERENCES" | "GENERATED" | "IDENTITY" | "AUTO_INCREMENT" | "AUTOINCREMENT"
+        | "COMMENT" | "COLLATE" | "CHARACTER" | "CHARSET" => true,
         _ => false,
     }
 }
@@ -85,7 +96,156 @@ priv fn starts_table_constraint(state: State, source: [u8], tokens: Token.SoA) -
     }
 }
 
-/// Parses one table-level PRIMARY KEY or UNIQUE constraint, failing closed on unmodeled constraints.
+/// Parses one referential action phrase after `ON DELETE` or `ON UPDATE`.
+priv fn parse_referential_action(
+    mut state: State,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ReferentialAction> {
+    let tok = peek(state, tokens)
+    if token_is_keyword(source, tok, "NO") && token_is_keyword(source, peek_offset(state, tokens, 1), "ACTION") {
+        state.cursor += 2
+        return .Some(.NoAction)
+    }
+    if token_is_keyword(source, tok, "RESTRICT") {
+        state.cursor += 1
+        return .Some(.Restrict)
+    }
+    if token_is_keyword(source, tok, "CASCADE") {
+        state.cursor += 1
+        return .Some(.Cascade)
+    }
+    if token_is_keyword(source, tok, "SET") {
+        let next = peek_offset(state, tokens, 1)
+        if token_is_keyword(source, next, "NULL") {
+            state.cursor += 2
+            return .Some(.SetNull)
+        }
+        if token_is_keyword(source, next, "DEFAULT") {
+            state.cursor += 2
+            return .Some(.SetDefault)
+        }
+    }
+    fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected CASCADE, RESTRICT, NO ACTION, SET NULL, or SET DEFAULT")
+    .None
+}
+
+/// Parses a `REFERENCES target [(cols)] [ON DELETE ...] [ON UPDATE ...]` tail after `REFERENCES`.
+priv fn parse_references_tail(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    expected_arity: u32,
+) -> Option<u32> {
+    let .Some(ref_table) = parse_target_name(mut state, mut store, source, tokens) else { return .None }
+    let ref_columns = bloodglot.ir.LIST_EMPTY
+    if peek(state, tokens).kind == .LParen {
+        let .Some((cols, _)) = parse_target_columns(mut state, mut store, source, tokens, false) else { return .None }
+        if expected_arity > 0 && cols.len != expected_arity {
+            fail_at_cursor(mut state, tokens, .ArityInvalid, "FOREIGN KEY column count does not match REFERENCES column count")
+            return .None
+        }
+        ref_columns = cols
+    }
+
+    let on_delete: bloodglot.ir.ReferentialAction = .Unspecified
+    let on_update: bloodglot.ir.ReferentialAction = .Unspecified
+    loop {
+        if !token_is_keyword(source, peek(state, tokens), "ON") { break }
+        let kind_tok = peek_offset(state, tokens, 1)
+        if token_is_keyword(source, kind_tok, "DELETE") {
+            if on_delete != .Unspecified {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate ON DELETE in REFERENCES clause")
+                return .None
+            }
+            state.cursor += 2
+            let .Some(act) = parse_referential_action(mut state, source, tokens) else { return .None }
+            on_delete = act
+        } else if token_is_keyword(source, kind_tok, "UPDATE") {
+            if on_update != .Unspecified {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate ON UPDATE in REFERENCES clause")
+                return .None
+            }
+            state.cursor += 2
+            let .Some(act) = parse_referential_action(mut state, source, tokens) else { return .None }
+            on_update = act
+        } else {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported ON clause in REFERENCES constraint")
+            return .None
+        }
+    }
+
+    .Some(store.push_foreign_key(bloodglot.ir.ForeignKeySpec {
+        ref_table
+        ref_columns
+        on_delete
+        on_update
+    }))
+}
+
+/// Iteratively reports whether an expression subtree contains any subquery or IN-subquery node.
+priv fn expr_contains_subquery(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId) -> bool {
+    if root.is_none() { return false }
+    let work: Vec<bloodglot.ir.ExprId> = [root]
+    while (try work.pop()).ok() is .Some(curr) {
+        match store.expr_at(curr) {
+            .Some(.Subquery { .. }) | .Some(.InSubquery { .. }) => { return true },
+            _ => { store.collect_child_exprs(curr, mut work) },
+        }
+    }
+    false
+}
+
+/// Parses a parenthesized `(expr)` body after `CHECK` and rejects nested subqueries.
+priv fn parse_check_paren_expr(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.ExprId> {
+    if !bloodglot.dialect.supports_check_constraint_source(state.spec.kind) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support CHECK constraints in CREATE TABLE")
+        return .None
+    }
+    if peek(state, tokens).kind != .LParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected '(' after CHECK")
+        return .None
+    }
+    state.cursor += 1
+    let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return .None }
+    if peek(state, tokens).kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing CHECK constraint")
+        return .None
+    }
+    state.cursor += 1
+    if expr_contains_subquery(store, expr) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "subquery inside CHECK constraint is not supported")
+        return .None
+    }
+    .Some(expr)
+}
+
+/// Parses a constraint name after the `CONSTRAINT` keyword, rejecting unquoted constraint body keywords.
+priv fn parse_constraint_name(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<(bloodglot.ir.SymId, bool)> {
+    let next_tok = peek(state, tokens)
+    if next_tok.kind == .Ident && is_constraint_body_keyword(token_upper(source, next_tok)) {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected constraint name after CONSTRAINT")
+        return .None
+    }
+    let .Some((cn, cq, _)) = parse_ident_sym(mut state, mut store, source, tokens, false) else {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected constraint name after CONSTRAINT")
+        return .None
+    }
+    .Some((cn, cq))
+}
+
+/// Parses one table-level PRIMARY KEY, UNIQUE, FOREIGN KEY, or CHECK constraint.
 priv fn parse_table_constraint(
     mut state: State,
     mut store: bloodglot.ir.Store,
@@ -96,15 +256,62 @@ priv fn parse_table_constraint(
     let name_quoted = false
     if token_is_keyword(source, peek(state, tokens), "CONSTRAINT") {
         state.cursor += 1
-        let .Some((cn, cq, _)) = parse_ident_sym(mut state, mut store, source, tokens, false) else {
-            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected constraint name after CONSTRAINT")
-            return .None
-        }
+        let .Some((cn, cq)) = parse_constraint_name(mut state, mut store, source, tokens) else { return .None }
         name = cn
         name_quoted = cq
     }
 
     let tok = peek(state, tokens)
+    if token_is_keyword(source, tok, "CHECK") {
+        state.cursor += 1
+        let .Some(check_expr) = parse_check_paren_expr(mut state, mut store, source, tokens) else { return .None }
+        let after = peek(state, tokens).kind
+        if after != .Comma && after != .RParen {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "table CHECK constraint modifier is not modeled")
+            return .None
+        }
+        return .Some(bloodglot.ir.TableConstraint {
+            name
+            name_quoted
+            kind: .Check
+            columns: bloodglot.ir.LIST_EMPTY
+            fk_idx: bloodglot.ir.FK_NONE
+            check_expr
+        })
+    }
+
+    if token_is_keyword(source, tok, "FOREIGN") && token_is_keyword(source, peek_offset(state, tokens, 1), "KEY") {
+        if !bloodglot.dialect.supports_table_constraints_source(state.spec.kind) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support FOREIGN KEY in CREATE TABLE")
+            return .None
+        }
+        state.cursor += 2
+        if peek(state, tokens).kind != .LParen {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "named index after FOREIGN KEY is not modeled")
+            return .None
+        }
+        let .Some((columns, _)) = parse_target_columns(mut state, mut store, source, tokens, false) else { return .None }
+        if !token_is_keyword(source, peek(state, tokens), "REFERENCES") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected REFERENCES after FOREIGN KEY columns")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(fk_idx) = parse_references_tail(mut state, mut store, source, tokens, columns.len) else { return .None }
+        let after = peek(state, tokens).kind
+        if after != .Comma && after != .RParen {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "FOREIGN KEY constraint modifier is not modeled")
+            return .None
+        }
+        return .Some(bloodglot.ir.TableConstraint {
+            name
+            name_quoted
+            kind: .ForeignKey
+            columns
+            fk_idx
+            check_expr: bloodglot.ir.EXPR_NONE
+        })
+    }
+
     let kind: bloodglot.ir.TableConstraintKind = if token_is_keyword(source, tok, "PRIMARY") && token_is_keyword(source, peek_offset(state, tokens, 1), "KEY") {
         state.cursor += 2
         .PrimaryKey
@@ -131,23 +338,293 @@ priv fn parse_table_constraint(
         fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "table constraint modifier is not modeled")
         return .None
     }
-    .Some(bloodglot.ir.TableConstraint { name, name_quoted, kind, columns })
+    .Some(bloodglot.ir.TableConstraint {
+        name
+        name_quoted
+        kind
+        columns
+        fk_idx: bloodglot.ir.FK_NONE
+        check_expr: bloodglot.ir.EXPR_NONE
+    })
 }
 
-/// Iteratively reports whether an expression subtree contains any subquery or IN-subquery node.
-priv fn expr_contains_subquery(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId) -> bool {
-    if root.is_none() { return false }
-    let work: Vec<bloodglot.ir.ExprId> = [root]
-    while (try work.pop()).ok() is .Some(curr) {
-        match store.expr_at(curr) {
-            .Some(.Subquery { .. }) | .Some(.InSubquery { .. }) => { return true },
-            _ => { store.collect_child_exprs(curr, mut work) },
+/// Parses an optionally signed 64-bit integer literal token inside DDL identity clauses.
+priv fn parse_ddl_signed_int(mut state: State, source: [u8], tokens: Token.SoA) -> Option<i64> {
+    let neg = false
+    let first = peek(state, tokens)
+    if first.kind == .Minus {
+        neg = true
+        state.cursor += 1
+    } else if first.kind == .Plus {
+        state.cursor += 1
+    }
+    let tok = peek(state, tokens)
+    if tok.kind != .Int {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected integer in identity seed/increment")
+        return .None
+    }
+    state.cursor += 1
+    let s = tok.start.to_u64()
+    let e = s + tok.len.to_u64()
+    let .Some(val) = parse_int_bytes(source[s..e]) else {
+        fail_at_cursor(mut state, tokens, .TypeUnsupported, "identity integer overflows 64-bit integer")
+        return .None
+    }
+    .Some(if neg { 0 - val } else { val })
+}
+
+/// Parses `(seed, increment)` or Snowflake `START s INCREMENT i` arguments for IDENTITY / AUTOINCREMENT.
+priv fn parse_seed_inc_args(
+    mut state: State,
+    source: [u8],
+    tokens: Token.SoA,
+    allow_start_kw: bool,
+) -> Option<(bool, bool, i64, i64)> {
+    if peek(state, tokens).kind == .LParen {
+        state.cursor += 1
+        let .Some(seed) = parse_ddl_signed_int(mut state, source, tokens) else { return .None }
+        if peek(state, tokens).kind != .Comma {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ',' between identity seed and increment")
+            return .None
+        }
+        state.cursor += 1
+        let .Some(inc) = parse_ddl_signed_int(mut state, source, tokens) else { return .None }
+        if peek(state, tokens).kind != .RParen {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing identity arguments")
+            return .None
+        }
+        state.cursor += 1
+        return .Some((true, true, seed, inc))
+    }
+    if allow_start_kw && (token_is_keyword(source, peek(state, tokens), "START") || token_is_keyword(source, peek(state, tokens), "INCREMENT")) {
+        let seed: i64 = 1
+        let inc: i64 = 1
+        let seen_start = false
+        let seen_inc = false
+        loop {
+            if token_is_keyword(source, peek(state, tokens), "START") && !seen_start {
+                seen_start = true
+                state.cursor += 1
+                if token_is_keyword(source, peek(state, tokens), "WITH") { state.cursor += 1 }
+                let .Some(sv) = parse_ddl_signed_int(mut state, source, tokens) else { return .None }
+                seed = sv
+            } else if token_is_keyword(source, peek(state, tokens), "INCREMENT") && !seen_inc {
+                seen_inc = true
+                state.cursor += 1
+                if token_is_keyword(source, peek(state, tokens), "BY") { state.cursor += 1 }
+                let .Some(iv) = parse_ddl_signed_int(mut state, source, tokens) else { return .None }
+                inc = iv
+            } else {
+                break
+            }
+        }
+        return .Some((seen_start, seen_inc, seed, inc))
+    }
+    .Some((false, false, 1, 1))
+}
+
+/// Parses optional `(START [WITH] s INCREMENT [BY] i)` sequence options after `GENERATED ... AS IDENTITY`.
+priv fn parse_generated_identity_options(
+    mut state: State,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<(bool, bool, i64, i64)> {
+    if peek(state, tokens).kind != .LParen { return .Some((false, false, 1, 1)) }
+    state.cursor += 1
+    let seed: i64 = 1
+    let inc: i64 = 1
+    let seen_any = false
+    let seen_start = false
+    let seen_inc = false
+    loop {
+        if peek(state, tokens).kind == .RParen {
+            if !seen_any {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "empty identity sequence options")
+                return .None
+            }
+            state.cursor += 1
+            break
+        }
+        if token_is_keyword(source, peek(state, tokens), "START") && !seen_start {
+            seen_start = true
+            seen_any = true
+            state.cursor += 1
+            if token_is_keyword(source, peek(state, tokens), "WITH") { state.cursor += 1 }
+            let .Some(sv) = parse_ddl_signed_int(mut state, source, tokens) else { return .None }
+            seed = sv
+        } else if token_is_keyword(source, peek(state, tokens), "INCREMENT") && !seen_inc {
+            seen_inc = true
+            seen_any = true
+            state.cursor += 1
+            if token_is_keyword(source, peek(state, tokens), "BY") { state.cursor += 1 }
+            let .Some(iv) = parse_ddl_signed_int(mut state, source, tokens) else { return .None }
+            inc = iv
+        } else {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unmodeled sequence option in GENERATED AS IDENTITY")
+            return .None
+        }
+    }
+    .Some((seen_start, seen_inc, seed, inc))
+}
+
+/// Reports whether a column data type is eligible for identity or auto-increment generation.
+priv fn is_identity_eligible_type(
+    store: bloodglot.ir.Store,
+    dtype_id: bloodglot.ir.TypeId,
+    kind: bloodglot.dialect.Kind,
+) -> bool {
+    let .Some(dt) = store.type_at(dtype_id) else { return false }
+    if dt.is_integer() { return true }
+    if kind == .Snowflake || kind == .Oracle {
+        return match dt {
+            .DecimalBare => true,
+            .Decimal { scale, .. } => scale == 0,
+            _ => false,
         }
     }
     false
 }
 
-/// Parses one column definition and its modifiers inside CREATE TABLE (...).
+/// Parses a column type, handling PostgreSQL/Redshift SERIAL/BIGSERIAL/SMALLSERIAL shorthand types.
+priv fn parse_column_type_or_serial(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<(bloodglot.ir.TypeId, u32)> {
+    let tok = peek(state, tokens)
+    if (state.spec.kind == .Postgres || state.spec.kind == .Redshift)
+        && tok.kind == .Ident
+        && peek_offset(state, tokens, 1).kind != .LParen {
+        let upper = token_upper(source, tok)
+        let serial_dt: Option<bloodglot.ir.DataType> = match upper {
+            "SMALLSERIAL" | "SERIAL2" => .Some(.Int16),
+            "SERIAL" | "SERIAL4" => .Some(.Int32),
+            "BIGSERIAL" | "SERIAL8" => .Some(.Int64),
+            _ => .None,
+        }
+        if serial_dt is .Some(dt) {
+            state.cursor += 1
+            let tid = store.push_type(dt)
+            let id_idx = store.push_identity_spec(bloodglot.ir.IdentitySpec {
+                mode: .Serial
+                has_seed: false
+                has_increment: false
+                seed: 1
+                increment: 1
+            })
+            return .Some((tid, id_idx))
+        }
+    }
+    let .Some(dtype) = parse_data_type(mut state, mut store, source, tokens, 1) else { return .None }
+    .Some((dtype, bloodglot.ir.IDENTITY_NONE))
+}
+
+/// Parses an inline `GENERATED ... AS IDENTITY`, `IDENTITY`, `AUTO_INCREMENT`, or `AUTOINCREMENT` modifier.
+priv fn try_parse_identity_modifier(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    dtype: bloodglot.ir.TypeId,
+    primary_key: bool,
+) -> Result<Option<u32>, ()> {
+    let tok = peek(state, tokens)
+    let dialect_kind = state.spec.kind
+
+    if token_is_keyword(source, tok, "GENERATED") {
+        let accepts_gen = match dialect_kind {
+            .Postgres | .Databricks | .Oracle | .Db2 | .Redshift | .Netezza => true,
+            _ => false,
+        }
+        if !accepts_gen {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support GENERATED AS IDENTITY")
+            return .Err(())
+        }
+        if dialect_kind == .Databricks && store.type_at(dtype) != .Some(.Int64) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "Databricks IDENTITY columns require BIGINT")
+            return .Err(())
+        }
+        if !is_identity_eligible_type(store, dtype, dialect_kind) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "GENERATED AS IDENTITY requires an integer column type")
+            return .Err(())
+        }
+        state.cursor += 1
+        let mode: bloodglot.ir.IdentityMode = if token_is_keyword(source, peek(state, tokens), "ALWAYS") {
+            state.cursor += 1
+            .GeneratedAlways
+        } else if token_is_keyword(source, peek(state, tokens), "BY") && token_is_keyword(source, peek_offset(state, tokens, 1), "DEFAULT") {
+            state.cursor += 2
+            .GeneratedByDefault
+        } else {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "expected ALWAYS or BY DEFAULT after GENERATED")
+            return .Err(())
+        }
+        if !token_is_keyword(source, peek(state, tokens), "AS") || !token_is_keyword(source, peek_offset(state, tokens, 1), "IDENTITY") {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "generated computed column is not modeled")
+            return .Err(())
+        }
+        state.cursor += 2
+        let .Some((has_seed, has_increment, seed, increment)) = parse_generated_identity_options(mut state, source, tokens) else { return .Err(()) }
+        return .Ok(.Some(store.push_identity_spec(bloodglot.ir.IdentitySpec { mode, has_seed, has_increment, seed, increment })))
+    }
+
+    if token_is_keyword(source, tok, "IDENTITY") {
+        if dialect_kind != .TSql && dialect_kind != .Snowflake && dialect_kind != .Redshift {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support IDENTITY column modifier")
+            return .Err(())
+        }
+        if !is_identity_eligible_type(store, dtype, dialect_kind) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "IDENTITY requires an integer column type")
+            return .Err(())
+        }
+        state.cursor += 1
+        let .Some((has_seed, has_increment, seed, increment)) = parse_seed_inc_args(mut state, source, tokens, dialect_kind == .Snowflake) else { return .Err(()) }
+        return .Ok(.Some(store.push_identity_spec(bloodglot.ir.IdentitySpec { mode: .IdentityProp, has_seed, has_increment, seed, increment })))
+    }
+
+    if token_is_keyword(source, tok, "AUTO_INCREMENT") {
+        if dialect_kind != .MySQL {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support AUTO_INCREMENT")
+            return .Err(())
+        }
+        if !is_identity_eligible_type(store, dtype, dialect_kind) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "AUTO_INCREMENT requires an integer column type")
+            return .Err(())
+        }
+        state.cursor += 1
+        return .Ok(.Some(store.push_identity_spec(bloodglot.ir.IdentitySpec { mode: .AutoIncrement, has_seed: false, has_increment: false, seed: 1, increment: 1 })))
+    }
+
+    if token_is_keyword(source, tok, "AUTOINCREMENT") {
+        if dialect_kind != .Snowflake && dialect_kind != .SQLite {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support AUTOINCREMENT")
+            return .Err(())
+        }
+        if dialect_kind == .SQLite && (!primary_key || store.type_at(dtype) != .Some(.Int64)) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "SQLite AUTOINCREMENT requires INTEGER PRIMARY KEY")
+            return .Err(())
+        }
+        if !is_identity_eligible_type(store, dtype, dialect_kind) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "AUTOINCREMENT requires an integer column type")
+            return .Err(())
+        }
+        state.cursor += 1
+        let seed_inc_opt: Option<(bool, bool, i64, i64)> = if dialect_kind == .Snowflake {
+            parse_seed_inc_args(mut state, source, tokens, true)
+        } else {
+            .Some((false, false, 1i64, 1i64))
+        }
+        let .Some((has_seed, has_increment, seed, increment)) = seed_inc_opt else {
+            return .Err(())
+        }
+        return .Ok(.Some(store.push_identity_spec(bloodglot.ir.IdentitySpec { mode: .AutoIncrement, has_seed, has_increment, seed, increment })))
+    }
+
+    .Ok(.None)
+}
+
+/// Parses one column definition and its modifiers inside CREATE TABLE (...) or ALTER TABLE ADD COLUMN.
 priv fn parse_column_def(
     mut state: State,
     mut store: bloodglot.ir.Store,
@@ -155,22 +632,53 @@ priv fn parse_column_def(
     tokens: Token.SoA,
 ) -> Option<bloodglot.ir.ColumnDef> {
     let .Some((name, quoted, _)) = parse_name(mut state, mut store, source, tokens, .Column) else {
-        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name in CREATE TABLE")
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name in column definition")
         return .None
     }
-    let .Some(dtype) = parse_data_type(mut state, mut store, source, tokens, 1) else { return .None }
+    let .Some((dtype, initial_identity_idx)) = parse_column_type_or_serial(mut state, mut store, source, tokens) else { return .None }
+    let is_str_col = if store.type_at(dtype) is .Some(dt) { dt.is_string() } else { false }
 
     let nullability: bloodglot.ir.ColumnNullability = .Unspecified
+    let nullability_name = bloodglot.ir.SYM_NONE
+    let nullability_name_quoted = false
     let default_expr = bloodglot.ir.EXPR_NONE
+    let default_name = bloodglot.ir.SYM_NONE
+    let default_name_quoted = false
     let primary_key = false
+    let pk_name = bloodglot.ir.SYM_NONE
+    let pk_name_quoted = false
     let unique = false
+    let unique_name = bloodglot.ir.SYM_NONE
+    let unique_name_quoted = false
     let comment = bloodglot.ir.EXPR_NONE
+    let charset = bloodglot.ir.SYM_NONE
+    let charset_is_string = false
+    let collation = bloodglot.ir.SYM_NONE
+    let collation_quoted = false
+    let collation_is_string = false
+    let identity_idx = initial_identity_idx
+    let checks: Vec<bloodglot.ir.ColumnCheck> = []
+    let fk_idx = bloodglot.ir.FK_NONE
+    let fk_name = bloodglot.ir.SYM_NONE
+    let fk_name_quoted = false
 
     loop {
         if !charge_step(mut state, tokens) { return .None }
-        let tok = peek(state, tokens)
-        if tok.kind == .Comma || tok.kind == .RParen || tok.kind == .Eof { break }
+        let first_tok = peek(state, tokens)
+        if first_tok.kind == .Comma || first_tok.kind == .RParen || first_tok.kind == .Eof || first_tok.kind == .Semicolon || is_batch_separator(source, first_tok, state.spec) {
+            break
+        }
 
+        let cname = bloodglot.ir.SYM_NONE
+        let cquoted = false
+        if token_is_keyword(source, first_tok, "CONSTRAINT") {
+            state.cursor += 1
+            let .Some((cn, cq)) = parse_constraint_name(mut state, mut store, source, tokens) else { return .None }
+            cname = cn
+            cquoted = cq
+        }
+
+        let tok = peek(state, tokens)
         if token_is_keyword(source, tok, "NOT") && token_is_keyword(source, peek_offset(state, tokens, 1), "NULL") {
             if !bloodglot.dialect.supports_table_not_null(state.spec.kind) {
                 fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support NOT NULL in CREATE TABLE")
@@ -181,6 +689,8 @@ priv fn parse_column_def(
                 return .None
             }
             nullability = .NotNull
+            nullability_name = cname
+            nullability_name_quoted = cquoted
             state.cursor += 2
             continue
         }
@@ -190,6 +700,8 @@ priv fn parse_column_def(
                 return .None
             }
             nullability = .Null
+            nullability_name = cname
+            nullability_name_quoted = cquoted
             state.cursor += 1
             continue
         }
@@ -198,17 +710,35 @@ priv fn parse_column_def(
                 fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support DEFAULT in CREATE TABLE")
                 return .None
             }
-            if !default_expr.is_none() {
-                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate DEFAULT modifier on column")
+            if !default_expr.is_none() || identity_idx != bloodglot.ir.IDENTITY_NONE {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate DEFAULT or conflicting identity modifier on column")
                 return .None
             }
             state.cursor += 1
-            let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return .None }
+            let .Some(parsed_expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return .None }
+            let expr = if store.expr_at(parsed_expr) is .Some(.Collate { expr: inner, collation: c_sym, quoted: c_q }) {
+                if !is_str_col || !bloodglot.dialect.supports_column_collate_source(state.spec.kind) {
+                    fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "COLLATE on non-character column is not supported")
+                    return .None
+                }
+                if !collation.is_none() {
+                    fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate COLLATE modifier on column")
+                    return .None
+                }
+                collation = c_sym
+                collation_quoted = c_q
+                collation_is_string = false
+                inner
+            } else {
+                parsed_expr
+            }
             if expr_contains_subquery(store, expr) {
                 fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "subquery inside column DEFAULT expression is not modeled")
                 return .None
             }
             default_expr = expr
+            default_name = cname
+            default_name_quoted = cquoted
             continue
         }
         if token_is_keyword(source, tok, "PRIMARY") && token_is_keyword(source, peek_offset(state, tokens, 1), "KEY") {
@@ -221,6 +751,8 @@ priv fn parse_column_def(
                 return .None
             }
             primary_key = true
+            pk_name = cname
+            pk_name_quoted = cquoted
             state.cursor += 2
             continue
         }
@@ -229,7 +761,7 @@ priv fn parse_column_def(
                 fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support UNIQUE in CREATE TABLE")
                 return .None
             }
-            if token_is_keyword(source, peek_offset(state, tokens, 1), "KEY") {
+            if token_is_keyword(source, peek_offset(state, tokens, 1), "KEY") || token_is_keyword(source, peek_offset(state, tokens, 1), "INDEX") {
                 fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "UNIQUE KEY column modifier is not modeled")
                 return .None
             }
@@ -238,9 +770,106 @@ priv fn parse_column_def(
                 return .None
             }
             unique = true
+            unique_name = cname
+            unique_name_quoted = cquoted
             state.cursor += 1
             continue
         }
+        if token_is_keyword(source, tok, "CHECK") {
+            state.cursor += 1
+            let .Some(ck_expr) = parse_check_paren_expr(mut state, mut store, source, tokens) else { return .None }
+            checks.push(bloodglot.ir.ColumnCheck { name: cname, name_quoted: cquoted, expr: ck_expr })
+            continue
+        }
+        if token_is_keyword(source, tok, "REFERENCES") {
+            if !bloodglot.dialect.supports_table_constraints_source(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support REFERENCES in CREATE TABLE")
+                return .None
+            }
+            if fk_idx != bloodglot.ir.FK_NONE {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate REFERENCES modifier on column")
+                return .None
+            }
+            state.cursor += 1
+            let .Some(parsed_fk) = parse_references_tail(mut state, mut store, source, tokens, 1) else { return .None }
+            fk_idx = parsed_fk
+            fk_name = cname
+            fk_name_quoted = cquoted
+            continue
+        }
+
+        if !cname.is_none() {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported named column constraint")
+            return .None
+        }
+
+        if (token_is_keyword(source, tok, "CHARACTER") && token_is_keyword(source, peek_offset(state, tokens, 1), "SET"))
+            || token_is_keyword(source, tok, "CHARSET") {
+            let step: u64 = if token_is_keyword(source, tok, "CHARSET") { 1 } else { 2 }
+            if !is_str_col {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "CHARACTER SET is only valid on character columns")
+                return .None
+            }
+            if !charset.is_none() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate CHARACTER SET modifier on column")
+                return .None
+            }
+            state.cursor += step
+            let cs_tok = peek(state, tokens)
+            if cs_tok.kind == .String {
+                state.cursor += 1
+                charset = store.interner.intern(decode_string_literal(source, cs_tok, state.spec))
+                charset_is_string = true
+            } else if parse_ident_sym(mut state, mut store, source, tokens, true) is .Some((cs_sym, _, _)) {
+                charset = cs_sym
+                charset_is_string = false
+            } else {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected character set name")
+                return .None
+            }
+            continue
+        }
+
+        if token_is_keyword(source, tok, "COLLATE") {
+            if !bloodglot.dialect.supports_column_collate_source(state.spec.kind) || !is_str_col {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "COLLATE modifier is not supported on this column or dialect")
+                return .None
+            }
+            if !collation.is_none() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate COLLATE modifier on column")
+                return .None
+            }
+            state.cursor += 1
+            let col_tok = peek(state, tokens)
+            if col_tok.kind == .String {
+                state.cursor += 1
+                collation = store.interner.intern(decode_string_literal(source, col_tok, state.spec))
+                collation_quoted = false
+                collation_is_string = true
+            } else if parse_ident_sym(mut state, mut store, source, tokens, true) is .Some((c_sym, c_q, _)) {
+                collation = c_sym
+                collation_quoted = c_q
+                collation_is_string = false
+            } else {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected collation name after COLLATE")
+                return .None
+            }
+            continue
+        }
+
+        match try_parse_identity_modifier(mut state, mut store, source, tokens, dtype, primary_key) {
+            .Ok(.Some(parsed_id_idx)) => {
+                if identity_idx != bloodglot.ir.IDENTITY_NONE || !default_expr.is_none() {
+                    fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate identity or conflicting DEFAULT modifier on column")
+                    return .None
+                }
+                identity_idx = parsed_id_idx
+                continue
+            },
+            .Ok(.None) => {},
+            .Err(()) => { return .None },
+        }
+
         if token_is_keyword(source, tok, "COMMENT") {
             if !bloodglot.dialect.supports_column_comment(state.spec.kind) || state.spec.kind == .BigQuery {
                 fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support inline column COMMENT")
@@ -271,6 +900,28 @@ priv fn parse_column_def(
         return .None
     }
 
+    let checks_range = if checks.is_empty() { bloodglot.ir.LIST_EMPTY } else { store.push_column_checks(checks) }
+    let has_any_cname = !nullability_name.is_none()
+        || !default_name.is_none()
+        || !pk_name.is_none()
+        || !unique_name.is_none()
+        || !fk_name.is_none()
+    let names_idx = if has_any_cname {
+        store.push_column_constraint_names(bloodglot.ir.ColumnConstraintNames {
+            nullability_name
+            nullability_name_quoted
+            default_name
+            default_name_quoted
+            pk_name
+            pk_name_quoted
+            unique_name
+            unique_name_quoted
+            fk_name
+            fk_name_quoted
+        })
+    } else {
+        bloodglot.ir.COL_NAMES_NONE
+    }
     .Some(bloodglot.ir.ColumnDef {
         name
         quoted
@@ -280,6 +931,15 @@ priv fn parse_column_def(
         primary_key
         unique
         comment
+        charset
+        charset_is_string
+        collation
+        collation_quoted
+        collation_is_string
+        identity_idx
+        names_idx
+        checks: checks_range
+        fk_idx
     })
 }
 

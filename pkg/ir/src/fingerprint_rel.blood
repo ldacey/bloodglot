@@ -193,6 +193,85 @@ priv fn serialize_expr_list_into(
     }
 }
 
+/// Serializes a FOREIGN KEY / REFERENCES specification into the fingerprint buffer.
+priv fn serialize_foreign_key_into(
+    store: Store,
+    fk_idx: u32,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let .Some(fk) = store.foreign_key_at(fk_idx) else {
+        out.push_byte(0)
+        return
+    }
+    out.push_byte(1)
+    let rt = fk.ref_table
+    append_symbol(mut out, store.interner, rt.catalog, rt.catalog_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, rt.schema, rt.schema_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, rt.table, rt.table_quoted, folding, quoted_case_sensitive)
+    serialize_expr_list_into(store, fk.ref_columns, folding, quoted_case_sensitive, mut out)
+    append_text(mut out, fk.on_delete.as_sql())
+    append_text(mut out, fk.on_update.as_sql())
+}
+
+/// Serializes one CREATE TABLE or ALTER TABLE column definition into the fingerprint buffer.
+priv fn serialize_one_column_def_into(
+    store: Store,
+    col: ColumnDef,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    append_symbol(mut out, store.interner, col.name, col.quoted, folding, quoted_case_sensitive)
+    append_type_tree(mut out, store, col.dtype, folding, quoted_case_sensitive)
+    out.push_byte(if col.charset_is_string { 1 } else { 0 })
+    append_symbol(mut out, store.interner, col.charset, false, folding, quoted_case_sensitive)
+    out.push_byte(if col.collation_is_string { 1 } else { 0 })
+    append_symbol(mut out, store.interner, col.collation, col.collation_quoted, folding, quoted_case_sensitive)
+    if store.identity_spec_at(col.identity_idx) is .Some(id_spec) {
+        out.push_byte(match id_spec.mode {
+            .GeneratedAlways => 1,
+            .GeneratedByDefault => 2,
+            .Serial => 3,
+            .IdentityProp => 4,
+            .AutoIncrement => 5,
+        })
+        out.push_byte(if id_spec.has_seed { 1 } else { 0 })
+        out.push_byte(if id_spec.has_increment { 1 } else { 0 })
+        append_i64_le(mut out, id_spec.seed)
+        append_i64_le(mut out, id_spec.increment)
+    } else {
+        out.push_byte(0)
+    }
+    let cnames = store.column_constraint_names_at(col.names_idx) ?? ColumnConstraintNames {}
+    out.push_byte(match col.nullability {
+        .Unspecified => 0,
+        .NotNull => 1,
+        .Null => 2,
+    })
+    append_symbol(mut out, store.interner, cnames.nullability_name, cnames.nullability_name_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, cnames.default_name, cnames.default_name_quoted, folding, quoted_case_sensitive)
+    out.push_byte(if col.primary_key { 1 } else { 0 })
+    append_symbol(mut out, store.interner, cnames.pk_name, cnames.pk_name_quoted, folding, quoted_case_sensitive)
+    out.push_byte(if col.unique { 1 } else { 0 })
+    append_symbol(mut out, store.interner, cnames.unique_name, cnames.unique_name_quoted, folding, quoted_case_sensitive)
+    let d_stack: Vec<WorkItem> = [.Expr { id: col.default_expr }]
+    serialize_worklist_into(store, mut d_stack, folding, quoted_case_sensitive, mut out)
+    append_u32_le(mut out, col.checks.len)
+    let ck_start = col.checks.start.to_u64()
+    for ck_off in 0..col.checks.len.to_u64() {
+        let ck = store.column_checks[ck_start + ck_off]
+        append_symbol(mut out, store.interner, ck.name, ck.name_quoted, folding, quoted_case_sensitive)
+        let ck_stack: Vec<WorkItem> = [.Expr { id: ck.expr }]
+        serialize_worklist_into(store, mut ck_stack, folding, quoted_case_sensitive, mut out)
+    }
+    append_symbol(mut out, store.interner, cnames.fk_name, cnames.fk_name_quoted, folding, quoted_case_sensitive)
+    serialize_foreign_key_into(store, col.fk_idx, folding, quoted_case_sensitive, mut out)
+    let c_stack: Vec<WorkItem> = [.Expr { id: col.comment }]
+    serialize_worklist_into(store, mut c_stack, folding, quoted_case_sensitive, mut out)
+}
+
 /// Serializes a list range of CREATE TABLE column definitions into the fingerprint buffer.
 priv fn serialize_column_defs_into(
     store: Store,
@@ -204,20 +283,7 @@ priv fn serialize_column_defs_into(
     append_u32_le(mut out, range.len)
     let start = range.start.to_u64()
     for offset in 0..range.len.to_u64() {
-        let col = store.column_defs[start + offset]
-        append_symbol(mut out, store.interner, col.name, col.quoted, folding, quoted_case_sensitive)
-        append_type_tree(mut out, store, col.dtype, folding, quoted_case_sensitive)
-        out.push_byte(match col.nullability {
-            .Unspecified => 0,
-            .NotNull => 1,
-            .Null => 2,
-        })
-        out.push_byte(if col.primary_key { 1 } else { 0 })
-        out.push_byte(if col.unique { 1 } else { 0 })
-        let d_stack: Vec<WorkItem> = [.Expr { id: col.default_expr }]
-        serialize_worklist_into(store, mut d_stack, folding, quoted_case_sensitive, mut out)
-        let c_stack: Vec<WorkItem> = [.Expr { id: col.comment }]
-        serialize_worklist_into(store, mut c_stack, folding, quoted_case_sensitive, mut out)
+        serialize_one_column_def_into(store, store.column_defs[start + offset], folding, quoted_case_sensitive, mut out)
     }
 }
 
@@ -234,11 +300,26 @@ priv fn serialize_table_constraints_into(
     for offset in 0..range.len.to_u64() {
         let tc = store.table_constraints[start + offset]
         append_symbol(mut out, store.interner, tc.name, tc.name_quoted, folding, quoted_case_sensitive)
-        out.push_byte(match tc.kind {
-            .PrimaryKey => 1,
-            .Unique => 2,
-        })
-        serialize_expr_list_into(store, tc.columns, folding, quoted_case_sensitive, mut out)
+        match tc.kind {
+            .PrimaryKey => {
+                out.push_byte(1)
+                serialize_expr_list_into(store, tc.columns, folding, quoted_case_sensitive, mut out)
+            },
+            .Unique => {
+                out.push_byte(2)
+                serialize_expr_list_into(store, tc.columns, folding, quoted_case_sensitive, mut out)
+            },
+            .ForeignKey => {
+                out.push_byte(3)
+                serialize_expr_list_into(store, tc.columns, folding, quoted_case_sensitive, mut out)
+                serialize_foreign_key_into(store, tc.fk_idx, folding, quoted_case_sensitive, mut out)
+            },
+            .Check => {
+                out.push_byte(4)
+                let ck_stack: Vec<WorkItem> = [.Expr { id: tc.check_expr }]
+                serialize_worklist_into(store, mut ck_stack, folding, quoted_case_sensitive, mut out)
+            },
+        }
     }
 }
 
@@ -350,6 +431,80 @@ priv fn serialize_function_spec_into(
         out.push_byte(2)
         let stack: Vec<WorkItem> = [.Rel { id: spec.body_query }]
         serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+    }
+}
+
+/// Serializes an UPDATE statement specification into the fingerprint buffer.
+priv fn serialize_update_spec_into(
+    store: Store,
+    spec: UpdateSpec,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let target = spec.target
+    append_symbol(mut out, store.interner, target.catalog, target.catalog_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.schema, target.schema_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.table, target.table_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.alias, target.alias_quoted, folding, quoted_case_sensitive)
+    append_u32_le(mut out, spec.assignments.len)
+    let start = spec.assignments.start.to_u64()
+    for offset in 0..spec.assignments.len.to_u64() {
+        let assign = store.update_assigns[start + offset]
+        let stack: Vec<WorkItem> = [.Expr { id: assign.value }, .Expr { id: assign.target_col }]
+        serialize_worklist_into(store, mut stack, folding, quoted_case_sensitive, mut out)
+    }
+    let p_stack: Vec<WorkItem> = [.Expr { id: spec.predicate }]
+    serialize_worklist_into(store, mut p_stack, folding, quoted_case_sensitive, mut out)
+}
+
+/// Serializes a DELETE statement specification into the fingerprint buffer.
+priv fn serialize_delete_spec_into(
+    store: Store,
+    spec: DeleteSpec,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let target = spec.target
+    append_symbol(mut out, store.interner, target.catalog, target.catalog_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.schema, target.schema_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.table, target.table_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.alias, target.alias_quoted, folding, quoted_case_sensitive)
+    let p_stack: Vec<WorkItem> = [.Expr { id: spec.predicate }]
+    serialize_worklist_into(store, mut p_stack, folding, quoted_case_sensitive, mut out)
+}
+
+/// Serializes an ALTER TABLE statement specification into the fingerprint buffer.
+priv fn serialize_alter_table_spec_into(
+    store: Store,
+    spec: AlterTableSpec,
+    folding: IdentFolding,
+    quoted_case_sensitive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let target = spec.target
+    out.push_byte(if spec.if_exists { 1 } else { 0 })
+    append_symbol(mut out, store.interner, target.catalog, target.catalog_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.schema, target.schema_quoted, folding, quoted_case_sensitive)
+    append_symbol(mut out, store.interner, target.table, target.table_quoted, folding, quoted_case_sensitive)
+    match spec.action {
+        .AddColumn { column_def_idx } => {
+            out.push_byte(1)
+            if store.column_def_at(column_def_idx) is .Some(col) {
+                serialize_one_column_def_into(store, col, folding, quoted_case_sensitive, mut out)
+            }
+        },
+        .DropColumn { name, quoted, if_exists } => {
+            out.push_byte(2)
+            out.push_byte(if if_exists { 1 } else { 0 })
+            append_symbol(mut out, store.interner, name, quoted, folding, quoted_case_sensitive)
+        },
+        .RenameColumn { old_name, old_quoted, new_name, new_quoted } => {
+            out.push_byte(3)
+            append_symbol(mut out, store.interner, old_name, old_quoted, folding, quoted_case_sensitive)
+            append_symbol(mut out, store.interner, new_name, new_quoted, folding, quoted_case_sensitive)
+        },
     }
 }
 

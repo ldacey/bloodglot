@@ -509,6 +509,32 @@ priv fn init_lower_ctx(
     let effective_col_types = column_types.clone()
     let unqualify_params = std.SecureMap.with_key<str, bool>(sip_key)
     let unqualify_func = ""
+    if stmt is .Write { spec_idx, query } && query.is_none() {
+        if store.write_spec_at(spec_idx) is .Some(wspec) {
+            let c_start = wspec.column_defs.start.to_u64()
+            for offset in 0..wspec.column_defs.len.to_u64() {
+                let col = store.column_defs[c_start + offset]
+                let declared_dt = store.type_at(col.dtype) ?? .Unknown
+                if !declared_dt.needs_store() && store.interner.resolve(col.name) is .Some(raw_name) {
+                    let low_name = bloodglot.resolve.normalize_ident(raw_name, .FoldLower)
+                    effective_col_types.insert(raw_name.to_owned(), declared_dt)
+                    effective_col_types.insert(low_name, declared_dt)
+                }
+            }
+        }
+    }
+    if stmt is .AlterTable { spec_idx } {
+        if store.alter_table_spec_at(spec_idx) is .Some(aspec) && aspec.action is .AddColumn { column_def_idx } {
+            if store.column_def_at(column_def_idx) is .Some(col) {
+                let declared_dt = store.type_at(col.dtype) ?? .Unknown
+                if !declared_dt.needs_store() && store.interner.resolve(col.name) is .Some(raw_name) {
+                    let low_name = bloodglot.resolve.normalize_ident(raw_name, .FoldLower)
+                    effective_col_types.insert(raw_name.to_owned(), declared_dt)
+                    effective_col_types.insert(low_name, declared_dt)
+                }
+            }
+        }
+    }
     if stmt is .CreateFunction { spec_idx } && store.function_spec_at(spec_idx) is .Some(fn_spec) {
         let (fn_params, fn_name) = bloodglot.resolve.function_param_scope(store, fn_spec, source_spec)
         let p_start = fn_spec.params.start.to_u64()
@@ -690,7 +716,7 @@ priv fn run_lowering_worklist(
 /// Rebuilds the top-level statement node from the lowered expression and relation maps.
 priv fn finalize_lowered_stmt(
     mut store: bloodglot.ir.Store,
-    ctx: LowerCtx,
+    mut ctx: LowerCtx,
     stmt_id: bloodglot.ir.StmtId,
     stmt: bloodglot.ir.StmtNode,
     span: bloodglot.ir.Span,
@@ -701,7 +727,7 @@ priv fn finalize_lowered_stmt(
         .Write { spec_idx, query } => {
             let .Some(declared) = store.write_spec_at(spec_idx) else { return .Ok(stmt_id) }
             if query.is_none() {
-                let lowered = lower_ddl_write_spec(mut store, declared, ctx.expr_map, ctx.opts, ctx.source_spec, ctx.target_spec, span)?
+                let lowered = lower_ddl_write_spec(mut store, mut ctx, declared, span)?
                 return .Ok(store.push_write(lowered, bloodglot.ir.REL_NONE, span))
             }
             let new_query = ctx.rel_map.get_cloned(query.index()) ?? query
@@ -716,6 +742,21 @@ priv fn finalize_lowered_stmt(
             let .Some(declared) = store.function_spec_at(spec_idx) else { return .Ok(stmt_id) }
             let lowered = lower_function_spec(mut store, declared, ctx.expr_map, ctx.rel_map, ctx.opts, ctx.source_spec, ctx.target_spec, span)?
             .Ok(store.push_function(lowered, span))
+        },
+        .Update { spec_idx } => {
+            let .Some(declared) = store.update_spec_at(spec_idx) else { return .Ok(stmt_id) }
+            let lowered = lower_update_spec(mut store, mut ctx, declared, span)?
+            .Ok(store.push_update(lowered, span))
+        },
+        .Delete { spec_idx } => {
+            let .Some(declared) = store.delete_spec_at(spec_idx) else { return .Ok(stmt_id) }
+            let lowered = lower_delete_spec(mut store, mut ctx, declared, span)?
+            .Ok(store.push_delete(lowered, span))
+        },
+        .AlterTable { spec_idx } => {
+            let .Some(declared) = store.alter_table_spec_at(spec_idx) else { return .Ok(stmt_id) }
+            let lowered = lower_alter_table_spec(mut store, mut ctx, declared, span)?
+            .Ok(store.push_alter_table(lowered, span))
         },
         _ => .Ok(stmt_id),
     }

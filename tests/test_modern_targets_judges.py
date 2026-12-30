@@ -16,6 +16,7 @@ from test_external_judges import (
     CORPUS_DIR,
     EXTRACTED_LANGUAGE_FILES,
     OPENSQL_KINDS,
+    TPC_DATE_COLUMN_TYPES,
     TPC_QUERY_COUNTS,
     _read_tpc_queries,
 )
@@ -23,13 +24,6 @@ from test_external_judges import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
 PROMOTED_TARGETS = ("postgres", "trino", "bigquery")
-TPC_DATE_COLUMN_TYPES: dict[str, str] = {
-    "d_date": "DATE",
-    "l_commitdate": "DATE",
-    "l_receiptdate": "DATE",
-    "l_shipdate": "DATE",
-    "o_orderdate": "DATE",
-}
 
 
 def _run_batch(requests: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -320,14 +314,14 @@ def test_type_mappings_emit_valid_target_types(
             "bigquery",
             "BROUND(2.5, 0)",
             None,
-            "ROUND(2.5, 0, 'ROUND_HALF_EVEN')",
+            "ROUND(CAST(2.5 AS BIGNUMERIC), 0, 'ROUND_HALF_EVEN')",
         ),
         (
             "m_query",
             "bigquery",
             "Number.Round([Price], 2)",
             None,
-            "ROUND(Price, 2, 'ROUND_HALF_EVEN')",
+            "ROUND(CAST(Price AS BIGNUMERIC), 2, 'ROUND_HALF_EVEN')",
         ),
     ],
 )
@@ -908,7 +902,7 @@ def test_null_ordering_and_trino_listagg(
             "expr",
             "1 / 3",
             None,
-            "CAST(ROUND(1 / 3, 4) AS BIGNUMERIC(38, 4))",
+            "ROUND(CAST(1 / 3 AS BIGNUMERIC), 4)",
         ),
         (
             "snowflake",
@@ -916,7 +910,7 @@ def test_null_ordering_and_trino_listagg(
             "stmt",
             "SELECT AVG(q) FROM t",
             {"q": "INT"},
-            "SELECT CAST(ROUND(AVG(q), 6) AS BIGNUMERIC(38, 6)) FROM t",
+            "SELECT ROUND(CAST(AVG(q) AS BIGNUMERIC), 6) FROM t",
         ),
         (
             "mysql",

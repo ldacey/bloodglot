@@ -1,4 +1,4 @@
-"""Offline judges that compare compiled SQL with a recorded BigQuery ZetaSQL run."""
+"""Offline judges that compare compiled SQL with a recorded Google Cloud BigQuery run."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from record_bigquery import (
     SqlglotPairCase,
     SqlglotPairRecord,
     TpchRowRecord,
+    _bigquery_stub_query,
     _bind_bigquery_parameters,
     _compile_forms,
     _normalize_timestamp_for_classify,
@@ -38,7 +39,11 @@ from test_corpus_truth_vectors import (
 from test_corpus_truth_vectors import _evaluate_batch as _evaluate_vectors
 from test_databricks_e4_judges import _known_defect_parameters
 from test_external_judges import (
+    EXTRACTED_LANGUAGE_FILES,
+    TPC_QUERY_COUNTS,
     _evaluate_batch,
+    _extracted_payload,
+    _read_extracted_records,
     _read_tpc_queries,
     _statement_payload,
 )
@@ -49,128 +54,18 @@ VECTORS_BY_ID = {vector["id"]: vector for vector in VECTORS}
 SQLGLOT_PAIR_RESULTS: dict[str, SqlglotPairRecord] = SNAPSHOT["sqlglot_pairs"]
 TPCH_ROW_RESULTS: dict[str, TpchRowRecord] = SNAPSHOT["tpc_h_rows"]
 MINIMUM_CURRENT_SHARE = 0.75
-MINIMUM_RUN_VECTORS = 255
+MINIMUM_RUN_VECTORS = 261
 MINIMUM_DUCKDB_PROBES = 45
 MINIMUM_BIGQUERY_PROBES = 45
-MINIMUM_SQLGLOT_PAIRS = 80
+MINIMUM_SQLGLOT_PAIRS = 86
 MINIMUM_TPCH_QUERIES = 22
+MINIMUM_EXTRACTED_RECORDS = 4281
 
-KNOWN_BIGQUERY_VECTOR_DEFECTS: dict[str, str] = {
-    "m_query_int64_from_half_to_even": (
-        "BigQuery ZetaSQL rejects 3-arg ROUND(FLOAT64, 0, 'ROUND_HALF_EVEN'); rounding_mode only supports NUMERIC/BIGNUMERIC."
-    ),
-}
+KNOWN_BIGQUERY_VECTOR_DEFECTS: dict[str, str] = {}
 
-BIGQUERY_EMULATOR_VECTOR_QUIRKS: dict[str, str] = {
-    "bigquery_float_to_int64_rounds": (
-        "goccy/bigquery-emulator SQLite backend truncates FLOAT64-to-INT64 instead of rounding."
-    ),
-    "bigquery_numeric_to_int64_rounds": (
-        "goccy/bigquery-emulator SQLite backend returns scaled digits for CAST(NUMERIC AS INT64)."
-    ),
-    "bigquery_safe_cast_invalid_text": (
-        "goccy/bigquery-emulator SQLite backend returns 0 instead of NULL on SAFE_CAST('   ' AS INT64)."
-    ),
-    "databricks_bround_half_to_even": (
-        "goccy/bigquery-emulator SQLite UDF rejects valid 3-arg ROUND(NUMERIC, 0, 'ROUND_HALF_EVEN') after ZetaSQL accepts it."
-    ),
-    "databricks_like_escaped_percent": (
-        "goccy/bigquery-emulator uses SQLite LIKE without ZetaSQL backslash escape default."
-    ),
-    "duckdb_decimal_to_integer_rounds": (
-        "goccy/bigquery-emulator SQLite backend returns scaled digits for CAST(NUMERIC AS INT64)."
-    ),
-    "hive_bround_half_to_even": (
-        "goccy/bigquery-emulator SQLite UDF rejects valid 3-arg ROUND(NUMERIC, 0, 'ROUND_HALF_EVEN') after ZetaSQL accepts it."
-    ),
-    "m_query_int64_from_decimal_half_to_even": (
-        "goccy/bigquery-emulator SQLite UDF rejects valid 3-arg ROUND(NUMERIC, 0, 'ROUND_HALF_EVEN') after ZetaSQL accepts it."
-    ),
-    "m_query_round_half_to_even": (
-        "goccy/bigquery-emulator SQLite UDF rejects valid 3-arg ROUND(NUMERIC, 0, 'ROUND_HALF_EVEN') after ZetaSQL accepts it."
-    ),
-    "m_query_round_half_to_even_one_digit": (
-        "goccy/bigquery-emulator SQLite UDF rejects valid 3-arg ROUND(NUMERIC, 1, 'ROUND_HALF_EVEN') after ZetaSQL accepts it."
-    ),
-    "mysql_average_keeps_decimal_scale": (
-        "goccy/bigquery-emulator SQLite backend leaks IEEE-754 float64 digits into BIGNUMERIC(38, 4) without rounding to scale."
-    ),
-    "mysql_decimal_to_signed_rounds": (
-        "goccy/bigquery-emulator SQLite backend returns scaled digits for CAST(NUMERIC AS INT64)."
-    ),
-    "mysql_division_keeps_decimal_scale": (
-        "goccy/bigquery-emulator SQLite backend leaks IEEE-754 float64 digits into BIGNUMERIC(38, 4) without rounding to scale."
-    ),
-    "mysql_truncate_toward_zero": (
-        "goccy/bigquery-emulator SQLite UDF rejects valid two-argument TRUNC(x, 1) after ZetaSQL accepts it."
-    ),
-    "netezza_average_keeps_decimal_scale": (
-        "goccy/bigquery-emulator SQLite backend leaks IEEE-754 float64 digits into BIGNUMERIC(38, 6) without rounding to scale."
-    ),
-    "oracle_number_to_integer_rounds": (
-        "goccy/bigquery-emulator SQLite backend returns scaled digits for CAST(NUMERIC AS INT64)."
-    ),
-    "postgres_like_backslash_escape": (
-        "goccy/bigquery-emulator uses SQLite LIKE without ZetaSQL backslash escape default."
-    ),
-    "postgres_numeric_to_integer_rounds": (
-        "goccy/bigquery-emulator SQLite backend returns scaled digits for CAST(NUMERIC AS INT64)."
-    ),
-    "redshift_average_of_decimals_keeps_scale": (
-        "goccy/bigquery-emulator SQLite backend leaks IEEE-754 float64 digits into BIGNUMERIC(38, 2) without rounding to scale."
-    ),
-    "snowflake_average_keeps_decimal_scale": (
-        "goccy/bigquery-emulator SQLite backend leaks IEEE-754 float64 digits into BIGNUMERIC(38, 6) without rounding to scale."
-    ),
-    "snowflake_division_keeps_decimal_scale": (
-        "goccy/bigquery-emulator SQLite backend leaks IEEE-754 float64 digits into BIGNUMERIC(38, 6) without rounding to scale."
-    ),
-    "snowflake_float_to_int_rounds": (
-        "goccy/bigquery-emulator SQLite backend truncates FLOAT64-to-INT64 instead of rounding."
-    ),
-    "snowflake_listagg_only_null_is_empty": (
-        "goccy/bigquery-emulator panics with nil pointer dereference on all-NULL STRING_AGG ORDER BY NULLS LAST."
-    ),
-    "snowflake_number_to_int_rounds": (
-        "goccy/bigquery-emulator SQLite backend returns scaled digits for CAST(NUMERIC AS INT64)."
-    ),
-    "spark_bround_negative_ties": (
-        "goccy/bigquery-emulator SQLite UDF rejects valid 3-arg ROUND(NUMERIC, 1, 'ROUND_HALF_EVEN') after ZetaSQL accepts it."
-    ),
-    "trino_average_of_decimals_keeps_scale": (
-        "goccy/bigquery-emulator SQLite backend leaks IEEE-754 float64 digits into BIGNUMERIC(38, 2) without rounding to scale."
-    ),
-    "tsql_money_to_int_rounds": (
-        "goccy/bigquery-emulator SQLite backend returns scaled digits for CAST(NUMERIC AS INT64)."
-    ),
-}
+KNOWN_BIGQUERY_DUCKDB_DEFECTS: dict[str, str] = {}
 
-KNOWN_BIGQUERY_DUCKDB_DEFECTS: dict[str, str] = {
-    "array_agg_only_null_ignore_nulls": (
-        "BigQuery REST repeated field encodes empty ARRAY_AGG(IGNORE NULLS) as [] while DuckDB returns NULL."
-    ),
-}
-
-KNOWN_BIGQUERY_PAIR_DEFECTS: dict[str, str] = {
-    "pair_205620c41cc5": (
-        "BigQuery ZetaSQL rejects DECIMAL(38, 0) because NUMERIC precision at scale 0 cannot exceed 29."
-    ),
-}
-
-BIGQUERY_EMULATOR_PAIR_QUIRKS: dict[str, str] = {
-    "pair_1779050fb648": (
-        "goccy/bigquery-emulator evaluates unqualified TIMESTAMP casts in America/Los_Angeles instead of UTC."
-    ),
-    "pair_7844aec3b385": (
-        "goccy/bigquery-emulator evaluates unqualified TIMESTAMP casts in America/Los_Angeles instead of UTC."
-    ),
-    "pair_94804cc6f6e8": (
-        "goccy/bigquery-emulator drops the time component on DATE_ADD(DATETIME, INTERVAL 1 MONTH)."
-    ),
-    "pair_f510325c5899": (
-        "goccy/bigquery-emulator SQLite UDF rejects valid two-argument TRUNC(3.14159, 2)."
-    ),
-}
+KNOWN_BIGQUERY_PAIR_DEFECTS: dict[str, str] = {}
 
 KNOWN_BIGQUERY_FORM_DEFECTS: dict[str, str] = {}
 
@@ -392,43 +287,56 @@ def test_recorder_binds_only_real_parameters(sql: str, expected_sql: str) -> Non
     assert _bind_bigquery_parameters(sql, {"run": "it's"}) == expected_sql
 
 
+def test_recorder_stub_query_protects_backtick_dots_and_parameters() -> None:
+    """Checks BigQuery stub CTE generation for dotted backtick names and typed parameters."""
+    dotted = _bigquery_stub_query(
+        "SUM(`G/L Entries`.`Amt.`) + `No. of Days`", False
+    )
+    assert "AS `Amt.`" in dotted
+    assert "AS `No. of Days`" in dotted
+    assert "GROUP BY `No. of Days`" in dotted
+
+    parameterized = _bigquery_stub_query(
+        "COALESCE(:start_dt, CAST('2024-01-01' AS DATETIME))", False
+    )
+    assert "CAST(NULL AS DATETIME) AS `_bg_param_start_dt`" in parameterized
+
+
 def test_snapshot_describes_the_engine_and_holds_no_private_text() -> None:
     """Checks engine metadata, negative validation controls and snapshot privacy."""
     engine = SNAPSHOT["engine"]
     assert engine["dialect"] == "bigquery"
-    assert engine["engine_backend"] == "zetasql-bigquery-emulator"
+    assert engine["engine_backend"] == "google-cloud-bigquery"
     assert engine["project_id"] == PROJECT_ID
     assert engine["dataset_id"] == DATASET_ID
     assert set(engine["validation_control_errors"]) == set(VALIDATION_CONTROLS)
     assert "nonexistent_col" in engine["validation_control_errors"]["unknown_column"]["message"]
+    assert "nonexistent_col" in engine["validation_control_errors"]["unknown_stub_column"]["message"]
     assert "DATE_TRUNC" in engine["validation_control_errors"]["wrong_argument_type"]["message"]
     assert "recorded_on" not in engine
     assert not PRIVATE_TEXT_PATTERN.search(SNAPSHOT_PATH.read_text(encoding="utf-8"))
 
 
 def test_snapshot_covers_every_runnable_vector() -> None:
-    """Checks that every truth vector was run or skipped and defects/quirks are disjoint."""
+    """Checks that every truth vector was run or skipped and defects are named."""
     skipped = SNAPSHOT["vectors"]["skipped"]
     assert {*VECTOR_RESULTS, *skipped} == set(VECTORS_BY_ID)
     assert not VECTOR_RESULTS.keys() & skipped.keys()
     assert len(VECTOR_RESULTS) >= MINIMUM_RUN_VECTORS
-    assert not KNOWN_BIGQUERY_VECTOR_DEFECTS.keys() & BIGQUERY_EMULATOR_VECTOR_QUIRKS.keys()
 
     failed = {
         key
         for key, result in VECTOR_RESULTS.items()
         if result["outcome"] in {"different", "error"}
     }
-    assert failed == (
-        set(KNOWN_BIGQUERY_VECTOR_DEFECTS) | set(BIGQUERY_EMULATOR_VECTOR_QUIRKS)
-    )
+    assert failed == set(KNOWN_BIGQUERY_VECTOR_DEFECTS)
 
 
 @pytest.mark.parametrize(
     "key",
     _known_defect_parameters(
         sorted(VECTOR_RESULTS),
-        KNOWN_BIGQUERY_VECTOR_DEFECTS | BIGQUERY_EMULATOR_VECTOR_QUIRKS,
+        KNOWN_BIGQUERY_VECTOR_DEFECTS,
     ),
 )
 def test_live_rows_match_vendor_rows(
@@ -566,7 +474,6 @@ def test_sqlglot_pairs_cover_table_free_bigquery_corpus(
     """
     assert len(SQLGLOT_PAIR_RESULTS) >= MINIMUM_SQLGLOT_PAIRS
     assert set(SQLGLOT_PAIR_RESULTS) == set(sqlglot_pair_cases)
-    assert not KNOWN_BIGQUERY_PAIR_DEFECTS.keys() & BIGQUERY_EMULATOR_PAIR_QUIRKS.keys()
     current = [
         key
         for key, record in SQLGLOT_PAIR_RESULTS.items()
@@ -579,7 +486,7 @@ def test_sqlglot_pairs_cover_table_free_bigquery_corpus(
     "key",
     _known_defect_parameters(
         sorted(SQLGLOT_PAIR_RESULTS),
-        KNOWN_BIGQUERY_PAIR_DEFECTS | BIGQUERY_EMULATOR_PAIR_QUIRKS,
+        KNOWN_BIGQUERY_PAIR_DEFECTS,
     ),
 )
 def test_sqlglot_pair_duckdb_matches_live_bigquery_value(
@@ -659,3 +566,130 @@ def test_tpch_duckdb_rows_match_live_bigquery_rows(
     )
     assert duckdb_rows is not None, key
     assert _comparable_rows(duckdb_rows) == _comparable_rows(record["rows"])
+
+
+@pytest.mark.parametrize("benchmark", sorted(TPC_QUERY_COUNTS))
+def test_tpc_queries_passed_live_analysis(benchmark: str) -> None:
+    """Checks that Google Cloud BigQuery dry-run validated all compiled TPC queries.
+
+    Args:
+        benchmark: Key of TPC_QUERY_COUNTS.
+    """
+    plans = SNAPSHOT["tpc_plans"][benchmark]
+    assert plans["tables"] == "typed_stubs"
+    assert len(plans["sql_sha256"]) == TPC_QUERY_COUNTS[benchmark]
+    assert plans["errors"] == {}
+
+    responses = _evaluate_batch(
+        [
+            _statement_payload(query, "duckdb", "bigquery")
+            for query in _read_tpc_queries(benchmark)
+        ]
+    )
+    current = [
+        name
+        for name, digest in plans["sql_sha256"].items()
+        if _digest(responses[int(name[1:]) - 1]["sql"]) == digest
+    ]
+    assert len(current) >= MINIMUM_CURRENT_SHARE * len(plans["sql_sha256"])
+
+
+@pytest.mark.parametrize("language", sorted(EXTRACTED_LANGUAGE_FILES))
+def test_extracted_records_passed_live_analysis(language: str) -> None:
+    """Checks that Google Cloud BigQuery dry-run validated every compiled extracted record.
+
+    Args:
+        language: Key of EXTRACTED_LANGUAGE_FILES.
+    """
+    plans = SNAPSHOT["extracted_plans"][language]
+    assert plans["errors"] == {}
+
+    responses = _evaluate_batch(
+        [
+            _extracted_payload(record, language, "bigquery")
+            for record in _read_extracted_records(language)
+        ]
+    )
+    emitted = {
+        f"{language}_{_digest(response['sql'])[:16]}"
+        for response in responses
+        if response["status"] == "compiled"
+    }
+    current = emitted & set(plans["unique"])
+    assert len(current) >= MINIMUM_CURRENT_SHARE * len(plans["unique"])
+
+
+def test_extracted_record_count_does_not_drop() -> None:
+    """Checks that the recorded BigQuery run covered every compiled extracted record."""
+    plans = SNAPSHOT["extracted_plans"].values()
+    assert sum(plan["compiled"] for plan in plans) >= MINIMUM_EXTRACTED_RECORDS
+
+
+def test_bigquery_nanosecond_temporal_literals_fail_closed_across_dialects() -> None:
+    """Checks that BigQuery temporal literals over 6 fractional digits fail closed on DuckDB."""
+    responses = _evaluate_batch(
+        [
+            {
+                "mode": "stmt",
+                "source_lang": "bigquery",
+                "target_dialect": "duckdb",
+                "text": "SELECT CAST('2020-05-11T11:15:05.000000000' AS TIMESTAMP)",
+            },
+            {
+                "mode": "stmt",
+                "source_lang": "bigquery",
+                "target_dialect": "duckdb",
+                "text": "SELECT SAFE_CAST('2020-05-11T11:15:05.0000001' AS TIMESTAMP)",
+            },
+            {
+                "mode": "stmt",
+                "source_lang": "bigquery",
+                "target_dialect": "duckdb",
+                "text": "SELECT CAST('2020-05-11T11:15:05.123456+00:00' AS TIMESTAMP)",
+            },
+        ]
+    )
+    assert responses[0]["status"] == "failed_closed"
+    assert responses[0]["reason_code"] == "unsupported_construct"
+    assert responses[1]["status"] == "failed_closed"
+    assert responses[1]["reason_code"] == "unsupported_construct"
+    assert responses[2]["status"] == "compiled"
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected_value"),
+    [
+        ("CAST('0xff' AS INT64)", 255),
+        ("CAST('-0xff' AS INT64)", -255),
+        ("CAST('  +0Xff  ' AS INT64)", 255),
+        ("CAST('-0x8000000000000000' AS INT64)", -9223372036854775808),
+        ("SAFE_CAST('-0x8000000000000001' AS INT64)", None),
+        ("SAFE_CAST('-0xff' AS INT64)", -255),
+        ("SAFE_CAST('2.7' AS INT64)", None),
+    ],
+)
+def test_bigquery_signed_hex_string_int_casts_execute_in_duckdb(
+    expression: str,
+    expected_value: int | None,
+    duckdb_connection: duckdb.DuckDBPyConnection,
+) -> None:
+    """Checks BigQuery signed and unsigned 0x hexadecimal INT64 casts lowered onto DuckDB.
+
+    Args:
+        expression: BigQuery scalar expression.
+        expected_value: Expected integer or None value.
+        duckdb_connection: Shared UTC DuckDB connection.
+    """
+    response = _evaluate_batch(
+        [
+            {
+                "mode": "expr",
+                "source_lang": "bigquery",
+                "target_dialect": "duckdb",
+                "text": expression,
+            }
+        ]
+    )[0]
+    assert response["status"] == "compiled", response
+    rows = _run_duckdb_on(duckdb_connection, f"SELECT {response['sql']}")
+    assert rows == [[expected_value]]

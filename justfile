@@ -137,7 +137,7 @@ record-trino: cli
     uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" python tests/record_trino.py
 
 record-bigquery: cli
-    uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" python tests/record_bigquery.py
+    uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" --with google-auth --with requests python tests/record_bigquery.py
 
 coverage: cli
     #!/usr/bin/env bash

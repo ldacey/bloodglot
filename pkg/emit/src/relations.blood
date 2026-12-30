@@ -39,6 +39,8 @@ priv fn push_limit_offset_clause(
         }
     } else if !offset.is_none() && spec.kind == .Snowflake {
         work.push(.Text { text: " LIMIT NULL" })
+    } else if !offset.is_none() && spec.kind == .BigQuery {
+        work.push(.Text { text: " LIMIT 9223372036854775807" })
     }
 }
 

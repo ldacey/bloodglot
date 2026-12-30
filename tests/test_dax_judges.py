@@ -1649,8 +1649,8 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
         else:
             assert response["reason_code"] != ""
 
-    assert file_compiled >= 99, f"dax file compiled ratchet dropped to {file_compiled}"
-    assert file_needs_stage >= 68, (
+    assert file_compiled >= 77, f"dax file compiled ratchet dropped to {file_compiled}"
+    assert file_needs_stage >= 90, (
         f"dax file needs_stage ratchet dropped to {file_needs_stage}"
     )
 
@@ -1693,9 +1693,9 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
             assert target_resp["status"] == response["status"]
             assert sqlglot.parse_one(target_resp["sql"], read=dialect) is not None
 
-    assert rec_compiled >= 2518, (
+    assert rec_compiled >= 2440, (
         f"extracted DAX compiled ratchet dropped to {rec_compiled}"
     )
-    assert rec_needs_stage >= 2258, (
+    assert rec_needs_stage >= 2336, (
         f"extracted DAX needs_stage ratchet dropped to {rec_needs_stage}"
     )

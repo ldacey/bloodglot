@@ -589,7 +589,7 @@ A compiled input is one that bloodglot translated. Every other input failed clos
 
 ## Analytic Queries and Modeled Statements vs Out-of-Scope DDL
 
-Out-of-scope DDL and administrative commands (`CREATE TABLE (...)`, `ALTER`, `DROP`, `GRANT`, `SET`, `EXEC`, `MERGE`, `UPDATE`, `DELETE`, `DECLARE`, and session commands) fail closed with `unsupported_statement` by design. Separating those statements shows coverage over analytic queries and modeled write or function statements.
+Out-of-scope administrative, index, and procedural commands (`CREATE INDEX`, `GRANT`, `REVOKE`, `SHOW`, `SET`, `EXEC`, `MERGE`, `DECLARE`, `CREATE PROCEDURE`, and unmodeled `ALTER` or `DROP` forms) fail closed with `unsupported_statement` by design. Separating those statements shows coverage over analytic queries and modeled DDL, DML, or function statements.
 
 {query_vs_ddl}
 

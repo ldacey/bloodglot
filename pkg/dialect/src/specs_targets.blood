@@ -35,6 +35,8 @@ priv fn spec_databricks() -> Spec {
 priv fn spec_duckdb() -> Spec {
     Spec {
         kind: .DuckDb
+        alt_ident_open: '`'
+        alt_ident_close: '`'
         regexp_replace_global_by_default: false
         nested_block_comments: true
         quoted_ident_case_sensitive: false

@@ -312,6 +312,7 @@ priv fn scan_string_or_delimited(
         if spec.kind == .SapOpenSql {
             return .Some(scan_quoted_string(mut lexer, source, start, start, '`', .String, false, true))
         }
+        if spec.ident_open != '`' && spec.alt_ident_open != '`' { return .None }
         return .Some(scan_delimited_ident(mut lexer, source, start, '`'))
     }
     if first == '[' {

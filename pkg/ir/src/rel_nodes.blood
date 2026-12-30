@@ -141,6 +141,90 @@ pub fn WriteKind.as_str(kind: WriteKind) -> str {
     }
 }
 
+/// Sentinel index indicating no foreign key specification is attached.
+pub const FK_NONE: u32 = 0xFFFF_FFFF
+
+/// Sentinel index indicating no identity specification is attached.
+pub const IDENTITY_NONE: u32 = 0xFFFF_FFFF
+
+/// Sentinel index indicating no inline column constraint names are attached.
+pub const COL_NAMES_NONE: u32 = 0xFFFF_FFFF
+
+/// Out-of-line inline column constraint names keeping ColumnDef under 64 bytes.
+@derive(Copy, Eq, Hash, Show)
+pub struct ColumnConstraintNames {
+    pub nullability_name: SymId = SYM_NONE
+    pub nullability_name_quoted: bool = false
+    pub default_name: SymId = SYM_NONE
+    pub default_name_quoted: bool = false
+    pub pk_name: SymId = SYM_NONE
+    pub pk_name_quoted: bool = false
+    pub unique_name: SymId = SYM_NONE
+    pub unique_name_quoted: bool = false
+    pub fk_name: SymId = SYM_NONE
+    pub fk_name_quoted: bool = false
+}
+
+/// Referential action on a FOREIGN KEY ON DELETE or ON UPDATE clause.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ReferentialAction {
+    Unspecified
+    NoAction
+    Restrict
+    Cascade
+    SetNull
+    SetDefault
+}
+
+/// Returns the SQL keyword phrase for a referential action.
+pub fn ReferentialAction.as_sql(action: ReferentialAction) -> str {
+    match action {
+        .Unspecified => "",
+        .NoAction => "NO ACTION",
+        .Restrict => "RESTRICT",
+        .Cascade => "CASCADE",
+        .SetNull => "SET NULL",
+        .SetDefault => "SET DEFAULT",
+    }
+}
+
+/// Out-of-line FOREIGN KEY / REFERENCES target table, optional target columns, and referential actions.
+@derive(Copy, Eq, Hash, Show)
+pub struct ForeignKeySpec {
+    pub ref_table: TableScanSpec
+    pub ref_columns: ListRange
+    pub on_delete: ReferentialAction
+    pub on_update: ReferentialAction
+}
+
+/// Source syntax flavor and generation rule of an identity or auto-increment column.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IdentityMode {
+    GeneratedAlways
+    GeneratedByDefault
+    Serial
+    IdentityProp
+    AutoIncrement
+}
+
+/// Out-of-line identity seed and increment specification for an identity column.
+@derive(Copy, Eq, Hash, Show)
+pub struct IdentitySpec {
+    pub mode: IdentityMode
+    pub has_seed: bool
+    pub has_increment: bool
+    pub seed: i64
+    pub increment: i64
+}
+
+/// Inline column-level CHECK constraint with optional constraint name.
+@derive(Copy, Eq, Hash, Show)
+pub struct ColumnCheck {
+    pub name: SymId
+    pub name_quoted: bool
+    pub expr: ExprId
+}
+
 /// Explicit column nullability constraint on a CREATE TABLE column definition.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum ColumnNullability {
@@ -149,7 +233,7 @@ pub enum ColumnNullability {
     Null
 }
 
-/// Single column definition in a schema-carrying CREATE TABLE statement.
+/// Single column definition in a schema-carrying CREATE TABLE or ALTER TABLE ADD COLUMN statement.
 @derive(Copy, Eq, Hash, Show)
 pub struct ColumnDef {
     pub name: SymId
@@ -160,6 +244,15 @@ pub struct ColumnDef {
     pub primary_key: bool
     pub unique: bool
     pub comment: ExprId
+    pub charset: SymId = SYM_NONE
+    pub charset_is_string: bool = false
+    pub collation: SymId = SYM_NONE
+    pub collation_quoted: bool = false
+    pub collation_is_string: bool = false
+    pub identity_idx: u32 = IDENTITY_NONE
+    pub names_idx: u32 = COL_NAMES_NONE
+    pub checks: ListRange = LIST_EMPTY
+    pub fk_idx: u32 = FK_NONE
 }
 
 /// Kind of table-level constraint inside a schema-carrying CREATE TABLE statement.
@@ -167,15 +260,19 @@ pub struct ColumnDef {
 pub enum TableConstraintKind {
     PrimaryKey
     Unique
+    ForeignKey
+    Check
 }
 
-/// Table-level PRIMARY KEY or UNIQUE constraint inside a CREATE TABLE statement.
+/// Table-level PRIMARY KEY, UNIQUE, FOREIGN KEY, or CHECK constraint inside a CREATE TABLE statement.
 @derive(Copy, Eq, Hash, Show)
 pub struct TableConstraint {
     pub name: SymId
     pub name_quoted: bool
     pub kind: TableConstraintKind
     pub columns: ListRange
+    pub fk_idx: u32 = FK_NONE
+    pub check_expr: ExprId = EXPR_NONE
 }
 
 /// Rule that a CREATE statement follows when the target name already exists.
@@ -298,4 +395,42 @@ pub struct FunctionSpec {
     pub comment: ExprId
     pub body_expr: ExprId
     pub body_query: RelId
+}
+
+/// Single `SET target_col = value` assignment inside an UPDATE statement.
+@derive(Copy, Eq, Hash, Show)
+pub struct UpdateAssign {
+    pub target_col: ExprId
+    pub value: ExprId
+}
+
+/// Out-of-line single-table UPDATE statement specification.
+@derive(Copy, Eq, Hash, Show)
+pub struct UpdateSpec {
+    pub target: TableScanSpec
+    pub assignments: ListRange
+    pub predicate: ExprId
+}
+
+/// Out-of-line single-table DELETE FROM statement specification.
+@derive(Copy, Eq, Hash, Show)
+pub struct DeleteSpec {
+    pub target: TableScanSpec
+    pub predicate: ExprId
+}
+
+/// Column evolution action inside an ALTER TABLE statement.
+@derive(Copy, Eq, Hash, Show)
+pub enum AlterTableAction {
+    AddColumn { column_def_idx: u32 }
+    DropColumn { name: SymId, quoted: bool, if_exists: bool }
+    RenameColumn { old_name: SymId, old_quoted: bool, new_name: SymId, new_quoted: bool }
+}
+
+/// Out-of-line column-level ALTER TABLE statement specification.
+@derive(Copy, Eq, Hash, Show)
+pub struct AlterTableSpec {
+    pub if_exists: bool
+    pub target: TableScanSpec
+    pub action: AlterTableAction
 }

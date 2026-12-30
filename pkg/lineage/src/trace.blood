@@ -598,3 +598,84 @@ pub fn trace_fragment_with_params(
     if fuel.left == 0 { return .Unknown }
     provenance_of(total, sip_key)
 }
+
+/// Traces SET column assignments of a single-table UPDATE statement against its target table and catalog.
+pub fn trace_update_with_catalog(
+    store: bloodglot.ir.Store,
+    upd: bloodglot.ir.UpdateSpec,
+    spec: bloodglot.dialect.Spec,
+    catalog: Catalog,
+) -> Vec<OutputColumn> {
+    let sip_key = store.sip_key()
+    let full_table = bloodglot.resolve.scan_name(store, upd.target, spec)
+    let table_short = bloodglot.resolve.normalized_symbol(store, upd.target.table, upd.target.table_quoted, spec)
+    let alias_norm = bloodglot.resolve.normalized_symbol(store, upd.target.alias, upd.target.alias_quoted, spec)
+    let schema_norm = bloodglot.resolve.normalized_symbol(store, upd.target.schema, upd.target.schema_quoted, spec)
+    let known_cols_opt = catalog.get_table_from_spec(store, upd.target, spec)
+
+    let fuel = fuel_for(store)
+    let described = describe_store(store, catalog, spec)
+    fuel.left += described_column_count(described) * 64
+    let tracer = new_tracer(move described, sip_key)
+
+    let outputs: Vec<OutputColumn> = []
+    let start = upd.assignments.start.to_u64()
+    for offset in 0..upd.assignments.len.to_u64() {
+        let assign = store.update_assigns[start + offset]
+        let out_name = match store.expr_at(assign.target_col) {
+            .Some(.Ident { name, quoted }) => bloodglot.resolve.normalized_symbol(store, name, quoted, spec),
+            .Some(.ColumnRef { ref_idx }) => if store.col_ref_at(ref_idx) is .Some(cr) {
+                bloodglot.resolve.normalized_symbol(store, cr.column, cr.column_quoted, spec)
+            } else {
+                "col_$offset"
+            },
+            _ => "col_$offset",
+        }
+
+        if store.expr_at(assign.value) is .Some(.Param { name, .. }) {
+            let pname = if store.interner.resolve(name) is .Some(t) { t.to_owned() } else { "?" }
+            outputs.push(OutputColumn { name: out_name, provenance: .ExternalParam { name: pname }, excluded: [] })
+            continue
+        }
+
+        let uses: Vec<bloodglot.resolve.ColumnUse> = []
+        let stars = bloodglot.ir.UniqueStrs.with_key(sip_key)
+        let subqueries: Vec<bloodglot.ir.RelId> = []
+        bloodglot.resolve.collect_expr_uses(store, assign.value, spec, mut uses, mut stars, mut subqueries)
+
+        let total = new_trace()
+        let unwrapped = assign.value
+        while store.expr_at(unwrapped) is .Some(.Group { inner }) { unwrapped = inner }
+        let is_direct_col = match store.expr_at(unwrapped) {
+            .Some(.Ident { .. }) | .Some(.ColumnRef { .. }) => subqueries.is_empty() && uses.len() == 1,
+            _ => false,
+        }
+
+        for column_use in uses {
+            let matches_target = if column_use.qualifier.is_empty() {
+                true
+            } else if column_use.schema.is_empty() {
+                (!alias_norm.is_empty() && column_use.qualifier == alias_norm) || column_use.qualifier == table_short
+            } else {
+                column_use.schema == schema_norm && column_use.qualifier == table_short
+            }
+            if matches_target {
+                if known_cols_opt is .Some(known_cols) && !known_cols.contains(column_use.column) {
+                    trace_add_missing(mut total, column_use.dotted())
+                } else {
+                    trace_add_origin(mut total, full_table, column_use.column)
+                    if is_direct_col { total.direct = true }
+                }
+            } else {
+                trace_add_unresolved(mut total, column_use.dotted())
+            }
+        }
+        for subquery in subqueries {
+            tracer_run(mut tracer, store, subquery, spec, mut fuel)
+            tracer_absorb_subquery(tracer, store, subquery, mut total, mut fuel)
+        }
+        let prov = if fuel.left == 0 { Provenance.Unknown } else { provenance_of(total, sip_key) }
+        outputs.push(OutputColumn { name: out_name, provenance: prov, excluded: [] })
+    }
+    outputs
+}

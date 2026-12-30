@@ -383,6 +383,19 @@ priv fn push_case_item(store: bloodglot.ir.Store, mut work: Vec<Work>, spec_idx:
     work.push(.Text { text: "CASE" })
 }
 
+/// Returns BigQuery's unparameterized type keyword when a CAST target type carries width or scale.
+priv fn bigquery_cast_type_name(dtype: bloodglot.ir.DataType) -> Option<str> {
+    match dtype {
+        .DecimalBare | .Money | .SmallMoney => .Some("NUMERIC"),
+        .Decimal { precision, scale } => .Some(
+            if scale > 9 || precision.to_u64() > 29 + scale.to_u64() { "BIGNUMERIC" } else { "NUMERIC" }
+        ),
+        .Varchar { .. } | .NationalVarchar { .. } | .NationalChar { .. } | .Char { .. } => .Some("STRING"),
+        .Varbinary { .. } => .Some("BYTES"),
+        _ => .None,
+    }
+}
+
 /// Pushes a CAST or TRY_CAST expression, applying dialect-specific cast rules.
 priv fn push_cast_item(
     store: bloodglot.ir.Store,
@@ -438,7 +451,11 @@ priv fn push_cast_item(
         "CAST("
     }
     work.push(.Text { text: ")" })
-    work.push(.DataType { id: target_type })
+    if spec.kind == .BigQuery && store.type_at(target_type) is .Some(dt) && bigquery_cast_type_name(dt) is .Some(bq_name) {
+        work.push(.Text { text: bq_name })
+    } else {
+        work.push(.DataType { id: target_type })
+    }
     work.push(.Text { text: " AS " })
     work.push(.Expr { id: expr, parent_prec: 0 })
     work.push(.Text { text: cast_open })

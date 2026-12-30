@@ -1,0 +1,399 @@
+/// Parsing helpers for single-table UPDATE, DELETE FROM, and column-level ALTER TABLE statements.
+namespace bloodglot.syntax
+
+/// Reports whether an uppercase keyword terminates an implicit target alias in UPDATE or DELETE.
+priv fn is_dml_stop_keyword(upper: view str) -> bool {
+    match upper {
+        "SET" | "WHERE" | "FROM" | "USING" | "JOIN" | "INNER" | "LEFT" | "RIGHT"
+        | "FULL" | "CROSS" | "SEMI" | "ANTI" | "OUTER" | "NATURAL" | "RETURNING"
+        | "OUTPUT" | "LIMIT" | "ORDER" | "OPTION" | "WITH" | "ONLY" => true,
+        _ => false,
+    }
+}
+
+/// Parses a 1-to-3-part DML target table name and optional `[AS] alias`.
+priv fn parse_dml_target_with_alias(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.TableScanSpec> {
+    let .Some(target) = parse_target_name(mut state, mut store, source, tokens) else { return .None }
+    let tok = peek(state, tokens)
+    if token_is_keyword(source, tok, "AS") {
+        if !bloodglot.dialect.supports_dml_target_alias(state.spec.kind) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support table aliases on UPDATE or DELETE")
+            return .None
+        }
+        state.cursor += 1
+        let .Some((alias_sym, alias_q, _)) = parse_name(mut state, mut store, source, tokens, .Relation) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected table alias after AS")
+            return .None
+        }
+        target.alias = alias_sym
+        target.alias_quoted = alias_q
+        return .Some(target)
+    }
+
+    if !ends_statement(state, source, tokens) {
+        let upper = token_upper(source, tok)
+        if !is_dml_stop_keyword(upper) && can_be_implicit_alias(source, tok, state.spec) {
+            if !bloodglot.dialect.supports_dml_target_alias(state.spec.kind) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support table aliases on UPDATE or DELETE")
+                return .None
+            }
+            let .Some((alias_sym, alias_q, _)) = parse_name(mut state, mut store, source, tokens, .Relation) else {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected table alias")
+                return .None
+            }
+            target.alias = alias_sym
+            target.alias_quoted = alias_q
+        }
+    }
+    .Some(target)
+}
+
+/// Parses a single-table `DELETE FROM target [[AS] alias] [WHERE pred]` statement.
+priv fn parse_delete_stmt(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.StmtId> {
+    let start_tok = peek(state, tokens)
+    state.cursor += 1
+    if !token_is_keyword(source, peek(state, tokens), "FROM") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "DELETE without FROM is not modeled")
+        return .None
+    }
+    state.cursor += 1
+    if token_is_keyword(source, peek(state, tokens), "ONLY") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "DELETE FROM ONLY is not modeled")
+        return .None
+    }
+
+    let .Some(target) = parse_dml_target_with_alias(mut state, mut store, source, tokens) else { return .None }
+    let predicate = bloodglot.ir.EXPR_NONE
+    if token_is_keyword(source, peek(state, tokens), "WHERE") {
+        state.cursor += 1
+        if token_is_keyword(source, peek(state, tokens), "CURRENT") && token_is_keyword(source, peek_offset(state, tokens, 1), "OF") {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "WHERE CURRENT OF cursor delete is not modeled")
+            return .None
+        }
+        let .Some(pred) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return .None }
+        predicate = pred
+    }
+
+    if !ends_statement(state, source, tokens) {
+        let label = token_upper(source, peek(state, tokens))
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "DELETE clause $label is not portable across target dialects")
+        return .None
+    }
+
+    .Some(store.push_delete(
+        bloodglot.ir.DeleteSpec { target, predicate },
+        bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)
+    ))
+}
+
+/// Normalizes an interned symbol inside syntax according to dialect case-folding rules.
+priv fn syntax_norm_sym(
+    store: bloodglot.ir.Store,
+    sym: bloodglot.ir.SymId,
+    quoted: bool,
+    spec: bloodglot.dialect.Spec,
+) -> str {
+    let .Some(raw) = store.interner.resolve(sym) else { return "" }
+    if quoted && spec.quoted_ident_case_sensitive { return raw.to_owned() }
+    ascii_lower(raw)
+}
+
+/// Parses one `target_col = expr` assignment in an UPDATE SET clause.
+priv fn parse_update_assignment(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    target_tbl_norm: view str,
+    target_alias_norm: view str,
+) -> Option<bloodglot.ir.UpdateAssign> {
+    if peek(state, tokens).kind == .LParen {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "tuple assignment in UPDATE SET is not modeled")
+        return .None
+    }
+    let .Some((first_sym, first_q, first_span)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected target column name in UPDATE SET")
+        return .None
+    }
+
+    let lhs_expr = if peek(state, tokens).kind == .Dot {
+        state.cursor += 1
+        let .Some((col_sym, col_q, col_span)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name after '.' in UPDATE SET")
+            return .None
+        }
+        if peek(state, tokens).kind == .Dot || peek(state, tokens).kind == .LBracket {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "nested field or subscript assignment in UPDATE SET is not modeled")
+            return .None
+        }
+        let qual_norm = syntax_norm_sym(store, first_sym, first_q, state.spec)
+        let matches_target = if !target_alias_norm.is_empty() {
+            qual_norm == target_alias_norm || qual_norm == target_tbl_norm
+        } else {
+            qual_norm == target_tbl_norm
+        }
+        if !matches_target {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "UPDATE SET qualifier does not match target table")
+            return .None
+        }
+        store.push_col_ref(
+            bloodglot.ir.ColumnRefSpec {
+                schema: bloodglot.ir.SYM_NONE
+                schema_quoted: false
+                qualifier: first_sym
+                qualifier_quoted: first_q
+                column: col_sym
+                column_quoted: col_q
+            },
+            bloodglot.ir.Span.new(first_span.start, col_span.end)
+        )
+    } else if peek(state, tokens).kind == .LBracket {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "subscript assignment in UPDATE SET is not modeled")
+        return .None
+    } else {
+        store.push_expr(.Ident { name: first_sym, quoted: first_q }, first_span)
+    }
+
+    if peek(state, tokens).kind != .Eq {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected '=' after column name in UPDATE SET")
+        return .None
+    }
+    state.cursor += 1
+
+    let after_val = peek_offset(state, tokens, 1)
+    if token_is_keyword(source, peek(state, tokens), "DEFAULT")
+        && (after_val.kind == .Comma || token_is_keyword(source, after_val, "WHERE") || after_val.kind == .Eof || after_val.kind == .Semicolon) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "DEFAULT value in UPDATE SET is not modeled")
+        return .None
+    }
+
+    let .Some(value) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return .None }
+    .Some(bloodglot.ir.UpdateAssign { target_col: lhs_expr, value })
+}
+
+/// Parses a single-table `UPDATE target [[AS] alias] SET col = expr, ... [WHERE pred]` statement.
+priv fn parse_update_stmt(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.StmtId> {
+    let start_tok = peek(state, tokens)
+    state.cursor += 1
+    let lead_upper = token_upper(source, peek(state, tokens))
+    if lead_upper == "ONLY" || lead_upper == "TOP" || lead_upper == "LOW_PRIORITY" || lead_upper == "IGNORE" {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "UPDATE modifier $lead_upper is not modeled")
+        return .None
+    }
+
+    let .Some(target) = parse_dml_target_with_alias(mut state, mut store, source, tokens) else { return .None }
+    if !token_is_keyword(source, peek(state, tokens), "SET") {
+        let cur = peek(state, tokens)
+        let cur_upper = token_upper(source, cur)
+        if cur.kind == .Comma || cur_upper == "FROM" || is_join_start_keyword(cur_upper) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "multi-table UPDATE is not portable across target dialects")
+        } else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected SET in UPDATE statement")
+        }
+        return .None
+    }
+    state.cursor += 1
+
+    let target_tbl_norm = syntax_norm_sym(store, target.table, target.table_quoted, state.spec)
+    let target_alias_norm = syntax_norm_sym(store, target.alias, target.alias_quoted, state.spec)
+    let assigns: Vec<bloodglot.ir.UpdateAssign> = []
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let .Some(assign) = parse_update_assignment(mut state, mut store, source, tokens, target_tbl_norm, target_alias_norm) else {
+            return .None
+        }
+        assigns.push(assign)
+        if peek(state, tokens).kind == .Comma {
+            state.cursor += 1
+        } else {
+            break
+        }
+    }
+
+    let predicate = bloodglot.ir.EXPR_NONE
+    if token_is_keyword(source, peek(state, tokens), "WHERE") {
+        state.cursor += 1
+        if token_is_keyword(source, peek(state, tokens), "CURRENT") && token_is_keyword(source, peek_offset(state, tokens, 1), "OF") {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "WHERE CURRENT OF cursor update is not modeled")
+            return .None
+        }
+        let .Some(pred) = parse_expr_bp(mut state, mut store, source, tokens, 0, 1) else { return .None }
+        predicate = pred
+    }
+
+    if !ends_statement(state, source, tokens) {
+        let label = token_upper(source, peek(state, tokens))
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "UPDATE clause $label is not portable across target dialects")
+        return .None
+    }
+
+    .Some(store.push_update(
+        bloodglot.ir.UpdateSpec {
+            target
+            assignments: store.push_update_assigns(assigns)
+            predicate
+        },
+        bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)
+    ))
+}
+
+/// Reports whether the cursor begins an `ALTER TABLE` statement on a dialect supporting column evolution.
+priv fn alter_table_header_at(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    token_is_keyword(source, peek(state, tokens), "ALTER")
+        && token_is_keyword(source, peek_offset(state, tokens, 1), "TABLE")
+        && bloodglot.dialect.supports_alter_table_column(state.spec.kind)
+}
+
+/// Reports whether an unquoted uppercase word names a non-column DDL object in ALTER TABLE ADD/DROP/RENAME.
+priv fn is_alter_non_column_object(upper: view str) -> bool {
+    match upper {
+        "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK" | "INDEX" | "KEY"
+        | "FULLTEXT" | "SPATIAL" | "PARTITION" | "PERIOD" | "ROW" | "SEARCH"
+        | "COLUMNS" | "CLUSTERING" | "PROJECTION" | "DEFAULT" | "NOT" | "MASKING" => true,
+        _ => false,
+    }
+}
+
+/// Parses column-level `ALTER TABLE [IF EXISTS] target ADD | DROP | RENAME [COLUMN] ...` statements.
+priv fn parse_alter_table_stmt(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<bloodglot.ir.StmtId> {
+    let start_tok = peek(state, tokens)
+    state.cursor += 2
+    if token_is_keyword(source, peek(state, tokens), "ONLY") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ALTER TABLE ONLY is not modeled")
+        return .None
+    }
+
+    let if_exists = false
+    if token_is_keyword(source, peek(state, tokens), "IF") && token_is_keyword(source, peek_offset(state, tokens, 1), "EXISTS") {
+        if_exists = true
+        state.cursor += 2
+    }
+
+    let .Some(target) = parse_target_name(mut state, mut store, source, tokens) else { return .None }
+    let action_tok = peek(state, tokens)
+
+    if token_is_keyword(source, action_tok, "ADD") {
+        state.cursor += 1
+        let has_col_kw = token_is_keyword(source, peek(state, tokens), "COLUMN")
+        if has_col_kw { state.cursor += 1 }
+        if has_if_not_exists(source, tokens, state.cursor) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ALTER TABLE ADD COLUMN IF NOT EXISTS is not portable")
+            return .None
+        }
+        let next = peek(state, tokens)
+        if !has_col_kw && (next.kind == .LParen || (next.kind == .Ident && is_alter_non_column_object(token_upper(source, next)))) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ALTER TABLE ADD non-column or multi-column clause is not modeled")
+            return .None
+        }
+        let .Some(col_def) = parse_column_def(mut state, mut store, source, tokens) else { return .None }
+        if !ends_statement(state, source, tokens) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "trailing ALTER TABLE ADD COLUMN clause is not modeled")
+            return .None
+        }
+        let col_idx = store.push_column_def_one(col_def)
+        return .Some(store.push_alter_table(
+            bloodglot.ir.AlterTableSpec { if_exists, target, action: .AddColumn { column_def_idx: col_idx } },
+            bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)
+        ))
+    }
+
+    if token_is_keyword(source, action_tok, "DROP") {
+        state.cursor += 1
+        let has_col_kw = token_is_keyword(source, peek(state, tokens), "COLUMN")
+        if has_col_kw { state.cursor += 1 }
+        let next = peek(state, tokens)
+        if !has_col_kw && next.kind == .Ident && is_alter_non_column_object(token_upper(source, next)) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ALTER TABLE DROP non-column object is not modeled")
+            return .None
+        }
+        let col_if_exists = false
+        if token_is_keyword(source, peek(state, tokens), "IF") && token_is_keyword(source, peek_offset(state, tokens, 1), "EXISTS") {
+            if !has_col_kw {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ALTER TABLE DROP IF EXISTS without COLUMN is not portable")
+                return .None
+            }
+            col_if_exists = true
+            state.cursor += 2
+        }
+        let .Some((col_name, col_quoted, _)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column name after ALTER TABLE DROP")
+            return .None
+        }
+        if !ends_statement(state, source, tokens) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "trailing ALTER TABLE DROP COLUMN modifier is not modeled")
+            return .None
+        }
+        return .Some(store.push_alter_table(
+            bloodglot.ir.AlterTableSpec {
+                if_exists
+                target
+                action: .DropColumn { name: col_name, quoted: col_quoted, if_exists: col_if_exists }
+            },
+            bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)
+        ))
+    }
+
+    if token_is_keyword(source, action_tok, "RENAME") {
+        state.cursor += 1
+        if token_is_keyword(source, peek(state, tokens), "TO") {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ALTER TABLE RENAME TO table rename is not modeled")
+            return .None
+        }
+        let has_col_kw = token_is_keyword(source, peek(state, tokens), "COLUMN")
+        if has_col_kw { state.cursor += 1 }
+        let next = peek(state, tokens)
+        if !has_col_kw && next.kind == .Ident && is_alter_non_column_object(token_upper(source, next)) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ALTER TABLE RENAME non-column object is not modeled")
+            return .None
+        }
+        let .Some((old_name, old_quoted, _)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected old column name in ALTER TABLE RENAME")
+            return .None
+        }
+        if !token_is_keyword(source, peek(state, tokens), "TO") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected TO in ALTER TABLE RENAME COLUMN")
+            return .None
+        }
+        state.cursor += 1
+        let .Some((new_name, new_quoted, _)) = parse_name(mut state, mut store, source, tokens, .Column) else {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected new column name after TO in ALTER TABLE RENAME")
+            return .None
+        }
+        if !ends_statement(state, source, tokens) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "trailing ALTER TABLE RENAME COLUMN modifier is not modeled")
+            return .None
+        }
+        return .Some(store.push_alter_table(
+            bloodglot.ir.AlterTableSpec {
+                if_exists
+                target
+                action: .RenameColumn { old_name, old_quoted, new_name, new_quoted }
+            },
+            bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)
+        ))
+    }
+
+    let label = token_upper(source, action_tok)
+    fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ALTER TABLE action $label is not modeled")
+    .None
+}

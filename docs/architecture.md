@@ -12,19 +12,19 @@ In Blood, `caps` in `package.blood` lists the host operating-system permissions 
 | `bloodglot.dialect` | `pkg/dialect` | `caps: []` | Declarative dialect specifications and function alias tables |
 | `bloodglot.syntax` | `pkg/syntax` | `caps: []` | Structure-of-arrays byte lexer (`Token.SoA`) and bounded-depth Pratt SQL parser |
 | `bloodglot.frontend.datastage` | `pkg/frontend/datastage` | `caps: []` | DataStage expression parser (`Trim` options, substring slices, `#Param#` bindings, scope precedence) |
-| `bloodglot.frontend.m_query` | `pkg/frontend/m_query` | `caps: []` | Power Query M scalar parser (null-safe equality, ties-to-even rounding, `#"Name"` identifiers, `let ... in`) |
+| `bloodglot.frontend.m_query` | `pkg/frontend/m_query` | `caps: []` | Power Query M scalar and relational query-folding parser (`Table.*`, `meta`, null-safe equality, ties-to-even rounding, connector stages) |
 | `bloodglot.frontend.atl` | `pkg/frontend/atl` | `caps: []` | SAP Data Services ATL parser (condition-pair `decode`, zero-index `substr`, `$G_*` variables, `lookup_ext` stages) |
 | `bloodglot.frontend.informatica` | `pkg/frontend/informatica` | `caps: []` | Informatica PowerCenter parser (`DECODE`, `IIF`, `$$` parameters, session variables, `:LKP` lookup stages) |
 | `bloodglot.frontend.ssis` | `pkg/frontend/ssis` | `caps: []` | SSIS expression parser (`DT_*` casts, `@[User::Name]` variables, typed `+` and `/` disambiguation) |
-| `bloodglot.frontend.dax` | `pkg/frontend/dax` | `caps: []` | Power BI DAX scalar parser (BLANK coercion, `VAR ... RETURN`, `CALCULATE` and `RELATED` stages) |
-| `bloodglot.frontend.abap` | `pkg/frontend/abap` | `caps: []` | SAP ABAP and BW field routine parser (ALPHA conversion exits, string templates, `SELECT SINGLE` stages) |
+| `bloodglot.frontend.dax` | `pkg/frontend/dax` | `caps: []` | Power BI DAX scalar, iterator, and filter-context staging parser (BLANK coercion, `VAR ... RETURN`, `CALCULATE`, `SUMX`, and `RELATED` stages) |
+| `bloodglot.frontend.abap` | `pkg/frontend/abap` | `caps: []` | SAP ABAP whole-unit OpenSQL splitter and BW field routine parser (ALPHA conversion exits, string templates, `SELECT SINGLE` stages) |
 | `bloodglot.resolve` | `pkg/resolve` | `caps: []` | Bottom-up `ScopeGraph` separating physical base tables from CTEs, subqueries, and table functions |
 | `bloodglot.lineage` | `pkg/lineage` | `caps: []` | Output column lineage across CTEs, joins, subqueries, and set operations, plus row-filtering column extraction |
 | `bloodglot.rewrite` | `pkg/rewrite` | `caps: []` | Cross-dialect lowering passes bounded by `OutputBudget` |
 | `bloodglot.emit` | `pkg/emit` | `caps: []` | Iterative read-only SQL emitter writing into reusable `std.bytes.Bytes` buffers |
-| `bloodglot.pipeline` | `pkg/pipeline` | `caps: []` | Compilation entrypoints shared by the CLI, C shared library, and WebAssembly module |
+| `bloodglot.pipeline` | `pkg/pipeline` | `caps: []` | Compilation entrypoints and sequential multi-statement `CatalogEnv` DDL propagation shared by the CLI, C shared library, and WebAssembly module |
 | `bloodglot.cabi` | `pkg/cabi` | `caps: []` (`ffi: bloodglot_*`) | C11 shared library (`libbloodglot.so`, `bloodglot.h`) and WebAssembly (`bloodglot.wasm`) entrypoints |
-| `bloodglot.cli` | `pkg/cli` | `caps: [.Fs, .Stdio, .Env, .Random]` | Command-line binary (`transpile`, `lineage`, `fingerprint`, `batch`, `languages`) |
+| `bloodglot.cli` | `pkg/cli` | `caps: [.Fs, .Stdio, .Env, .Random]` | Command-line binary (`transpile`, `lineage`, `fingerprint`, `batch`, `languages`) with file (`-f`) and recursive directory (`--dir`) scanning |
 
 ## Design Notes
 

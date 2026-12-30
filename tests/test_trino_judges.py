@@ -36,11 +36,11 @@ from test_corpus_truth_vectors import (
 from test_corpus_truth_vectors import _evaluate_batch as _evaluate_vectors
 from test_databricks_e4_judges import _known_defect_parameters
 from test_external_judges import (
+    TPC_DATE_COLUMN_TYPES,
     _evaluate_batch,
     _read_tpc_queries,
     _statement_payload,
 )
-from test_modern_targets_judges import TPC_DATE_COLUMN_TYPES
 
 SNAPSHOT = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
 VECTOR_RESULTS = SNAPSHOT["vectors"]["results"]

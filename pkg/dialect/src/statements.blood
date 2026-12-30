@@ -42,10 +42,10 @@ pub fn supports_temp_table(kind: Kind) -> bool {
     }
 }
 
-/// Reports whether a target dialect safely executes CREATE TEMPORARY TABLE DDL.
+/// Reports whether a target dialect safely executes standalone CREATE TEMPORARY TABLE DDL.
 pub fn supports_temp_table_target(kind: Kind) -> bool {
     match kind {
-        .Trino | .Databricks | .Spark | .Hive | .TSql | .Db2 | .SapOpenSql => false,
+        .Trino | .BigQuery | .Databricks | .Spark | .Hive | .TSql | .Db2 | .SapOpenSql => false,
         _ => true,
     }
 }
@@ -81,10 +81,102 @@ pub fn supports_table_constraints_source(kind: Kind) -> bool {
     kind != .Trino && kind != .SapOpenSql
 }
 
-/// Reports whether a target dialect enforces PRIMARY KEY and UNIQUE table constraints.
-pub fn supports_enforced_table_constraints(kind: Kind) -> bool {
-    match kind {
+/// Reports whether a dialect accepts standard PRIMARY KEY and UNIQUE DDL without enforcing it.
+priv fn has_informational_keys(kind: Kind) -> bool {
+    kind == .Snowflake || kind == .Redshift || kind == .Netezza
+}
+
+/// Reports whether PRIMARY KEY and UNIQUE constraints keep their meaning between two dialects.
+pub fn preserves_key_constraints(source: Kind, target: Kind) -> bool {
+    match target {
         .Trino | .BigQuery | .Databricks | .Spark | .Hive | .ClickHouse | .SapOpenSql => false,
+        _ => !has_informational_keys(target) || has_informational_keys(source),
+    }
+}
+
+/// Reports whether a target dialect supports standard FOREIGN KEY / REFERENCES DDL without NOT ENFORCED modifiers.
+pub fn supports_foreign_key_target(kind: Kind) -> bool {
+    match kind {
+        .Postgres | .Snowflake | .Databricks | .DuckDb | .TSql | .MySQL | .SQLite | .Oracle | .Redshift | .Db2 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a target dialect supports a given FOREIGN KEY ON DELETE / ON UPDATE action.
+pub fn supports_referential_action_target(kind: Kind, action: bloodglot.ir.ReferentialAction) -> bool {
+    if !supports_foreign_key_target(kind) { return false }
+    match action {
+        .Unspecified | .NoAction => true,
+        .Restrict => match kind {
+            .Postgres | .Snowflake | .DuckDb | .MySQL | .SQLite | .Db2 => true,
+            _ => false,
+        },
+        .Cascade | .SetNull | .SetDefault => match kind {
+            .Postgres | .Snowflake | .TSql | .MySQL | .SQLite | .Oracle | .Redshift | .Db2 => true,
+            _ => false,
+        },
+    }
+}
+
+/// Reports whether a source dialect accepts CHECK (...) constraints in CREATE TABLE DDL.
+pub fn supports_check_constraint_source(kind: Kind) -> bool {
+    match kind {
+        .Trino | .BigQuery | .SapOpenSql => false,
+        _ => true,
+    }
+}
+
+/// Reports whether a target dialect supports inline or table-level CHECK (...) constraints in CREATE TABLE DDL.
+pub fn supports_check_constraint_target(kind: Kind) -> bool {
+    match kind {
+        .Postgres | .DuckDb | .TSql | .MySQL | .SQLite | .Oracle | .Db2 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a target dialect supports identity or auto-increment column DDL.
+pub fn supports_identity_target(kind: Kind) -> bool {
+    match kind {
+        .Postgres | .Snowflake | .Databricks | .TSql | .MySQL | .SQLite | .Oracle | .Redshift | .Db2 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a target dialect accepts CONSTRAINT <name> on NOT NULL column modifiers.
+pub fn supports_named_nullability_target(kind: Kind) -> bool {
+    match kind {
+        .Postgres | .DuckDb | .Snowflake | .TSql | .SQLite | .Oracle | .Db2 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a target dialect accepts CONSTRAINT <name> on DEFAULT column modifiers.
+pub fn supports_named_default_target(kind: Kind) -> bool {
+    match kind {
+        .Postgres | .DuckDb | .TSql | .SQLite | .Oracle | .Db2 => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a source dialect accepts COLLATE on CREATE TABLE column definitions.
+pub fn supports_column_collate_source(kind: Kind) -> bool {
+    kind != .Trino && kind != .SapOpenSql
+}
+
+/// Reports whether a dialect supports standard single-table UPDATE and DELETE FROM write DML.
+pub fn supports_dml_write(kind: Kind) -> bool {
+    kind != .SapOpenSql && kind != .ClickHouse
+}
+
+/// Reports whether a target dialect accepts a table alias on single-table UPDATE and DELETE FROM statements.
+pub fn supports_dml_target_alias(kind: Kind) -> bool {
+    kind != .Trino
+}
+
+/// Reports whether a dialect supports column-level ALTER TABLE ADD/DROP/RENAME COLUMN DDL.
+pub fn supports_alter_table_column(kind: Kind) -> bool {
+    match kind {
+        .TSql | .SapOpenSql | .ClickHouse | .Hive | .Teradata | .Netezza => false,
         _ => true,
     }
 }

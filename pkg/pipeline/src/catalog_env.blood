@@ -12,6 +12,7 @@ priv struct CatalogEnv {
     pub catalog: bloodglot.lineage.Catalog
     pub table_types: std.SecureMap<str, Vec<TypedColumn>>
     pub base_col_schema: std.SecureMap<str, bloodglot.ir.DataType>
+    pub altered_columns: std.SecureMap<str, Vec<str>>
     priv key: std.crypto.SipKey
 }
 
@@ -25,6 +26,7 @@ priv fn new_catalog_env(
         catalog: catalog.clone()
         table_types: std.SecureMap.with_key<str, Vec<TypedColumn>>(key)
         base_col_schema: base_col_schema.clone()
+        altered_columns: std.SecureMap.with_key<str, Vec<str>>(key)
         key
     }
 }
@@ -61,6 +63,21 @@ priv fn merge_ddl_binding(
     }
 }
 
+/// Records that unqualified type hints no longer describe a dropped or renamed column of one table.
+priv fn mark_altered_column(mut env: CatalogEnv, table_key: view str, col_lower: view str) {
+    let names = env.altered_columns.get_cloned_str(table_key) ?? []
+    if !names.contains(col_lower) { names.push(col_lower.to_owned()) }
+    env.altered_columns.insert(table_key.to_owned(), move names)
+}
+
+/// Returns the known type of a table column from its DDL or from an unqualified hint that still describes it.
+priv fn current_col_type(env: CatalogEnv, table_key: view str, col_lower: view str) -> Option<bloodglot.ir.DataType> {
+    if lookup_registered_col_type(env.table_types, table_key, col_lower) is .Some(dtype) { return .Some(dtype) }
+    let altered = env.altered_columns.get_cloned_str(table_key) ?? []
+    if altered.contains(col_lower) { return .None }
+    env.base_col_schema.get_cloned_str(col_lower)
+}
+
 /// Builds the statement-scoped column type map combining caller hints with active DDL table types.
 priv fn effective_col_schema(
     env: CatalogEnv,
@@ -68,16 +85,28 @@ priv fn effective_col_schema(
     sid: bloodglot.ir.StmtId,
     source_spec: bloodglot.dialect.Spec,
 ) -> std.SecureMap<str, bloodglot.ir.DataType> {
-    if env.table_types.is_empty() { return env.base_col_schema.clone() }
+    if env.table_types.is_empty() && env.altered_columns.is_empty() { return env.base_col_schema.clone() }
     let merged = env.base_col_schema.clone()
     let scope = bloodglot.resolve.resolve_stmt(store, sid, source_spec)
-    if scope.table_scans.is_empty() { return merged }
+    let scans = scope.table_scans.clone()
+    if store.stmt_at(sid) is .Some(.AlterTable { spec_idx }) {
+        if store.alter_table_spec_at(spec_idx) is .Some(alt) {
+            scans.push(alt.target)
+        }
+    }
+    if scans.is_empty() { return merged }
+
+    for ts in scans {
+        for name in env.altered_columns.get_cloned_str(bloodglot.resolve.scan_name(store, ts, source_spec)) ?? [] {
+            let _ = merged.remove(name)
+        }
+    }
 
     let ddl_bindings = std.SecureMap.with_key<str, bloodglot.ir.DataType>(env.key)
     let conflicts = std.SecureMap.with_key<str, bool>(env.key)
     let has_unknown_scan = false
 
-    for ts in scope.table_scans {
+    for ts in scans {
         let tkey = bloodglot.resolve.scan_name(store, ts, source_spec)
         let .Some(cols) = env.table_types.get_cloned_str(tkey) else {
             has_unknown_scan = true
@@ -99,7 +128,7 @@ priv fn effective_col_schema(
     }
 
     if !has_unknown_scan {
-        for ts in scope.table_scans {
+        for ts in scans {
             let tkey = bloodglot.resolve.scan_name(store, ts, source_spec)
             let .Some(cols) = env.table_types.get_cloned_str(tkey) else { continue }
             for tc in cols {
@@ -131,7 +160,99 @@ priv fn lookup_registered_col_type(
     .None
 }
 
-/// Updates CatalogEnv after evaluating a DDL statement (CREATE TABLE, CREATE VIEW, DROP TABLE/VIEW).
+/// Evolves CatalogEnv column order and data types for an ALTER TABLE ADD, DROP, or RENAME COLUMN statement.
+priv fn apply_alter_table_catalog(
+    mut env: CatalogEnv,
+    store: bloodglot.ir.Store,
+    alt: bloodglot.ir.AlterTableSpec,
+    source_spec: bloodglot.dialect.Spec,
+) {
+    let tkey = bloodglot.resolve.scan_name(store, alt.target, source_spec)
+    let tkey_lower = ascii_lower(tkey)
+
+    match alt.action {
+        .AddColumn { column_def_idx } => {
+            let .Some(col) = store.column_def_at(column_def_idx) else { return }
+            let norm_name = bloodglot.resolve.normalized_symbol(store, col.name, col.quoted, source_spec)
+            let col_lower = ascii_lower(norm_name)
+            if env.catalog.get_table_from_spec(store, alt.target, source_spec) is .Some(existing_cols) {
+                let updated = existing_cols
+                if !updated.contains(norm_name) {
+                    updated.push(norm_name)
+                    env.catalog.set_table_from_spec(store, alt.target, move updated, source_spec)
+                }
+            }
+            let dt = store.type_at(col.dtype) ?? .Unknown
+            let has_table = env.table_types.contains_str(tkey) || env.catalog.has_table_from_spec(store, alt.target, source_spec)
+            if has_table && !dt.needs_store() && dt != .Unknown {
+                let tcols: Vec<TypedColumn> = []
+                if env.table_types.get_cloned_str(tkey) is .Some(prev_cols) {
+                    for tc in prev_cols {
+                        if tc.name != col_lower { tcols.push(TypedColumn { name: tc.name.clone(), dtype: tc.dtype }) }
+                    }
+                }
+                tcols.push(TypedColumn { name: col_lower, dtype: dt })
+                env.table_types.insert(move tkey, move tcols)
+            }
+        },
+        .DropColumn { name, quoted, .. } => {
+            let drop_norm = bloodglot.resolve.normalized_symbol(store, name, quoted, source_spec)
+            let drop_lower = ascii_lower(drop_norm)
+            if env.catalog.get_table_from_spec(store, alt.target, source_spec) is .Some(existing_cols) {
+                let kept: Vec<str> = []
+                for c in existing_cols {
+                    if c != drop_norm { kept.push(c.clone()) }
+                }
+                if kept.is_empty() {
+                    env.catalog.remove_table_from_spec(store, alt.target, source_spec)
+                } else {
+                    env.catalog.set_table_from_spec(store, alt.target, move kept, source_spec)
+                }
+            }
+            if env.table_types.get_cloned_str(tkey) is .Some(prev_cols) {
+                let kept_types: Vec<TypedColumn> = []
+                for tc in prev_cols {
+                    if tc.name != drop_lower { kept_types.push(TypedColumn { name: tc.name.clone(), dtype: tc.dtype }) }
+                }
+                env.table_types.insert(tkey.clone(), move kept_types)
+            }
+            let _ = env.base_col_schema.remove("$tkey_lower.$drop_lower")
+            mark_altered_column(mut env, tkey, drop_lower)
+        },
+        .RenameColumn { old_name, old_quoted, new_name, new_quoted } => {
+            let old_norm = bloodglot.resolve.normalized_symbol(store, old_name, old_quoted, source_spec)
+            let new_norm = bloodglot.resolve.normalized_symbol(store, new_name, new_quoted, source_spec)
+            let old_lower = ascii_lower(old_norm)
+            let new_lower = ascii_lower(new_norm)
+            if env.catalog.get_table_from_spec(store, alt.target, source_spec) is .Some(existing_cols) {
+                let renamed: Vec<str> = []
+                for c in existing_cols {
+                    if c == old_norm { renamed.push(new_norm.clone()) } else { renamed.push(c.clone()) }
+                }
+                env.catalog.set_table_from_spec(store, alt.target, move renamed, source_spec)
+            }
+            let renamed_types: Vec<TypedColumn> = []
+            for tc in env.table_types.get_cloned_str(tkey) ?? [] {
+                if tc.name != old_lower && tc.name != new_lower {
+                    renamed_types.push(TypedColumn { name: tc.name.clone(), dtype: tc.dtype })
+                }
+            }
+            if current_col_type(env, tkey, old_lower) is .Some(dtype) {
+                renamed_types.push(TypedColumn { name: new_lower.clone(), dtype })
+            }
+            if !renamed_types.is_empty() || env.table_types.contains_str(tkey) {
+                env.table_types.insert(tkey.clone(), move renamed_types)
+            }
+            if env.base_col_schema.remove("$tkey_lower.$old_lower") is .Some(qdt) {
+                env.base_col_schema.insert("$tkey_lower.$new_lower", qdt)
+            }
+            mark_altered_column(mut env, tkey, old_lower)
+            mark_altered_column(mut env, tkey, new_lower)
+        },
+    }
+}
+
+/// Updates CatalogEnv after evaluating a DDL statement (CREATE TABLE, CREATE VIEW, DROP TABLE/VIEW, ALTER TABLE).
 priv fn apply_catalog_statement(
     mut env: CatalogEnv,
     store: bloodglot.ir.Store,
@@ -139,6 +260,12 @@ priv fn apply_catalog_statement(
     outputs: Vec<OutputSummary>,
     source_spec: bloodglot.dialect.Spec,
 ) {
+    if store.stmt_at(sid) is .Some(.AlterTable { spec_idx }) {
+        if store.alter_table_spec_at(spec_idx) is .Some(alt) {
+            apply_alter_table_catalog(mut env, store, alt, source_spec)
+        }
+        return
+    }
     let .Some(.Write { spec_idx, query }) = store.stmt_at(sid) else { return }
     let .Some(spec) = store.write_spec_at(spec_idx) else { return }
     let tkey = bloodglot.resolve.scan_name(store, spec.target, source_spec)
@@ -146,12 +273,14 @@ priv fn apply_catalog_statement(
     if spec.kind == .DropTable || spec.kind == .DropView {
         env.catalog.remove_table_from_spec(store, spec.target, source_spec)
         let _ = env.table_types.remove(tkey)
+        let _ = env.altered_columns.remove(tkey)
         return
     }
 
     let already_exists = env.catalog.has_table_from_spec(store, spec.target, source_spec)
         || env.table_types.contains_str(tkey)
     if spec.mode == .IfNotExists && already_exists { return }
+    if spec.kind == .CreateTable || spec.kind == .CreateView { let _ = env.altered_columns.remove(tkey) }
 
     if spec.kind == .CreateTable && query.is_none() && spec.column_defs.len > 0 {
         let col_names: Vec<str> = []

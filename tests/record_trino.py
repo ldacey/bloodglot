@@ -37,6 +37,7 @@ from test_corpus_truth_vectors import (
 )
 from test_corpus_truth_vectors import _evaluate_batch as _evaluate_vectors
 from test_external_judges import (
+    TPC_DATE_COLUMN_TYPES,
     _evaluate_batch,
     _is_bare_expression,
     _parse_statements,
@@ -44,7 +45,6 @@ from test_external_judges import (
     _read_tpc_queries,
     _statement_payload,
 )
-from test_modern_targets_judges import TPC_DATE_COLUMN_TYPES
 
 SNAPSHOT_PATH = Path(__file__).parent / "trino_live.json"
 DEFAULT_IMAGE = "trinodb/trino:latest"

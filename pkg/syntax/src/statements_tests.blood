@@ -59,8 +59,15 @@ test "parser keeps statements without a query on the unsupported node" {
         (.Databricks, "CREATE TABLE t LIKE u"),
         (.Databricks, "CREATE TEMPORARY VIEW v AS SELECT 1 AS a"),
         (.Databricks, "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE"),
-        (.Databricks, "UPDATE t SET a = 1"),
-        (.Databricks, "DELETE FROM t"),
+        (.Databricks, "GRANT SELECT ON TABLE t TO analyst"),
+        (.Databricks, "REVOKE SELECT ON TABLE t FROM analyst"),
+        (.Databricks, "SHOW TABLES"),
+        (.Databricks, "DESCRIBE TABLE t"),
+        (.Databricks, "EXPLAIN SELECT 1"),
+        (.Postgres, "SET search_path TO public"),
+        (.MySQL, "USE analytics"),
+        (.TSql, "DECLARE @x INT"),
+        (.Postgres, r"CREATE PROCEDURE p() LANGUAGE SQL AS $$ SELECT 1 $$"),
         (.Databricks, "INSERT INTO t DEFAULT VALUES"),
         (.Databricks, "INSERT INTO t BY NAME SELECT 1 AS a"),
         (.Databricks, "INSERT INTO t REPLACE WHERE a = 1 SELECT * FROM u"),
@@ -190,26 +197,63 @@ test "parser reads schema-carrying create table, drop, truncate, and translate" 
     assert tr_store.expr_at(expr) is .Some(.BuiltinCall { kind: .Translate, .. })
 }
 
+test "parser reads foreign keys, checks, identity, serial, charset, collate, update, delete, and alter table" {
+    let pg_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let pg_sql: str = "CREATE TABLE orders (id SERIAL CONSTRAINT nn_id NOT NULL PRIMARY KEY, parent_id INT CONSTRAINT fk_p REFERENCES customers(id) ON DELETE CASCADE, amount INT CONSTRAINT ck_amt CHECK (amount >= 0), CONSTRAINT fk_tbl FOREIGN KEY (parent_id) REFERENCES customers(id) ON UPDATE NO ACTION, CONSTRAINT ck_tbl CHECK (id > 0))"
+    let pg_out: ParseOutput = parse(pg_sql, bloodglot.dialect.spec_for(.Postgres), ParseOptions.default(), mut pg_store)
+    assert pg_out.diagnostics.is_empty() && pg_out.stmts.len() == 1 && bloodglot.ir.verify_ir(pg_store).is_ok()
+
+    let my_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let my_sql: str = "CREATE TABLE accounts (id BIGINT AUTO_INCREMENT PRIMARY KEY, code VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin)"
+    let my_out: ParseOutput = parse(my_sql, bloodglot.dialect.spec_for(.MySQL), ParseOptions.default(), mut my_store)
+    assert my_out.diagnostics.is_empty() && bloodglot.ir.verify_ir(my_store).is_ok()
+
+    let dml_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let dml_sql: str = "UPDATE s.orders AS o SET amount = o.amount + 10 WHERE o.id = 1; DELETE FROM s.orders AS o WHERE o.amount = 0; ALTER TABLE s.orders ADD COLUMN note VARCHAR; ALTER TABLE s.orders RENAME COLUMN note TO memo; ALTER TABLE s.orders DROP COLUMN memo"
+    let dml_out: ParseOutput = parse(dml_sql, bloodglot.dialect.spec_for(.Postgres), ParseOptions.default(), mut dml_store)
+    assert dml_out.diagnostics.is_empty() && dml_out.stmts.len() == 5 && bloodglot.ir.verify_ir(dml_store).is_ok()
+}
+
 test "parser fails closed on unmodeled ddl constraints, modifiers, and cascade clauses" {
     let cases: Vec<(bloodglot.dialect.Kind, str, bloodglot.ir.ReasonCode)> = [
-        (.Postgres, "CREATE TABLE t (id INT REFERENCES u(id))", .UnsupportedConstruct),
-        (.Postgres, "CREATE TABLE t (id INT CHECK (id > 0))", .UnsupportedConstruct),
-        (.Postgres, "CREATE TABLE t (id INT, FOREIGN KEY (id) REFERENCES u(id))", .UnsupportedConstruct),
-        (.Postgres, "CREATE TABLE t (id INT, CHECK (id > 0))", .UnsupportedConstruct),
-        (.Postgres, "CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY)", .UnsupportedConstruct),
         (.MySQL, "CREATE TABLE t (id INT AUTO_INCREMENT) ENGINE = InnoDB", .UnsupportedConstruct),
         (.SQLite, "CREATE TABLE t (id INT) WITHOUT ROWID", .UnsupportedConstruct),
         (.BigQuery, "CREATE TABLE t (id INT64, PRIMARY KEY (id) NOT ENFORCED)", .UnsupportedConstruct),
         (.BigQuery, "CREATE TABLE t (id INT64 OPTIONS (expiration_timestamp = '2030-01-01'))", .UnsupportedConstruct),
+        (.BigQuery, "CREATE TABLE t (id INT64 CHECK (id > 0))", .UnsupportedConstruct),
         (.Trino, "CREATE TABLE t (id INT NOT NULL)", .UnsupportedConstruct),
         (.Trino, "CREATE TEMPORARY TABLE t (id INT)", .UnsupportedConstruct),
+        (.Trino, "DELETE FROM t AS a WHERE a.id = 1", .UnsupportedConstruct),
+        (.Trino, "UPDATE t AS a SET x = 1 WHERE a.id = 1", .UnsupportedConstruct),
         (.Postgres, "DROP TABLE t CASCADE", .UnsupportedConstruct),
         (.Postgres, "DROP TABLE a, b", .UnsupportedConstruct),
         (.Postgres, "TRUNCATE TABLE t RESTART IDENTITY", .UnsupportedConstruct),
-        (.Postgres, "CREATE TABLE t (id SERIAL)", .TypeUnsupported),
         (.Postgres, "CREATE TABLE t (a INT DEFAULT (SELECT 1))", .UnsupportedConstruct),
         (.Postgres, "CREATE TABLE t (a BOOLEAN DEFAULT EXISTS (SELECT 1))", .UnsupportedConstruct),
         (.Postgres, "CREATE TABLE t (a BOOLEAN DEFAULT 1 IN (SELECT 1))", .UnsupportedConstruct),
+        (.Postgres, "CREATE TABLE t (a INT CHECK (a IN (SELECT 1)))", .UnsupportedConstruct),
+        (.Postgres, "CREATE TABLE t (a INT, FOREIGN KEY (a, b) REFERENCES u(a))", .ArityInvalid),
+        (.Postgres, "UPDATE t SET a = u.a FROM u WHERE t.id = u.id", .UnsupportedConstruct),
+        (.Postgres, "DELETE FROM t USING u WHERE t.id = u.id", .UnsupportedConstruct),
+        (.Postgres, "ALTER TABLE t RENAME TO t2", .UnsupportedConstruct),
+        (.Postgres, "ALTER TABLE t DROP CONSTRAINT pk_t", .UnsupportedConstruct),
     ]
     for (kind, sql, code) in cases { assert first_code(kind, sql) == .Some(code) }
+}
+
+test "backtick identifiers follow the quote characters of the dialect" {
+    let statements: Vec<str> = [
+        "CREATE TABLE `t` (a INT)",
+        "UPDATE `t` SET a = 1",
+        "ALTER TABLE `t` ADD COLUMN b INT",
+        "SELECT `a` FROM t",
+    ]
+    for sql in statements {
+        for kind in [bloodglot.dialect.Kind.Postgres, .Snowflake, .Trino, .TSql, .Oracle, .Redshift] {
+            assert first_code(kind, sql) == .Some(.LexInvalidChar)
+        }
+        for kind in [bloodglot.dialect.Kind.Databricks, .Spark, .MySQL, .DuckDb] {
+            assert first_code(kind, sql).is_none()
+        }
+    }
 }

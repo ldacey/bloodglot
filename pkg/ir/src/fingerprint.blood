@@ -568,6 +568,24 @@ priv fn serialize_stmt_into(
                 serialize_function_spec_into(store, spec, folding, quoted_case_sensitive, mut out)
             }
         },
+        .Update { spec_idx } => {
+            append_u32_le(mut out, 509)
+            if store.update_spec_at(spec_idx) is .Some(spec) {
+                serialize_update_spec_into(store, spec, folding, quoted_case_sensitive, mut out)
+            }
+        },
+        .Delete { spec_idx } => {
+            append_u32_le(mut out, 510)
+            if store.delete_spec_at(spec_idx) is .Some(spec) {
+                serialize_delete_spec_into(store, spec, folding, quoted_case_sensitive, mut out)
+            }
+        },
+        .AlterTable { spec_idx } => {
+            append_u32_le(mut out, 511)
+            if store.alter_table_spec_at(spec_idx) is .Some(spec) {
+                serialize_alter_table_spec_into(store, spec, folding, quoted_case_sensitive, mut out)
+            }
+        },
         .Unsupported { keyword, .. } => {
             append_u32_le(mut out, 505)
             append_symbol(mut out, store.interner, keyword, false, folding, quoted_case_sensitive)

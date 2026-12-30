@@ -974,7 +974,7 @@ def test_corpus_opensql_queries_keep_the_three_state_contract(
             assert sqlglot.parse_one(duckdb_sql, read="duckdb") is not None
         else:
             assert response["reason_code"]
-    assert statuses["compiled"] >= 175, statuses
+    assert statuses["compiled"] >= 173, statuses
 
     routine_statuses = Counter(
         abap_client.evaluate(f"{query}.")["status"] for query in queries

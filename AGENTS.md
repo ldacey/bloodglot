@@ -62,6 +62,7 @@ Preserve the strict downward dependency graph. Higher layers may import lower la
 | `try expr` wraps one error type | Narrow each layer to one error type or handle multiple errors inside `try { ... } catch { ... }`. |
 | `str.clear()` taints pure tests | Reuse `std.bytes.Bytes` with `buf.clear()` in formatting and emit loops. |
 | `std.hash.Blake3` and `std.crypto.Sha256` | Pre-alpha unaudited crypto used for deterministic AST content fingerprinting only. |
+| Hand-written helper that `std` or a dependency already has | Run `blood map --sig '<pattern>'` first and use `std` and the packages in `package.lock` (`arrow` for Arrow IPC, `std.json` for JSON layout). |
 
 ## Commits
 

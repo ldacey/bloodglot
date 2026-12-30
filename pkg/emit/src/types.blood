@@ -227,12 +227,18 @@ priv fn emit_temporal_type_into(
     .Ok(())
 }
 
-/// Emits a DDL column DataType, using table-column spellings on MySQL instead of CAST-only types.
+/// Emits a DDL column DataType, using table-column spellings on MySQL and Snowflake instead of CAST-only types.
 priv fn emit_column_type_into(
     mut out: std.bytes.Bytes,
     dtype: bloodglot.ir.DataType,
     spec: bloodglot.dialect.Spec,
 ) -> Result<(), bloodglot.ir.Diagnostic> {
+    if spec.kind == .Snowflake {
+        if dtype is .Varbinary { max_len } {
+            push_sized_type(mut out, "BINARY", max_len)
+            return .Ok(())
+        }
+    }
     if spec.kind == .MySQL {
         match dtype {
             .Bool => { out.push_str("BOOLEAN"); return .Ok(()) },

@@ -164,7 +164,10 @@ priv fn lower_m_round_even(
     if mapped.len() == 2 && get_kind(ctx.kinds, mapped[0]) == .Int && signed_int_literal(store, mapped[1]) == .Some(0) {
         return .Ok(mapped[0])
     }
-    if get_kind(ctx.kinds, mapped[0]) == .String {
+    let arg0_k = get_kind(ctx.kinds, mapped[0])
+    if ctx.opts.target_dialect == .BigQuery {
+        mapped[0] = ensure_cast(mut store, mapped[0], .Native { name: store.interner.intern("BIGNUMERIC") }, span, mut ctx.weights)?
+    } else if arg0_k == .String {
         mapped[0] = ensure_cast(mut store, mapped[0], .Decimal { precision: 38, scale: 10 }, span, mut ctx.weights)?
     }
     if !supports_round_even(ctx.opts.target_dialect) {

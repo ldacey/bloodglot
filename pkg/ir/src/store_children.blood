@@ -246,13 +246,27 @@ priv fn push_combined_children(store: Store, vertex: u64, expr_count: u64, mut o
     push_rel_children(store, node, expr_count, mut out)
 }
 
-/// Collects the default and comment expressions of every column definition in a range.
+/// Collects the default, check, and comment expressions of every column definition in a range.
 pub fn Store.collect_column_def_exprs(store: Store, defs: ListRange, mut out: Vec<ExprId>) {
     let start = defs.start.to_u64()
     for offset in 0..defs.len.to_u64() {
         let col = store.column_defs[start + offset]
         if !col.default_expr.is_none() { out.push(col.default_expr) }
+        let ck_start = col.checks.start.to_u64()
+        for ck_off in 0..col.checks.len.to_u64() {
+            let ck = store.column_checks[ck_start + ck_off]
+            if !ck.expr.is_none() { out.push(ck.expr) }
+        }
         if !col.comment.is_none() { out.push(col.comment) }
+    }
+}
+
+/// Collects the CHECK expressions of every table-level constraint in a range.
+pub fn Store.collect_table_constraint_exprs(store: Store, constraints: ListRange, mut out: Vec<ExprId>) {
+    let start = constraints.start.to_u64()
+    for offset in 0..constraints.len.to_u64() {
+        let tc = store.table_constraints[start + offset]
+        if !tc.check_expr.is_none() { out.push(tc.check_expr) }
     }
 }
 

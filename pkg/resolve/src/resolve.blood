@@ -602,6 +602,67 @@ priv fn resolve_expr_scope(
     }
 }
 
+/// Resolves physical tables, alias bindings, and column references for single-table UPDATE or DELETE statements.
+priv fn resolve_dml_scope(
+    store: bloodglot.ir.Store,
+    target: bloodglot.ir.TableScanSpec,
+    exprs: [bloodglot.ir.ExprId],
+    spec: bloodglot.dialect.Spec,
+) -> ScopeGraph {
+    let key = store.sip_key()
+    let physical_tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let table_scans: Vec<bloodglot.ir.TableScanSpec> = [target]
+    let cte_names = bloodglot.ir.UniqueStrs.with_key(key)
+    let alias_to_table = std.SecureMap.with_key<str, str>(key)
+    let used_columns = bloodglot.ir.UniqueStrs.with_key(key)
+    let star_tables = bloodglot.ir.UniqueStrs.with_key(key)
+    let subqueries: Vec<bloodglot.ir.RelId> = []
+
+    let full_name = format_table_name(store, target, spec)
+    let _ = physical_tables.push(full_name)
+    let table_text = normalized_symbol(store, target.table, target.table_quoted, spec)
+    if store.interner.resolve(target.alias) is .Some(a) {
+        let anorm = normalize_ident_for_spec(a, target.alias_quoted, spec)
+        if !alias_to_table.contains_str(anorm) {
+            alias_to_table.insert(anorm, full_name.clone())
+        }
+    }
+    if !table_text.is_empty() && !alias_to_table.contains_str(table_text) {
+        alias_to_table.insert(table_text, full_name)
+    }
+
+    for expr in exprs {
+        if !expr.is_none() {
+            collect_expr_columns_for_spec(store, expr, spec, mut used_columns, mut star_tables, mut subqueries)
+        }
+    }
+    for sub_rel in subqueries {
+        let sub_scope = resolve_rel(store, sub_rel, spec)
+        physical_tables.extend(sub_scope.physical_tables)
+        for ts in sub_scope.table_scans { table_scans.push(ts) }
+        cte_names.extend(sub_scope.cte_names)
+        used_columns.extend(sub_scope.used_columns)
+        star_tables.extend(sub_scope.star_tables)
+    }
+
+    let out_physical = physical_tables.into_vec()
+    let out_ctes = cte_names.into_vec()
+    let out_used = used_columns.into_vec()
+    let out_stars = star_tables.into_vec()
+    out_physical.sort()
+    out_ctes.sort()
+    out_used.sort()
+    out_stars.sort()
+    ScopeGraph {
+        physical_tables: out_physical
+        table_scans
+        cte_names: out_ctes
+        alias_to_table
+        used_columns: out_used
+        star_tables: out_stars
+    }
+}
+
 /// Resolves scopes, physical tables, and column references for any statement root.
 pub fn resolve_stmt(
     store: bloodglot.ir.Store,
@@ -612,6 +673,21 @@ pub fn resolve_stmt(
     let .Some(stmt) = store.stmt_at(stmt_id) else { return empty_scope(key) }
     match stmt {
         .Query { rel } | .TableFragment { rel } | .Write { query: rel, .. } => resolve_rel(store, rel, spec),
+        .Update { spec_idx } => {
+            let .Some(upd) = store.update_spec_at(spec_idx) else { return empty_scope(key) }
+            let exprs: Vec<bloodglot.ir.ExprId> = []
+            let start = upd.assignments.start.to_u64()
+            for offset in 0..upd.assignments.len.to_u64() {
+                exprs.push(store.update_assigns[start + offset].value)
+            }
+            if !upd.predicate.is_none() { exprs.push(upd.predicate) }
+            resolve_dml_scope(store, upd.target, exprs, spec)
+        },
+        .Delete { spec_idx } => {
+            let .Some(del) = store.delete_spec_at(spec_idx) else { return empty_scope(key) }
+            let exprs: Vec<bloodglot.ir.ExprId> = if del.predicate.is_none() { [] } else { [del.predicate] }
+            resolve_dml_scope(store, del.target, exprs, spec)
+        },
         .CreateFunction { spec_idx } => {
             let .Some(fn_spec) = store.function_spec_at(spec_idx) else { return empty_scope(key) }
             let (params, func_name) = function_param_scope(store, fn_spec, spec)

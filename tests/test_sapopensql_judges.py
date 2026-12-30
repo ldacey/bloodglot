@@ -279,7 +279,7 @@ def test_unstripped_corpus_sweep_across_all_seven_targets(
                 "lex_unterminated",
             }, (target_dialect, code, response["diagnostics"], query)
 
-    assert statuses["compiled"] >= 177, (target_dialect, statuses, reasons)
+    assert statuses["compiled"] >= 175, (target_dialect, statuses, reasons)
 
 
 def test_projection_width_judge_rejects_a_lost_column(sap_client: OpenSqlBatchClient) -> None:

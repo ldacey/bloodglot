@@ -12,8 +12,8 @@ bloodglot --version | -V | version
 
 ### Input Resolution
 
-- For `transpile`, `lineage`, and `fingerprint`, Bloodglot compiles the positional `[input]` argument when present. If no positional argument is supplied, Bloodglot reads the entire input from `stdin`.
-- For `batch` (alias `batch-eval`), JSON Lines is the default wire format without requiring `--jsonl`: Bloodglot reads newline-delimited UTF-8 JSON objects from `stdin`, skips blank or whitespace-only lines, and writes one compact JSON object line per non-empty input line to `stdout` (or to `--out <path>`). Passing `--jsonl` is accepted as a backward-compatible no-op.
+- For `transpile`, `lineage`, and `fingerprint`, Bloodglot reads `-f <path>` / `--file <path>` when passed (`-` reads `stdin`), or compiles the positional `[input]` argument when present. If neither `--file` nor a positional argument is supplied, Bloodglot reads the entire input from `stdin`. When `--from` is omitted with `--file <path>`, Bloodglot infers `(source_lang, mode)` from `.sql` (`duckdb`, `stmt`), `.pq` or `.m` (`m_query`, `stmt`), `.dax` (`dax`, `expr`), and `.abap` (`abap`, `stmt`).
+- For `batch` (alias `batch-eval`), passing `-f` / `--file <path>`, `--dir <path>`, or positional file and directory paths scans regular `.sql`, `.pq`, `.m`, `.dax`, and `.abap` files in deterministic lexicographic order (skipping hidden folders, build directories, and multi-object container archives such as `.atl`, `.dsx`, `.dtsx`, `.xml`, `.pbix`, and `.zip`) and emits either JSON Lines or Arrow IPC (`--ipc`). Without file or directory arguments, JSON Lines is the default `stdin` wire format without requiring `--jsonl`: Bloodglot reads newline-delimited UTF-8 JSON objects from `stdin`, skips blank or whitespace-only lines, and writes one compact JSON object line per non-empty input line to `stdout` (or to `--out <path>`). Passing `--jsonl` is accepted as a backward-compatible no-op.
 - For `batch --ipc` (alias `batch-eval --ipc`), Bloodglot reads an Apache Arrow IPC stream from `stdin` and writes the selected flat Arrow IPC output table to `stdout` by default (`--out -`) or to `--out <path>`. Input streams must include a `text` or `expression` column (so `bloodpbi` `expressions` streams pipe directly without renaming) and may include `id`, `source_lang`, `mode`, `target_dialect`, `column_types` (or `column_types_json`), `schemas` (or `schemas_json`), `params` (or `params_json`), and `secret_params` (or `secret_params_json`). Malformed JSON metadata cells fail closed on that row with `reason_code = "invalid_request"`.
 
 ### Subcommands and Exit Codes
@@ -35,7 +35,9 @@ Passing `--help` or `-h` after any subcommand prints the help text and exits `0`
 
 | Flag | Applies To | Default | Behavior |
 |---|---|---|---|
-| `--from <name>` | `transpile`, `lineage`, `fingerprint` | `duckdb` | Sets the source SQL dialect or Tier 3 expression frontend name (case-insensitive). Alias: `--lang <name>`. |
+| `-f <path>`, `--file <path>` | `transpile`, `lineage`, `fingerprint`, `batch` | Off | Reads input from `<path>` (`-` for `stdin`; repeatable on `batch`). Infers `(source_lang, mode)` from `.sql`, `.pq`, `.m`, `.dax`, and `.abap` when `--from` is omitted. |
+| `--dir <path>` | `batch` | Off | Recursively scans `<path>` in deterministic lexicographic order for `.sql`, `.pq`, `.m`, `.dax`, and `.abap` source files (repeatable). |
+| `--from <name>` | `transpile`, `lineage`, `fingerprint`, `batch` | `duckdb` (or inferred from file extension) | Sets the source SQL dialect or Tier 3 expression frontend name (case-insensitive). Alias: `--lang <name>`. |
 | `--to <dialect>` | `transpile`, `lineage`, `fingerprint`, `batch` | Tier 1 source dialect or `duckdb` for `lineage` without `--to`, and `duckdb` elsewhere | Sets the target SQL dialect (case-insensitive). Default supported targets are `databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, and `bigquery`. Source-only SQL dialects fail closed with `unsupported_dialect` unless `--allow-unverified-target` is passed. Passing a Tier 3 expression frontend fails with `error: source-only expression frontend cannot be a target dialect: <name>` and exit code `1`. |
 | `--allow-unverified-target` | `transpile`, `lineage`, `fingerprint`, `batch` | `false` | Permits SQL emission to the 11 source-only SQL dialects (`tsql`, `oracle`, `teradata`, `sapopensql`, `redshift`, `db2`, `mysql`, `hive`, `clickhouse`, `sqlite`, `netezza`) instead of failing closed with `unsupported_dialect`. |
 | `--expr` | `transpile`, `lineage`, `fingerprint` | Statement mode (`stmt`) | Parses input as an expression fragment (`mode = "expr"`). Required for Tier 3 expression frontends and scalar SQL expression fragments. |
@@ -117,7 +119,7 @@ The native shared library (`build/libbloodglot.so` with `build/bloodglot.h`) and
 
 | Field | Type | Values and Description |
 |---|---|---|
-| `kind` | string | `"query"`, `"create_view"`, `"create_table"`, `"insert_into"`, `"insert_overwrite"`, `"create_schema"`, `"create_database"`, `"create_function"`, `"expression"`, `"type"`, `"table"`, or `"unsupported"`. |
+| `kind` | string | `"query"`, `"create_view"`, `"create_table"`, `"drop_table"`, `"drop_view"`, `"truncate_table"`, `"alter_table"`, `"insert_into"`, `"insert_overwrite"`, `"update"`, `"delete"`, `"create_schema"`, `"create_database"`, `"create_function"`, `"expression"`, `"type"`, `"table"`, or `"unsupported"`. |
 | `target` | string | Normalized target object name for write, namespace, or function DDL statements, or `""` for read queries and fragments. |
 | `status` | string | Per-statement compilation status: `"compiled"`, `"needs_stage"`, or `"failed_closed"`. |
 | `reason_code` | string | Primary `ReasonCode` string for the statement (`""` when `"compiled"`). |

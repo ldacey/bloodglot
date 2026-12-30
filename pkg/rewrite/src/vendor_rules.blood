@@ -161,8 +161,13 @@ priv fn align_float_ties(
     }
     if source_ties_even && kind == .Float && !target_ties_even {
         if is_spark_family(opts.target_dialect) || opts.target_dialect == .BigQuery {
+            let subject = if opts.target_dialect == .BigQuery {
+                ensure_cast(mut store, expr, .Native { name: store.interner.intern("BIGNUMERIC") }, span, mut weights)?
+            } else {
+                expr
+            }
             let zero = push_int(mut store, 0, span)?
-            return push_builtin(mut store, .Bround, [expr, zero], kind, span, mut weights, mut kinds)
+            return push_builtin(mut store, .Bround, [subject, zero], kind, span, mut weights, mut kinds)
         }
         return .Err(rejection(.UnsupportedConstruct, span, "cast of floating-point value to integer rounds ties to the even integer on source dialect"))
     }

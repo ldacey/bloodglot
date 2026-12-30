@@ -51,6 +51,17 @@ pub fn Catalog.has_table_from_spec(
     catalog.tables.contains_str(key)
 }
 
+/// Returns the registered ordered normalized column names for target, if present.
+pub fn Catalog.get_table_from_spec(
+    catalog: Catalog,
+    store: bloodglot.ir.Store,
+    target: bloodglot.ir.TableScanSpec,
+    spec: bloodglot.dialect.Spec,
+) -> Option<Vec<str>> {
+    let key = scan_key(store, target, spec)
+    catalog.tables.get_cloned_str(key)
+}
+
 /// Registers or replaces a table's ordered normalized column names from a parsed TableScanSpec.
 pub fn Catalog.set_table_from_spec(
     mut catalog: Catalog,

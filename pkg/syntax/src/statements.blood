@@ -90,10 +90,9 @@ priv fn create_header_at(state: State, source: [u8], tokens: Token.SoA) -> Optio
         return .Some(WriteHeader { kind: .CreateView, mode, temporary: false, is_table_ddl: false, token_count })
     }
     if token_is_keyword(source, object, "TABLE") {
-        if !temporary
-            && bloodglot.dialect.supports_write_kind(kind, .CreateTable)
+        if bloodglot.dialect.supports_write_kind(kind, .CreateTable)
             && is_table_from_query(source, tokens, state.cursor + token_count) {
-            return .Some(WriteHeader { kind: .CreateTable, mode, temporary: false, is_table_ddl: false, token_count })
+            return .Some(WriteHeader { kind: .CreateTable, mode, temporary, is_table_ddl: false, token_count })
         }
         if bloodglot.dialect.supports_create_table_ddl(kind)
             && is_table_ddl_body(source, tokens, state.cursor + token_count) {
@@ -593,9 +592,14 @@ priv fn parse_create_query(
     header: WriteHeader,
 ) -> Option<bloodglot.ir.StmtId> {
     let start_tok = peek(state, tokens)
+    if header.temporary && !bloodglot.dialect.supports_temp_table(state.spec.kind) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "source dialect does not support TEMPORARY tables")
+        return .None
+    }
     let .Some(mode) = parse_create_mode(mut state, source, tokens, header) else { return .None }
     let .Some(target) = parse_target_name(mut state, mut store, source, tokens) else { return .None }
     let spec = bloodglot.ir.WriteSpec.for_target(header.kind, mode, target)
+    spec.temporary = header.temporary
     if header.kind == .CreateView && peek(state, tokens).kind == .LParen {
         let allows_comments = bloodglot.dialect.supports_view_column_comments(state.spec.kind)
         let .Some((columns, column_comments)) = parse_target_columns(mut state, mut store, source, tokens, allows_comments) else { return .None }

@@ -205,6 +205,7 @@ priv fn visit_row_lineage_node(
 priv fn collect_row_lineage(
     store: bloodglot.ir.Store,
     mut work: Vec<bloodglot.ir.RelId>,
+    extra_predicates: [bloodglot.ir.ExprId],
     spec: bloodglot.dialect.Spec,
     scope: bloodglot.resolve.ScopeGraph,
     bound_params: std.SecureMap<str, bool>,
@@ -214,6 +215,15 @@ priv fn collect_row_lineage(
     let raw_row_cols = bloodglot.ir.UniqueStrs.with_key(key)
     let stars = bloodglot.ir.UniqueStrs.with_key(key)
     let subs: Vec<bloodglot.ir.RelId> = []
+
+    for pred in extra_predicates {
+        if !pred.is_none() {
+            bloodglot.resolve.collect_expr_columns_for_spec(store, pred, spec, mut raw_row_cols, mut stars, mut subs)
+        }
+    }
+    while (try subs.pop()).ok() is .Some(sub) {
+        work.push(sub)
+    }
 
     while (try work.pop()).ok() is .Some(curr) {
         if curr.is_none() { continue }
@@ -299,6 +309,7 @@ pub fn extract_stmt_with_catalog(
     }
 
     let work: Vec<bloodglot.ir.RelId> = []
+    let extra_predicates: Vec<bloodglot.ir.ExprId> = []
     let bound_params = std.SecureMap.with_key<str, bool>(key)
     let bound_func = ""
 
@@ -320,6 +331,17 @@ pub fn extract_stmt_with_catalog(
                 work.push(query)
             }
         },
+        .Update { spec_idx } => {
+            if store.update_spec_at(spec_idx) is .Some(upd) {
+                outputs = trace_update_with_catalog(store, upd, spec, catalog)
+                if !upd.predicate.is_none() { extra_predicates.push(upd.predicate) }
+            }
+        },
+        .Delete { spec_idx } => {
+            if store.delete_spec_at(spec_idx) is .Some(del) && !del.predicate.is_none() {
+                extra_predicates.push(del.predicate)
+            }
+        },
         .CreateFunction { spec_idx } => {
             if store.function_spec_at(spec_idx) is .Some(fn_spec) {
                 let (params, func_name) = bloodglot.resolve.function_param_scope(store, fn_spec, spec)
@@ -339,7 +361,7 @@ pub fn extract_stmt_with_catalog(
         _ => {},
     }
 
-    let (row_columns, row_tables) = collect_row_lineage(store, mut work, spec, scope, bound_params, bound_func)
+    let (row_columns, row_tables) = collect_row_lineage(store, mut work, extra_predicates, spec, scope, bound_params, bound_func)
     Report {
         outputs
         row_columns

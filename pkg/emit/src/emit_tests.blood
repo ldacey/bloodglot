@@ -117,6 +117,7 @@ test "emitter preserves offset with fetch on fetch targets and quotes only table
     let offset_only_rel: bloodglot.ir.RelId = store.push_rel(.Sort { input: proj, keys, limit: bloodglot.ir.EXPR_NONE, offset: off }, span)
     let offset_only_stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: offset_only_rel }, span)
     assert emit_stmt(store, offset_only_stmt, bloodglot.dialect.spec_for(.Snowflake)) == .Ok("SELECT * FROM \"ONLY\" ORDER BY i LIMIT NULL OFFSET 10")
+    assert emit_stmt(store, offset_only_stmt, bloodglot.dialect.spec_for(.BigQuery)) == .Ok("SELECT * FROM `only` ORDER BY i LIMIT 9223372036854775807 OFFSET 10")
     assert emit_stmt(store, offset_only_stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("SELECT * FROM \"only\" ORDER BY i OFFSET 10")
 }
 

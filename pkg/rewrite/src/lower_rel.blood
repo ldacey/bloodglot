@@ -339,7 +339,8 @@ priv fn lower_rel_node(
                 let def = store.window_defs[start + offset]
                 let window = store.window_specs[def.spec_idx.to_u64()]
                 if ctx.source_spec.kind != ctx.target_spec.kind && !spark_pair { check_frame_portable(store, window, ctx.target_spec, span)? }
-                let lowered = lower_window_spec(mut store, ctx, window, true, span)?
+                let is_range_agg = ctx.source_spec.kind != ctx.target_spec.kind && window.frame.unit == .Range
+                let lowered = lower_window_spec(mut store, ctx, window, true, is_range_agg, span)?
                 mapped.push(bloodglot.ir.WindowDef { name: def.name, quoted: def.quoted, spec_idx: store.push_window_spec(lowered) })
             }
             store.push_rel_budgeted(.Windows { input: in_new, defs: store.push_window_defs(mapped) }, span)

@@ -57,7 +57,30 @@ priv fn keeps_literal_time(text: str, whole_minutes: bool) -> bool {
     last == 0 || last == 3 || last == 7
 }
 
-/// Validates casts to or from T-SQL DATETIME/SMALLDATETIME and string formatting casts.
+/// Reports whether a temporal text literal has more fractional-second digits than max_digits.
+priv fn exceeds_temporal_fraction_digits(text: view str, max_digits: u64) -> bool {
+    let raw: [u8] = text
+    let seen_colon = false
+    let in_fraction = false
+    let digits: u64 = 0
+    for b in raw {
+        if b == ':' && !in_fraction {
+            seen_colon = true
+        } else if b == '.' && seen_colon && !in_fraction {
+            in_fraction = true
+        } else if in_fraction {
+            if b >= '0' && b <= '9' {
+                digits += 1
+                if digits > max_digits { return true }
+            } else {
+                break
+            }
+        }
+    }
+    false
+}
+
+/// Validates casts to or from T-SQL DATETIME/SMALLDATETIME, BigQuery temporal bounds, and string formatting casts.
 priv fn check_datetime_cast(
     store: bloodglot.ir.Store,
     expr: bloodglot.ir.ExprId,
@@ -68,6 +91,15 @@ priv fn check_datetime_cast(
 ) -> Result<(), bloodglot.ir.Diagnostic> {
     if opts.source_dialect == opts.target_dialect { return .Ok(()) }
     if dtype.is_string() { return check_default_text_cast(kind, dtype, opts, span) }
+    if opts.source_dialect == .BigQuery {
+        let is_subsecond_temporal = match dtype {
+            .Timestamp | .TimestampTz | .DateTime | .Time | .TimestampDigits { .. } | .TimestampTzDigits { .. } | .TimeDigits { .. } => true,
+            _ => false,
+        }
+        if is_subsecond_temporal && literal_text(store, peel_groups(store, expr)) is .Some(text) && exceeds_temporal_fraction_digits(text, 6) {
+            return .Err(rejection(.UnsupportedConstruct, span, "BigQuery rejects temporal literals with more than 6 fractional-second digits"))
+        }
+    }
     if opts.source_dialect != .TSql || kind == .Null { return .Ok(()) }
 
     let is_small = dtype == .SmallDateTime

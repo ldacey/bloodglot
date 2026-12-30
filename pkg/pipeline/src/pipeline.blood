@@ -167,6 +167,24 @@ priv fn statement_kind_and_target(
             }
             ("unsupported", "")
         },
+        .Some(.Update { spec_idx }) => {
+            if store.update_spec_at(spec_idx) is .Some(upd) {
+                return ("update", bloodglot.resolve.scan_name(store, upd.target, spec))
+            }
+            ("unsupported", "")
+        },
+        .Some(.Delete { spec_idx }) => {
+            if store.delete_spec_at(spec_idx) is .Some(del) {
+                return ("delete", bloodglot.resolve.scan_name(store, del.target, spec))
+            }
+            ("unsupported", "")
+        },
+        .Some(.AlterTable { spec_idx }) => {
+            if store.alter_table_spec_at(spec_idx) is .Some(alt) {
+                return ("alter_table", bloodglot.resolve.scan_name(store, alt.target, spec))
+            }
+            ("unsupported", "")
+        },
         .Some(.Query { .. }) => ("query", ""),
         .Some(.ExprFragment { .. }) => ("expression", ""),
         .Some(.TypeFragment { .. }) => ("type", ""),

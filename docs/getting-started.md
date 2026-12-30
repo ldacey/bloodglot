@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide covers installing `bloodglot`, inspecting the 25 supported SQL and ETL/BI languages, and running the CLI for SQL transpilation, legacy expression translation, table and column lineage, query fingerprinting, and batch streams.
+This guide covers installing `bloodglot`, inspecting the 25 supported SQL and ETL/BI languages, and running the CLI for SQL transpilation, legacy expression translation, table and column lineage, query fingerprinting, file (`-f` / `--file`) and directory (`--dir`) scanning, and batch streams.
 
 ## Install
 

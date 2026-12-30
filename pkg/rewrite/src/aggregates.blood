@@ -150,11 +150,12 @@ priv fn lower_window_spec(
     ctx: LowerCtx,
     window: bloodglot.ir.WindowSpec,
     is_definition: bool,
+    is_range_agg: bool,
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.WindowSpec, bloodglot.ir.Diagnostic> {
     let lowered = window
     let same_dialect = ctx.source_spec.kind == ctx.target_spec.kind
-    let keeps_name = same_dialect || !window.sorts_output
+    let keeps_name = same_dialect || (!window.sorts_output && !(ctx.opts.target_dialect == .BigQuery && is_range_agg && window.order_by.len > 0))
     let keeps_extension = same_dialect || !window.own_partition
     lowered.base = match window.base {
         .Inline => .Inline,
@@ -177,6 +178,13 @@ priv fn lower_window_spec(
         let norder = resolve_null_order(sk.null_order, sk.descending, ctx.source_spec, ctx.target_spec, span)?
         let key = map_expr(ctx.expr_map, sk.expr)
         weight += get_weight(ctx.weights, key)
+        if ctx.opts.target_dialect == .BigQuery && is_range_agg && norder != .Default {
+            let is_null_key = store.push_expr_budgeted(.IsNull { expr: key, negated: false }, span)?
+            weight += 1 + get_weight(ctx.weights, key)
+            orders.push(bloodglot.ir.SortKey { expr: is_null_key, descending: norder == .NullsFirst, null_order: .Default })
+            orders.push(bloodglot.ir.SortKey { expr: key, descending: sk.descending, null_order: .Default })
+            continue
+        }
         orders.push(bloodglot.ir.SortKey { expr: key, descending: sk.descending, null_order: norder })
     }
     if window.base != .Inline && lowered.base == .Inline {
@@ -333,7 +341,8 @@ priv fn lower_window_expr(
     let .Some(written) = store.window_spec_at(spec_idx) else { return .Ok(orig_id) }
     let spec = with_teradata_default_frame(store, fn_new, written, ctx.opts)
     check_window_portable(store, fn_new, spec, ctx.source_spec, ctx.target_spec, span)?
-    let lowered = lower_window_spec(mut store, ctx, spec, false, span)?
+    let is_range_agg = aggregate_call(store, fn_new).is_some() && (spec.frame.unit == .Default || spec.frame.unit == .Range)
+    let lowered = lower_window_spec(mut store, ctx, spec, false, is_range_agg, span)?
     let id = store.push_window(fn_new, lowered, span)
     set_weight(mut ctx.weights, id, 1 + get_weight(ctx.weights, fn_new))
     set_kind(mut ctx.kinds, id, get_kind(ctx.kinds, fn_new))

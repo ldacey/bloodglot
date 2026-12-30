@@ -202,6 +202,13 @@ KNOWN_VALUE_MISMATCHES: dict[tuple[str, str], str] = {
     ),
 }
 TPC_QUERY_COUNTS = {"tpc-ds": 99, "tpc-h": 22}
+TPC_DATE_COLUMN_TYPES: dict[str, str] = {
+    "d_date": "DATE",
+    "l_commitdate": "DATE",
+    "l_receiptdate": "DATE",
+    "l_shipdate": "DATE",
+    "o_orderdate": "DATE",
+}
 EXTRACTED_LANGUAGE_FILES = {
     "abap": "abap_opensql.jsonl",
     "atl": "atl_expressions.jsonl",
@@ -255,56 +262,60 @@ MIN_SQL_FILES_COMPILED_BY_SOURCE = {
     "analysis_services_tsql": 2,
     "bigquery_utils": 19,
     "clickhouse_examples/clickhouse": 26,
-    "clickhouse_examples/postgres": 2,
-    "datafusion_sqlparser": 137,
+    "clickhouse_examples/postgres": 4,
+    "datafusion_sqlparser": 145,
     "duckdb_benchmarks": 164,
+    "hive_metastore/oracle": 1,
+    "hive_metastore/postgres": 1,
+    "hive_metastore/tsql": 1,
     "ibis_schemas/duckdb": 1,
     "ibis_schemas/snowflake": 1,
     "redshift_utils": 37,
-    "snowflake_quickstarts": 1,
+    "snowflake_quickstarts": 2,
     "spark_sql_tests": 2,
-    "sqlc/mysql": 1,
-    "sqlc/postgres": 1,
-    "sqlc/sqlite": 1,
-    "sqlfluff/ansi": 111,
+    "sqlc/mysql": 6,
+    "sqlc/postgres": 2,
+    "sqlc/sqlite": 6,
+    "sqlc/tsql": 1,
+    "sqlfluff/ansi": 117,
     "sqlfluff/bigquery": 34,
     "sqlfluff/clickhouse": 9,
     "sqlfluff/databricks": 8,
     "sqlfluff/db2": 6,
     "sqlfluff/duckdb": 14,
     "sqlfluff/hive": 7,
-    "sqlfluff/mysql": 9,
+    "sqlfluff/mysql": 10,
     "sqlfluff/oracle": 9,
     "sqlfluff/postgres": 18,
     "sqlfluff/redshift": 9,
-    "sqlfluff/snowflake": 26,
-    "sqlfluff/sparksql": 31,
-    "sqlfluff/sqlite": 5,
+    "sqlfluff/snowflake": 27,
+    "sqlfluff/sparksql": 33,
+    "sqlfluff/sqlite": 8,
     "sqlfluff/teradata": 2,
     "sqlfluff/trino": 13,
-    "sqlfluff/tsql": 15,
+    "sqlfluff/tsql": 16,
     "sqlglot": 1,
     "trino_sql_tests": 23,
 }
 MIN_SQLGLOT_SELF_COMPILED_BY_DIALECT = {
-    "athena": 26,
-    "bigquery": 475,
+    "athena": 28,
+    "bigquery": 483,
     "clickhouse": 206,
-    "databricks": 126,
+    "databricks": 129,
     "duckdb": 566,
     "hive": 90,
-    "mysql": 200,
-    "oracle": 93,
-    "postgres": 318,
+    "mysql": 212,
+    "oracle": 94,
+    "postgres": 335,
     "presto": 190,
-    "redshift": 98,
-    "snowflake": 1044,
-    "spark": 273,
+    "redshift": 99,
+    "snowflake": 1054,
+    "spark": 274,
     "spark2": 12,
-    "sqlite": 128,
-    "teradata": 83,
-    "trino": 131,
-    "tsql": 252,
+    "sqlite": 132,
+    "teradata": 86,
+    "trino": 135,
+    "tsql": 254,
 }
 MIN_SQLGLOT_TARGET_COMPILED_BY_DIALECT = {
     "bigquery": 71,
@@ -312,37 +323,41 @@ MIN_SQLGLOT_TARGET_COMPILED_BY_DIALECT = {
     "databricks": 44,
     "duckdb": 193,
     "hive": 65,
-    "mysql": 38,
+    "mysql": 40,
     "oracle": 13,
-    "postgres": 69,
-    "presto": 86,
+    "postgres": 71,
+    "presto": 87,
     "redshift": 8,
-    "snowflake": 61,
+    "snowflake": 63,
     "spark": 153,
     "spark2": 15,
-    "sqlite": 26,
+    "sqlite": 29,
     "teradata": 12,
     "trino": 13,
-    "tsql": 36,
+    "tsql": 38,
 }
 MIN_EXTRACTED_COMPILED_BY_LANGUAGE = {
     "abap": 11,
     "atl": 22,
     "datastage": 153,
-    "dax": 2511,
+    "dax": 2440,
     "informatica": 742,
-    "sapopensql": 177,
+    "sapopensql": 175,
     "ssis": 596,
 }
-MIN_EXTRACTED_STAGED_BY_LANGUAGE = {"abap": 1, "atl": 2, "dax": 871}
-MIN_POWERQUERY_COMPILED = 128
-MIN_POWERQUERY_STAGED = 47
+MIN_EXTRACTED_STAGED_BY_LANGUAGE = {"abap": 1, "atl": 2, "dax": 2336}
+MIN_POWERQUERY_COMPILED = 139
+MIN_POWERQUERY_STAGED = 277
 MIN_POWERQUERY_COMPILED_BY_KIND = {
-    "extracted partition (stmt)": 4,
+    "extracted partition (stmt)": 5,
     "file (expr)": 1,
-    "row expression": 123,
+    "row expression": 133,
 }
-MIN_POWERQUERY_STAGED_BY_KIND = {"extracted partition (stmt)": 47}
+MIN_POWERQUERY_STAGED_BY_KIND = {
+    "extracted partition (stmt)": 255,
+    "file (expr)": 9,
+    "file (stmt)": 13,
+}
 MIN_TPC_COMPILED_BY_TARGET = {
     "tpc-ds/bigquery": 99,
     "tpc-ds/databricks": 99,
@@ -3818,6 +3833,26 @@ def _canonical_data_type(data_type: exp.DataType, dialect: str) -> exp.DataType:
         return exp.DataType(
             this=exp.DType.TIMESTAMP if dialect == "snowflake" else type_name
         )
+    if (
+        dialect == "bigquery"
+        and isinstance(data_type.parent, (exp.Cast, exp.TryCast))
+        and parameters
+    ):
+        if type_name == exp.DType.DECIMAL and len(parameters) in {1, 2}:
+            precision = int(parameters[0].name)
+            scale = int(parameters[1].name) if len(parameters) == 2 else 0
+            if scale > 9 or precision > 29 + scale:
+                type_name = exp.DType.BIGDECIMAL
+            parameters = []
+        elif type_name in {
+            exp.DType.BIGDECIMAL,
+            exp.DType.BINARY,
+            exp.DType.CHAR,
+            exp.DType.TEXT,
+            exp.DType.VARBINARY,
+            exp.DType.VARCHAR,
+        }:
+            parameters = []
     if type_name == exp.DType.TEXT or (
         type_name == exp.DType.NVARCHAR and dialect != "tsql"
     ):
@@ -4639,6 +4674,7 @@ def _sweep_tpc_queries() -> SweepCounts:
             responses = _evaluate_batch(
                 [
                     _statement_payload(query, "duckdb", target_dialect)
+                    | {"column_types": TPC_DATE_COLUMN_TYPES}
                     for query in queries
                 ]
             )

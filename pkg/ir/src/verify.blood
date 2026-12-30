@@ -66,11 +66,44 @@ priv fn table_function_ok(store: Store, spec: TableFunctionSpec) -> bool {
     true
 }
 
+/// Validates handles and ranges inside a foreign key specification.
+priv fn foreign_key_ok(store: Store, fk_idx: u32) -> bool {
+    let .Some(fk) = store.foreign_key_at(fk_idx) else { return false }
+    let sym_count = store.interner.len()
+    let ref_tbl = fk.ref_table
+    if !sym_id_ok(ref_tbl.catalog, sym_count, true) || !sym_id_ok(ref_tbl.schema, sym_count, true) { return false }
+    if !sym_id_ok(ref_tbl.table, sym_count, false) || !ref_tbl.alias.is_none() { return false }
+    range_in_bounds(fk.ref_columns, store.expr_lists.len())
+}
+
+/// Validates handles, constraint names, checks, foreign key, and identity indices on one column definition.
+priv fn column_def_ok(store: Store, col: ColumnDef) -> bool {
+    let sym_count = store.interner.len()
+    let expr_count = store.exprs.len()
+    let type_count = store.types.len()
+    if !sym_id_ok(col.name, sym_count, false) || !type_id_ok(col.dtype, type_count, false) { return false }
+    if !expr_id_ok(col.default_expr, expr_count, true) || !expr_id_ok(col.comment, expr_count, true) { return false }
+    if !sym_id_ok(col.charset, sym_count, true) || !sym_id_ok(col.collation, sym_count, true) { return false }
+    if col.names_idx != COL_NAMES_NONE {
+        let .Some(cn) = store.column_constraint_names_at(col.names_idx) else { return false }
+        if !sym_id_ok(cn.nullability_name, sym_count, true) || !sym_id_ok(cn.default_name, sym_count, true) { return false }
+        if !sym_id_ok(cn.pk_name, sym_count, true) || !sym_id_ok(cn.unique_name, sym_count, true) || !sym_id_ok(cn.fk_name, sym_count, true) { return false }
+    }
+    if col.identity_idx != IDENTITY_NONE && col.identity_idx.to_u64() >= store.identity_specs.len() { return false }
+    if !range_in_bounds(col.checks, store.column_checks.len()) { return false }
+    let ck_start = col.checks.start.to_u64()
+    for ck_off in 0..col.checks.len.to_u64() {
+        let ck = store.column_checks[ck_start + ck_off]
+        if !sym_id_ok(ck.name, sym_count, true) || !expr_id_ok(ck.expr, expr_count, false) { return false }
+    }
+    if col.fk_idx != FK_NONE && !foreign_key_ok(store, col.fk_idx) { return false }
+    true
+}
+
 /// Validates handles, column definitions, constraints, and option ranges inside a write specification.
 priv fn write_spec_ok(store: Store, spec: WriteSpec) -> bool {
     let sym_count = store.interner.len()
     let expr_count = store.exprs.len()
-    let type_count = store.types.len()
     let list_len = store.expr_lists.len()
     let target = spec.target
     if !sym_id_ok(target.catalog, sym_count, true) || !sym_id_ok(target.schema, sym_count, true) { return false }
@@ -83,15 +116,24 @@ priv fn write_spec_ok(store: Store, spec: WriteSpec) -> bool {
 
     let c_start = spec.column_defs.start.to_u64()
     for offset in 0..spec.column_defs.len.to_u64() {
-        let col = store.column_defs[c_start + offset]
-        if !sym_id_ok(col.name, sym_count, false) || !type_id_ok(col.dtype, type_count, false) { return false }
-        if !expr_id_ok(col.default_expr, expr_count, true) || !expr_id_ok(col.comment, expr_count, true) { return false }
+        if !column_def_ok(store, store.column_defs[c_start + offset]) { return false }
     }
 
     let k_start = spec.constraints.start.to_u64()
     for offset in 0..spec.constraints.len.to_u64() {
         let tc = store.table_constraints[k_start + offset]
-        if !sym_id_ok(tc.name, sym_count, true) || tc.columns.len == 0 || !range_in_bounds(tc.columns, list_len) { return false }
+        if !sym_id_ok(tc.name, sym_count, true) { return false }
+        match tc.kind {
+            .PrimaryKey | .Unique => {
+                if tc.columns.len == 0 || !range_in_bounds(tc.columns, list_len) || tc.fk_idx != FK_NONE || !tc.check_expr.is_none() { return false }
+            },
+            .ForeignKey => {
+                if tc.columns.len == 0 || !range_in_bounds(tc.columns, list_len) || !foreign_key_ok(store, tc.fk_idx) || !tc.check_expr.is_none() { return false }
+            },
+            .Check => {
+                if tc.columns.len != 0 || tc.fk_idx != FK_NONE || !expr_id_ok(tc.check_expr, expr_count, false) { return false }
+            },
+        }
     }
 
     let start = spec.options.start.to_u64()
@@ -450,6 +492,54 @@ priv fn verify_stmt_node(store: Store, stmt: StmtNode) -> Result<(), Diagnostic>
         .CreateFunction { spec_idx } => {
             let .Some(spec) = store.function_spec_at(spec_idx) else { return invariant_err("function spec index out of bounds") }
             if !function_spec_ok(store, spec) { return invariant_err("function statement handle out of bounds") }
+        },
+        .Update { spec_idx } => {
+            let .Some(spec) = store.update_spec_at(spec_idx) else { return invariant_err("update spec index out of bounds") }
+            let target = spec.target
+            if !sym_id_ok(target.catalog, sym_count, true) || !sym_id_ok(target.schema, sym_count, true) || !sym_id_ok(target.table, sym_count, false) || !sym_id_ok(target.alias, sym_count, true) {
+                return invariant_err("update target symbol out of bounds")
+            }
+            if spec.assignments.len == 0 || !range_in_bounds(spec.assignments, store.update_assigns.len()) || !expr_id_ok(spec.predicate, expr_count, true) {
+                return invariant_err("update assignments or predicate out of bounds")
+            }
+            let a_start = spec.assignments.start.to_u64()
+            for offset in 0..spec.assignments.len.to_u64() {
+                let assign = store.update_assigns[a_start + offset]
+                if !expr_id_ok(assign.target_col, expr_count, false) || !expr_id_ok(assign.value, expr_count, false) {
+                    return invariant_err("update assignment expr out of bounds")
+                }
+            }
+        },
+        .Delete { spec_idx } => {
+            let .Some(spec) = store.delete_spec_at(spec_idx) else { return invariant_err("delete spec index out of bounds") }
+            let target = spec.target
+            if !sym_id_ok(target.catalog, sym_count, true) || !sym_id_ok(target.schema, sym_count, true) || !sym_id_ok(target.table, sym_count, false) || !sym_id_ok(target.alias, sym_count, true) {
+                return invariant_err("delete target symbol out of bounds")
+            }
+            if !expr_id_ok(spec.predicate, expr_count, true) {
+                return invariant_err("delete predicate out of bounds")
+            }
+        },
+        .AlterTable { spec_idx } => {
+            let .Some(spec) = store.alter_table_spec_at(spec_idx) else { return invariant_err("alter table spec index out of bounds") }
+            let target = spec.target
+            if !sym_id_ok(target.catalog, sym_count, true) || !sym_id_ok(target.schema, sym_count, true) || !sym_id_ok(target.table, sym_count, false) || !target.alias.is_none() {
+                return invariant_err("alter table target symbol out of bounds")
+            }
+            match spec.action {
+                .AddColumn { column_def_idx } => {
+                    let .Some(col) = store.column_def_at(column_def_idx) else { return invariant_err("alter table column_def out of bounds") }
+                    if !column_def_ok(store, col) { return invariant_err("alter table column_def handle out of bounds") }
+                },
+                .DropColumn { name, .. } => {
+                    if !sym_id_ok(name, sym_count, false) { return invariant_err("alter table drop column symbol out of bounds") }
+                },
+                .RenameColumn { old_name, new_name, .. } => {
+                    if !sym_id_ok(old_name, sym_count, false) || !sym_id_ok(new_name, sym_count, false) {
+                        return invariant_err("alter table rename column symbol out of bounds")
+                    }
+                },
+            }
         },
         .Unsupported { keyword, .. } => {
             if !sym_id_ok(keyword, sym_count, true) { return invariant_err("stmt keyword out of bounds") }

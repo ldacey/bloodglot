@@ -571,6 +571,8 @@ priv fn emit_coerced_builtin(
             ensure_cast(mut store, item, .Int32, span, mut ctx.weights)?
         } else if ctx.opts.target_dialect == .Postgres && (kind == .Round || kind == .Trunc) && mapped.len() == 2 && idx == 0 && item_k != .Decimal && item_k != .Int && (ctx.opts.source_dialect != .Postgres || !ctx.opts.reads_sql || item_k == .Float) {
             ensure_cast(mut store, item, .DecimalBare, span, mut ctx.weights)?
+        } else if ctx.opts.target_dialect == .BigQuery && (kind == .RoundEven || kind == .Bround) && idx == 0 {
+            ensure_cast(mut store, item, .Native { name: store.interner.intern("BIGNUMERIC") }, span, mut ctx.weights)?
         } else if ctx.opts.target_dialect == .Trino && kind == .Concat && store.expr_at(peel_groups(store, item)) is .Some(.NullLit) {
             ensure_cast(mut store, item, .Varchar { max_len: 0 }, span, mut ctx.weights)?
         } else if ctx.is_duckdb && idx == 0 && (kind == .Upper || kind == .Lower || kind == .Length || kind == .Replace || kind == .Translate || kind == .RegexpReplace || kind == .Repeat || kind == .SplitPart || kind == .StrPosition) {

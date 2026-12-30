@@ -602,5 +602,8 @@ pub enum StmtNode {
     Write { spec_idx: u32, query: RelId }
     CreateNamespace { spec_idx: u32 }
     CreateFunction { spec_idx: u32 }
+    Update { spec_idx: u32 }
+    Delete { spec_idx: u32 }
+    AlterTable { spec_idx: u32 }
     Unsupported { keyword: SymId, span: Span }
 }

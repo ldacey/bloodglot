@@ -55,9 +55,10 @@ pub fn rewrite_stmt_collecting(
             if !query.is_none() {
                 stack.push(.Rel { id: query, post: false })
             } else if store.write_spec_at(spec_idx) is .Some(spec) {
-                let col_exprs: Vec<bloodglot.ir.ExprId> = []
-                store.collect_column_def_exprs(spec.column_defs, mut col_exprs)
-                for expr_id in col_exprs { stack.push(.Expr { id: expr_id, post: false }) }
+                let ddl_exprs: Vec<bloodglot.ir.ExprId> = []
+                store.collect_column_def_exprs(spec.column_defs, mut ddl_exprs)
+                store.collect_table_constraint_exprs(spec.constraints, mut ddl_exprs)
+                for expr_id in ddl_exprs { stack.push(.Expr { id: expr_id, post: false }) }
             }
         },
         .ExprFragment { expr } => { stack.push(.Expr { id: expr, post: false }) },
@@ -99,13 +100,34 @@ pub fn rewrite_stmt_collecting(
                 }
             }
         },
+        .Update { spec_idx } => {
+            if store.update_spec_at(spec_idx) is .Some(upd) {
+                let start = upd.assignments.start.to_u64()
+                for offset in 0..upd.assignments.len.to_u64() {
+                    stack.push(.Expr { id: store.update_assigns[start + offset].value, post: false })
+                }
+                if !upd.predicate.is_none() { stack.push(.Expr { id: upd.predicate, post: false }) }
+            }
+        },
+        .Delete { spec_idx } => {
+            if store.delete_spec_at(spec_idx) is .Some(del) && !del.predicate.is_none() {
+                stack.push(.Expr { id: del.predicate, post: false })
+            }
+        },
+        .AlterTable { spec_idx } => {
+            if store.alter_table_spec_at(spec_idx) is .Some(alt) && alt.action is .AddColumn { column_def_idx } {
+                let ddl_exprs: Vec<bloodglot.ir.ExprId> = []
+                store.collect_column_def_exprs(bloodglot.ir.ListRange { start: column_def_idx, len: 1 }, mut ddl_exprs)
+                for expr_id in ddl_exprs { stack.push(.Expr { id: expr_id, post: false }) }
+            }
+        },
         .Unsupported { .. } => { return stmt_id },
     }
 
     if run_lowering_worklist(mut store, mut ctx, mut stack, orig_expr_count, orig_rel_count, unqualify_params, unqualify_func) is .Err(bdiag) {
         ctx.errors.push(bdiag)
     }
-    let result = match finalize_lowered_stmt(mut store, ctx, stmt_id, stmt, span) {
+    let result = match finalize_lowered_stmt(mut store, mut ctx, stmt_id, stmt, span) {
         .Ok(lowered) => lowered,
         .Err(fdiag) => {
             ctx.errors.push(fdiag)

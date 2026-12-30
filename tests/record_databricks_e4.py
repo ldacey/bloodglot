@@ -862,6 +862,26 @@ def _is_numeric_expression(
     )
 
 
+def _is_temporal_expression(expression: exp.Expr | None) -> bool:
+    """Reports whether an expression node produces a date or timestamp value.
+
+    Args:
+        expression: Parsed SQL expression node.
+    """
+    node = expression
+    while isinstance(node, exp.Paren | exp.Distinct | exp.Min | exp.Max):
+        node = node.this
+
+    if node is None:
+        return False
+    if isinstance(node, (*TIMESTAMP_OPERATIONS, exp.CurrentDate, exp.CurrentTimestamp)):
+        return True
+    if isinstance(node, exp.Cast | exp.TryCast):
+        target_text = node.to.sql().upper()
+        return any(word in target_text for word in ("DATE", "TIME", "TIMESTAMP"))
+    return False
+
+
 def _infer_column_type(
     column: exp.Column, stubs: StubColumns | None = None
 ) -> str:
@@ -882,16 +902,21 @@ def _infer_column_type(
             ]
             if any(_is_numeric_expression(sibling, stubs) for sibling in siblings):
                 return NUMBER_TYPE
+            if any(_is_temporal_expression(sibling) for sibling in siblings):
+                return "TIMESTAMP"
+            if any(isinstance(sibling, exp.Boolean) for sibling in siblings):
+                return "BOOLEAN"
             node, parent = parent, parent.parent
             continue
         if isinstance(parent, exp.If) and parent.this is not node:
             false_branch = parent.args.get("false")
-            if (
-                isinstance(false_branch, exp.Expr)
-                and false_branch is not node
-                and _is_numeric_expression(false_branch, stubs)
-            ):
-                return NUMBER_TYPE
+            if isinstance(false_branch, exp.Expr) and false_branch is not node:
+                if _is_numeric_expression(false_branch, stubs):
+                    return NUMBER_TYPE
+                if _is_temporal_expression(false_branch):
+                    return "TIMESTAMP"
+                if isinstance(false_branch, exp.Boolean):
+                    return "BOOLEAN"
             node, parent = parent, parent.parent
             continue
         if isinstance(parent, exp.Case) and parent.this is not node:
@@ -903,6 +928,13 @@ def _infer_column_type(
                 for branch in branches
             ):
                 return NUMBER_TYPE
+            if any(
+                isinstance(branch, exp.Expr) and _is_temporal_expression(branch)
+                for branch in branches
+            ):
+                return "TIMESTAMP"
+            if any(isinstance(branch, exp.Boolean) for branch in branches):
+                return "BOOLEAN"
             node, parent = parent, parent.parent
             continue
         break
@@ -915,11 +947,16 @@ def _infer_column_type(
         return "BOOLEAN"
     if isinstance(parent, exp.If) and parent.this is node:
         return "BOOLEAN"
-    if isinstance(parent, exp.Predicate) and any(
-        sibling is not node and _is_numeric_expression(sibling, stubs)
-        for sibling in parent.iter_expressions()
-    ):
-        return NUMBER_TYPE
+    if isinstance(parent, exp.Predicate):
+        siblings = [
+            sibling for sibling in parent.iter_expressions() if sibling is not node
+        ]
+        if any(_is_numeric_expression(sibling, stubs) for sibling in siblings):
+            return NUMBER_TYPE
+        if any(_is_temporal_expression(sibling) for sibling in siblings):
+            return "TIMESTAMP"
+        if any(isinstance(sibling, exp.Boolean) for sibling in siblings):
+            return "BOOLEAN"
     return "STRING"
 
 
@@ -936,7 +973,11 @@ def _collect_stub_columns(tree: exp.Expr, is_statement: bool) -> StubColumns:
         if table.name.lower() not in common_names:
             stubs.tables.setdefault(table.name, {})
 
-    columns = list(tree.find_all(exp.Column))
+    columns = [
+        column
+        for column in tree.find_all(exp.Column)
+        if not isinstance(column.this, exp.Star) and column.name != "*"
+    ]
     if not is_statement:
         for _ in range(2):
             for column in columns:

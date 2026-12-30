@@ -95,6 +95,14 @@ pub struct Store {
     pub write_options: Vec<WriteOption>
     pub column_defs: Vec<ColumnDef>
     pub table_constraints: Vec<TableConstraint>
+    pub fk_list: Vec<ForeignKeySpec>
+    pub identity_specs: Vec<IdentitySpec>
+    pub column_constraint_names: Vec<ColumnConstraintNames>
+    pub column_checks: Vec<ColumnCheck>
+    pub update_assigns: Vec<UpdateAssign>
+    pub update_specs: Vec<UpdateSpec>
+    pub delete_specs: Vec<DeleteSpec>
+    pub alter_table_specs: Vec<AlterTableSpec>
     pub function_specs: Vec<FunctionSpec>
     pub function_params: Vec<FunctionParam>
     pub join_specs: Vec<JoinSpec>
@@ -148,6 +156,14 @@ pub fn Store.with_key(key: std.crypto.SipKey) -> Store {
         write_options: []
         column_defs: []
         table_constraints: []
+        fk_list: []
+        identity_specs: []
+        column_constraint_names: []
+        column_checks: []
+        update_assigns: []
+        update_specs: []
+        delete_specs: []
+        alter_table_specs: []
         function_specs: []
         function_params: []
         join_specs: []
@@ -425,11 +441,74 @@ pub fn Store.push_column_defs(mut store: Store, items: [ColumnDef]) -> ListRange
     ListRange { start, len: items.len().to_u32() }
 }
 
+/// Appends one column definition into the column pool and returns its index.
+pub fn Store.push_column_def_one(mut store: Store, item: ColumnDef) -> u32 {
+    let idx = store.column_defs.len().to_u32()
+    store.column_defs.push(item)
+    idx
+}
+
 /// Commits a slice of CREATE TABLE constraints into the contiguous pool.
 pub fn Store.push_table_constraints(mut store: Store, items: [TableConstraint]) -> ListRange {
     let start = store.table_constraints.len().to_u32()
     for item in items { store.table_constraints.push(item) }
     ListRange { start, len: items.len().to_u32() }
+}
+
+/// Appends a FOREIGN KEY / REFERENCES specification and returns its index.
+pub fn Store.push_foreign_key(mut store: Store, spec: ForeignKeySpec) -> u32 {
+    let idx = store.fk_list.len().to_u32()
+    store.fk_list.push(spec)
+    idx
+}
+
+/// Appends an identity column specification and returns its index.
+pub fn Store.push_identity_spec(mut store: Store, spec: IdentitySpec) -> u32 {
+    let idx = store.identity_specs.len().to_u32()
+    store.identity_specs.push(spec)
+    idx
+}
+
+/// Appends an out-of-line column constraint names record and returns its index.
+pub fn Store.push_column_constraint_names(mut store: Store, names: ColumnConstraintNames) -> u32 {
+    let idx = store.column_constraint_names.len().to_u32()
+    store.column_constraint_names.push(names)
+    idx
+}
+
+/// Commits a slice of column-level CHECK constraints into the contiguous pool.
+pub fn Store.push_column_checks(mut store: Store, items: [ColumnCheck]) -> ListRange {
+    let start = store.column_checks.len().to_u32()
+    for item in items { store.column_checks.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Commits a slice of UPDATE assignments into the contiguous pool.
+pub fn Store.push_update_assigns(mut store: Store, items: [UpdateAssign]) -> ListRange {
+    let start = store.update_assigns.len().to_u32()
+    for item in items { store.update_assigns.push(item) }
+    ListRange { start, len: items.len().to_u32() }
+}
+
+/// Pushes an UPDATE statement and its out-of-line specification.
+pub fn Store.push_update(mut store: Store, spec: UpdateSpec, span: Span) -> StmtId {
+    let spec_idx = store.update_specs.len().to_u32()
+    store.update_specs.push(spec)
+    store.push_stmt(.Update { spec_idx }, span)
+}
+
+/// Pushes a DELETE FROM statement and its out-of-line specification.
+pub fn Store.push_delete(mut store: Store, spec: DeleteSpec, span: Span) -> StmtId {
+    let spec_idx = store.delete_specs.len().to_u32()
+    store.delete_specs.push(spec)
+    store.push_stmt(.Delete { spec_idx }, span)
+}
+
+/// Pushes an ALTER TABLE statement and its out-of-line specification.
+pub fn Store.push_alter_table(mut store: Store, spec: AlterTableSpec, span: Span) -> StmtId {
+    let spec_idx = store.alter_table_specs.len().to_u32()
+    store.alter_table_specs.push(spec)
+    store.push_stmt(.AlterTable { spec_idx }, span)
 }
 
 /// Pushes a SQL CREATE FUNCTION / MACRO statement.
@@ -575,6 +654,44 @@ pub fn Store.table_function_at(store: Store, idx: u32) -> Option<TableFunctionSp
 /// Reads a write target specification by index.
 pub fn Store.write_spec_at(store: Store, idx: u32) -> Option<WriteSpec> {
     store.write_specs.get_cloned(idx.to_u64())
+}
+
+/// Reads one column definition by index.
+pub fn Store.column_def_at(store: Store, idx: u32) -> Option<ColumnDef> {
+    store.column_defs.get_cloned(idx.to_u64())
+}
+
+/// Reads a foreign key specification by index.
+pub fn Store.foreign_key_at(store: Store, idx: u32) -> Option<ForeignKeySpec> {
+    if idx == FK_NONE { return .None }
+    store.fk_list.get_cloned(idx.to_u64())
+}
+
+/// Reads an identity column specification by index.
+pub fn Store.identity_spec_at(store: Store, idx: u32) -> Option<IdentitySpec> {
+    if idx == IDENTITY_NONE { return .None }
+    store.identity_specs.get_cloned(idx.to_u64())
+}
+
+/// Reads an out-of-line column constraint names record by index.
+pub fn Store.column_constraint_names_at(store: Store, idx: u32) -> Option<ColumnConstraintNames> {
+    if idx == COL_NAMES_NONE { return .None }
+    store.column_constraint_names.get_cloned(idx.to_u64())
+}
+
+/// Reads an UPDATE statement specification by index.
+pub fn Store.update_spec_at(store: Store, idx: u32) -> Option<UpdateSpec> {
+    store.update_specs.get_cloned(idx.to_u64())
+}
+
+/// Reads a DELETE statement specification by index.
+pub fn Store.delete_spec_at(store: Store, idx: u32) -> Option<DeleteSpec> {
+    store.delete_specs.get_cloned(idx.to_u64())
+}
+
+/// Reads an ALTER TABLE statement specification by index.
+pub fn Store.alter_table_spec_at(store: Store, idx: u32) -> Option<AlterTableSpec> {
+    store.alter_table_specs.get_cloned(idx.to_u64())
 }
 
 /// Reads a SQL function specification by index.
