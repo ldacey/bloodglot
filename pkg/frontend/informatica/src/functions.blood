@@ -136,7 +136,8 @@ priv fn build_numeric_trunc(
     }
 
     let abs_scale = if scale < 0 { (0 - scale).to_u64() } else { scale.to_u64() }
-    let factor_sym = store.interner.intern(bloodglot.ir.decimal_power_of_ten(abs_scale))
+    let factor_text = "${bloodglot.ir.decimal_power_of_ten(abs_scale)}e0"
+    let factor_sym = store.interner.intern(factor_text)
     let f1 = store.push_expr(.DecimalLit { text: factor_sym }, span)
     let f2 = store.push_expr(.DecimalLit { text: factor_sym }, span)
     let f3 = store.push_expr(.DecimalLit { text: factor_sym }, span)

@@ -124,11 +124,16 @@ abaplint-oracle:
 pytest-abaplint: cli abaplint-oracle
     ABAPLINT_ORACLE_REQUIRED="{{abaplint_version}}" uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" pytest -v tests/test_abaplint_judges.py
 
+stale-records: cli
+    uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" python tests/recorded_evidence.py
+
 record-databricks: cli
     uv run --with pytest --with duckdb --with "sqlglot[c]" python tests/record_databricks_e4.py
+    just stale-records
 
 record-snowflake: cli
     uv run --with pytest --with duckdb --with "sqlglot[c]" --with snowflake-connector-python python tests/record_snowflake.py
+    just stale-records
 
 record-postgres: cli
     uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" --with "psycopg[binary]" python tests/record_postgres.py
@@ -138,6 +143,7 @@ record-trino: cli
 
 record-bigquery: cli
     uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" --with google-auth --with requests python tests/record_bigquery.py
+    just stale-records
 
 coverage: cli
     #!/usr/bin/env bash

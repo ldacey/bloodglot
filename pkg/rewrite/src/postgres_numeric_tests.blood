@@ -1,0 +1,84 @@
+namespace bloodglot.rewrite
+
+priv fn digits_of(precision: u8, scale: u8) -> DecimalScale {
+    DecimalScale { precision, scale }
+}
+
+test "postgres quotient plans hold every digit of narrow operands without a guard" {
+    let cents: DecimalScale = digits_of(10, 2)
+    let .Some(narrow) = plan_quotient(cents, cents, 10) else { assert false }
+    assert narrow == QuotientPlan { alignment: 4, result_scale: 28, widest_scale: 2, step_digits: 14, is_guarded: false }
+    let .Some(fraction) = plan_quotient(digits_of(6, 6), digits_of(5, 5), 5) else { assert false }
+    assert fraction.result_scale == 24 && !fraction.is_guarded
+}
+
+test "postgres quotient plans guard wide operands and keep at least twenty digits" {
+    let .Some(wide) = plan_quotient(digits_of(20, 4), digits_of(10, 2), 18) else { assert false }
+    assert wide.result_scale == 20 && wide.is_guarded
+    let .Some(widest) = plan_quotient(digits_of(38, 2), digits_of(38, 2), 38) else { assert false }
+    assert widest.result_scale == 20 && widest.is_guarded && widest.step_digits == 4
+    let .Some(average) = plan_quotient(digits_of(20, 2), digits_of(19, 0), 8) else { assert false }
+    assert average.result_scale == 30 && average.is_guarded
+    assert plan_quotient(digits_of(38, 37), digits_of(3, 1), 2).is_none()
+}
+
+test "postgres exact operands are integers and decimals with a known display scale" {
+    let expr: bloodglot.ir.ExprId = bloodglot.ir.EXPR_NONE
+    let cents: DecimalScale = digits_of(10, 2)
+
+    let .Some(integer) = exact_operand(expr, .Int, .None) else { assert false }
+    assert integer.is_integer && integer.decimal == digits_of(19, 0)
+    let .Some(decimal) = exact_operand(expr, .Decimal, .Some(cents)) else { assert false }
+    assert !decimal.is_integer && decimal.decimal == cents
+
+    assert exact_operand(expr, .Decimal, .None).is_none()
+    assert exact_operand(expr, .Float, .Some(cents)).is_none()
+    assert exact_operand(expr, .Money, .Some(cents)).is_none()
+    assert exact_operand(expr, .Numeric, .None).is_none()
+    assert exact_operand(expr, .Unknown, .None).is_none()
+}
+
+test "postgres run-time scales matter only when they can exceed sixteen significant digits" {
+    let cents: DecimalScale = digits_of(10, 2)
+    let varying: DecimalScale = DecimalScale { precision: 10, scale: 2, varies: true }
+    let quotient: DecimalScale = DecimalScale { precision: 38, scale: 28, varies: true }
+    assert !varying_scale_matters(cents, cents)
+    assert !varying_scale_matters(varying, cents)
+    assert varying_scale_matters(quotient, cents)
+    assert varying_scale_matters(DecimalScale { precision: 20, scale: 2, varies: true }, cents)
+}
+
+test "postgres products and sums keep exact scales and stop at thirty-eight digits" {
+    let cents: DecimalScale = digits_of(10, 2)
+    let quotient: DecimalScale = DecimalScale { precision: 38, scale: 28, varies: true }
+    let defaulted: DecimalScale = DecimalScale { precision: 10, scale: 2, varies_at_zero: true }
+
+    assert (postgres_binary_scale(.Mul, cents, cents) ?? quotient) == digits_of(20, 4)
+    assert (postgres_binary_scale(.Add, cents, digits_of(19, 0)) ?? quotient) == digits_of(22, 2)
+    assert (postgres_binary_scale(.Mod, cents, digits_of(5, 0)) ?? quotient) == digits_of(7, 2)
+    assert postgres_binary_scale(.Mul, quotient, quotient).is_none()
+
+    let .Some(shifted) = postgres_binary_scale(.Add, defaulted, cents) else { assert false }
+    assert shifted.varies && !shifted.varies_at_zero
+    let .Some(scaled) = postgres_binary_scale(.Mul, defaulted, cents) else { assert false }
+    assert !scaled.varies && scaled.varies_at_zero
+}
+
+test "exact quotients are limited to postgres sources on duckdb" {
+    assert lowers_postgres_quotient(Options.for_target(.Postgres, .DuckDb))
+    assert !lowers_postgres_quotient(Options.for_target(.Redshift, .DuckDb))
+    assert !lowers_postgres_quotient(Options.for_target(.Postgres, .Snowflake))
+}
+
+test "copies of shared quotient nodes are charged to the output budget" {
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    store.budget = bloodglot.ir.OutputBudget.with_limit(10)
+
+    assert store.push_expr_budgeted(.IntLit { value: 1 }, span).is_ok()
+    assert charge_copies(mut store, 0, 1, span).is_ok()
+    assert store.budget.allocated == 1
+    assert charge_copies(mut store, 0, 8, span).is_ok()
+    assert store.budget.allocated == 8
+    assert charge_copies(mut store, 8, 3, span) is .Err(diagnostic) && diagnostic.code == .LimitOutputNodes
+}

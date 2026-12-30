@@ -339,24 +339,42 @@ def test_each_lowered_builtin_returns_the_abap_value_in_live_duckdb(
     assert rows == [(value, expected_type) for value in expected_values]
 
 
-def test_utcl_current_returns_the_current_instant_in_live_duckdb(
-    sap_client: OpenSqlBatchClient,
+@pytest.mark.parametrize("time_zone", ["America/New_York", "Asia/Tokyo"])
+@pytest.mark.parametrize("target_dialect", ["duckdb", "snowflake", "postgres", "trino", "bigquery"])
+def test_utcl_current_is_a_plain_utc_timestamp_in_any_session_zone(
+    sap_client: OpenSqlBatchClient, target_dialect: str, time_zone: str
 ) -> None:
-    """Checks that UTCL_CURRENT returns the present instant in a session outside UTC.
+    """Runs UTCL_CURRENT on DuckDB after a sqlglot transpile and compares it with the Python UTC clock.
+
+    test_spark_parity.py runs the Databricks and Spark form on Spark, because DuckDB has no such interval product.
 
     Args:
         sap_client: Persistent sapopensql batch-eval client.
+        target_dialect: Target SQL dialect name that sqlglot can move to DuckDB.
+        time_zone: DuckDB session time zone.
     """
-    sql = sap_client.compile_sql("SELECT utcl_current( ) AS result FROM zdemo_abap_item INTO TABLE @DATA(res).")
+    sql = sap_client.compile_sql(
+        "SELECT seen_at, utcl_current( ) AS result FROM zdemo_abap_item "
+        "WHERE seen_at < utcl_current( ) INTO TABLE @DATA(res).",
+        target_dialect,
+    )
+    executable = sqlglot.transpile(sql, read=target_dialect, write="duckdb")[0]
 
+    utc_now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    an_hour = dt.timedelta(hours=1)
     with duckdb.connect() as connection:
-        connection.execute("SET TimeZone = 'America/New_York'")
-        connection.execute("CREATE TABLE zdemo_abap_item AS SELECT 1 AS amount")
-        started = dt.datetime.now(dt.timezone.utc).timestamp()
-        row = connection.execute(f"SELECT epoch(result) FROM ({sql})").fetchone()
-        finished = dt.datetime.now(dt.timezone.utc).timestamp()
-    assert row is not None
-    assert started - 1 <= row[0] <= finished + 1
+        connection.execute(f"SET TimeZone = '{time_zone}'")
+        connection.execute("CREATE TABLE zdemo_abap_item (seen_at TIMESTAMP)")
+        connection.executemany(
+            "INSERT INTO zdemo_abap_item VALUES (?)", [(utc_now - an_hour,), (utc_now + an_hour,)]
+        )
+        rows = connection.execute(
+            f"SELECT seen_at, result, typeof(result) FROM ({executable})"
+        ).fetchall()
+
+    assert [row[0] for row in rows] == [utc_now - an_hour]
+    assert rows[0][2] == "TIMESTAMP"
+    assert abs(rows[0][1] - utc_now) < dt.timedelta(seconds=30)
 
 
 def test_live_duckdb_execution_of_unstripped_opensql_semantics(
@@ -755,16 +773,20 @@ def test_whole_decimal_literals_never_divide_as_integers(
     sap_client: OpenSqlBatchClient,
     target_dialect: str,
 ) -> None:
-    """Checks that whole ABAP decimal literals stay decimal in the emitted SQL.
+    """Checks that whole ABAP decimal literals stay decimal, or fail closed on Trino, which rounds DECFLOAT34 quotients.
 
     Args:
         sap_client: Persistent sapopensql batch-eval client.
         target_dialect: Verified target SQL dialect name.
     """
-    sql = sap_client.compile_sql(
-        "SELECT d34n`1` / d34n`2` AS half FROM zdemo_abap_carr INTO TABLE @DATA(res).",
-        target_dialect,
-    )
+    query = "SELECT d34n`1` / d34n`2` AS half FROM zdemo_abap_carr INTO TABLE @DATA(res)."
+    if target_dialect == "trino":
+        response = sap_client.evaluate(query, target_dialect)
+        assert response["status"] == "failed_closed", response
+        assert response["reason_code"] == "unsupported_construct", response
+        return
+
+    sql = sap_client.compile_sql(query, target_dialect)
     literals = list(
         sqlglot.parse_one(sql, read=target_dialect).find_all(exp.Literal)
     )

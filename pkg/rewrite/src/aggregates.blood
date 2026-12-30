@@ -343,6 +343,7 @@ priv fn lower_window_expr(
     check_window_portable(store, fn_new, spec, ctx.source_spec, ctx.target_spec, span)?
     let is_range_agg = aggregate_call(store, fn_new).is_some() && (spec.frame.unit == .Default || spec.frame.unit == .Range)
     let lowered = lower_window_spec(mut store, ctx, spec, false, is_range_agg, span)?
+    if lower_exact_duckdb_window_average(mut store, mut ctx, fn_new, lowered, span)? is .Some(average) { return .Ok(average) }
     let id = store.push_window(fn_new, lowered, span)
     set_weight(mut ctx.weights, id, 1 + get_weight(ctx.weights, fn_new))
     set_kind(mut ctx.kinds, id, get_kind(ctx.kinds, fn_new))

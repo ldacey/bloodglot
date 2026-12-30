@@ -19,6 +19,21 @@ def evaluator() -> Iterator[BatchEvaluatorClient]:
         client.close()
 
 
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """Prints the stale cloud records of the ledger after every run.
+
+    Args:
+        terminalreporter: Reporter that writes the pytest summary.
+    """
+    from recorded_evidence import describe_ledger
+
+    lines = describe_ledger()
+    if lines:
+        terminalreporter.section("stale cloud records")
+        for line in lines:
+            terminalreporter.write_line(line)
+
+
 VERIFIED_SQL_TARGETS = frozenset({"databricks", "duckdb", "spark", "snowflake"})
 
 

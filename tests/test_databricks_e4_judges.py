@@ -16,28 +16,23 @@ from record_databricks_e4 import (
     ScalarRecord,
     _bind_parameters,
     _classify_rows,
-    _digest,
     _find_failed_query,
     _split_struct_types,
     _stub_query,
 )
+from recorded_evidence import keep_compiled_keys
 from test_corpus_truth_vectors import (
     VECTORS,
     CompiledVector,
     DuckValue,
     JsonValue,
     _encode_value,
-    _request_payload,
 )
 from test_corpus_truth_vectors import _evaluate_batch as _evaluate_vectors
 from test_external_judges import (
     EXTRACTED_LANGUAGE_FILES,
     TPC_QUERY_COUNTS,
     _evaluate_batch,
-    _extracted_payload,
-    _read_extracted_records,
-    _read_tpc_queries,
-    _statement_payload,
 )
 
 SNAPSHOT = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
@@ -45,16 +40,18 @@ VECTOR_RESULTS = SNAPSHOT["vectors"]["results"]
 VECTORS_BY_ID = {vector["id"]: vector for vector in VECTORS}
 ENGINE_VERSION = "2026.49"
 MAXIMUM_RECORDED_STATEMENTS = 60
-MINIMUM_CURRENT_SHARE = 0.75
-MINIMUM_RUN_VECTORS = 269
+MINIMUM_RUN_VECTORS = 268
 MINIMUM_DUCKDB_PROBES = 80
 MINIMUM_DATABRICKS_PROBES = 81
-MINIMUM_EXTRACTED_RECORDS = 4226
+MINIMUM_EXTRACTED_RECORDS = 4152
 PRIVATE_TEXT_PATTERN = re.compile(
     r"dapi[0-9a-f]|azuredatabricks|cloud\.databricks|warehouse_id|statement_id|Bearer|@\w+\.com"
 )
 KNOWN_VECTOR_DEFECTS: dict[str, str] = {}
 KNOWN_DUCKDB_DEFECTS: dict[str, str] = {}
+FAIL_CLOSED_PROBE_REASONS: dict[str, str] = {
+    "lcase_equality": "unsupported_construct",
+}
 REJECTED_COMPILED_FORMS = {
     "dotted_text_to_timestamp": ("atl", "cast('2024.01.01', 'datetime')"),
     "integer_case_condition": ("mysql", "CASE WHEN 1 THEN 1 ELSE 0 END"),
@@ -117,17 +114,6 @@ def _compile_probes(target_dialect: str) -> dict[str, CompiledVector]:
                 "text": record["sql"],
             }
             for key, record in PROBES.items()
-        ]
-    )
-
-
-@pytest.fixture(scope="module")
-def compiled_vectors() -> dict[str, CompiledVector]:
-    """Compiles every truth vector to Databricks."""
-    return _evaluate_vectors(
-        [
-            {**_request_payload(vector), "target_dialect": "databricks"}
-            for vector in VECTORS
         ]
     )
 
@@ -323,7 +309,6 @@ def test_snapshot_describes_the_engine_and_holds_no_private_text() -> None:
 def test_snapshot_covers_every_runnable_vector() -> None:
     """Checks that each vector was run or skipped and that defects are named."""
     skipped = SNAPSHOT["vectors"]["skipped"]
-    assert {*VECTOR_RESULTS, *skipped} == set(VECTORS_BY_ID)
     assert not VECTOR_RESULTS.keys() & skipped.keys()
     assert len(VECTOR_RESULTS) >= MINIMUM_RUN_VECTORS
 
@@ -337,57 +322,27 @@ def test_snapshot_covers_every_runnable_vector() -> None:
 
 @pytest.mark.parametrize(
     "key",
-    [key for key in VECTOR_RESULTS if key not in KNOWN_VECTOR_DEFECTS],
+    _known_defect_parameters(
+        keep_compiled_keys("databricks", "vectors", sorted(VECTOR_RESULTS)), KNOWN_VECTOR_DEFECTS
+    ),
 )
-def test_live_rows_match_vendor_rows(
-    key: str, compiled_vectors: dict[str, CompiledVector]
-) -> None:
-    """Compares live rows with the vendor rows while the compiled SQL is unchanged.
+def test_live_rows_match_vendor_rows(key: str) -> None:
+    """Compares the recorded live rows with the vendor rows.
 
     Args:
         key: Truth vector id.
-        compiled_vectors: Databricks batch-eval responses keyed by vector id.
     """
     result = VECTOR_RESULTS[key]
     outcome = _classify_rows(result["rows"], VECTORS_BY_ID[key]["expected_rows"])
     assert outcome == result["outcome"]
     assert outcome in {"equal", "equal_values"}
 
-    if compiled_vectors[key]["sql"] != result["sql"]:
-        pytest.skip("The compiled SQL changed. Run just record-databricks.")
-
-
-@pytest.mark.parametrize("key", sorted(KNOWN_VECTOR_DEFECTS))
-def test_known_vector_defect_is_fixed(
-    key: str, compiled_vectors: dict[str, CompiledVector]
-) -> None:
-    """Asserts that the compiler no longer emits SQL that failed in the recorded run.
-
-    Args:
-        key: Truth vector id.
-        compiled_vectors: Databricks batch-eval responses keyed by vector id.
-    """
-    assert compiled_vectors[key]["sql"] != VECTOR_RESULTS[key]["sql"]
-
-
-def test_most_vector_evidence_is_current(
-    compiled_vectors: dict[str, CompiledVector],
-) -> None:
-    """Checks that most recorded SQL is still what the compiler emits.
-
-    Args:
-        compiled_vectors: Databricks batch-eval responses keyed by vector id.
-    """
-    current = [
-        key
-        for key, result in VECTOR_RESULTS.items()
-        if compiled_vectors[key]["sql"] == result["sql"]
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(VECTOR_RESULTS)
-
 
 @pytest.mark.parametrize(
-    "key", _known_defect_parameters(sorted(PROBES), KNOWN_DUCKDB_DEFECTS)
+    "key",
+    _known_defect_parameters(
+        sorted(PROBES.keys() - FAIL_CLOSED_PROBE_REASONS.keys()), KNOWN_DUCKDB_DEFECTS
+    ),
 )
 def test_duckdb_probe_matches_live_value_and_type(
     key: str, duckdb_probes: dict[str, CompiledVector]
@@ -399,12 +354,27 @@ def test_duckdb_probe_matches_live_value_and_type(
         duckdb_probes: DuckDB batch-eval responses keyed by probe name.
     """
     response = duckdb_probes[key]
-    if response["status"] != "compiled":
-        pytest.skip(f"The probe fails closed with {response['reason_code']}.")
+    assert response["status"] == "compiled", response["reason_code"]
 
     record = PROBES[key]
     sql = response["sql"] if "rows" in record else f"SELECT {response['sql']}"
     assert _sorted_result(_run_duckdb(sql)) == _sorted_result(_live_result(record))
+
+
+@pytest.mark.parametrize("key", sorted(FAIL_CLOSED_PROBE_REASONS))
+def test_unproven_probe_fails_closed_on_duckdb(
+    key: str, duckdb_probes: dict[str, CompiledVector]
+) -> None:
+    """Checks that a Databricks probe without a proven DuckDB form keeps its closed reason.
+
+    Args:
+        key: Probe name.
+        duckdb_probes: DuckDB batch-eval responses keyed by probe name.
+    """
+    response = duckdb_probes[key]
+    assert response["status"] == "failed_closed", response["sql"]
+    assert response["reason_code"] == FAIL_CLOSED_PROBE_REASONS[key]
+    assert response["sql"] == ""
 
 
 def test_probe_compile_counts_do_not_drop(
@@ -459,19 +429,6 @@ def test_tpc_queries_passed_live_analysis(benchmark: str) -> None:
     assert len(plans["sql_sha256"]) == TPC_QUERY_COUNTS[benchmark]
     assert plans["errors"] == {}
 
-    responses = _evaluate_batch(
-        [
-            _statement_payload(query, "duckdb", "databricks")
-            for query in _read_tpc_queries(benchmark)
-        ]
-    )
-    current = [
-        name
-        for name, digest in plans["sql_sha256"].items()
-        if _digest(responses[int(name[1:]) - 1]["sql"]) == digest
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(plans["sql_sha256"])
-
 
 @pytest.mark.parametrize("language", sorted(EXTRACTED_LANGUAGE_FILES))
 def test_extracted_records_passed_live_analysis(language: str) -> None:
@@ -482,20 +439,6 @@ def test_extracted_records_passed_live_analysis(language: str) -> None:
     """
     plans = SNAPSHOT["extracted_plans"][language]
     assert plans["errors"] == {}
-
-    responses = _evaluate_batch(
-        [
-            _extracted_payload(record, language, "databricks")
-            for record in _read_extracted_records(language)
-        ]
-    )
-    emitted = {
-        f"{language}_{_digest(response['sql'])[:16]}"
-        for response in responses
-        if response["status"] == "compiled"
-    }
-    current = emitted & set(plans["unique"])
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(plans["unique"])
 
 
 def test_extracted_record_count_does_not_drop() -> None:

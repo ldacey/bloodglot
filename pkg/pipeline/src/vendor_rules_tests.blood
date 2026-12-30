@@ -84,3 +84,47 @@ test "pipeline rejects temporal and numeric arguments that the target reads diff
     assert sql_text("duckdb", .Databricks, "SELECT RIGHT(a, -1)") == "failed: unsupported_construct"
     assert sql_text("mysql", .Postgres, "SELECT SUBSTRING(a, -2)") == "failed: unsupported_construct"
 }
+
+priv fn typed_expr(source: str, target: bloodglot.dialect.Kind, text: str) -> str {
+    let request: Request = expr_request(source, target, text)
+    request.column_types = [ColumnType { name: "code", type_sql: "VARCHAR" }, ColumnType { name: "qty", type_sql: "INTEGER" }]
+    let out: Outcome = compile(request)
+    if out.status == .Compiled { out.sql } else { "failed: ${out.reason_code.as_str()}" }
+}
+
+test "pipeline gives text compared with a number one meaning on every target" {
+    let targets: Vec<bloodglot.dialect.Kind> = [.DuckDb, .Databricks, .Spark, .Snowflake, .Postgres, .Trino, .BigQuery]
+    let rejected: Vec<(str, str)> = [
+        ("informatica", "code = 5"),
+        ("datastage", "Trim(code) > 5"),
+        ("ssis", "[code] == 5"),
+        ("atl", "code IN (1, 2)"),
+        ("dax", "[code] == 5"),
+        ("m_query", "[code] < 5"),
+        ("abap", "IF code = 5. RESULT = 'x'. ENDIF."),
+    ]
+    for target in targets {
+        for item in rejected {
+            let (source, text) = item
+            assert typed_expr(source, target, text) == "failed: operator_ambiguous"
+        }
+        assert typed_expr("m_query", target, "[code] = 5") == "FALSE"
+        assert typed_expr("m_query", target, "[code] <> 5") == "TRUE"
+        assert typed_expr("m_query", target, "[code] = [qty]") == "code IS NULL AND qty IS NULL"
+        assert typed_expr("m_query", target, "[code] <> [qty]") == "code IS NOT NULL OR qty IS NOT NULL"
+    }
+}
+
+test "pipeline lowers the UTC clock of ABAP SQL to a timestamp without a time zone" {
+    let query: str = "SELECT carrid FROM t WHERE ts < utcl_current( )"
+    let postgres_form: str = "SELECT carrid FROM t WHERE ts < CURRENT_TIMESTAMP AT TIME ZONE 'UTC'"
+    let spark_form: str = "SELECT carrid FROM t WHERE ts < CAST('1970-01-01 00:00:00' AS TIMESTAMP_NTZ) + UNIX_MICROS(CURRENT_TIMESTAMP) * INTERVAL '0.000001' SECOND"
+    assert sql_text("sapopensql", .DuckDb, query) == postgres_form
+    assert sql_text("sapopensql", .Postgres, query) == postgres_form
+    assert sql_text("sapopensql", .Trino, query) == "SELECT carrid FROM t WHERE ts < CAST(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' AS TIMESTAMP(6))"
+    assert sql_text("sapopensql", .Snowflake, query) == "SELECT carrid FROM t WHERE ts < CAST(CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP) AS TIMESTAMP_NTZ)"
+    assert sql_text("sapopensql", .BigQuery, query) == "SELECT carrid FROM t WHERE ts < CURRENT_DATETIME('UTC')"
+    assert sql_text("sapopensql", .Databricks, query) == spark_form
+    assert sql_text("sapopensql", .Spark, query) == spark_form
+    assert sql_text("sapopensql", .Oracle, query) == "failed: unsupported_construct"
+}

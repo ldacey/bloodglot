@@ -365,6 +365,7 @@ priv fn lower_cast_expr(
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
     let e_new = map_expr(ctx.expr_map, expr)
     let e_kind = get_kind(ctx.kinds, e_new)
+    if kind_from_data_type(store.type_at(target_type) ?? .Unknown) == .String { check_numeric_text(ctx, e_new, span)? }
     let declared_dt = widen_literal_precision(store, e_new, store.type_at(target_type) ?? .Unknown, ctx.opts)
     let orig_dt = if ctx.target_spec.kind == .TSql || ctx.target_spec.kind == .Netezza { declared_dt } else { declared_dt.to_plain_character() }
     let new_dt = rewrite_data_type(orig_dt, ctx.source_spec, ctx.target_spec, span)?
@@ -414,7 +415,7 @@ priv fn lower_cast_expr(
     let id = store.push_expr_budgeted(.Cast { expr: e_new, target_type: new_tid, try_cast }, span)?
     set_weight(mut ctx.weights, id, w)
     set_kind(mut ctx.kinds, id, kind_from_data_type(orig_dt))
-    set_scale(mut ctx.scales, id, scale_from_data_type(orig_dt, ctx.source_spec))
+    set_scale(mut ctx.scales, id, operand_scale(orig_dt, ctx.source_spec, ctx.opts))
     .Ok(id)
 }
 
@@ -569,7 +570,7 @@ priv fn lower_in_list_expr(
     let start = items.start.to_u64()
     let count = items.len.to_u64()
     for offset in 0..count { raw_items.push(map_expr(ctx.expr_map, store.expr_lists[start + offset])) }
-    let aligned = align_trino_literals(mut store, mut ctx, raw_items, span)?
+    let aligned = align_compared_operands(mut store, mut ctx, raw_items, span)?
 
     let mapped: Vec<bloodglot.ir.ExprId> = []
     let w: u64 = 1
@@ -602,7 +603,7 @@ priv fn lower_between_expr(
     let start = items.start.to_u64()
     let raw_items: Vec<bloodglot.ir.ExprId> = []
     for offset in 0..3 { raw_items.push(map_expr(ctx.expr_map, store.expr_lists[start + offset])) }
-    let aligned = align_trino_literals(mut store, mut ctx, raw_items, span)?
+    let aligned = align_compared_operands(mut store, mut ctx, raw_items, span)?
     let subj_raw = aligned[0]
     let b0_raw = aligned[1]
     let b1_raw = aligned[2]
@@ -635,7 +636,7 @@ priv fn lower_case_expr(
     if !op_raw.is_none() {
         compared.push(op_raw)
         for offset in 0..spec.branches.len.to_u64() { compared.push(map_expr(ctx.expr_map, store.case_branches[start + offset].when_expr)) }
-        compared = align_trino_literals(mut store, mut ctx, compared, span)?
+        compared = align_compared_operands(mut store, mut ctx, compared, span)?
         op_raw = compared[0]
     }
     let is_simple_rtrim = ctx.opts.rtrim_comparisons && !has_trino_temporal(ctx, compared) && !op_raw.is_none() && !is_non_string_literal(store, op_raw)
@@ -644,6 +645,7 @@ priv fn lower_case_expr(
     let branches: Vec<bloodglot.ir.CaseBranch> = []
     let branch_kinds: Vec<ValueKind> = []
     let branch_scales: Vec<Option<DecimalScale>> = []
+    let branch_values: Vec<bloodglot.ir.ExprId> = []
     let simple_cmp: Vec<bloodglot.ir.ExprId> = if !op_raw.is_none() { [op_raw] } else { [] }
     let w = 1 + get_weight(ctx.weights, op_new) + get_weight(ctx.weights, else_new)
     for offset in 0..spec.branches.len.to_u64() {
@@ -658,6 +660,7 @@ priv fn lower_case_expr(
         let tn = map_expr(ctx.expr_map, b.then_expr)
         branch_kinds.push(get_kind(ctx.kinds, tn))
         branch_scales.push(get_scale(ctx.scales, tn))
+        branch_values.push(tn)
         w += get_weight(ctx.weights, wn) + get_weight(ctx.weights, tn)
         branches.push(bloodglot.ir.CaseBranch { when_expr: wn, then_expr: tn })
     }
@@ -665,13 +668,15 @@ priv fn lower_case_expr(
     if !else_new.is_none() {
         branch_kinds.push(get_kind(ctx.kinds, else_new))
         branch_scales.push(get_scale(ctx.scales, else_new))
+        branch_values.push(else_new)
     }
     charge_tree_weight(mut store, w, span)?
     let br_range = store.push_case_branches(branches)
     let id = store.push_case(bloodglot.ir.CaseSpec { operand: op_new, branches: br_range, else_expr: else_new }, span)
     set_weight(mut ctx.weights, id, w)
     set_kind(mut ctx.kinds, id, merge_branch_kinds(branch_kinds))
-    set_scale(mut ctx.scales, id, merge_branch_scales(branch_scales, branch_kinds))
+    let merged = if lowers_postgres_quotient(ctx.opts) { merge_postgres_scales(store, ctx, branch_values) } else { merge_branch_scales(branch_scales, branch_kinds) }
+    set_scale(mut ctx.scales, id, merged)
     .Ok(id)
 }
 
@@ -699,7 +704,8 @@ priv fn lower_coalesce_expr(
     let id = store.push_expr_budgeted(.Coalesce { args: range }, span)?
     set_weight(mut ctx.weights, id, w)
     set_kind(mut ctx.kinds, id, merge_branch_kinds(arg_kinds))
-    set_scale(mut ctx.scales, id, merge_branch_scales(arg_scales, arg_kinds))
+    let merged = if lowers_postgres_quotient(ctx.opts) { merge_postgres_scales(store, ctx, mapped) } else { merge_branch_scales(arg_scales, arg_kinds) }
+    set_scale(mut ctx.scales, id, merged)
     .Ok(id)
 }
 

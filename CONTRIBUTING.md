@@ -20,6 +20,13 @@ just check
 | Coverage freshness | `just coverage-check` | `uv` (checks `docs/coverage.md` against live corpus rates, refreshed via `just coverage`) |
 | Differential tests | `just pytest` | `uv` (or Python `pytest` with `duckdb`, `polars`, and `sqlglot[c]`), Node.js with `npm` (installs the pinned `@abaplint/core` oracle) |
 
+### Recorded engine results
+
+A change to emitted SQL makes recorded engine results stale, and `just pytest` names them.
+
+- For PostgreSQL and Trino, run `just record-postgres` or `just record-trino` (Docker only) and commit the snapshot.
+- For Databricks, Snowflake and BigQuery, run the matching `just record-*` recipe if you have credentials. If not, run `just stale-records` and commit `tests/stale_cloud_records.json`, so that the reviewer sees which outputs have no live result.
+
 When changing hot lexing, parsing, resolution, lineage, lowering, or emission code (`pkg/syntax`, `pkg/resolve`, `pkg/lineage`, `pkg/rewrite`, `pkg/emit`, or `pkg/cabi`), run `just bench` to check release throughput and resident memory against `sqlglot` and `sqlglot[c]`.
 
 ## Boundaries and Licensing

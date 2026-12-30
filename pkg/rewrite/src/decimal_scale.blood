@@ -1,11 +1,13 @@
 /// Decimal precision/scale propagation and CTE output column type tracking for lowering.
 namespace bloodglot.rewrite
 
-/// Fixed decimal precision and scale pair propagated across arithmetic and averages.
+/// Fixed decimal precision and scale pair propagated across arithmetic and averages, with flags for PostgreSQL values that show fewer digits.
 @derive(Copy, Eq, Show)
 priv struct DecimalScale {
     pub precision: u8
     pub scale: u8
+    pub varies: bool = false
+    pub varies_at_zero: bool = false
 }
 
 /// Output column name, ValueKind, and optional DecimalScale recorded for a relational node.
@@ -73,22 +75,6 @@ priv fn scale_from_decimal_lit(text: view str) -> Option<DecimalScale> {
     .Some(DecimalScale { precision: precision.to_u8(), scale: scale.to_u8() })
 }
 
-/// Resolves a column reference's DecimalScale from caller-supplied column_types.
-priv fn lookup_column_scale(
-    store: bloodglot.ir.Store,
-    expr_id: bloodglot.ir.ExprId,
-    node: bloodglot.ir.ExprNode,
-    column_types: std.SecureMap<str, bloodglot.ir.DataType>,
-    derived_aliases: Vec<str>,
-    ident_from_derived: Vec<bool>,
-    spec: bloodglot.dialect.Spec,
-) -> Option<DecimalScale> {
-    if lookup_column_data_type(store, expr_id, node, column_types, derived_aliases, ident_from_derived, spec) is .Some(dt) {
-        return scale_from_data_type(dt, spec)
-    }
-    .None
-}
-
 /// Infers initial DecimalScale for a leaf literal or column reference expression.
 priv fn infer_leaf_scale(
     store: bloodglot.ir.Store,
@@ -98,12 +84,73 @@ priv fn infer_leaf_scale(
     derived_aliases: Vec<str>,
     ident_from_derived: Vec<bool>,
     spec: bloodglot.dialect.Spec,
+    opts: Options,
 ) -> Option<DecimalScale> {
     match node {
         .DecimalLit { text } => if store.interner.resolve(text) is .Some(raw) { scale_from_decimal_lit(raw) } else { .None },
-        .Ident { .. } | .ColumnRef { .. } => lookup_column_scale(store, expr_id, node, column_types, derived_aliases, ident_from_derived, spec),
+        .IntLit { value } => if tracks_integer_width(opts) { .Some(integer_literal_type(value, opts.source_dialect)) } else { .None },
+        .Ident { .. } | .ColumnRef { .. } => {
+            if lookup_column_data_type(store, expr_id, node, column_types, derived_aliases, ident_from_derived, spec) is .Some(dtype) {
+                return operand_scale(dtype, spec, opts)
+            }
+            .None
+        },
         _ => .None,
     }
+}
+
+/// Reports whether a dialect pair needs the digit width of integer operands to type decimal arithmetic.
+priv fn tracks_integer_width(opts: Options) -> bool {
+    if opts.source_dialect == opts.target_dialect { return false }
+    opts.source_dialect == .Postgres
+        || divides_decimals_by_catalyst_rule(opts.source_dialect)
+        || opts.source_dialect == .Snowflake
+        || opts.source_dialect == .BigQuery
+}
+
+/// Reports whether a decimal precision and scale fits inside BigQuery NUMERIC(38, 9).
+priv fn is_bigquery_numeric_scale(decimal: DecimalScale) -> bool {
+    decimal.scale <= 9 && integer_digits(decimal) <= 29
+}
+
+/// Reads the digits of a decimal type, or of an integer type when the dialect pair needs them.
+priv fn operand_scale(dtype: bloodglot.ir.DataType, spec: bloodglot.dialect.Spec, opts: Options) -> Option<DecimalScale> {
+    if tracks_integer_width(opts) && is_integer_data_type(dtype) { return .Some(integer_type_digits(dtype, opts.source_dialect)) }
+    scale_from_data_type(dtype, spec)
+}
+
+/// Returns the decimal type that holds every value of an integer type in decimal arithmetic.
+priv fn integer_type_digits(dtype: bloodglot.ir.DataType, source: bloodglot.dialect.Kind) -> DecimalScale {
+    if source == .Snowflake || source == .BigQuery { return DecimalScale { precision: 19, scale: 0 } }
+    match dtype {
+        .Int8 => DecimalScale { precision: 3, scale: 0 },
+        .TinyIntUnsigned | .Int16 => DecimalScale { precision: 5, scale: 0 },
+        .Int32 => DecimalScale { precision: 10, scale: 0 },
+        _ => bigint_digits(source),
+    }
+}
+
+/// Returns the decimal type of a 64-bit integer, which Spark widens to 20 digits.
+priv fn bigint_digits(source: bloodglot.dialect.Kind) -> DecimalScale {
+    DecimalScale { precision: if is_spark_family(source) { 20 } else { 19 }, scale: 0 }
+}
+
+/// Returns the decimal type of an integer literal for the source dialect.
+priv fn integer_literal_type(value: i64, source: bloodglot.dialect.Kind) -> DecimalScale {
+    if source == .Trino {
+        return DecimalScale {
+            precision: if value > 2147483647 || value < -2147483648 { 19 } else { 10 }
+            scale: 0
+        }
+    }
+    if source == .Postgres && value > 2147483647 { return bigint_digits(source) }
+    let digits: u8 = 1
+    let rest = value / 10
+    while rest != 0 {
+        digits += 1
+        rest /= 10
+    }
+    DecimalScale { precision: digits, scale: 0 }
 }
 
 /// Clamps raw Spark Catalyst decimal precision and scale into valid (1..=38, 0..=p) bounds.
@@ -138,6 +185,11 @@ priv fn catalyst_div_scale(left: DecimalScale, right: DecimalScale) -> DecimalSc
     adjust_catalyst_precision_scale(p_raw, s_raw)
 }
 
+/// Reports whether a dialect types DECIMAL / DECIMAL by the Spark Catalyst precision and scale rule.
+priv fn divides_decimals_by_catalyst_rule(kind: bloodglot.dialect.Kind) -> bool {
+    is_spark_family(kind) || kind == .Trino
+}
+
 /// Propagates DecimalScale across binary addition, subtraction, and multiplication.
 priv fn propagate_binary_scale(
     op: bloodglot.ir.BinaryOp,
@@ -157,6 +209,166 @@ priv fn propagate_binary_scale(
         .Mul => .Some(adjust_catalyst_precision_scale(a.precision.to_i64() + b.precision.to_i64() + 1, a.scale.to_i64() + b.scale.to_i64())),
         _ => .None,
     }
+}
+
+/// Propagates PostgreSQL digits across arithmetic on integers and NUMERIC values, whose products and sums stay exact on DuckDB.
+priv fn postgres_binary_scale(op: bloodglot.ir.BinaryOp, left: DecimalScale, right: DecimalScale) -> Option<DecimalScale> {
+    let left_digits = integer_digits(left)
+    let right_digits = integer_digits(right)
+    let shared_scale = std.num.max(left.scale.to_i64(), right.scale.to_i64())
+    let (digits, scale) = match op {
+        .Add | .Sub => (std.num.max(left_digits, right_digits) + 1, shared_scale),
+        .Mul => (left_digits + right_digits, left.scale.to_i64() + right.scale.to_i64()),
+        .Mod => (std.num.min(left_digits, right_digits), shared_scale),
+        _ => { return .None },
+    }
+    if scale > 38 { return .None }
+
+    let zero_varies = left.varies_at_zero || right.varies_at_zero
+    .Some(DecimalScale {
+        precision: std.num.clamp(digits + scale, 1, 38).to_u8()
+        scale: scale.to_u8()
+        varies: left.varies || right.varies || (op != .Mul && zero_varies)
+        varies_at_zero: op == .Mul && zero_varies
+    })
+}
+
+/// Types arithmetic on two integers by the wider operand.
+priv fn integer_binary_scale(
+    op: bloodglot.ir.BinaryOp,
+    left: Option<DecimalScale>,
+    right: Option<DecimalScale>,
+    source: bloodglot.dialect.Kind,
+) -> Option<DecimalScale> {
+    if op != .Add && op != .Sub && op != .Mul && op != .Mod { return .None }
+    let .Some(first) = left else { return .None }
+    let .Some(second) = right else { return .None }
+    let least = integer_type_digits(.Int32, source)
+    .Some(DecimalScale { precision: std.num.max(least.precision, std.num.max(first.precision, second.precision)), scale: 0 })
+}
+
+/// Propagates operand digits across a lowered binary operator by the rule of the dialect pair.
+priv fn lowered_binary_scale(
+    op: bloodglot.ir.BinaryOp,
+    left_kind: ValueKind,
+    right_kind: ValueKind,
+    left_scale: Option<DecimalScale>,
+    right_scale: Option<DecimalScale>,
+    opts: Options,
+) -> Option<DecimalScale> {
+    if left_kind == .Int && right_kind == .Int { return integer_binary_scale(op, left_scale, right_scale, opts.source_dialect) }
+    if lowers_postgres_quotient(opts) {
+        let .Some(left) = exact_digits(left_kind, left_scale) else { return .None }
+        let .Some(right) = exact_digits(right_kind, right_scale) else { return .None }
+        return postgres_binary_scale(op, left, right)
+    }
+    propagate_binary_scale(op, left_scale, right_scale)
+}
+
+/// Reports whether an expression is a literal zero.
+priv fn is_zero_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(peel_groups(store, id)) {
+        .Some(.IntLit { value }) => value == 0,
+        .Some(.DecimalLit { text }) => {
+            let .Some(resolved) = store.interner.resolve(text) else { return false }
+            let raw: [u8] = resolved
+            for byte in raw { if byte != '0' && byte != '.' { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Merges PostgreSQL digits across CASE, COALESCE, GREATEST, or LEAST branches, which keep the display scale of the chosen value.
+priv fn merge_postgres_scales(store: bloodglot.ir.Store, ctx: LowerCtx, branches: [bloodglot.ir.ExprId]) -> Option<DecimalScale> {
+    let digits: i64 = 0
+    let shared_scale: Option<u8> = .None
+    let widest_scale: u8 = 0
+    let varies = false
+    let varies_at_zero = false
+    let has_zero = false
+    for branch in branches {
+        let kind = get_kind(ctx.kinds, branch)
+        if kind == .Null { continue }
+        if is_zero_literal(store, branch) {
+            has_zero = true
+            continue
+        }
+        let .Some(current) = exact_digits(kind, get_scale(ctx.scales, branch)) else { return .None }
+        if shared_scale is .Some(previous) && previous != current.scale { varies = true }
+        shared_scale = .Some(current.scale)
+        widest_scale = std.num.max(widest_scale, current.scale)
+        digits = std.num.max(digits, integer_digits(current))
+        varies = varies || current.varies
+        varies_at_zero = varies_at_zero || current.varies_at_zero
+    }
+    .Some(DecimalScale {
+        precision: std.num.clamp(digits + widest_scale.to_i64(), 1, 38).to_u8()
+        scale: widest_scale
+        varies
+        varies_at_zero: varies_at_zero || (has_zero && widest_scale > 0)
+    })
+}
+
+/// Types a call that returns an integer, or none when the function returns another type.
+priv fn integer_call_type(ctx: LowerCtx, kind: bloodglot.ir.BuiltinFunc, args: Vec<bloodglot.ir.ExprId>) -> Option<(ValueKind, DecimalScale)> {
+    let source = ctx.opts.source_dialect
+    let bigint = bigint_digits(source)
+    match kind {
+        .Count => .Some((.Int, bigint)),
+        .RowNumber | .Rank | .DenseRank => .Some((.Int, if is_spark_family(source) { integer_type_digits(.Int32, source) } else { bigint })),
+        .Sum => {
+            if args.is_empty() || get_kind(ctx.kinds, args[0]) != .Int { return .None }
+            let sums_bigint = get_scale(ctx.scales, args[0]) is .Some(digits) && digits.precision >= bigint.precision
+            if source == .Postgres && sums_bigint { .Some((.Decimal, DecimalScale { precision: 38, scale: 0 })) } else { .Some((.Int, bigint)) }
+        },
+        _ => .None,
+    }
+}
+
+/// Types a function call over exact arguments, or returns none when the generic type already fits.
+priv fn exact_call_type(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    kind: bloodglot.ir.BuiltinFunc,
+    args: Vec<bloodglot.ir.ExprId>,
+) -> Option<(ValueKind, DecimalScale)> {
+    if !tracks_integer_width(ctx.opts) { return .None }
+    if integer_call_type(ctx, kind, args) is .Some(typed) { return .Some(typed) }
+    if args.is_empty() { return .None }
+    if kind == .Extract && ctx.opts.reads_sql && ctx.opts.source_dialect == .Postgres {
+        let keeps_micros = store.expr_at(args[0]) is .Some(.DatePartLit { part: .Second })
+        return .Some((.Decimal, if keeps_micros { DecimalScale { precision: 8, scale: 6 } } else { bigint_digits(.Postgres) }))
+    }
+    if !lowers_postgres_quotient(ctx.opts) { return .None }
+    let argument_kind = get_kind(ctx.kinds, args[0])
+    let argument_scale = get_scale(ctx.scales, args[0])
+    match kind {
+        .Round | .Trunc | .Ceil | .Floor => {
+            if argument_kind != .Decimal { return .None }
+            let .Some(digits) = argument_scale else { return .None }
+            let kept = if args.len() == 1 { 0 } else { signed_int_literal(store, args[1]) ?? -1 }
+            if kept < 0 || kept > 37 { return .None }
+            .Some((.Decimal, DecimalScale { precision: std.num.min(integer_digits(digits) + 1 + kept, 38).to_u8(), scale: kept.to_u8() }))
+        },
+        .Greatest | .Least => {
+            let kinds: Vec<ValueKind> = []
+            for arg in args { kinds.push(get_kind(ctx.kinds, arg)) }
+            let merged = merge_branch_kinds(kinds)
+            if merged != .Int && merged != .Decimal { return .None }
+            let .Some(digits) = merge_postgres_scales(store, ctx, args) else { return .None }
+            .Some((merged, digits))
+        },
+        _ => .None,
+    }
+}
+
+/// Rejects text of a PostgreSQL NUMERIC value whose number of shown digits is known only at run time.
+priv fn check_numeric_text(ctx: LowerCtx, operand: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Result<(), bloodglot.ir.Diagnostic> {
+    if !lowers_postgres_quotient(ctx.opts) || get_kind(ctx.kinds, operand) != .Decimal { return .Ok(()) }
+    let .Some(digits) = get_scale(ctx.scales, operand) else { return .Ok(()) }
+    if !digits.varies && !digits.varies_at_zero { return .Ok(()) }
+    .Err(rejection(.UnsupportedConstruct, span, "PostgreSQL shows a run-time number of fractional digits in the text of this NUMERIC value, so cast it to NUMERIC(p, s) first"))
 }
 
 /// Merges DecimalScales across CASE or COALESCE branches when all non-null branches agree.
@@ -236,12 +448,195 @@ priv fn div_target_decimal_scale(
             return .Some(DecimalScale { precision: 38, scale: 9 })
         }
     }
-    if is_spark_family(opts.source_dialect) && !is_spark_family(opts.target_dialect) {
-        if (lk == .Decimal || lk == .Money) && (rk == .Decimal || rk == .Money) {
+    if divides_decimals_by_catalyst_rule(opts.source_dialect) && !is_spark_family(opts.target_dialect) && opts.target_dialect != .Trino {
+        let has_decimal = (lk == .Decimal || lk == .Money) && (rk == .Decimal || rk == .Money || rk == .Int)
+        let int_by_decimal = lk == .Int && (rk == .Decimal || rk == .Money)
+        if has_decimal || int_by_decimal {
             if ls is .Some(a) && rs is .Some(b) { return .Some(catalyst_div_scale(a, b)) }
         }
     }
     .None
+}
+
+/// Reports whether the decimal division rule of a source dialect has a proven exact form on Trino.
+priv fn divides_decimals_portably(source: bloodglot.dialect.Kind) -> bool {
+    is_spark_family(source) || source == .Snowflake || source == .BigQuery
+}
+
+/// Divides two operands on Trino after casting each one to an explicit type.
+priv fn push_typed_division(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    left: bloodglot.ir.ExprId,
+    left_type: bloodglot.ir.DataType,
+    right: bloodglot.ir.ExprId,
+    right_type: bloodglot.ir.DataType,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let dividend = ensure_cast(mut store, peel_groups(store, left), left_type, span, mut ctx.weights)?
+    let divisor = ensure_cast(mut store, peel_groups(store, right), right_type, span, mut ctx.weights)?
+    push_binary(mut store, .Div, dividend, divisor, span, mut ctx.weights)
+}
+
+/// Lowers decimal and Snowflake integer division to Trino, which types decimal quotients by the Spark Catalyst rule and rounds half away from zero.
+priv fn lower_trino_division(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if ctx.opts.target_dialect != .Trino { return .Ok(.None) }
+    let left_kind = get_kind(ctx.kinds, left)
+    let right_kind = get_kind(ctx.kinds, right)
+    let has_decimal = left_kind == .Decimal || left_kind == .Money || right_kind == .Decimal || right_kind == .Money
+    if left_kind == .Float || right_kind == .Float || left_kind == .Null || right_kind == .Null { return .Ok(.None) }
+
+    if !ctx.opts.reads_sql {
+        if !has_decimal { return .Ok(.None) }
+        if ctx.opts.frontend_division == .Float {
+            let quotient = push_typed_division(mut store, mut ctx, left, .Float64, right, .Float64, span)?
+            set_kind(mut ctx.kinds, quotient, .Float)
+            return .Ok(.Some(quotient))
+        }
+        return .Err(rejection(.UnsupportedConstruct, span, "Trino gives a DECIMAL quotient Catalyst scale and rounding that does not match this expression language, so cast an operand to DOUBLE to divide approximately"))
+    }
+
+    let source = ctx.opts.source_dialect
+    if source == .Trino { return .Ok(.None) }
+    let is_snowflake_int_div = source == .Snowflake && left_kind == .Int && right_kind == .Int
+    if !has_decimal && !is_snowflake_int_div { return .Ok(.None) }
+
+    if source == .DuckDb {
+        let quotient = push_typed_division(mut store, mut ctx, left, .Float64, right, .Float64, span)?
+        set_kind(mut ctx.kinds, quotient, .Float)
+        return .Ok(.Some(quotient))
+    }
+    if !divides_decimals_portably(source) {
+        return .Err(rejection(.UnsupportedConstruct, span, "Trino gives a DECIMAL quotient another scale or rounding than the source dialect, so cast an operand to DOUBLE to divide approximately"))
+    }
+    let is_typed = (left_kind == .Decimal || left_kind == .Int) && (right_kind == .Decimal || right_kind == .Int)
+    if !is_typed { return .Err(untyped_trino_division(store, left, right, span)) }
+    let .Some(dividend) = get_scale(ctx.scales, left) else { return .Err(untyped_trino_division(store, left, right, span)) }
+    let .Some(divisor) = get_scale(ctx.scales, right) else { return .Err(untyped_trino_division(store, left, right, span)) }
+    if source == .BigQuery && (!is_bigquery_numeric_scale(dividend) || !is_bigquery_numeric_scale(divisor)) {
+        return .Err(rejection(.TypeUnsupported, span, "BigQuery BIGNUMERIC division exceeds NUMERIC(38, 9) and cannot lower to Trino DECIMAL"))
+    }
+    let divisor_type: bloodglot.ir.DataType = .Decimal { precision: divisor.precision, scale: divisor.scale }
+
+    if is_spark_family(source) {
+        let dividend_type: bloodglot.ir.DataType = .Decimal { precision: dividend.precision, scale: dividend.scale }
+        let quotient = push_typed_division(mut store, mut ctx, left, dividend_type, right, divisor_type, span)?
+        set_kind(mut ctx.kinds, quotient, .Decimal)
+        set_scale(mut ctx.scales, quotient, .Some(catalyst_div_scale(dividend, divisor)))
+        return .Ok(.Some(quotient))
+    }
+
+    let result = if source == .BigQuery {
+        DecimalScale { precision: 38, scale: 9 }
+    } else {
+        snowflake_div_scale(dividend)
+    }
+    let widened_scale = result.scale.to_i64()
+    if widened_scale < 6 || widened_scale < dividend.scale.to_i64() || integer_digits(dividend) + divisor.scale.to_i64() + widened_scale > 38 {
+        return .Err(rejection(.TypeUnsupported, span, "Trino cannot hold enough digits of this DECIMAL quotient to round it once at the source scale"))
+    }
+    let widened_precision = 38 - divisor.scale.to_i64()
+    let widened_type: bloodglot.ir.DataType = .Decimal { precision: widened_precision.to_u8(), scale: widened_scale.to_u8() }
+    let quotient = push_typed_division(mut store, mut ctx, left, widened_type, right, divisor_type, span)?
+    set_kind(mut ctx.kinds, quotient, .Decimal)
+    set_scale(mut ctx.scales, quotient, .Some(result))
+    .Ok(.Some(quotient))
+}
+
+/// Lowers AVG to Trino, which keeps the argument scale on DECIMAL and returns DOUBLE on integers and floats.
+priv fn lower_trino_average(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    argument: bloodglot.ir.ExprId,
+    distinct: bool,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if ctx.opts.target_dialect != .Trino { return .Ok(.None) }
+    let argument_kind = get_kind(ctx.kinds, argument)
+    if argument_kind == .Float || argument_kind == .Null || argument_kind == .Interval { return .Ok(.None) }
+
+    if !ctx.opts.reads_sql {
+        if argument_kind == .Int { return .Ok(.None) }
+        if ctx.opts.frontend_division == .Float {
+            let as_double = ensure_cast(mut store, peel_groups(store, argument), .Float64, span, mut ctx.weights)?
+            return .Ok(.Some(push_aggregate(mut store, mut ctx, .Avg, distinct, as_double, .Float, .None, span)?))
+        }
+        if argument_kind == .Decimal || argument_kind == .Money {
+            return .Err(rejection(.UnsupportedConstruct, span, "Trino keeps the argument scale on DECIMAL AVG, which does not match this expression language"))
+        }
+        return .Ok(.None)
+    }
+
+    let source = ctx.opts.source_dialect
+    if source == .Trino { return .Ok(.None) }
+    if source == .DuckDb {
+        if argument_kind == .Int { return .Ok(.None) }
+        let as_double = ensure_cast(mut store, peel_groups(store, argument), .Float64, span, mut ctx.weights)?
+        return .Ok(.Some(push_aggregate(mut store, mut ctx, .Avg, distinct, as_double, .Float, .None, span)?))
+    }
+
+    if is_spark_family(source) || source == .Snowflake || source == .BigQuery {
+        if argument_kind == .Int {
+            if source != .Snowflake { return .Ok(.None) }
+            let target = DecimalScale { precision: 38, scale: 6 }
+            let widened = ensure_cast(mut store, peel_groups(store, argument), .Decimal { precision: 38, scale: 6 }, span, mut ctx.weights)?
+            return .Ok(.Some(push_aggregate(mut store, mut ctx, .Avg, distinct, widened, .Decimal, .Some(target), span)?))
+        }
+        if argument_kind == .Unknown || argument_kind == .Numeric {
+            let name = describe_expr_name(store, argument)
+            let label = if name.is_empty() { "" } else { " ($name)" }
+            return .Err(rejection(.OperatorAmbiguous, span, "AVG over an untyped argument$label needs a proven DECIMAL(p, s), integer, or DOUBLE type on Trino"))
+        }
+        if argument_kind != .Decimal && argument_kind != .Money { return .Ok(.None) }
+        let .Some(dec) = get_scale(ctx.scales, argument) else {
+            return .Err(rejection(.TypeUnsupported, span, "DECIMAL AVG on Trino needs an argument with a declared precision and scale"))
+        }
+        if source == .BigQuery && !is_bigquery_numeric_scale(dec) {
+            return .Err(rejection(.TypeUnsupported, span, "BigQuery BIGNUMERIC AVG exceeds NUMERIC(38, 9) and cannot lower to Trino DECIMAL"))
+        }
+        let target = if is_spark_family(source) {
+            catalyst_avg_scale(dec)
+        } else if source == .Snowflake {
+            snowflake_div_scale(dec)
+        } else {
+            DecimalScale { precision: 38, scale: 9 }
+        }
+        if target.scale < dec.scale || integer_digits(dec) + target.scale.to_i64() > 38 {
+            return .Err(rejection(.TypeUnsupported, span, "Trino DECIMAL(38, s) cannot hold the widened scale of this AVG without rounding or overflowing input rows"))
+        }
+        let widened_precision: u8 = if is_spark_family(source) { target.precision } else { 38 }
+        let widened = ensure_cast(mut store, peel_groups(store, argument), .Decimal { precision: widened_precision, scale: target.scale }, span, mut ctx.weights)?
+        return .Ok(.Some(push_aggregate(mut store, mut ctx, .Avg, distinct, widened, .Decimal, .Some(target), span)?))
+    }
+
+    if argument_kind == .Int && (source == .MySQL || source == .Netezza) {
+        let target_scale: u8 = if source == .MySQL { 4 } else { 6 }
+        let target = DecimalScale { precision: 38, scale: target_scale }
+        let widened = ensure_cast(mut store, peel_groups(store, argument), .Decimal { precision: 38, scale: target_scale }, span, mut ctx.weights)?
+        return .Ok(.Some(push_aggregate(mut store, mut ctx, .Avg, distinct, widened, .Decimal, .Some(target), span)?))
+    }
+
+    if argument_kind == .Decimal || argument_kind == .Money {
+        return .Err(rejection(.UnsupportedConstruct, span, "Trino keeps the argument scale on DECIMAL AVG, which does not match the source dialect, so cast the argument to DOUBLE to average approximately"))
+    }
+    .Ok(.None)
+}
+
+/// Builds the diagnostic for a Trino decimal division whose operand types are not proven.
+priv fn untyped_trino_division(
+    store: bloodglot.ir.Store,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.Diagnostic {
+    let pair = describe_operand_pair(store, left, right)
+    rejection(.OperatorAmbiguous, span, "DECIMAL division$pair needs operands with a proven DECIMAL(p, s) or integer type on Trino")
 }
 
 /// Wraps an expression in CAST(ROUND(expr, scale) AS DECIMAL(precision, scale)).
@@ -298,6 +693,7 @@ priv fn restore_decimal_average(
     mut kinds: Vec<ValueKind>,
     mut scales: Vec<Option<DecimalScale>>,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if opts.target_dialect == .Trino || lowers_exact_duckdb_average(opts) { return .Ok(id) }
     let .Some((.Avg, _, args)) = aggregate_call(store, func) else { return .Ok(id) }
     if args.len != 1 { return .Ok(id) }
     let arg_id = store.expr_lists[args.start.to_u64()]

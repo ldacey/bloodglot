@@ -69,6 +69,97 @@ priv fn is_epoch_part(part: bloodglot.ir.DatePart) -> bool {
     }
 }
 
+/// Finds the operand of a YEAR, MONTH, DAY, or EXTRACT call when it is text.
+priv fn date_part_text_index(kind: bloodglot.ir.BuiltinFunc, args: Vec<bloodglot.ir.ExprId>, kinds: Vec<ValueKind>) -> Option<u64> {
+    let operand_idx: u64 = match kind {
+        .Year | .Month | .Day => 0,
+        .Extract => 1,
+        _ => { return .None },
+    }
+    if operand_idx < args.len() && get_kind(kinds, args[operand_idx]) == .String { .Some(operand_idx) } else { .None }
+}
+
+/// Reports whether the vendor documents date parts over a string literal for a source dialect.
+priv fn reads_date_part_text(source: bloodglot.dialect.Kind) -> bool {
+    match source {
+        .Databricks | .Spark | .Hive | .MySQL => true,
+        _ => false,
+    }
+}
+
+/// Reads two ASCII digits at an offset as a number, or returns a value above every date and time field.
+priv fn two_digits(raw: [u8], offset: u64) -> u64 {
+    if offset + 2 > raw.len() || !is_ascii_digit(raw[offset]) || !is_ascii_digit(raw[offset + 1]) { return 100 }
+    (raw[offset] - '0').to_u64() * 10 + (raw[offset + 1] - '0').to_u64()
+}
+
+/// Reports whether ISO literal text names a real calendar day and, when present, a full time of day.
+priv fn is_real_iso_moment(raw: [u8]) -> bool {
+    let year = two_digits(raw, 0) * 100 + two_digits(raw, 2)
+    let month = two_digits(raw, 5)
+    let day = two_digits(raw, 8)
+    if year == 0 || month == 0 || month > 12 || day == 0 { return false }
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let month_days: u64 = match month {
+        2 => if is_leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+    if day > month_days { return false }
+    if raw.len() == 10 { return true }
+
+    if raw.len() < 19 || raw[13] != ':' || raw[16] != ':' { return false }
+    if two_digits(raw, 11) > 23 || two_digits(raw, 14) > 59 || two_digits(raw, 17) > 59 { return false }
+    if raw.len() == 19 { return true }
+    if raw[19] != '.' || raw.len() == 20 || raw.len() > 26 { return false }
+    for idx in 20..raw.len() { if !is_ascii_digit(raw[idx]) { return false } }
+    true
+}
+
+/// Casts a valid ISO literal under a date part to a Trino type and rejects every other text operand.
+priv fn cast_trino_date_part_text(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    kind: bloodglot.ir.BuiltinFunc,
+    mut args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let .Some(operand_idx) = date_part_text_index(kind, args, ctx.kinds) else { return .Ok(()) }
+    let operand = args[operand_idx]
+    let rejected = rejection(.FunctionUnsupported, span, "Trino has no date-part function over VARCHAR, and only an ISO date literal from a source that documents text operands converts without a change of meaning")
+    if !ctx.opts.reads_sql || !reads_date_part_text(ctx.opts.source_dialect) { return .Err(rejected) }
+    let .Some(literal) = iso_literal_of(store, operand) else { return .Err(rejected) }
+    let .Some(.StringLit { text, .. }) = store.expr_at(peel_groups(store, operand)) else { return .Err(rejected) }
+    let .Some(resolved) = store.interner.resolve(text) else { return .Err(rejected) }
+    if literal == .Other || !is_real_iso_moment(resolved) { return .Err(rejected) }
+    let reads_time = store.expr_at(args[0]) is .Some(.DatePartLit { part }) && !moves_whole_days(part)
+    if literal == .Date && reads_time { return .Err(rejected) }
+
+    let moment_kind: ValueKind = if literal == .Date { .Date } else { .Timestamp }
+    let .Some(dtype) = trino_literal_type(literal, moment_kind) else { return .Err(rejected) }
+    let typed = ensure_cast(mut store, operand, dtype, span, mut ctx.weights)?
+    set_kind(mut ctx.kinds, typed, moment_kind)
+    args[operand_idx] = typed
+    .Ok(())
+}
+
+/// Rejects Trino date-part calls over text, which Trino refuses to evaluate.
+priv fn check_trino_date_part_text(
+    kind: bloodglot.ir.BuiltinFunc,
+    args: Vec<bloodglot.ir.ExprId>,
+    kinds: Vec<ValueKind>,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if date_part_text_index(kind, args, kinds).is_some() {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .FunctionUnsupported
+            span
+            message: "Trino has no date-part function over VARCHAR, so the operand needs an explicit CAST to DATE or TIMESTAMP"
+        })
+    }
+    .Ok(())
+}
+
 /// Lowers EXTRACT(part FROM operand) across dialect date-part names, second precision, and weekday bases.
 priv fn lower_extract(
     mut store: bloodglot.ir.Store,

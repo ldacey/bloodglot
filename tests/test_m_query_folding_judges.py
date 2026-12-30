@@ -325,6 +325,7 @@ def test_full_table_pipeline_executes_and_matches_m_semantics(
             [(0.5,), (1.5,)],
         ),
         ('Table.AddColumn(T, "x", each [a], type list)', [(1, 1), (3, 3)]),
+        ('Table.AddColumn(T, "x", each "abc", Int64.Type)', [(1, "abc"), (3, "abc")]),
         ('Table.TransformColumnTypes(H, {{"h", Int64.Type}})', [(0,), (2,)]),
     ],
 )
@@ -332,6 +333,8 @@ def test_type_ascription_keeps_values_and_conversion_rounds(
     folding_client: FoldingClient, step: str, expected_rows: list[tuple[object, ...]]
 ) -> None:
     """Verifies that an ascribed column type leaves values alone and only TransformColumnTypes converts.
+
+    The M specification says that existing column values are not checked against ascribed column types.
 
     Args:
         folding_client: Shared batch-eval client.
@@ -372,6 +375,53 @@ def test_currency_conversion_rounds_half_to_even_at_four_digits(
     decimal_response = folding_client.evaluate(decimal_query, target_dialect="duckdb")
     assert decimal_response["status"] == "failed_closed"
     assert decimal_response["reason_code"] == "type_unsupported"
+
+
+@pytest.mark.parametrize("target_dialect", TIER_ONE_TARGETS)
+@pytest.mark.parametrize(
+    ("mode", "text"),
+    [
+        ("expr", "Decimal.From([amount])"),
+        ("expr", 'Decimal.From("4.5")'),
+        ("stmt", 'Table.TransformColumnTypes(#table({"a"}, {{1.5}}), {{"a", Decimal.Type}})'),
+    ],
+)
+def test_decimal_conversion_fails_closed_on_every_target(
+    folding_client: FoldingClient, mode: str, text: str, target_dialect: str
+) -> None:
+    """Checks that no target receives a fixed scale for the floating scale of the M decimal type.
+
+    Args:
+        folding_client: Shared batch-eval client.
+        mode: Compilation mode.
+        text: M source that converts a value to the decimal type.
+        target_dialect: Target SQL dialect name.
+    """
+    response = folding_client.evaluate(text, target_dialect=target_dialect, mode=mode)
+    assert response["status"] == "failed_closed", response["sql"]
+    assert response["reason_code"] == "type_unsupported"
+
+
+def test_no_duckdb_decimal_scale_holds_the_range_of_the_m_decimal() -> None:
+    """Checks on DuckDB that no DECIMAL(38, s) keeps both the largest and the smallest M decimal."""
+    largest = "79228162514264337593543950335"
+    smallest = "0.0000000000000000000000000001"
+
+    def keeps(value: str, scale: int) -> bool:
+        """Reports whether one DuckDB decimal type returns the value unchanged.
+
+        Args:
+            value: Decimal text.
+            scale: Scale of the 38-digit decimal type.
+        """
+        row = duckdb.connect().execute(
+            f"SELECT TRY_CAST('{value}' AS DECIMAL(38, {scale}))"
+        ).fetchone()
+        return row is not None and row[0] == Decimal(value)
+
+    assert keeps(largest, 0)
+    assert keeps(smallest, 28)
+    assert not [scale for scale in range(39) if keeps(largest, scale) and keeps(smallest, scale)]
 
 
 def test_connector_database_separates_tables_of_the_same_name(

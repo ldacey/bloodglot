@@ -689,7 +689,9 @@ priv fn parse_sap_open_sql_call(
             state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "$upper_name takes no arguments" })
             return .None
         }
-        return .Some(.Some(store.push_expr(.BuiltinCall { kind: .CurrentTimestamp, distinct: false, args: bloodglot.ir.LIST_EMPTY }, span)))
+        let now = store.push_expr(.BuiltinCall { kind: .CurrentTimestamp, distinct: false, args: bloodglot.ir.LIST_EMPTY }, span)
+        let zone = store.push_expr(.StringLit { text: store.interner.intern("UTC"), national: false }, span)
+        return .Some(.Some(store.push_expr(.AtTimeZone { expr: now, zone }, span)))
     }
     if sap_extract_part(upper_name) is .Some(part) {
         let .Some((args, close)) = parse_sap_simple_args(mut state, mut store, source, tokens, depth) else { return .None }

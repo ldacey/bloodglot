@@ -2,6 +2,7 @@
 
 import re
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
+from fractions import Fraction
 
 
 def eval_datastage_trim(value: str | None, collapse_tabs: bool = True) -> str | None:
@@ -247,3 +248,49 @@ def eval_m_text_repeat(text: str | None, count: int | None) -> str | None:
     if count < 0:
         raise ValueError("Power Query M Text.Repeat count must be non-negative")
     return text * count
+
+
+def round_fraction_half_away(value: Fraction, scale: int) -> Decimal:
+    """Rounds an exact fraction half away from zero to a fixed count of fractional digits.
+
+    Args:
+        value: Exact rational value.
+        scale: Count of fractional decimal digits to keep.
+    """
+    scaled = abs(value) * 10**scale
+    magnitude = Decimal((2 * scaled.numerator + scaled.denominator) // (2 * scaled.denominator))
+    rounded = magnitude.scaleb(-scale)
+    return -rounded if value < 0 else rounded
+
+
+def _base_10000_weight(value: Decimal) -> tuple[int, int]:
+    """Returns the weight and value of the leading PostgreSQL NUMERIC base-10000 digit.
+
+    Args:
+        value: Decimal value to inspect.
+    """
+    if value == 0:
+        return 0, 0
+
+    magnitude = abs(value)
+    weight = magnitude.adjusted() // 4
+    return weight, int(magnitude.scaleb(-4 * weight))
+
+
+def eval_postgres_numeric_division(numerator: Decimal, denominator: Decimal) -> Decimal:
+    """Evaluates PostgreSQL NUMERIC division with the select_div_scale result scale.
+
+    Args:
+        numerator: Dividend whose exponent carries its display scale.
+        denominator: Nonzero divisor whose exponent carries its display scale.
+    """
+    numerator_weight, numerator_lead = _base_10000_weight(numerator)
+    denominator_weight, denominator_lead = _base_10000_weight(denominator)
+    quotient_weight = numerator_weight - denominator_weight - (numerator_lead <= denominator_lead)
+    scale = max(
+        16 - 4 * quotient_weight,
+        -numerator.as_tuple().exponent,
+        -denominator.as_tuple().exponent,
+        0,
+    )
+    return round_fraction_half_away(Fraction(numerator) / Fraction(denominator), scale)

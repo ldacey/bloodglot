@@ -19,6 +19,55 @@ test "pipeline converts date parts by their documented meaning" {
     }
 }
 
+test "pipeline fails closed on trino date parts over text outside trino" {
+    let cases: Vec<(bloodglot.dialect.Kind, str)> = [
+        (.DuckDb, "MONTH('2021-03-01')"),
+        (.DuckDb, "YEAR('2021-03-01')"),
+        (.Snowflake, "DAY('2021-03-01')"),
+        (.Databricks, "EXTRACT(MONTH FROM '2021-03-01')"),
+        (.DuckDb, "MONTH(CAST(d AS VARCHAR))"),
+    ]
+    for (target, text) in cases { assert sql_text("trino", target, "SELECT $text FROM t") == "failed: function_unsupported" }
+
+    assert sql_text("trino", .Trino, "SELECT MONTH('2021-03-01')") == "SELECT MONTH('2021-03-01')"
+    assert sql_text("trino", .DuckDb, "SELECT MONTH(DATE '2021-03-01')") == "SELECT MONTH(CAST('2021-03-01' AS DATE))"
+    assert sql_text("trino", .DuckDb, "SELECT YEAR(d) FROM t") == "SELECT YEAR(d) FROM t"
+    assert sql_text("databricks", .DuckDb, "SELECT MONTH('2021-03-01')") == "SELECT MONTH(CAST('2021-03-01' AS TIMESTAMP))"
+}
+
+test "pipeline types iso date literals under trino date parts" {
+    let cases: Vec<(str, str, str)> = [
+        ("mysql", "MONTH('2024-05-15')", "MONTH(CAST('2024-05-15' AS DATE))"),
+        ("spark", "YEAR('2024-02-29')", "YEAR(CAST('2024-02-29' AS DATE))"),
+        ("databricks", "DAY('2024-05-15 10:11:12.5')", "DAY(CAST('2024-05-15 10:11:12.5' AS TIMESTAMP(6)))"),
+        ("hive", "EXTRACT(MONTH FROM '2024-05-15')", "EXTRACT(MONTH FROM CAST('2024-05-15' AS DATE))"),
+        ("mysql", "EXTRACT(HOUR FROM '2024-05-15 10:11:12')", "EXTRACT(HOUR FROM CAST('2024-05-15 10:11:12' AS TIMESTAMP(6)))"),
+        ("duckdb", "MONTH(DATE '2024-05-15')", "MONTH(CAST('2024-05-15' AS DATE))"),
+        ("duckdb", "YEAR(d)", "YEAR(d)"),
+    ]
+    for (source, text, expected) in cases { assert sql_text(source, .Trino, "SELECT $text FROM t") == "SELECT $expected FROM t" }
+}
+
+test "pipeline fails closed on trino date parts over other text" {
+    let cases: Vec<(str, str)> = [
+        ("duckdb", "YEAR('2024-05-15')"),
+        ("duckdb", "MONTH('2024-05-15')"),
+        ("duckdb", "DAY('2024-05-15')"),
+        ("duckdb", "EXTRACT(YEAR FROM '2024-05-15')"),
+        ("duckdb", "MONTH(CAST(d AS VARCHAR))"),
+        ("postgres", "EXTRACT(YEAR FROM '2024-05-15')"),
+        ("tsql", "MONTH('2024-05-15')"),
+        ("snowflake", "MONTH('2024-05-15')"),
+        ("mysql", "MONTH('2023-02-29')"),
+        ("mysql", "MONTH('2024-05-15T10:11:12')"),
+        ("mysql", "MONTH('2024-05-15 10:11')"),
+        ("mysql", "MONTH('15 May 2024')"),
+        ("mysql", "EXTRACT(HOUR FROM '2024-05-15')"),
+        ("spark", "YEAR(CAST(d AS STRING))"),
+    ]
+    for (source, text) in cases { assert sql_text(source, .Trino, "SELECT $text FROM t") == "failed: function_unsupported" }
+}
+
 test "pipeline fails closed on date parts without one meaning" {
     let cases: Vec<(str, bloodglot.dialect.Kind, str)> = [
         ("tsql", .Databricks, "DATEPART(dw, d)"),

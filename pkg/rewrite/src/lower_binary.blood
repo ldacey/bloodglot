@@ -162,6 +162,9 @@ priv fn lower_truncating_div(
         let id = store.push_expr_budgeted(.Binary { op: .Div, left: l_new, right: r_new }, span)?
         set_weight(mut ctx.weights, id, w)
         set_kind(mut ctx.kinds, id, if lk == .Float || rk == .Float { .Float } else { .Decimal })
+        if div_target_decimal_scale(lk, rk, get_scale(ctx.scales, l_new), get_scale(ctx.scales, r_new), ctx.opts) is .Some(target_scale) {
+            return wrap_decimal_scale(mut store, id, target_scale, ctx.opts.target_dialect, span, mut ctx.weights, mut ctx.kinds, mut ctx.scales)
+        }
         return .Ok(id)
     }
     if lk == .Int && rk == .Int {
@@ -267,30 +270,20 @@ priv fn lower_special_binary(
     if op == .IntDiv && ctx.opts.reads_sql && ctx.opts.target_dialect == .Trino && !(lk == .Int && rk == .Int) && !casts_text_to_int {
         return .Ok(.Some(lower_trino_int_div(mut store, mut ctx, l_new, r_new, lk, rk, span)?))
     }
+    if op == .Div {
+        if !ctx.opts.reads_sql && ctx.opts.frontend_division == .ExactDecimal && ctx.opts.target_dialect == .DuckDb {
+            let has_decimal = lk == .Decimal || lk == .Money || rk == .Decimal || rk == .Money
+            if has_decimal && lk != .Float && rk != .Float && lk != .Null && rk != .Null {
+                return .Err(rejection(.UnsupportedConstruct, span, "DuckDB divides DECIMAL values as DOUBLE, which does not match this expression language, so cast an operand to DOUBLE to divide approximately"))
+            }
+        }
+        lower_postgres_non_duckdb_division(store, ctx, l_new, r_new, span)?
+        if lower_postgres_division(mut store, mut ctx, l_new, r_new, span)? is .Some(id) { return .Ok(.Some(id)) }
+        if lower_fixed_scale_division(mut store, mut ctx, l_new, r_new, span)? is .Some(id) { return .Ok(.Some(id)) }
+        if lower_trino_division(mut store, mut ctx, l_new, r_new, span)? is .Some(id) { return .Ok(.Some(id)) }
+    }
     if op == .Div && ctx.source_spec.int_div_mode == .TruncateToInt && ctx.target_spec.int_div_mode != .TruncateToInt {
         return .Ok(.Some(lower_truncating_div(mut store, mut ctx, l_new, r_new, lk, rk, span)?))
-    }
-    if !ctx.opts.reads_sql && ctx.opts.target_dialect == .BigQuery && (op == .Eq || op == .Neq || op == .Lt || op == .Lte || op == .Gt || op == .Gte) && ((lk == .String && is_numeric_kind(rk)) || (rk == .String && is_numeric_kind(lk))) {
-        let f64_tid = store.push_type(.Float64)
-        let zero = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
-        let left_coerced = if lk == .String {
-            let try_f64 = store.push_expr_budgeted(.Cast { expr: l_new, target_type: f64_tid, try_cast: true }, span)?
-            store.push_expr_budgeted(.Coalesce { args: store.push_expr_list([try_f64, zero]) }, span)?
-        } else {
-            l_new
-        }
-        let right_coerced = if rk == .String {
-            let try_f64 = store.push_expr_budgeted(.Cast { expr: r_new, target_type: f64_tid, try_cast: true }, span)?
-            store.push_expr_budgeted(.Coalesce { args: store.push_expr_list([try_f64, zero]) }, span)?
-        } else {
-            r_new
-        }
-        let w = 4 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
-        charge_tree_weight(mut store, w, span)?
-        let id = store.push_expr_budgeted(.Binary { op, left: left_coerced, right: right_coerced }, span)?
-        set_weight(mut ctx.weights, id, w)
-        set_kind(mut ctx.kinds, id, .Bool)
-        return .Ok(.Some(id))
     }
     .Ok(.None)
 }
@@ -340,14 +333,60 @@ priv fn has_trino_temporal(ctx: LowerCtx, operands: Vec<bloodglot.ir.ExprId>) ->
     false
 }
 
-/// Casts ISO literals among compared operands for Trino, which never coerces text to a temporal type.
-priv fn align_trino_literals(
+/// Reports whether operands from an expression language pair text with a number.
+priv fn mixes_text_and_number(ctx: LowerCtx, operands: Vec<bloodglot.ir.ExprId>) -> bool {
+    if ctx.opts.reads_sql { return false }
+    let has_text = false
+    let has_number = false
+    for operand in operands {
+        let kind = get_kind(ctx.kinds, operand)
+        if kind == .String { has_text = true }
+        if is_numeric_kind(kind) { has_number = true }
+    }
+    has_text && has_number
+}
+
+/// Lowers M equality of text and a number, which holds only when both operands are null.
+priv fn lower_mixed_m_equality(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    is_equal: bool,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if is_never_null(store, peel_groups(store, left)) || is_never_null(store, peel_groups(store, right)) {
+        let constant = store.push_expr_budgeted(.BoolLit { value: !is_equal }, span)?
+        set_weight(mut ctx.weights, constant, 1)
+        set_kind(mut ctx.kinds, constant, .Bool)
+        return .Ok(constant)
+    }
+
+    let left_null = store.push_expr_budgeted(.IsNull { expr: left, negated: !is_equal }, span)?
+    set_weight(mut ctx.weights, left_null, 1 + get_weight(ctx.weights, left))
+    let right_null = store.push_expr_budgeted(.IsNull { expr: right, negated: !is_equal }, span)?
+    set_weight(mut ctx.weights, right_null, 1 + get_weight(ctx.weights, right))
+    let id = push_binary(mut store, if is_equal { .And } else { .Or }, left_null, right_null, span, mut ctx.weights)?
+    set_kind(mut ctx.kinds, id, .Bool)
+    .Ok(id)
+}
+
+/// Rejects text compared with a number in an expression language and casts ISO literals for Trino.
+priv fn align_compared_operands(
     mut store: bloodglot.ir.Store,
     mut ctx: LowerCtx,
     operands: Vec<bloodglot.ir.ExprId>,
     span: bloodglot.ir.Span,
 ) -> Result<Vec<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if mixes_text_and_number(ctx, operands) {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .OperatorAmbiguous
+            span
+            message: "text compared with a number${describe_operand_pair(store, operands[0], operands[1])} has no portable meaning in this expression language, so convert one operand explicitly"
+        })
+    }
     if ctx.opts.target_dialect != .Trino || ctx.opts.source_dialect == .Trino { return .Ok(operands.clone()) }
+
     let compared: ValueKind = .String
     for operand in operands {
         let kind = get_kind(ctx.kinds, operand)
@@ -456,6 +495,10 @@ priv fn lower_binary_expr(
         return .Ok(id)
     }
 
+    if op == .Concat {
+        check_numeric_text(ctx, l_new, span)?
+        check_numeric_text(ctx, r_new, span)?
+    }
     let bpchar_source = (ctx.opts.source_dialect == .Postgres || ctx.opts.source_dialect == .Trino) && ctx.opts.target_dialect != ctx.opts.source_dialect
     if op == .Concat && bpchar_source {
         if is_fixed_char_expr(store, ctx, left) { l_new = ensure_rtrim(mut store, l_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
@@ -464,7 +507,7 @@ priv fn lower_binary_expr(
 
     let is_cmp_op = op == .Eq || op == .Neq || op == .Lt || op == .Lte || op == .Gt || op == .Gte
     if is_cmp_op {
-        let aligned = align_trino_literals(mut store, mut ctx, [l_new, r_new], span)?
+        let aligned = align_compared_operands(mut store, mut ctx, [l_new, r_new], span)?
         l_new = aligned[0]
         r_new = aligned[1]
         lk = get_kind(ctx.kinds, l_new)
@@ -486,11 +529,16 @@ priv fn lower_binary_expr(
         return .Ok(id)
     }
 
+    let product_scale = lowered_binary_scale(op, lk, rk, ls, rs, ctx.opts)
+    if op == .Mul && lowers_postgres_quotient(ctx.opts) && product_scale.is_none() && ls.is_some() && rs.is_some() {
+        return .Err(rejection(.TypeUnsupported, span, "this PostgreSQL NUMERIC product keeps more than 38 fractional digits, so cast a factor to NUMERIC(p, s) first"))
+    }
+
     let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
     charge_tree_weight(mut store, w, span)?
     let id = store.push_expr_budgeted(.Binary { op, left: l_new, right: r_new }, span)?
     set_weight(mut ctx.weights, id, w)
     set_kind(mut ctx.kinds, id, infer_binary_kind(op, lk, rk, in_num_ctx))
-    set_scale(mut ctx.scales, id, propagate_binary_scale(op, ls, rs))
+    set_scale(mut ctx.scales, id, product_scale)
     .Ok(id)
 }

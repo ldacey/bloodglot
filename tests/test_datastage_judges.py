@@ -36,8 +36,8 @@ NON_BIGQUERY_TARGETS = (
     "postgres",
     "trino",
 )
-MIN_DATASTAGE_COMPILED_NON_BIGQUERY = 167
-MIN_DATASTAGE_COMPILED_BIGQUERY = 153
+MIN_DATASTAGE_COMPILED_NON_BIGQUERY = 166
+MIN_DATASTAGE_COMPILED_BIGQUERY = 152
 
 
 class EvalResponse(TypedDict):
@@ -212,7 +212,7 @@ def test_datastage_convert_lowers_across_seven_tier_one_targets(
 def test_datastage_corpus_ratchet_reaches_convert_target(
     datastage_client: DataStageClient,
 ) -> None:
-    """Verifies DataStage corpus compilation reaches 167/171 on six targets and 153/171 on BigQuery.
+    """Verifies DataStage corpus compilation reaches 166/171 on six targets and 152/171 on BigQuery.
 
     Args:
         datastage_client: Shared batch-eval client.

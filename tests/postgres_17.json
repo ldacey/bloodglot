@@ -87,6 +87,19 @@
    ],
    "sql": "WITH t AS (SELECT 1 AS k, 'b' AS v UNION ALL SELECT 2, CAST(NULL AS TEXT) UNION ALL SELECT 3, 'a' UNION ALL SELECT 4, 'b') SELECT ARRAY_AGG(v ORDER BY k) AS xs FROM t"
   },
+  "average_below_one": {
+   "column_types": [
+    "numeric"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "0.33333333333333333333"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 0 AS v UNION ALL SELECT 0 UNION ALL SELECT 1) SELECT AVG(v) AS m FROM t"
+  },
   "average_of_decimals": {
    "column_types": [
     "numeric"
@@ -100,6 +113,19 @@
    ],
    "sql": "WITH t AS (SELECT CAST(1 AS NUMERIC(10, 2)) AS v UNION ALL SELECT CAST(1 AS NUMERIC(10, 2)) UNION ALL SELECT CAST(2 AS NUMERIC(10, 2))) SELECT AVG(v) AS m FROM t"
   },
+  "average_of_distinct_integers": {
+   "column_types": [
+    "numeric"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "2.6666666666666667"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS v UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 5) SELECT AVG(DISTINCT v) AS m FROM t"
+  },
   "average_of_integers": {
    "column_types": [
     "numeric"
@@ -112,6 +138,121 @@
     ]
    ],
    "sql": "WITH t AS (SELECT 1 AS v UNION ALL SELECT 1 UNION ALL SELECT 2) SELECT AVG(v) AS m FROM t"
+  },
+  "average_of_large_integers": {
+   "column_types": [
+    "numeric"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "1000000.333333333333"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1000000 AS v UNION ALL SELECT 1000000 UNION ALL SELECT 1000001) SELECT AVG(v) AS m FROM t"
+  },
+  "average_of_negative_decimals": {
+   "column_types": [
+    "numeric"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "-1.3333333333333333"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, CAST(1 AS NUMERIC(10, 2)) AS v UNION ALL SELECT 2, CAST(1 AS NUMERIC(10, 2)) UNION ALL SELECT 3, CAST(2 AS NUMERIC(10, 2))) SELECT AVG(-v) AS m FROM t"
+  },
+  "average_of_small_decimals": {
+   "column_types": [
+    "numeric"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "0.000029154518950437317784"
+     }
+    ]
+   ],
+   "sql": "WITH d AS (SELECT 0 AS n UNION ALL SELECT 1 AS n UNION ALL SELECT 2 AS n UNION ALL SELECT 3 AS n UNION ALL SELECT 4 AS n UNION ALL SELECT 5 AS n UNION ALL SELECT 6 AS n), t AS (SELECT CAST(CASE WHEN a.n + b.n + c.n = 0 THEN 0.01 ELSE 0.00 END AS NUMERIC(10, 2)) AS v FROM d AS a CROSS JOIN d AS b CROSS JOIN d AS c) SELECT AVG(v) AS m FROM t"
+  },
+  "average_over_window": {
+   "column_types": [
+    "integer",
+    "numeric"
+   ],
+   "rows": [
+    [
+     1,
+     {
+      "decimal": "1"
+     }
+    ],
+    [
+     2,
+     {
+      "decimal": "1"
+     }
+    ],
+    [
+     3,
+     {
+      "decimal": "1.3333333333333333"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, CAST(1 AS NUMERIC(10, 2)) AS v UNION ALL SELECT 2, CAST(1 AS NUMERIC(10, 2)) UNION ALL SELECT 3, CAST(2 AS NUMERIC(10, 2))) SELECT k, AVG(v) OVER (ORDER BY k) AS m FROM t"
+  },
+  "average_with_empty_filter": {
+   "column_types": [
+    "numeric"
+   ],
+   "rows": [
+    [
+     null
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS v UNION ALL SELECT 2) SELECT AVG(v) FILTER (WHERE v > 5) AS m FROM t"
+  },
+  "average_with_filter": {
+   "column_types": [
+    "numeric"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "2.3333333333333333"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS v UNION ALL SELECT 2 UNION ALL SELECT 2 UNION ALL SELECT 3) SELECT AVG(v) FILTER (WHERE v > 1) AS m FROM t"
+  },
+  "average_with_filter_over_window": {
+   "column_types": [
+    "integer",
+    "numeric"
+   ],
+   "rows": [
+    [
+     1,
+     null
+    ],
+    [
+     2,
+     {
+      "decimal": "1"
+     }
+    ],
+    [
+     3,
+     {
+      "decimal": "1.5"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, CAST(1 AS NUMERIC(10, 2)) AS v UNION ALL SELECT 2, CAST(1 AS NUMERIC(10, 2)) UNION ALL SELECT 3, CAST(2 AS NUMERIC(10, 2))) SELECT k, AVG(v) FILTER (WHERE k > 1) OVER (ORDER BY k) AS m FROM t"
   },
   "cube": {
    "column_types": [
@@ -181,6 +322,30 @@
    ],
    "sql": "WITH t AS (SELECT CAST(NULL AS TEXT) AS a, 'x' AS b UNION ALL SELECT 'p', 'x' UNION ALL SELECT 'p', 'y') SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, COUNT(*) AS n FROM t GROUP BY CUBE(a, b)"
   },
+  "division_of_bigint_sum": {
+   "column_types": [
+    "numeric"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "2.5"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT CAST(5 AS BIGINT) AS v UNION ALL SELECT CAST(5 AS BIGINT)) SELECT SUM(v) / 4 AS m FROM t"
+  },
+  "division_of_integer_sum": {
+   "column_types": [
+    "bigint"
+   ],
+   "rows": [
+    [
+     2
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 5 AS v UNION ALL SELECT 5) SELECT SUM(v) / 4 AS m FROM t"
+  },
   "grouping_sets": {
    "column_types": [
     "text",
@@ -227,6 +392,40 @@
     ]
    ],
    "sql": "WITH t AS (SELECT CAST(NULL AS TEXT) AS a, 'x' AS b UNION ALL SELECT 'p', 'x' UNION ALL SELECT 'p', 'y') SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, COUNT(*) AS n FROM t GROUP BY GROUPING SETS ((a), (b), ())"
+  },
+  "quotient_in_group_by": {
+   "column_types": [
+    "numeric",
+    "bigint"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "0.33333333333333333333"
+     },
+     2
+    ],
+    [
+     {
+      "decimal": "0.66666666666666666667"
+     },
+     1
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, CAST(1 AS NUMERIC(10, 2)) AS v UNION ALL SELECT 2, CAST(1 AS NUMERIC(10, 2)) UNION ALL SELECT 3, CAST(2 AS NUMERIC(10, 2))) SELECT v / CAST(3 AS NUMERIC(10, 2)) AS m, COUNT(*) AS n FROM t GROUP BY v / CAST(3 AS NUMERIC(10, 2)) HAVING SUM(v) / COUNT(*) > 0"
+  },
+  "ratio_of_sums": {
+   "column_types": [
+    "numeric"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "0.28571428571428571429"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, CAST(1 AS NUMERIC(10, 2)) AS v UNION ALL SELECT 2, CAST(1 AS NUMERIC(10, 2)) UNION ALL SELECT 3, CAST(2 AS NUMERIC(10, 2))) SELECT SUM(CASE WHEN k = 3 THEN v ELSE 0 END) / SUM(v + 1) AS m FROM t"
   },
   "rollup": {
    "column_types": [
@@ -298,6 +497,31 @@
     ]
    ],
    "sql": "WITH t AS (SELECT 1 AS g, CAST(5 AS DOUBLE PRECISION) AS v UNION ALL SELECT 2, CAST(2 AS DOUBLE PRECISION) UNION ALL SELECT 2, CAST(4 AS DOUBLE PRECISION) UNION ALL SELECT 2, CAST(4 AS DOUBLE PRECISION)) SELECT g, STDDEV_SAMP(v) AS d FROM t GROUP BY g"
+  },
+  "share_of_rows": {
+   "column_types": [
+    "numeric",
+    "numeric"
+   ],
+   "rows": [
+    [
+     {
+      "decimal": "1"
+     },
+     {
+      "decimal": "0.66666666666666666667"
+     }
+    ],
+    [
+     {
+      "decimal": "2"
+     },
+     {
+      "decimal": "0.33333333333333333333"
+     }
+    ]
+   ],
+   "sql": "WITH t AS (SELECT 1 AS k, CAST(1 AS NUMERIC(10, 2)) AS v UNION ALL SELECT 2, CAST(1 AS NUMERIC(10, 2)) UNION ALL SELECT 3, CAST(2 AS NUMERIC(10, 2))) SELECT v, COUNT(*) / SUM(COUNT(*)) OVER () AS m FROM t GROUP BY v"
   },
   "string_agg_distinct": {
    "column_types": [
@@ -525,6 +749,134 @@
     "decimal": "0.33333333333333333333"
    }
   },
+  "decimal_division_above_one": {
+   "group": "numeric",
+   "sql": "CAST(10 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "3.3333333333333333"
+   }
+  },
+  "decimal_division_equal_leading_digits": {
+   "group": "numeric",
+   "sql": "CAST(5.5 AS NUMERIC(10, 2)) / CAST(5.3 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "1.03773584905660377358"
+   }
+  },
+  "decimal_division_large_quotient": {
+   "group": "numeric",
+   "sql": "CAST(123456789 AS NUMERIC(12, 2)) / CAST(7 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "17636684.142857142857"
+   }
+  },
+  "decimal_division_negative_tie": {
+   "group": "numeric",
+   "sql": "CAST(-393217 AS NUMERIC(10, 2)) / CAST(131072 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "-3.0000076293945313"
+   }
+  },
+  "decimal_division_of_cast_quotient": {
+   "group": "numeric",
+   "sql": "CAST(CAST(2 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2)) AS NUMERIC(18, 6)) / CAST(7 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "0.09523814285714285714"
+   }
+  },
+  "decimal_division_of_rounded_quotient": {
+   "group": "numeric",
+   "sql": "ROUND(CAST(2 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2)), 4) / CAST(7 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "0.09524285714285714286"
+   }
+  },
+  "decimal_division_scale_floor": {
+   "group": "numeric",
+   "sql": "CAST(50000000000000000 AS NUMERIC(20, 2)) / CAST(3 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "16666666666666666.67"
+   }
+  },
+  "decimal_division_small_exact_quotient": {
+   "group": "numeric",
+   "sql": "CAST(0.0001 AS NUMERIC(20, 4)) / CAST(100 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "0.000001"
+   }
+  },
+  "decimal_division_small_quotient": {
+   "group": "numeric",
+   "sql": "CAST(0.01 AS NUMERIC(10, 2)) / CAST(300 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "0.000033333333333333333333"
+   }
+  },
+  "decimal_division_smallest_quotient": {
+   "group": "numeric",
+   "sql": "CAST(0.01 AS NUMERIC(10, 2)) / CAST(99999999.99 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "0.00000000010000000001"
+   }
+  },
+  "decimal_division_tie": {
+   "group": "numeric",
+   "sql": "CAST(393217 AS NUMERIC(10, 2)) / CAST(131072 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "3.0000076293945313"
+   }
+  },
+  "decimal_division_zero_numerator": {
+   "group": "numeric",
+   "sql": "CAST(0 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "0"
+   }
+  },
+  "decimal_literal_division": {
+   "group": "numeric",
+   "sql": "1.0 / 3",
+   "type": "numeric",
+   "value": {
+    "decimal": "0.33333333333333333333"
+   }
+  },
+  "decimal_over_integer_division": {
+   "group": "numeric",
+   "sql": "CAST(2 AS NUMERIC(10, 2)) / 3",
+   "type": "numeric",
+   "value": {
+    "decimal": "0.66666666666666666667"
+   }
+  },
+  "decimal_quotient_plus_integer": {
+   "group": "numeric",
+   "sql": "CAST(2 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2)) + 1",
+   "type": "numeric",
+   "value": {
+    "decimal": "1.66666666666666666667"
+   }
+  },
+  "decimal_quotient_times_decimal": {
+   "group": "numeric",
+   "sql": "CAST(2 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2)) * CAST(7 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "4.66666666666666666669"
+   }
+  },
   "decimal_tie_even_to_int": {
    "group": "numeric",
    "sql": "CAST(2.5 AS INT)",
@@ -607,6 +959,14 @@
     "decimal": "1"
    }
   },
+  "extracted_year_division": {
+   "group": "numeric",
+   "sql": "EXTRACT(YEAR FROM DATE '2024-05-15') / 5",
+   "type": "numeric",
+   "value": {
+    "decimal": "404.8"
+   }
+  },
   "greatest_all_null": {
    "group": "text",
    "sql": "GREATEST(CAST(NULL AS INT), CAST(NULL AS INT))",
@@ -642,6 +1002,14 @@
    "sql": "1 / 3",
    "type": "integer",
    "value": 0
+  },
+  "integer_over_decimal_division": {
+   "group": "numeric",
+   "sql": "1 / CAST(3 AS NUMERIC(10, 2))",
+   "type": "numeric",
+   "value": {
+    "decimal": "0.33333333333333333333"
+   }
   },
   "least_null_ignores": {
    "group": "text",
@@ -726,6 +1094,13 @@
    "reason_code": "function_unsupported",
    "sql": "",
    "status": "failed_closed"
+  },
+  "sapopensql_utcl_current_outside_utc": {
+   "group": "compiled_form",
+   "sql": "CASE WHEN CURRENT_TIMESTAMP AT TIME ZONE 'UTC' BETWEEN earliest AND latest THEN 1 ELSE 0 END",
+   "status": "compiled",
+   "type": "integer",
+   "value": 1
   },
   "snowflake_array_agg_ignore_nulls": {
    "group": "compiled_form",
@@ -1537,6 +1912,485 @@
     "timestamp": "2024-01-02T00:00:00"
    }
   }
+ },
+ "target_forms": {
+  "results": {
+   "bigquery_dateadd": {
+    "column_types": [
+     "date"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "date": "2020-05-11"
+      }
+     ]
+    ],
+    "sql": "CAST((CAST('2020-05-01' AS DATE) + 10 * INTERVAL '1 DAY') AS DATE)"
+   },
+   "databricks_contains_column": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "STRPOS(CAST(s AS VARCHAR), 'abc') > 0"
+   },
+   "databricks_date_plus_days": {
+    "column_types": [
+     "date"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "date": "2024-03-30"
+      }
+     ],
+     [
+      {
+       "date": "2024-05-29"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(d + INTERVAL '90 DAY' AS DATE)"
+   },
+   "databricks_endswith_column": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "RIGHT(CAST(s AS VARCHAR), LENGTH('.csv')) = '.csv'"
+   },
+   "databricks_regexp_replace": {
+    "column_types": [
+     "text"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "xXabcX.csv"
+     ],
+     [
+      "ABC.CSV"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ],
+     [
+      "a-b-c"
+     ],
+     [
+      "é"
+     ]
+    ],
+    "sql": "REGEXP_REPLACE(s, '[0-9]+', 'X', 'g')"
+   },
+   "databricks_try_divide": {
+    "column_types": [
+     "double precision"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(a AS DOUBLE PRECISION) / NULLIF(b, 0)"
+   },
+   "dax_column_division": {
+    "column_types": [
+     "double precision"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      -3.5
+     ]
+    ],
+    "sql": "CAST(a AS DOUBLE PRECISION) / b"
+   },
+   "dax_datediff_today": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "COALESCE((CAST(EXTRACT(YEAR FROM CURRENT_DATE) AS BIGINT) - CAST(EXTRACT(YEAR FROM Birthday) AS BIGINT)), 0) > 20"
+   },
+   "duckdb_column_division": {
+    "column_types": [
+     "double precision"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      -3.5
+     ],
+     [
+      -3.5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(a AS DOUBLE PRECISION) / b"
+   },
+   "duckdb_date_literal_minus_days": {
+    "column_types": [
+     "timestamp without time zone"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "timestamp": "1998-09-02T00:00:00"
+      }
+     ]
+    ],
+    "sql": "CAST('1998-12-01' AS DATE) - INTERVAL '90 DAY'"
+   },
+   "duckdb_date_plus_quarters": {
+    "column_types": [
+     "timestamp without time zone"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "timestamp": "2024-06-30T00:00:00"
+      }
+     ],
+     [
+      {
+       "timestamp": "2024-08-29T00:00:00"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "d + INTERVAL '6 MONTH'"
+   },
+   "duckdb_integer_division": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      -3
+     ],
+     [
+      4503599627370496
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(DIV(CAST(a AS NUMERIC), CAST(b AS NUMERIC)) AS BIGINT)"
+   },
+   "duckdb_literal_division": {
+    "column_types": [
+     "double precision"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2.5
+     ]
+    ],
+    "sql": "CAST(5 AS DOUBLE PRECISION) / 2"
+   },
+   "duckdb_md5": {
+    "column_types": [
+     "text"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "fd1da2c35dbc55b56fae2ae70ddd3eb0"
+     ],
+     [
+      "4000b6920825690e2f91da24616acc8d"
+     ],
+     [
+      "d41d8cd98f00b204e9800998ecf8427e"
+     ],
+     [
+      null
+     ],
+     [
+      "7b193b3d33184464106f41ddf733783b"
+     ],
+     [
+      "66ddcd97cfdeabb2f6fb8a999b4bc76f"
+     ]
+    ],
+    "sql": "MD5(s)"
+   },
+   "duckdb_order_by_descending": {
+    "column_types": [
+     "integer"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      2
+     ],
+     [
+      1
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SELECT a FROM t ORDER BY a DESC NULLS LAST"
+   },
+   "duckdb_sha256": {
+    "column_types": [
+     "text"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "8d2df5f2e19f3eec55d6065948582743f1b577b55691e4736c5a4a1cb51130b0"
+     ],
+     [
+      "dada6ef289f73d591016bc3e5f0ee6e959f1a76a2f13665e5b57685b5007d43b"
+     ],
+     [
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+     ],
+     [
+      null
+     ],
+     [
+      "cbd2be7b96f770a0326948ebd158cf539fab0627e8adbddc97f7a65c6a8ae59a"
+     ],
+     [
+      "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c"
+     ]
+    ],
+    "sql": "ENCODE(SHA256(CONVERT_TO(s, 'UTF8')), 'hex')"
+   },
+   "duckdb_zoned_timestamp_plus_day": {
+    "column_types": [
+     "boolean"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "z + INTERVAL '1 DAY' = w"
+   },
+   "informatica_to_integer": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      2
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(CAST(ROUND(CAST(CAST(x AS DOUBLE PRECISION) AS DECIMAL), 0) AS DOUBLE PRECISION) AS BIGINT)"
+   },
+   "mysql_dateadd": {
+    "column_types": [
+     "date"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "date": "2020-05-11"
+      }
+     ]
+    ],
+    "sql": "CAST((CAST('2020-05-01' AS DATE) + 10 * INTERVAL '1 DAY') AS DATE)"
+   },
+   "mysql_division_by_zero": {
+    "column_types": [
+     "numeric"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      null
+     ]
+    ],
+    "sql": "CAST(ROUND(CAST(CAST(1 AS DECIMAL) / NULLIF(0, 0) AS DECIMAL), 4) AS DECIMAL(38, 4))"
+   },
+   "mysql_literal_division": {
+    "column_types": [
+     "numeric"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0.3333"
+      }
+     ]
+    ],
+    "sql": "CAST(ROUND(CAST(CAST(1 AS DECIMAL) / 3 AS DECIMAL), 4) AS DECIMAL(38, 4))"
+   },
+   "mysql_pipes_condition": {
+    "column_types": [
+     "text"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "p"
+     ],
+     [
+      "n"
+     ],
+     [
+      "p"
+     ],
+     [
+      "n"
+     ]
+    ],
+    "sql": "CASE WHEN CAST(q AS BOOLEAN) OR CAST(r AS BOOLEAN) THEN 'p' ELSE 'n' END"
+   },
+   "snowflake_literal_division": {
+    "column_types": [
+     "numeric"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0.333333"
+      }
+     ]
+    ],
+    "sql": "CAST(ROUND(CAST(CAST(1 AS DECIMAL) / 3 AS DECIMAL), 6) AS DECIMAL(38, 6))"
+   },
+   "tsql_char_cast": {
+    "column_types": [
+     "text"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a  !"
+     ],
+     [
+      "abc!"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "RPAD(LEFT(CAST(s AS VARCHAR), 3), 3, ' ') || '!'"
+   },
+   "tsql_datediff_null": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      null
+     ]
+    ],
+    "sql": "(CAST(EXTRACT(YEAR FROM CAST('2021-01-01' AS TIMESTAMP)) AS BIGINT) - CAST(EXTRACT(YEAR FROM CAST(NULL AS TIMESTAMP)) AS BIGINT))"
+   }
+  },
+  "skipped": {}
  },
  "tpc_h_rows": {
   "q1": {
@@ -4417,7 +5271,7 @@
       null
      ]
     ],
-    "sql": "CASE WHEN x >= 0 THEN FLOOR(x * 10.0) ELSE CEIL(x * 10.0) END / 10.0"
+    "sql": "CASE WHEN x >= 0 THEN FLOOR(x * 10.0e0) ELSE CEIL(x * 10.0e0) END / 10.0e0"
    },
    "m_query_equality_is_null_safe": {
     "column_types": [

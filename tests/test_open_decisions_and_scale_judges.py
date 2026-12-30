@@ -531,3 +531,234 @@ def test_tsql_datetimeoffset_lowering_and_extraction_fail_closed(
         }
     )
     assert snowflake_ok["status"] == "compiled", snowflake_ok
+
+
+def test_fixed_scale_division_and_avg_preserve_exact_digits_on_duckdb(
+    cli_client: CliBatchClient,
+) -> None:
+    """Verifies exact HUGEINT fixed-scale division and AVG past 53-bit DOUBLE on DuckDB.
+
+    Args:
+        cli_client: Persistent batch-eval client.
+    """
+    cases = [
+        (
+            "trino",
+            "expr",
+            "CAST(99999999.99 AS DECIMAL(10, 2)) / CAST(0.07 AS DECIMAL(10, 2))",
+            {},
+            "DECIMAL(23,13)",
+            Decimal("1428571428.4285714285714"),
+        ),
+        (
+            "databricks",
+            "expr",
+            "CAST(99999999.99 AS DECIMAL(10, 2)) / CAST(0.07 AS DECIMAL(10, 2))",
+            {},
+            "DECIMAL(23,13)",
+            Decimal("1428571428.4285714285714"),
+        ),
+        (
+            "trino",
+            "expr",
+            "CAST(1 AS DECIMAL(10, 2)) / 3",
+            {},
+            "DECIMAL(21,13)",
+            Decimal("0.3333333333333"),
+        ),
+        (
+            "trino",
+            "expr",
+            "1 / CAST(3 AS DECIMAL(10, 2))",
+            {},
+            "DECIMAL(23,11)",
+            Decimal("0.33333333333"),
+        ),
+        (
+            "databricks",
+            "expr",
+            "CAST(-1 AS DECIMAL(10, 2)) / CAST(16384 AS DECIMAL(10, 2))",
+            {},
+            "DECIMAL(23,13)",
+            Decimal("-0.0000610351563"),
+        ),
+        (
+            "snowflake",
+            "expr",
+            "9007199254740993 / 3",
+            {},
+            "DECIMAL(38,6)",
+            Decimal("3002399751580331.000000"),
+        ),
+        (
+            "snowflake",
+            "expr",
+            "-1 / 2000000",
+            {},
+            "DECIMAL(38,6)",
+            Decimal("-0.000001"),
+        ),
+        (
+            "bigquery",
+            "expr",
+            "CAST(99999999.99 AS NUMERIC) / CAST(0.07 AS NUMERIC)",
+            {},
+            "DECIMAL(38,9)",
+            Decimal("1428571428.428571429"),
+        ),
+        (
+            "databricks",
+            "stmt",
+            "WITH t AS (SELECT CAST(9999999999999999.01 AS DECIMAL(18, 2)) AS v) SELECT AVG(v) FROM t",
+            {},
+            "DECIMAL(22,6)",
+            Decimal("9999999999999999.010000"),
+        ),
+        (
+            "trino",
+            "stmt",
+            "WITH t AS (SELECT CAST(1 AS DECIMAL(10, 2)) AS v UNION ALL SELECT CAST(1 AS DECIMAL(10, 2)) UNION ALL SELECT CAST(2 AS DECIMAL(10, 2))) SELECT AVG(v) FROM t",
+            {},
+            "DECIMAL(10,2)",
+            Decimal("1.33"),
+        ),
+        (
+            "snowflake",
+            "stmt",
+            "WITH t AS (SELECT CAST(9007199254740993 AS BIGINT) AS v UNION ALL SELECT CAST(9007199254740993 AS BIGINT) UNION ALL SELECT CAST(9007199254740994 AS BIGINT)) SELECT AVG(v) FROM t",
+            {},
+            "DECIMAL(38,6)",
+            Decimal("9007199254740993.333333"),
+        ),
+        (
+            "bigquery",
+            "stmt",
+            "WITH t AS (SELECT CAST(0.000000001 AS NUMERIC) AS v UNION ALL SELECT CAST(0.000000002 AS NUMERIC)) SELECT AVG(v) FROM t",
+            {},
+            "DECIMAL(38,9)",
+            Decimal("0.000000002"),
+        ),
+    ]
+    with duckdb.connect() as connection:
+        for index, (source_lang, mode, text, column_types, expected_type, expected_value) in enumerate(cases):
+            response = cli_client.evaluate(
+                {
+                    "id": f"exact_fixed_{index}",
+                    "mode": mode,
+                    "source_lang": source_lang,
+                    "target_dialect": "duckdb",
+                    "text": text,
+                    "column_types": column_types,
+                }
+            )
+            assert response["status"] == "compiled", (source_lang, text, response)
+            query = response["sql"] if mode == "stmt" else f"SELECT {response['sql']}"
+            [(actual_value,)] = connection.execute(query).fetchall()
+            [(actual_type,)] = connection.execute(f"SELECT typeof(({query}))").fetchall()
+            assert actual_type == expected_type, (source_lang, text, actual_type)
+            assert actual_value == expected_value, (source_lang, text, actual_value)
+
+        div_zero = cli_client.evaluate(
+            {
+                "id": "exact_fixed_zero",
+                "mode": "expr",
+                "source_lang": "databricks",
+                "target_dialect": "duckdb",
+                "text": "CAST(1 AS DECIMAL(10, 2)) / CAST(0 AS DECIMAL(10, 2))",
+            }
+        )
+        assert div_zero["status"] == "compiled", div_zero
+        with pytest.raises(duckdb.Error, match="Division by zero"):
+            connection.execute(f"SELECT {div_zero['sql']}").fetchall()
+
+
+def test_cross_dialect_decimal_division_and_avg_fail_closed_boundaries(
+    cli_client: CliBatchClient,
+) -> None:
+    """Verifies fail-closed boundaries across Postgres, Trino, DuckDB, and expression frontends.
+
+    Args:
+        cli_client: Persistent batch-eval client.
+    """
+    typed = {
+        "a": "DECIMAL(10, 2)",
+        "b": "DECIMAL(10, 2)",
+        "k": "INT",
+        "g": "BIGINT",
+        "f": "DOUBLE PRECISION",
+        "d": "DATE",
+        "m": "MONEY",
+    }
+    for target in ("snowflake", "databricks", "spark", "bigquery", "trino"):
+        for expr, expected_reason in (
+            ("a / b", "unsupported_construct"),
+            ("a / k", "unsupported_construct"),
+            ("SUM(g) / 3", "unsupported_construct"),
+            ("EXTRACT(YEAR FROM d) / 5", "unsupported_construct"),
+            ("AVG(a)", "unsupported_construct"),
+            ("AVG(k)", "unsupported_construct"),
+            ("a / x", "operator_ambiguous"),
+            ("AVG(x)", "operator_ambiguous"),
+            ("m / 2", "type_unsupported"),
+            ("AVG(m)", "type_unsupported"),
+        ):
+            resp = cli_client.evaluate(
+                {
+                    "id": f"pg_{target}_{expr}",
+                    "mode": "stmt",
+                    "source_lang": "postgres",
+                    "target_dialect": target,
+                    "text": f"SELECT {expr} FROM t",
+                    "column_types": typed,
+                }
+            )
+            assert (resp["status"], resp["reason_code"]) == ("failed_closed", expected_reason), (
+                target,
+                expr,
+                resp,
+            )
+
+        float_ok = cli_client.evaluate(
+            {
+                "id": f"pg_float_{target}",
+                "mode": "stmt",
+                "source_lang": "postgres",
+                "target_dialect": target,
+                "text": "SELECT a / f, AVG(f) FROM t",
+                "column_types": typed,
+            }
+        )
+        assert float_ok["status"] == "compiled", (target, float_ok)
+
+    for source_lang, expr, target, expected_reason in (
+        ("databricks", "SELECT a / x FROM t", "duckdb", "operator_ambiguous"),
+        ("trino", "SELECT AVG(x) FROM t", "duckdb", "operator_ambiguous"),
+        ("databricks", "CREATE TABLE s (a DECIMAL(10, 2) CHECK (a / 3 > 1))", "duckdb", "unsupported_construct"),
+        ("bigquery", "SELECT CAST(a AS DECIMAL(20, 12)) / b FROM t", "duckdb", "type_unsupported"),
+        ("bigquery", "SELECT AVG(CAST(a AS DECIMAL(20, 12))) FROM t", "trino", "type_unsupported"),
+        ("ssis", "(DT_NUMERIC, 10, 2)a / 3", "duckdb", "unsupported_construct"),
+        ("ssis", "(DT_NUMERIC, 10, 2)a / 3", "trino", "unsupported_construct"),
+        ("informatica", "TO_DECIMAL(a, 2) / 3", "duckdb", "unsupported_construct"),
+        ("informatica", "TO_DECIMAL(a, 2) / 3", "trino", "unsupported_construct"),
+        ("atl", "cast(a, 'decimal(10, 2)') / 3", "duckdb", "unsupported_construct"),
+        ("atl", "cast(a, 'decimal(10, 2)') / 3", "trino", "unsupported_construct"),
+        ("abap", "DATA lv_p TYPE p LENGTH 8 DECIMALS 2. lv_p = 10. RESULT = lv_p / 3.", "duckdb", "unsupported_construct"),
+        ("abap", "DATA lv_p TYPE p LENGTH 8 DECIMALS 2. lv_p = 10. RESULT = lv_p / 3.", "trino", "unsupported_construct"),
+    ):
+        mode = "stmt" if expr.startswith(("SELECT", "CREATE")) else "expr"
+        resp = cli_client.evaluate(
+            {
+                "id": f"closed_{source_lang}_{target}",
+                "mode": mode,
+                "source_lang": source_lang,
+                "target_dialect": target,
+                "text": expr,
+                "column_types": {"a": "DECIMAL(10, 2)", "b": "DECIMAL(10, 2)"},
+            }
+        )
+        assert (resp["status"], resp["reason_code"]) == ("failed_closed", expected_reason), (
+            source_lang,
+            target,
+            expr,
+            resp,
+        )

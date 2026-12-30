@@ -68,7 +68,7 @@
    ]
   },
   "datastage": {
-   "compiled": 153,
+   "compiled": 152,
    "errors": {},
    "unique": [
     "datastage_00e76762a68f7aba",
@@ -102,7 +102,6 @@
     "datastage_459de504b477ffb4",
     "datastage_48f025ebfc1c455e",
     "datastage_4905b1e5733dc22a",
-    "datastage_4bbdb6c8806bfa73",
     "datastage_4bbe9af0e65ccb2c",
     "datastage_4c0a97d9bebb60e6",
     "datastage_4db27d369383c7ac",
@@ -199,11 +198,10 @@
    ]
   },
   "dax": {
-   "compiled": 2518,
+   "compiled": 2440,
    "errors": {},
    "unique": [
     "dax_000e0ae81ec867a9",
-    "dax_007d8ff1fc2790fd",
     "dax_00d06553d5208daa",
     "dax_01861b3eeb9970d8",
     "dax_0194b85b6be1a121",
@@ -220,7 +218,6 @@
     "dax_0348b3c049b70bd9",
     "dax_0386cb4f33553935",
     "dax_039045e936cf4b72",
-    "dax_03be36f6e9f08a8e",
     "dax_03ce3912c9fcc518",
     "dax_03dda288a2fc3f5e",
     "dax_03f005dee698187f",
@@ -282,7 +279,6 @@
     "dax_0b878cf44125eece",
     "dax_0b91c1250bca5355",
     "dax_0bc6805a9c503d7e",
-    "dax_0bd0ab4f01b48c27",
     "dax_0bf78f4540adf7c0",
     "dax_0c0631e2a58010e0",
     "dax_0c2c8e1654edb71d",
@@ -295,7 +291,6 @@
     "dax_0d48e50d92bc5cf3",
     "dax_0d54ed34a68e4657",
     "dax_0dbba98163a0a8de",
-    "dax_0dcf6b4c865e8dae",
     "dax_0deaec008f064da4",
     "dax_0e15700c0763ebc0",
     "dax_0e3c606fdb357bc2",
@@ -349,9 +344,7 @@
     "dax_15feec6e598b3260",
     "dax_160802b5afe2daad",
     "dax_1629c477d7186cb8",
-    "dax_162d94d75b3e0d7a",
     "dax_169bd6babb40f417",
-    "dax_16df5accb666d3e4",
     "dax_16e34d5c6da8f7fa",
     "dax_172380d557dc73b5",
     "dax_1731104112ac915a",
@@ -431,7 +424,6 @@
     "dax_21faf469b6055747",
     "dax_220bf45e128abd25",
     "dax_221a6dbdc46a821f",
-    "dax_2240db78fcac2c15",
     "dax_224488b63413f60e",
     "dax_22728ceded0dfa3b",
     "dax_22a438789fc51550",
@@ -444,7 +436,6 @@
     "dax_23f098e48bf76806",
     "dax_2403d307e3e0d9a8",
     "dax_241d5bfb4f7adf98",
-    "dax_24394e531ebaca14",
     "dax_2453d5adad8e6a8c",
     "dax_2470f724bb8de086",
     "dax_247cc658980a7e74",
@@ -491,7 +482,6 @@
     "dax_2abaca4911e68fa9",
     "dax_2ac7792451e6896f",
     "dax_2ad4bc71564d6351",
-    "dax_2ae7fdf96db72161",
     "dax_2af5fc686a8379bd",
     "dax_2afa271d9497e263",
     "dax_2b2abf522877dd86",
@@ -501,7 +491,6 @@
     "dax_2c1f58006f22cfdd",
     "dax_2c6bbaf78b6e4812",
     "dax_2c7e8f2497096bd7",
-    "dax_2ca5610050f7296f",
     "dax_2ccafa5cec4b0072",
     "dax_2ce27da79fb6f31c",
     "dax_2ceb28caa0f3e95a",
@@ -521,7 +510,6 @@
     "dax_2eed0190a39d49be",
     "dax_2f15208e7d97963b",
     "dax_2f3cf90a28192cce",
-    "dax_2f6629ea9bfdcfe0",
     "dax_2f6c5dd8826a3dbd",
     "dax_2f84aac1908f2e76",
     "dax_2fae2a00bcc75ce4",
@@ -536,12 +524,10 @@
     "dax_30c8e10b648f5850",
     "dax_30cc8f436c722274",
     "dax_30d56917a6c56598",
-    "dax_30e5cde115f49d4d",
     "dax_3121fd62f0364af8",
     "dax_319c56d1a205b160",
     "dax_31ec0401a68662b0",
     "dax_31f93e205c547775",
-    "dax_32108bfa829299a8",
     "dax_322de721685c5284",
     "dax_32461a1f1ed3db6c",
     "dax_327591963cf04e7f",
@@ -572,7 +558,6 @@
     "dax_35b78a5c4886b1ad",
     "dax_35c8f27fe6e042fb",
     "dax_35e6c1194e0f170b",
-    "dax_35e711c58a39c469",
     "dax_35f1d4e0703845f6",
     "dax_35f92bf60ff48c26",
     "dax_36054245defc2ad5",
@@ -599,7 +584,6 @@
     "dax_397385f105f98ccb",
     "dax_398cd5ae3e761975",
     "dax_39938eec6d7eab71",
-    "dax_39e7a26e82b3e4a0",
     "dax_3a1da06157d3535a",
     "dax_3a352355daa85c02",
     "dax_3a4fb14560880d8f",
@@ -621,7 +605,6 @@
     "dax_3cfdfd5a1d070c1e",
     "dax_3dccff0fbbea0c84",
     "dax_3deeb8845da561f0",
-    "dax_3e268b50c2b50b65",
     "dax_3e800f177a773638",
     "dax_3e8589b9a7428ba9",
     "dax_3eb3a9ac0ed2fabe",
@@ -636,7 +619,6 @@
     "dax_4015e651e55c863b",
     "dax_405fd84085c2e702",
     "dax_406d43985b636328",
-    "dax_409493f7f3328ae1",
     "dax_40a5c05533676ce7",
     "dax_40e391a25f8237fd",
     "dax_411099d6829659e7",
@@ -646,7 +628,6 @@
     "dax_418016bdcc16a8e5",
     "dax_41e530750b25ced3",
     "dax_41ee690bbce25872",
-    "dax_425563c3ac809513",
     "dax_42b0779723216c51",
     "dax_42bd8e7627064d72",
     "dax_42f4bc99283dd7aa",
@@ -694,7 +675,6 @@
     "dax_4a261ea957ae9389",
     "dax_4a786df732b38db2",
     "dax_4aae03acd06f3db7",
-    "dax_4af00f025f91e4cb",
     "dax_4b5f6a4e4b58ac66",
     "dax_4b62cc85eee36ef2",
     "dax_4b7a5b36f767a7ee",
@@ -717,11 +697,9 @@
     "dax_4e6766e7c9ea0fbe",
     "dax_4e682611da542e73",
     "dax_4ef49887acf7e94e",
-    "dax_4f138e5dff231353",
     "dax_4f4a2d637fab444d",
     "dax_4f947df5bb902551",
     "dax_4fad8c2862064c21",
-    "dax_4fb30020611b1fb3",
     "dax_4fbfe86e828c1e40",
     "dax_4fcb696a7e188700",
     "dax_4fcd38dcfc10a6bf",
@@ -749,7 +727,6 @@
     "dax_536ed727a8fd8aa2",
     "dax_53bd31b5abaa77fc",
     "dax_53db8e2ee461e78f",
-    "dax_5427b5de75df041c",
     "dax_543052f2d08b2872",
     "dax_5435b0cb4e028147",
     "dax_543a14a47ad8a23c",
@@ -787,7 +764,6 @@
     "dax_59da2a34eb1a071b",
     "dax_59e19706d51d39f6",
     "dax_59e3067c1f0af6df",
-    "dax_59f4d10370fbabcf",
     "dax_59f53ccd29658e03",
     "dax_5a41d475337e7f8a",
     "dax_5a5cdd48869c99c4",
@@ -805,7 +781,6 @@
     "dax_5bae7eb0c55d9277",
     "dax_5befb811a0cc9ba7",
     "dax_5c1b48bf81e9c872",
-    "dax_5c2146d894e74d63",
     "dax_5c5e423e26194a77",
     "dax_5c6ecd3396071201",
     "dax_5d1dd049621cc3ee",
@@ -835,9 +810,7 @@
     "dax_5ff89c5aa9027b57",
     "dax_6003abbbddd8eceb",
     "dax_604a1eb87314fa8f",
-    "dax_60a2924484dbd00c",
     "dax_60e7e08f8846c525",
-    "dax_614be6f6e56c8089",
     "dax_6196a5f7ebe301bb",
     "dax_61bd51395f83d7b9",
     "dax_61d3bf0af29edc68",
@@ -895,7 +868,6 @@
     "dax_6aa7fa72f11d3017",
     "dax_6aae11dad57fa1b7",
     "dax_6acf7f32d8235d7d",
-    "dax_6af64396990ed2c6",
     "dax_6b064395bda5ab65",
     "dax_6b342b13c05325a0",
     "dax_6b3934222d8be093",
@@ -951,7 +923,6 @@
     "dax_73ddb46f27b5411a",
     "dax_742bee2657d19e35",
     "dax_74719e49d0df80df",
-    "dax_74772244901c2b42",
     "dax_748331cee2170bc0",
     "dax_74860cee9fd20b94",
     "dax_748e5c97c03e729f",
@@ -1107,7 +1078,6 @@
     "dax_8ca529c02e70bb82",
     "dax_8ca6535ab697e15e",
     "dax_8cb7095a7780c856",
-    "dax_8cc8c2b53e1e9c33",
     "dax_8cda7e50d931237a",
     "dax_8cdda9609a103734",
     "dax_8ce215963c31e59b",
@@ -1123,7 +1093,6 @@
     "dax_8e3de686bb5c7e66",
     "dax_8e462b279be7ded4",
     "dax_8e48e281e96b5108",
-    "dax_8e4c6935abecae7c",
     "dax_8e506f8678d54875",
     "dax_8e63d8ecc74f6024",
     "dax_8e8054baefb4b5d6",
@@ -1166,7 +1135,6 @@
     "dax_92f4fd447b6d9114",
     "dax_9319d87353985ff4",
     "dax_932b3efd15709f35",
-    "dax_9351defda1abe675",
     "dax_93e45aa617ac2c2e",
     "dax_940b2c443f35a99e",
     "dax_942ab9cdb1a34c74",
@@ -1195,7 +1163,6 @@
     "dax_97e903daa1ebe558",
     "dax_980181ddc75f0226",
     "dax_9843c5ba7af85b2b",
-    "dax_98526e9f6d2fd069",
     "dax_986b7dfec5043375",
     "dax_98a43cb50de772a5",
     "dax_995e703c3788aaf7",
@@ -1322,7 +1289,6 @@
     "dax_acc567c54ec0e3df",
     "dax_ad1b7eefe0154dba",
     "dax_ad4eadcc58ef0cde",
-    "dax_add61d415bf04a91",
     "dax_adebabc8789ed186",
     "dax_ae1c4a3fe0d3b93a",
     "dax_ae778f1a1bd95145",
@@ -1351,7 +1317,6 @@
     "dax_b1cfc86185396b8b",
     "dax_b1d3c2bcd6d6060a",
     "dax_b258d3f2b84e1916",
-    "dax_b26d933fa246d127",
     "dax_b2cbf48463150965",
     "dax_b315e5212937239f",
     "dax_b32628b20848acdc",
@@ -1395,7 +1360,6 @@
     "dax_b7b1bc5a5cd58256",
     "dax_b7d923ffe26be769",
     "dax_b7dae7d86a29ff34",
-    "dax_b8224a47828e81ef",
     "dax_b8251e16e7d10f46",
     "dax_b83757b3c37f90c9",
     "dax_b88e2f0908eacd0a",
@@ -1404,7 +1368,6 @@
     "dax_b960a42c90d50480",
     "dax_b998fc431a498193",
     "dax_b9a1d55f585b5f30",
-    "dax_ba471ff347cc7bc5",
     "dax_ba52a0507a074681",
     "dax_ba9cbdeea038fa31",
     "dax_baeb54c65a61122f",
@@ -1412,7 +1375,6 @@
     "dax_bb1fafba2d0d1e96",
     "dax_bb53f0c4e529222b",
     "dax_bb5a61ad6d2d96a5",
-    "dax_bbcebcdb405c4008",
     "dax_bbd2bd4a9f56169c",
     "dax_bc4c485ff570fb1f",
     "dax_bc6289298aec1b72",
@@ -1426,7 +1388,6 @@
     "dax_bd1c125f0e8c89e6",
     "dax_bd25a6134f1285c8",
     "dax_bd384df24407da4d",
-    "dax_bd443f9a72f20c28",
     "dax_bd52011cd17529f7",
     "dax_bd7e3fdae3369397",
     "dax_bd876f0eab937cdd",
@@ -1437,7 +1398,6 @@
     "dax_bdd56d5c1fe7c552",
     "dax_bddf8337ab5a075b",
     "dax_bde78dca99b4dfeb",
-    "dax_be1172cd3baaac41",
     "dax_be1aa9a34b0f9bc4",
     "dax_be2901fc641b13f6",
     "dax_be2f2549aba68ffc",
@@ -1447,7 +1407,6 @@
     "dax_beac04aad1a2164b",
     "dax_bebd3a76d214a5a0",
     "dax_beca9cfa56f760c4",
-    "dax_bee2b0fbe03b1a00",
     "dax_bf23149d78cbb3b3",
     "dax_bf61cdea8ba789e8",
     "dax_bf66b7dcfe7cc5bf",
@@ -1506,8 +1465,6 @@
     "dax_c718641e763ee614",
     "dax_c719eaa332a9ed16",
     "dax_c72518c68ce6da86",
-    "dax_c7268d11e39458b5",
-    "dax_c72edf27c659c015",
     "dax_c734e9318674faa0",
     "dax_c752d8020af08d20",
     "dax_c7626636213cf39e",
@@ -1531,7 +1488,6 @@
     "dax_cadea453daad72c2",
     "dax_cb6275e21ccc7c60",
     "dax_cb90801f7f0b4950",
-    "dax_cbb0b403d1915550",
     "dax_cbb89a226249823b",
     "dax_cbd4767e4de588cf",
     "dax_cc00999fb3d62591",
@@ -1591,7 +1547,6 @@
     "dax_d3aec5037275f15b",
     "dax_d3d1d8c145b411c7",
     "dax_d3e2de28a0df139e",
-    "dax_d3f2ac9b68cedd22",
     "dax_d3f9fed2d4ab924e",
     "dax_d45dc1a91936f114",
     "dax_d4735e3a265e16ee",
@@ -1624,7 +1579,6 @@
     "dax_d978448cf3f38986",
     "dax_d9ccbbbd92e775f0",
     "dax_d9d3b1143b611d8a",
-    "dax_d9e990bcd38dd7f8",
     "dax_da484d6d9312806f",
     "dax_da5f3c3abe27ac98",
     "dax_da70a29616b09925",
@@ -1635,7 +1589,6 @@
     "dax_daf6a53918a72952",
     "dax_db37d7579ec116f9",
     "dax_db67e4580045d59d",
-    "dax_db92d6e465bf7fec",
     "dax_dbfd386a398620a8",
     "dax_dc0c5ec64d996b38",
     "dax_dc6ed52de72ccf65",
@@ -1668,10 +1621,8 @@
     "dax_e0f75cdd67373762",
     "dax_e12fd366a7e7f0f5",
     "dax_e1a74fff87ee642a",
-    "dax_e20c08edab04e995",
     "dax_e28afdc958df486b",
     "dax_e2a346411431bfa9",
-    "dax_e307e2406f37a525",
     "dax_e3161d6ac788584d",
     "dax_e31810fe9e99d1ca",
     "dax_e3187a37e82b9a79",
@@ -1741,7 +1692,6 @@
     "dax_eec7fee5de2f87e9",
     "dax_ef1424473e0e7f03",
     "dax_efaa7f65339fca1c",
-    "dax_efba72ee1716fad7",
     "dax_efc3c2c4dc578458",
     "dax_efef48560564be50",
     "dax_f002eb9f58dc5cd9",
@@ -1770,21 +1720,17 @@
     "dax_f4ac57d303707695",
     "dax_f4e78db46b414810",
     "dax_f4efb3ff2044c779",
-    "dax_f5067b5e709afe6a",
     "dax_f51b0f569b868879",
-    "dax_f528f222458532d8",
     "dax_f5843590012ad15f",
     "dax_f650311cfea1c24b",
     "dax_f6754130d686f5ed",
     "dax_f69725dfcb8957fa",
     "dax_f69d33fe4bdc23a7",
     "dax_f6a4ec0e4683314d",
-    "dax_f6fd4509fa1ff448",
     "dax_f711cb5b64e24e99",
     "dax_f74d5232a300c544",
     "dax_f77d80a66c79a98d",
     "dax_f7d3e78f5b1eeb40",
-    "dax_f7d6feebdff20b47",
     "dax_f7e35de1b7881cc7",
     "dax_f7fd9d556f6f5798",
     "dax_f81d46c1cfe7fd66",
@@ -1818,7 +1764,6 @@
     "dax_fc60c982239d6258",
     "dax_fc710925e9db2184",
     "dax_fcfe4993fc71fa35",
-    "dax_fd4f52ee63391d69",
     "dax_fd7ebccda6d5d7ec",
     "dax_fd878b1985d6ecf5",
     "dax_fdbc68e2da93833c",
@@ -2083,24 +2028,26 @@
    ]
   },
   "sapopensql": {
-   "compiled": 177,
+   "compiled": 175,
    "errors": {},
    "unique": [
     "sapopensql_0310152c6fd677b6",
     "sapopensql_03f7f684b2970d58",
     "sapopensql_04e9d1bd9306a632",
     "sapopensql_055e12c5119649de",
+    "sapopensql_0728e169c5385918",
     "sapopensql_0a0a1a3fe4afa491",
-    "sapopensql_0ac88e51119d9817",
     "sapopensql_0b763b6d119a8a33",
     "sapopensql_12958228a3e46b97",
     "sapopensql_14938bee2eab78e2",
     "sapopensql_171916fd575c2fcc",
     "sapopensql_181de3ae884f8400",
     "sapopensql_1a4bd291198034ee",
-    "sapopensql_1ab73b5af0771a1b",
     "sapopensql_1ffda7d87a9ab8b1",
+    "sapopensql_207e97474f98cf83",
     "sapopensql_2090e9276077697b",
+    "sapopensql_222e590051d4b8b2",
+    "sapopensql_239c45d5fdb52d53",
     "sapopensql_259edc9e634dc013",
     "sapopensql_25c990f67dd6ccbf",
     "sapopensql_2675534976f03b49",
@@ -2114,6 +2061,7 @@
     "sapopensql_37b619e8d52e6765",
     "sapopensql_3d4d49dc5d30ff87",
     "sapopensql_3e7ce37c17881f24",
+    "sapopensql_407dcf243ba08554",
     "sapopensql_43c08dbfba0ee166",
     "sapopensql_43c2f469f5805884",
     "sapopensql_43d535f8c40d957c",
@@ -2125,13 +2073,10 @@
     "sapopensql_5568eb6cebd46a93",
     "sapopensql_55e9e05bf0c6015e",
     "sapopensql_579a97f7dc7b3a7b",
-    "sapopensql_57e58c55ca5a9cbe",
-    "sapopensql_58f10c10321d3445",
     "sapopensql_5baffcc82f3fa73f",
     "sapopensql_5c111cf6507e2eb4",
     "sapopensql_5c43c78d6bf2471c",
     "sapopensql_5f3a523e7cf39b8f",
-    "sapopensql_61aa791c7c339f27",
     "sapopensql_64215fcd0b577c68",
     "sapopensql_64db371fcbb87605",
     "sapopensql_65687af67301639b",
@@ -2139,6 +2084,7 @@
     "sapopensql_6857b07c4fa64718",
     "sapopensql_6bbb2b2502546ae7",
     "sapopensql_6e94e0937bfef3f3",
+    "sapopensql_7271d4c96cd33583",
     "sapopensql_77d41c0d5ea1e559",
     "sapopensql_796819a2ff966683",
     "sapopensql_7b953f74e43487bc",
@@ -2154,7 +2100,6 @@
     "sapopensql_8fa83375094b8d7a",
     "sapopensql_90380c309cf984eb",
     "sapopensql_92826d35e8d24b6d",
-    "sapopensql_955d4cbf2564bfdc",
     "sapopensql_95dee9ce49fd3a9c",
     "sapopensql_96835b7fea765bc4",
     "sapopensql_9a297a3dd53a1639",
@@ -2167,7 +2112,6 @@
     "sapopensql_a806000c346bb5b8",
     "sapopensql_ac2a099c622b5cdb",
     "sapopensql_af4d05de9206d3ca",
-    "sapopensql_b3743afdf224882d",
     "sapopensql_b3da97d88bdecd60",
     "sapopensql_b4262559bf2a9206",
     "sapopensql_b4f3737620a44933",
@@ -2185,19 +2129,18 @@
     "sapopensql_c851b59e99ae4c7d",
     "sapopensql_c8cf38f0b6fb2619",
     "sapopensql_cd775c0ad26adddf",
-    "sapopensql_d01a0be3fecf6f6a",
+    "sapopensql_cf2d8977aedbf017",
     "sapopensql_d1bd5ba8f52324b3",
     "sapopensql_d46044e6c004531d",
-    "sapopensql_d6a9a2a8e19da51c",
     "sapopensql_d97229e36d5c0d37",
     "sapopensql_dbc6c5f3ef51e2e1",
-    "sapopensql_e19d7ef9e56b883f",
     "sapopensql_e2f411a4ea497b96",
     "sapopensql_e459d03d5849f18c",
     "sapopensql_e5992df07c410bbf",
     "sapopensql_e69a778fd3bf92c1",
     "sapopensql_e7a937ca809d9120",
     "sapopensql_e80f5df5c26806e3",
+    "sapopensql_ea795120fe6181da",
     "sapopensql_eef775d5d92e1112",
     "sapopensql_f01f6e4187590277",
     "sapopensql_f19aa109dd40c732",
@@ -3641,6 +3584,617 @@
    "type": "INTEGER",
    "value": 0
   }
+ },
+ "target_forms": {
+  "results": {
+   "bigquery_reserved_aliases": {
+    "column_types": [
+     "INTEGER",
+     "INTEGER"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "SELECT 1 AS `hash`, 2 AS `at`"
+   },
+   "clickhouse_union_limit": {
+    "column_types": [
+     "INTEGER"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ]
+    ],
+    "sql": "SELECT 2 AS x UNION ALL SELECT * FROM (SELECT * FROM (SELECT 1 AS x) AS _bg_s ORDER BY x NULLS LAST LIMIT 1) AS _u"
+   },
+   "databricks_bround": {
+    "column_types": [
+     "BIGNUMERIC"
+    ],
+    "outcome": "equal_values",
+    "rows": [
+     [
+      {
+       "decimal": "2"
+      }
+     ]
+    ],
+    "sql": "ROUND(CAST(2.5 AS BIGNUMERIC), 0, 'ROUND_HALF_EVEN')"
+   },
+   "databricks_contains_column": {
+    "column_types": [
+     "BOOLEAN"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "STRPOS(s, 'abc') > 0"
+   },
+   "databricks_date_minus_days": {
+    "column_types": [
+     "DATE"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "date": "2023-10-02"
+      }
+     ],
+     [
+      {
+       "date": "2023-12-01"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATE_SUB(d, INTERVAL 90 DAY)"
+   },
+   "databricks_endswith_column": {
+    "column_types": [
+     "BOOLEAN"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ],
+     [
+      null
+     ],
+     [
+      false
+     ],
+     [
+      false
+     ]
+    ],
+    "sql": "ENDS_WITH(s, '.csv')"
+   },
+   "databricks_try_divide": {
+    "column_types": [
+     "FLOAT"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3.5
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SAFE_DIVIDE(a, b)"
+   },
+   "duckdb_column_list": {
+    "column_types": [
+     "INTEGER",
+     "INTEGER"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1,
+      2
+     ]
+    ],
+    "sql": "WITH c AS (SELECT x AS x, y AS y FROM t ORDER BY x NULLS LAST) SELECT x, y FROM c"
+   },
+   "duckdb_concat_ws": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "x,y"
+     ],
+     [
+      "y"
+     ],
+     [
+      ""
+     ]
+    ],
+    "sql": "ARRAY_TO_STRING([CAST(a AS STRING), CAST(b AS STRING)], ',')"
+   },
+   "duckdb_date_literal_minus_days": {
+    "column_types": [
+     "DATETIME"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "timestamp": "1998-09-02T00:00:00"
+      }
+     ]
+    ],
+    "sql": "CAST('1998-12-01' AS DATE) - INTERVAL 90 DAY"
+   },
+   "duckdb_integer_division": {
+    "column_types": [
+     "INTEGER"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      3
+     ],
+     [
+      -3
+     ],
+     [
+      -3
+     ],
+     [
+      4503599627370496
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DIV(a, b)"
+   },
+   "duckdb_md5": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "fd1da2c35dbc55b56fae2ae70ddd3eb0"
+     ],
+     [
+      "4000b6920825690e2f91da24616acc8d"
+     ],
+     [
+      "d41d8cd98f00b204e9800998ecf8427e"
+     ],
+     [
+      null
+     ],
+     [
+      "7b193b3d33184464106f41ddf733783b"
+     ],
+     [
+      "66ddcd97cfdeabb2f6fb8a999b4bc76f"
+     ]
+    ],
+    "sql": "TO_HEX(MD5(s))"
+   },
+   "duckdb_order_by_ascending": {
+    "column_types": [
+     "INTEGER"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SELECT a FROM t ORDER BY a NULLS LAST"
+   },
+   "duckdb_reverse": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "vsc.21cba9x"
+     ],
+     [
+      "VSC.CBA"
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ],
+     [
+      "c-b-a"
+     ],
+     [
+      "é"
+     ]
+    ],
+    "sql": "REVERSE(s)"
+   },
+   "duckdb_sha256": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "8d2df5f2e19f3eec55d6065948582743f1b577b55691e4736c5a4a1cb51130b0"
+     ],
+     [
+      "dada6ef289f73d591016bc3e5f0ee6e959f1a76a2f13665e5b57685b5007d43b"
+     ],
+     [
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+     ],
+     [
+      null
+     ],
+     [
+      "cbd2be7b96f770a0326948ebd158cf539fab0627e8adbddc97f7a65c6a8ae59a"
+     ],
+     [
+      "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c"
+     ]
+    ],
+    "sql": "TO_HEX(SHA256(s))"
+   },
+   "duckdb_split_part": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      ""
+     ],
+     [
+      ""
+     ],
+     [
+      ""
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ],
+     [
+      ""
+     ]
+    ],
+    "sql": "CASE WHEN s IS NULL THEN NULL ELSE COALESCE(SPLIT(s, '-')[SAFE_OFFSET(1)], '') END"
+   },
+   "duckdb_split_part_literal": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "b"
+     ]
+    ],
+    "sql": "COALESCE(SPLIT('a-b', '-')[SAFE_OFFSET(1)], '')"
+   },
+   "duckdb_timestamp_plus_hour": {
+    "column_types": [
+     "TIMESTAMP"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "timestamp_tz": "2024-01-01T00:59:59.900000+00:00"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "ts + INTERVAL 1 HOUR"
+   },
+   "informatica_add_to_date": {
+    "column_types": [
+     "DATETIME"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "timestamp": "2024-01-31T23:00:00"
+      }
+     ],
+     [
+      {
+       "timestamp": "2024-02-29T00:00:00"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATETIME_ADD(CAST(d1 AS DATETIME), INTERVAL 1 MONTH)"
+   },
+   "informatica_ltrim": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a  "
+     ],
+     [
+      "\t b "
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "LTRIM(a, ' ')"
+   },
+   "m_query_round": {
+    "column_types": [
+     "BIGNUMERIC"
+    ],
+    "outcome": "equal_values",
+    "rows": [
+     [
+      {
+       "decimal": "0.12"
+      }
+     ],
+     [
+      {
+       "decimal": "0.14"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "ROUND(CAST(Price AS BIGNUMERIC), 2, 'ROUND_HALF_EVEN')"
+   },
+   "mysql_literal_division": {
+    "column_types": [
+     "BIGNUMERIC"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "0.3333"
+      }
+     ]
+    ],
+    "sql": "ROUND(CAST(1 / 3 AS BIGNUMERIC), 4)"
+   },
+   "mysql_pipes_condition": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "p"
+     ],
+     [
+      "n"
+     ],
+     [
+      "p"
+     ],
+     [
+      "n"
+     ]
+    ],
+    "sql": "CASE WHEN CAST(q AS BOOL) OR CAST(r AS BOOL) THEN 'p' ELSE 'n' END"
+   },
+   "postgres_char_equality": {
+    "column_types": [
+     "BOOLEAN"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      true
+     ]
+    ],
+    "sql": "RTRIM(RPAD(LEFT(CAST('ab' AS STRING), 4), 4, ' '), ' ') = 'ab'"
+   },
+   "postgres_order_by_descending": {
+    "column_types": [
+     "INTEGER"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      null
+     ],
+     [
+      2
+     ],
+     [
+      1
+     ]
+    ],
+    "sql": "SELECT a FROM t ORDER BY a DESC NULLS FIRST"
+   },
+   "snowflake_average_of_integers": {
+    "column_types": [
+     "BIGNUMERIC"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "decimal": "1.333333"
+      }
+     ]
+    ],
+    "sql": "SELECT ROUND(CAST(AVG(q) AS BIGNUMERIC), 6) FROM t"
+   },
+   "ssis_datediff_month": {
+    "column_types": [
+     "INTEGER"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      2
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATETIME_DIFF(DATETIME_TRUNC(CAST(d2 AS DATETIME), MONTH), DATETIME_TRUNC(CAST(d1 AS DATETIME), MONTH), MONTH)"
+   },
+   "ssis_datediff_year": {
+    "column_types": [
+     "INTEGER"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATETIME_DIFF(DATETIME_TRUNC(CAST(d2 AS DATETIME), YEAR), DATETIME_TRUNC(CAST(d1 AS DATETIME), YEAR), YEAR)"
+   },
+   "ssis_trim": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      "a"
+     ],
+     [
+      "\t b"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "TRIM(a, ' ')"
+   },
+   "trino_date_plus_months": {
+    "column_types": [
+     "DATE"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      {
+       "date": "2024-03-31"
+      }
+     ],
+     [
+      {
+       "date": "2024-05-29"
+      }
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "DATE_ADD(d, INTERVAL 3 MONTH)"
+   },
+   "trino_split_part": {
+    "column_types": [
+     "STRING"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      null
+     ],
+     [
+      "b"
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "SPLIT(s, '-')[SAFE_OFFSET(1)]"
+   }
+  },
+  "skipped": {}
  },
  "tpc_h_rows": {
   "q1": {
@@ -6846,7 +7400,7 @@
       null
      ]
     ],
-    "sql": "CASE WHEN x >= 0 THEN FLOOR(x * 10.0) ELSE CEIL(x * 10.0) END / 10.0"
+    "sql": "CASE WHEN x >= 0 THEN FLOOR(x * 10.0e0) ELSE CEIL(x * 10.0e0) END / 10.0e0"
    },
    "m_query_equality_is_null_safe": {
     "column_types": [
@@ -7996,21 +8550,6 @@
      ]
     ],
     "sql": "SUBSTRING(a, 0, 3)"
-   },
-   "postgres_average_of_integers": {
-    "column_types": [
-     "INTEGER"
-    ],
-    "outcome": "equal",
-    "rows": [
-     [
-      1
-     ],
-     [
-      2
-     ]
-    ],
-    "sql": "SELECT g FROM t GROUP BY g HAVING AVG(q) > 1 OR AVG(q) < -1"
    },
    "postgres_concat_ignores_null": {
     "column_types": [
@@ -9964,6 +10503,7 @@
    "duckdb_left_negative_count": "unsupported_construct",
    "duckdb_regexp_replace_first_only": "function_unsupported",
    "hive_left_semi_join_never_duplicates": "unsupported_construct",
+   "postgres_average_of_integers": "unsupported_construct",
    "postgres_greatest_ignores_null": "function_unsupported",
    "postgres_left_negative_count": "unsupported_construct",
    "postgres_regexp_replace_first_only": "function_unsupported",

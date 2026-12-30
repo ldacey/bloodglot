@@ -473,6 +473,8 @@ priv fn lower_special_builtin(
     span: bloodglot.ir.Span,
 ) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
     let crosses = ctx.opts.source_dialect != ctx.opts.target_dialect
+    if crosses && ctx.opts.source_dialect == .Trino { check_trino_date_part_text(kind, mapped, ctx.kinds, span)? }
+    if crosses && ctx.opts.target_dialect == .Trino { cast_trino_date_part_text(mut store, mut ctx, kind, mut mapped, span)? }
     if (kind == .Left || kind == .Right) && mapped.len() == 2 && !distinct {
         return .Ok(.Some(lower_left_right_call(mut store, mut ctx, kind, mapped, span)?))
     }
@@ -529,12 +531,20 @@ priv fn lower_special_builtin(
         return .Ok(.Some(id))
     }
     if kind == .Avg && mapped.len() == 1 {
+        check_postgres_non_duckdb_average(store, ctx, mapped[0], span)?
+        if lowers_exact_duckdb_average(ctx.opts) {
+            if !in_window_fn {
+                if lower_exact_duckdb_average(mut store, mut ctx, mapped[0], distinct, span)? is .Some(id) { return .Ok(.Some(id)) }
+            }
+            return .Ok(.None)
+        }
         if average_truncates(get_kind(ctx.kinds, mapped[0]), ctx.source_spec, ctx.target_spec, in_window_fn, span)? {
             let avg_call = store.push_expr_budgeted(.BuiltinCall { kind: .Avg, distinct, args: store.push_expr_list(mapped) }, span)?
             set_weight(mut ctx.weights, avg_call, 1 + get_weight(ctx.weights, mapped[0]))
             set_kind(mut ctx.kinds, avg_call, .Int)
             return .Ok(.Some(if in_window_fn { avg_call } else { restore_integer_average(mut store, mut ctx, avg_call, avg_call, span)? }))
         }
+        if lower_trino_average(mut store, mut ctx, mapped[0], distinct, span)? is .Some(id) { return .Ok(.Some(id)) }
         if avg_target_decimal_scale(get_kind(ctx.kinds, mapped[0]), get_scale(ctx.scales, mapped[0]), ctx.opts) is .Some(target_scale) {
             let avg_call = store.push_expr_budgeted(.BuiltinCall { kind: .Avg, distinct, args: store.push_expr_list(mapped) }, span)?
             set_weight(mut ctx.weights, avg_call, 1 + get_weight(ctx.weights, mapped[0]))
@@ -567,6 +577,7 @@ priv fn emit_coerced_builtin(
     for idx in 0..mapped.len() {
         let item = mapped[idx]
         let item_k = get_kind(ctx.kinds, item)
+        if kind == .Concat || kind == .ConcatWs { check_numeric_text(ctx, item, span)? }
         let coerced = if ctx.target_spec.narrow_int_fn_args_i32 && kind == .Chr && idx == 0 {
             ensure_cast(mut store, item, .Int32, span, mut ctx.weights)?
         } else if ctx.opts.target_dialect == .Postgres && (kind == .Round || kind == .Trunc) && mapped.len() == 2 && idx == 0 && item_k != .Decimal && item_k != .Int && (ctx.opts.source_dialect != .Postgres || !ctx.opts.reads_sql || item_k == .Float) {
@@ -613,7 +624,7 @@ priv fn emit_coerced_builtin(
         .Length | .StrPosition | .Count | .Grouping | .Year | .Month | .Day | .DateDiff | .DateDiffElapsed | .Extract | .RowNumber | .Rank | .DenseRank => .Int,
         .StddevSamp => .Float,
         .Abs | .Ceil | .Floor | .Trunc | .Sum | .Min | .Max => arg0_k,
-        .Avg => if arg0_k == .Decimal || arg0_k == .Money { .Decimal } else { .Float },
+        .Avg => if arg0_k == .Decimal || arg0_k == .Money || (arg0_k == .Int && ctx.opts.source_dialect == .Snowflake) { .Decimal } else { .Float },
         .CurrentDate | .LastDay | .DateAddDays | .DateSubDays => .Date,
         .CurrentTimestamp => if ctx.opts.source_dialect == .TSql { .LegacyTimestamp } else { .Timestamp },
         .DateAdd => if source_date_add_keeps_date { .Date } else if has_legacy_kind(mapped, ctx.kinds) { .LegacyTimestamp } else { .Timestamp },
@@ -630,11 +641,29 @@ priv fn emit_coerced_builtin(
         .Abs | .Min | .Max => arg0_s,
         .Sum => if arg0_s is .Some(s) {
             let p = s.precision.to_u64() + 10
-            .Some(DecimalScale { precision: if p > 38 { 38 } else { p.to_u8() }, scale: s.scale })
+            let total = s
+            total.precision = if p > 38 { 38 } else { p.to_u8() }
+            .Some(total)
         } else {
             .None
         },
-        .Avg => if arg0_s is .Some(s) { if is_spark_family(ctx.opts.source_dialect) { .Some(catalyst_avg_scale(s)) } else { .Some(s) } } else { .None },
+        .Avg => if (arg0_k == .Decimal || arg0_k == .Money) && arg0_s is .Some(s) {
+            if is_spark_family(ctx.opts.source_dialect) {
+                .Some(catalyst_avg_scale(s))
+            } else if ctx.opts.source_dialect == .Snowflake {
+                .Some(snowflake_div_scale(s))
+            } else if ctx.opts.source_dialect == .BigQuery {
+                .Some(DecimalScale { precision: 38, scale: 9 })
+            } else if ctx.opts.source_dialect == .Postgres {
+                .None
+            } else {
+                .Some(s)
+            }
+        } else if arg0_k == .Int && ctx.opts.source_dialect == .Snowflake {
+            .Some(DecimalScale { precision: 38, scale: 6 })
+        } else {
+            .None
+        },
         _ => .None,
     }
     set_scale(mut ctx.scales, id, call_s)

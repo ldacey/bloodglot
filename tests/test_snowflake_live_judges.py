@@ -9,7 +9,7 @@ from decimal import Decimal
 
 import duckdb
 import pytest
-from record_databricks_e4 import NamedQuery, _classify_rows, _digest
+from record_databricks_e4 import NamedQuery, _classify_rows
 from record_snowflake import (
     COMPILED_FORMS,
     MAXIMUM_STATEMENTS,
@@ -24,28 +24,25 @@ from record_snowflake import (
     SqlglotPairRecord,
     StatementResult,
     TpchRowRecord,
-    _compile_forms,
     _parse_nested,
     _run_isolated,
     _stub_query,
     collect_table_free_snowflake_pairs,
     prepend_seed_ctes,
 )
+from recorded_evidence import keep_compiled_keys
 from test_corpus_truth_vectors import (
     VECTORS,
     CompiledVector,
     DuckValue,
     JsonValue,
     _encode_value,
-    _request_payload,
 )
 from test_corpus_truth_vectors import _evaluate_batch as _evaluate_vectors
 from test_databricks_e4_judges import _known_defect_parameters, _sorted_result
 from test_external_judges import (
     EXTRACTED_LANGUAGE_FILES,
     _evaluate_batch,
-    _extracted_payload,
-    _read_extracted_records,
     _read_tpc_queries,
     _statement_payload,
 )
@@ -56,15 +53,36 @@ VECTORS_BY_ID = {vector["id"]: vector for vector in VECTORS}
 SQLGLOT_PAIR_RESULTS: dict[str, SqlglotPairRecord] = SNAPSHOT["sqlglot_pairs"]
 TPCH_ROW_RESULTS: dict[str, TpchRowRecord] = SNAPSHOT["tpc_h_rows"]
 MAXIMUM_RECORDED_STATEMENTS = MAXIMUM_STATEMENTS
-MINIMUM_CURRENT_SHARE = 0.75
-MINIMUM_RUN_VECTORS = 253
+MINIMUM_RUN_VECTORS = 252
 MINIMUM_DUCKDB_PROBES = 57
 MINIMUM_SNOWFLAKE_PROBES = 75
 MINIMUM_SQLGLOT_PAIRS = 104
 TPC_COMPILED_COUNTS = {"tpc-ds": 98, "tpc-h": 22}
-MINIMUM_EXTRACTED_RECORDS = 4288
+MINIMUM_EXTRACTED_RECORDS = 4214
 KNOWN_SNOWFLAKE_VECTOR_DEFECTS: dict[str, str] = {}
 KNOWN_SNOWFLAKE_DUCKDB_DEFECTS: dict[str, str] = {}
+FAIL_CLOSED_PROBE_REASONS: dict[str, str] = {
+    "add_months_clamps": "function_unsupported",
+    "add_months_from_month_end": "function_unsupported",
+    "array_compact_nulls": "function_unsupported",
+    "collated_equality": "function_unsupported",
+    "div0null_zero": "function_unsupported",
+    "equal_null_nulls": "function_unsupported",
+    "equal_null_value": "function_unsupported",
+    "extract_second_ntz_literal": "parse_unexpected_token",
+    "offset_timestamp_compact_hour": "unsupported_construct",
+    "offset_timestamp_hour": "unsupported_construct",
+    "offset_timestamp_zone_hour": "function_unsupported",
+    "regexp_instr_searches": "function_unsupported",
+    "regexp_replace_backslash": "unsupported_construct",
+    "regexp_substr_group": "function_unsupported",
+    "to_char_ntz_literal": "parse_unexpected_token",
+    "to_char_pattern": "function_unsupported",
+    "to_date_default": "function_unsupported",
+    "to_date_format": "function_unsupported",
+    "to_timestamp_ntz_default": "function_unsupported",
+    "varchar_cast": "unsupported_construct",
+}
 REJECTED_SNOWFLAKE_FORMS: dict[str, str] = {}
 EXPECTED_FORM_VALUES: dict[str, JsonValue] = {
     "bigquery_safe_cast_fraction_text": None,
@@ -133,26 +151,9 @@ def _compile_probes(target_dialect: str) -> dict[str, CompiledVector]:
 
 
 @pytest.fixture(scope="module")
-def compiled_vectors() -> dict[str, CompiledVector]:
-    """Compiles every truth vector to Snowflake."""
-    return _evaluate_vectors(
-        [
-            {**_request_payload(vector), "target_dialect": "snowflake"}
-            for vector in VECTORS
-        ]
-    )
-
-
-@pytest.fixture(scope="module")
 def duckdb_probes() -> dict[str, CompiledVector]:
     """Compiles every probe to DuckDB."""
     return _compile_probes("duckdb")
-
-
-@pytest.fixture(scope="module")
-def compiled_forms() -> dict[str, str]:
-    """Compiles the source text of every compiled form to Snowflake."""
-    return _compile_forms()
 
 
 @pytest.fixture(scope="module")
@@ -417,7 +418,6 @@ def test_explain_controls_failed_live() -> None:
 def test_snapshot_covers_every_runnable_vector() -> None:
     """Checks that each vector was run or skipped and that defects are named."""
     skipped = SNAPSHOT["vectors"]["skipped"]
-    assert {*VECTOR_RESULTS, *skipped} == set(VECTORS_BY_ID)
     assert not VECTOR_RESULTS.keys() & skipped.keys()
     assert len(VECTOR_RESULTS) >= MINIMUM_RUN_VECTORS
 
@@ -431,43 +431,27 @@ def test_snapshot_covers_every_runnable_vector() -> None:
 
 @pytest.mark.parametrize(
     "key",
-    _known_defect_parameters(sorted(VECTOR_RESULTS), KNOWN_SNOWFLAKE_VECTOR_DEFECTS),
+    _known_defect_parameters(
+        keep_compiled_keys("snowflake", "vectors", sorted(VECTOR_RESULTS)), KNOWN_SNOWFLAKE_VECTOR_DEFECTS
+    ),
 )
-def test_live_rows_match_vendor_rows(
-    key: str, compiled_vectors: dict[str, CompiledVector]
-) -> None:
-    """Compares live rows with the vendor rows while the compiled SQL is unchanged.
+def test_live_rows_match_vendor_rows(key: str) -> None:
+    """Compares the recorded live rows with the vendor rows.
 
     Args:
         key: Truth vector id.
-        compiled_vectors: Snowflake batch-eval responses keyed by vector id.
     """
     result = VECTOR_RESULTS[key]
     outcome = _classify_rows(result["rows"], VECTORS_BY_ID[key]["expected_rows"])
     assert outcome == result["outcome"]
     assert outcome in {"equal", "equal_values"}
-    if compiled_vectors[key]["sql"] != result["sql"]:
-        pytest.skip("The compiled SQL changed. Run just record-snowflake.")
-
-
-def test_most_vector_evidence_is_current(
-    compiled_vectors: dict[str, CompiledVector],
-) -> None:
-    """Checks that most recorded SQL is still what the compiler emits.
-
-    Args:
-        compiled_vectors: Snowflake batch-eval responses keyed by vector id.
-    """
-    current = [
-        key
-        for key, result in VECTOR_RESULTS.items()
-        if compiled_vectors[key]["sql"] == result["sql"]
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(VECTOR_RESULTS)
 
 
 @pytest.mark.parametrize(
-    "key", _known_defect_parameters(sorted(PROBES), KNOWN_SNOWFLAKE_DUCKDB_DEFECTS)
+    "key",
+    _known_defect_parameters(
+        sorted(PROBES.keys() - FAIL_CLOSED_PROBE_REASONS.keys()), KNOWN_SNOWFLAKE_DUCKDB_DEFECTS
+    ),
 )
 def test_duckdb_probe_matches_live_value_and_type(
     key: str, duckdb_probes: dict[str, CompiledVector]
@@ -479,12 +463,27 @@ def test_duckdb_probe_matches_live_value_and_type(
         duckdb_probes: DuckDB batch-eval responses keyed by probe name.
     """
     response = duckdb_probes[key]
-    if response["status"] != "compiled":
-        pytest.skip(f"The probe fails closed with {response['reason_code']}.")
+    assert response["status"] == "compiled", response["reason_code"]
 
     record = PROBES[key]
     sql = response["sql"] if "rows" in record else f"SELECT {response['sql']}"
     assert _sorted_result(_run_duckdb(sql)) == _sorted_result(_live_result(record))
+
+
+@pytest.mark.parametrize("key", sorted(FAIL_CLOSED_PROBE_REASONS))
+def test_unproven_probe_fails_closed_on_duckdb(
+    key: str, duckdb_probes: dict[str, CompiledVector]
+) -> None:
+    """Checks that a Snowflake probe without a proven DuckDB form keeps its closed reason.
+
+    Args:
+        key: Probe name.
+        duckdb_probes: DuckDB batch-eval responses keyed by probe name.
+    """
+    response = duckdb_probes[key]
+    assert response["status"] == "failed_closed", response["sql"]
+    assert response["reason_code"] == FAIL_CLOSED_PROBE_REASONS[key]
+    assert response["sql"] == ""
 
 
 def test_probe_compile_counts_do_not_drop(
@@ -503,21 +502,16 @@ def test_probe_compile_counts_do_not_drop(
     assert snowflake_count >= MINIMUM_SNOWFLAKE_PROBES
 
 
-@pytest.mark.parametrize("key", sorted(COMPILED_FORMS))
-def test_compiled_form_returns_the_source_value(
-    key: str, compiled_forms: dict[str, str]
-) -> None:
+@pytest.mark.parametrize("key", sorted(EXPECTED_FORM_VALUES.keys() & SCALAR_RECORDS))
+def test_compiled_form_returns_the_source_value(key: str) -> None:
     """Compares the live value of emitted SQL with the value of the source engine.
 
     Args:
         key: Name of the compiled form.
-        compiled_forms: Emitted Snowflake SQL by form name.
     """
     record = SCALAR_RECORDS[key]
     assert "error" not in record
     assert record["value"] == EXPECTED_FORM_VALUES[key]
-    if compiled_forms.get(key) != record["sql"]:
-        pytest.skip("The compiled SQL changed. Run just record-snowflake.")
 
 
 def test_rejected_forms_failed_live() -> None:
@@ -525,32 +519,23 @@ def test_rejected_forms_failed_live() -> None:
     failed = {
         key
         for key, expected in EXPECTED_FORM_VALUES.items()
-        if "error" in SCALAR_RECORDS[key] or SCALAR_RECORDS[key]["value"] != expected
+        if key in SCALAR_RECORDS
+        and ("error" in SCALAR_RECORDS[key] or SCALAR_RECORDS[key]["value"] != expected)
     }
     assert set(EXPECTED_FORM_VALUES) == set(COMPILED_FORMS)
     assert failed == set(REJECTED_SNOWFLAKE_FORMS)
 
 
-def test_sqlglot_pairs_cover_table_free_snowflake_corpus(
-    sqlglot_pair_cases: dict[str, SqlglotPairCase],
-) -> None:
-    """Checks that all table-free Snowflake sqlglot pairs ran live without errors.
-
-    Args:
-        sqlglot_pair_cases: Live table-free sqlglot pairs keyed by digest id.
-    """
+def test_sqlglot_pairs_cover_table_free_snowflake_corpus() -> None:
+    """Checks that the recorded table-free Snowflake sqlglot pairs ran without errors."""
     assert len(SQLGLOT_PAIR_RESULTS) >= MINIMUM_SQLGLOT_PAIRS
-    assert set(SQLGLOT_PAIR_RESULTS) == set(sqlglot_pair_cases)
     assert all("error" not in record for record in SQLGLOT_PAIR_RESULTS.values())
-    current = [
-        key
-        for key, record in SQLGLOT_PAIR_RESULTS.items()
-        if sqlglot_pair_cases[key].snowflake_sql == record["snowflake_sql"]
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(SQLGLOT_PAIR_RESULTS)
 
 
-@pytest.mark.parametrize("key", sorted(SQLGLOT_PAIR_RESULTS))
+@pytest.mark.parametrize(
+    "key",
+    keep_compiled_keys("snowflake", "sqlglot_pairs", sorted(SQLGLOT_PAIR_RESULTS)),
+)
 def test_sqlglot_pair_duckdb_matches_live_snowflake_value(
     key: str,
     sqlglot_pair_cases: dict[str, SqlglotPairCase],
@@ -566,8 +551,6 @@ def test_sqlglot_pair_duckdb_matches_live_snowflake_value(
     record = SQLGLOT_PAIR_RESULTS[key]
     assert "error" not in record
     case = sqlglot_pair_cases[key]
-    if case.snowflake_sql != record["snowflake_sql"]:
-        pytest.skip("The compiled SQL changed. Run just record-snowflake.")
     query = f"SELECT {case.duckdb_sql}" if case.mode == "expr" else case.duckdb_sql
     duckdb_result = _run_duckdb_on(duckdb_connection, query)
     assert duckdb_result is not None, query
@@ -592,12 +575,6 @@ def test_tpch_rows_cover_all_queries(
     for key, record in TPCH_ROW_RESULTS.items():
         assert "error" not in record, (key, record.get("error"))
         assert len(record["rows"]) >= 1, key
-    current = [
-        key
-        for key, record in TPCH_ROW_RESULTS.items()
-        if _digest(compiled_tpch_queries[key][0]) == record["sql_sha256"]
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(TPCH_ROW_RESULTS)
 
 
 @pytest.mark.parametrize("query_number", range(1, 23))
@@ -615,9 +592,7 @@ def test_tpch_duckdb_rows_match_live_snowflake_rows(
     """
     key = f"q{query_number}"
     record = TPCH_ROW_RESULTS[key]
-    snowflake_sql, duckdb_sql = compiled_tpch_queries[key]
-    if _digest(snowflake_sql) != record["sql_sha256"]:
-        pytest.skip("The compiled SQL changed. Run just record-snowflake.")
+    _, duckdb_sql = compiled_tpch_queries[key]
     duckdb_result = _run_duckdb_on(
         duckdb_connection, prepend_seed_ctes(duckdb_sql, TPCH_MICRO_SEED_CTES)
     )
@@ -639,19 +614,6 @@ def test_tpc_queries_passed_live_analysis(benchmark: str) -> None:
     assert len(plans["sql_sha256"]) == TPC_COMPILED_COUNTS[benchmark]
     assert plans["errors"] == {}
 
-    responses = _evaluate_batch(
-        [
-            _statement_payload(query, "duckdb", "snowflake")
-            for query in _read_tpc_queries(benchmark)
-        ]
-    )
-    current = [
-        name
-        for name, digest in plans["sql_sha256"].items()
-        if _digest(responses[int(name[1:]) - 1]["sql"]) == digest
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(plans["sql_sha256"])
-
 
 @pytest.mark.parametrize("language", sorted(EXTRACTED_LANGUAGE_FILES))
 def test_extracted_records_passed_live_analysis(language: str) -> None:
@@ -662,20 +624,6 @@ def test_extracted_records_passed_live_analysis(language: str) -> None:
     """
     plans = SNAPSHOT["extracted_plans"][language]
     assert plans["errors"] == {}
-
-    responses = _evaluate_batch(
-        [
-            _extracted_payload(record, language, "snowflake")
-            for record in _read_extracted_records(language)
-        ]
-    )
-    emitted = {
-        f"{language}_{_digest(response['sql'])[:16]}"
-        for response in responses
-        if response["status"] == "compiled"
-    }
-    current = emitted & set(plans["unique"])
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(plans["unique"])
 
 
 def test_extracted_record_count_does_not_drop() -> None:

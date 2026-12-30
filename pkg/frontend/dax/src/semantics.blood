@@ -226,8 +226,9 @@ priv fn build_dax_concat(mut parser: Parser, mut store: bloodglot.ir.Store, left
     push_node(mut parser, mut store, .Binary { op: .Concat, left: l_str, right: r_str }, span, add_weight(add_weight(1, weight_of(parser, l_str)), weight_of(parser, r_str)), .String, true)
 }
 
-/// Folds a text operand to lowercase for case-insensitive DAX string comparisons.
+/// Folds a text operand to lowercase for case-insensitive DAX string comparisons and leaves numbers unchanged.
 priv fn fold_text_case(mut parser: Parser, mut store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    if kind_of(parser, expr) == .Numeric { return .Some(expr) }
     if store.expr_at(expr) is .Some(.BuiltinCall { kind: .Lower, .. }) { return .Some(expr) }
     if store.expr_at(expr) is .Some(.StringLit { text, .. }) && store.interner.resolve(text) is .Some(resolved) {
         let raw: [u8] = resolved

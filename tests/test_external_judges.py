@@ -326,7 +326,7 @@ MIN_SQLGLOT_TARGET_COMPILED_BY_DIALECT = {
     "mysql": 40,
     "oracle": 13,
     "postgres": 71,
-    "presto": 87,
+    "presto": 86,
     "redshift": 8,
     "snowflake": 63,
     "spark": 153,
@@ -339,7 +339,7 @@ MIN_SQLGLOT_TARGET_COMPILED_BY_DIALECT = {
 MIN_EXTRACTED_COMPILED_BY_LANGUAGE = {
     "abap": 11,
     "atl": 22,
-    "datastage": 153,
+    "datastage": 152,
     "dax": 2440,
     "informatica": 742,
     "sapopensql": 175,

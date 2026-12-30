@@ -570,6 +570,7 @@ priv fn evaluate_parsed_phase(
         native_passthrough: phase.is_sql && source_kind == req.target_dialect
         reads_sql: phase.is_sql
         strict_collation: req.strict_collation
+        frontend_division: phase.frontend_division
     }
     let physical_tables = bloodglot.ir.UniqueStrs.with_key(key)
     let used_columns = bloodglot.ir.UniqueStrs.with_key(key)

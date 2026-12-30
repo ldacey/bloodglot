@@ -24,6 +24,7 @@ from record_snowflake import (
     prepend_seed_ctes,
 )
 from sqlglot import exp
+from target_forms import FORMS_SECTION, target_vectors
 from test_corpus_truth_vectors import (
     VECTORS,
     JsonValue,
@@ -84,6 +85,52 @@ SCALAR_PROBES: dict[str, dict[str, str]] = {
         "integer_division_third": "1 / 3",
         "decimal_division": "CAST(1 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2))",
         "wide_decimal_division": "CAST(1 AS NUMERIC(20, 4)) / CAST(3 AS NUMERIC(10, 2))",
+        "decimal_division_above_one": "CAST(10 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2))",
+        "decimal_division_equal_leading_digits": (
+            "CAST(5.5 AS NUMERIC(10, 2)) / CAST(5.3 AS NUMERIC(10, 2))"
+        ),
+        "decimal_division_large_quotient": (
+            "CAST(123456789 AS NUMERIC(12, 2)) / CAST(7 AS NUMERIC(10, 2))"
+        ),
+        "decimal_division_scale_floor": (
+            "CAST(50000000000000000 AS NUMERIC(20, 2)) / CAST(3 AS NUMERIC(10, 2))"
+        ),
+        "decimal_division_tie": (
+            "CAST(393217 AS NUMERIC(10, 2)) / CAST(131072 AS NUMERIC(10, 2))"
+        ),
+        "decimal_division_negative_tie": (
+            "CAST(-393217 AS NUMERIC(10, 2)) / CAST(131072 AS NUMERIC(10, 2))"
+        ),
+        "decimal_division_zero_numerator": (
+            "CAST(0 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2))"
+        ),
+        "integer_over_decimal_division": "1 / CAST(3 AS NUMERIC(10, 2))",
+        "decimal_over_integer_division": "CAST(2 AS NUMERIC(10, 2)) / 3",
+        "decimal_literal_division": "1.0 / 3",
+        "decimal_division_small_quotient": (
+            "CAST(0.01 AS NUMERIC(10, 2)) / CAST(300 AS NUMERIC(10, 2))"
+        ),
+        "decimal_division_smallest_quotient": (
+            "CAST(0.01 AS NUMERIC(10, 2)) / CAST(99999999.99 AS NUMERIC(10, 2))"
+        ),
+        "decimal_division_small_exact_quotient": (
+            "CAST(0.0001 AS NUMERIC(20, 4)) / CAST(100 AS NUMERIC(10, 2))"
+        ),
+        "decimal_division_of_rounded_quotient": (
+            "ROUND(CAST(2 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2)), 4)"
+            " / CAST(7 AS NUMERIC(10, 2))"
+        ),
+        "decimal_division_of_cast_quotient": (
+            "CAST(CAST(2 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2)) AS NUMERIC(18, 6))"
+            " / CAST(7 AS NUMERIC(10, 2))"
+        ),
+        "decimal_quotient_times_decimal": (
+            "CAST(2 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2)) * CAST(7 AS NUMERIC(10, 2))"
+        ),
+        "decimal_quotient_plus_integer": (
+            "CAST(2 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2)) + 1"
+        ),
+        "extracted_year_division": "EXTRACT(YEAR FROM DATE '2024-05-15') / 5",
         "decimal_to_int_round_up": "CAST(2.7 AS INT)",
         "negative_decimal_to_int": "CAST(-2.7 AS INT)",
         "decimal_tie_even_to_int": "CAST(2.5 AS INT)",
@@ -159,6 +206,19 @@ COLLECTED_ROWS = (
     " UNION ALL SELECT 3, 'a' UNION ALL SELECT 4, 'b'"
 )
 ONLY_NULL_ROWS = "SELECT CAST(NULL AS TEXT) AS v"
+UTC_WINDOW_ROWS = (
+    "SELECT TIMESTAMP '1970-01-01 00:00:00'"
+    " + (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) - 1) * INTERVAL '1 second' AS earliest,"
+    " TIMESTAMP '1970-01-01 00:00:00'"
+    " + (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) + 1) * INTERVAL '1 second' AS latest"
+)
+AVERAGED_DECIMAL_ROWS = (
+    "SELECT 1 AS k, CAST(1 AS NUMERIC(10, 2)) AS v"
+    " UNION ALL SELECT 2, CAST(1 AS NUMERIC(10, 2))"
+    " UNION ALL SELECT 3, CAST(2 AS NUMERIC(10, 2))"
+)
+
+SEVEN_ROWS = " UNION ALL ".join(f"SELECT {number} AS n" for number in range(7))
 
 QUERY_PROBES: dict[str, str] = {
     "average_of_integers": (
@@ -170,6 +230,64 @@ QUERY_PROBES: dict[str, str] = {
         " UNION ALL SELECT CAST(1 AS NUMERIC(10, 2))"
         " UNION ALL SELECT CAST(2 AS NUMERIC(10, 2)))"
         " SELECT AVG(v) AS m FROM t"
+    ),
+    "average_below_one": (
+        "WITH t AS (SELECT 0 AS v UNION ALL SELECT 0 UNION ALL SELECT 1)"
+        " SELECT AVG(v) AS m FROM t"
+    ),
+    "average_of_large_integers": (
+        "WITH t AS (SELECT 1000000 AS v UNION ALL SELECT 1000000 UNION ALL SELECT 1000001)"
+        " SELECT AVG(v) AS m FROM t"
+    ),
+    "average_of_negative_decimals": (
+        f"WITH t AS ({AVERAGED_DECIMAL_ROWS})"
+        " SELECT AVG(-v) AS m FROM t"
+    ),
+    "average_of_distinct_integers": (
+        "WITH t AS (SELECT 1 AS v UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 5)"
+        " SELECT AVG(DISTINCT v) AS m FROM t"
+    ),
+    "average_with_filter": (
+        "WITH t AS (SELECT 1 AS v UNION ALL SELECT 2 UNION ALL SELECT 2 UNION ALL SELECT 3)"
+        " SELECT AVG(v) FILTER (WHERE v > 1) AS m FROM t"
+    ),
+    "average_with_empty_filter": (
+        "WITH t AS (SELECT 1 AS v UNION ALL SELECT 2)"
+        " SELECT AVG(v) FILTER (WHERE v > 5) AS m FROM t"
+    ),
+    "average_with_filter_over_window": (
+        f"WITH t AS ({AVERAGED_DECIMAL_ROWS})"
+        " SELECT k, AVG(v) FILTER (WHERE k > 1) OVER (ORDER BY k) AS m FROM t"
+    ),
+    "average_of_small_decimals": (
+        f"WITH d AS ({SEVEN_ROWS}), t AS (SELECT CAST(CASE WHEN a.n + b.n + c.n = 0"
+        " THEN 0.01 ELSE 0.00 END AS NUMERIC(10, 2)) AS v"
+        " FROM d AS a CROSS JOIN d AS b CROSS JOIN d AS c)"
+        " SELECT AVG(v) AS m FROM t"
+    ),
+    "ratio_of_sums": (
+        f"WITH t AS ({AVERAGED_DECIMAL_ROWS})"
+        " SELECT SUM(CASE WHEN k = 3 THEN v ELSE 0 END) / SUM(v + 1) AS m FROM t"
+    ),
+    "share_of_rows": (
+        f"WITH t AS ({AVERAGED_DECIMAL_ROWS})"
+        " SELECT v, COUNT(*) / SUM(COUNT(*)) OVER () AS m FROM t GROUP BY v"
+    ),
+    "division_of_bigint_sum": (
+        "WITH t AS (SELECT CAST(5 AS BIGINT) AS v UNION ALL SELECT CAST(5 AS BIGINT))"
+        " SELECT SUM(v) / 4 AS m FROM t"
+    ),
+    "division_of_integer_sum": (
+        "WITH t AS (SELECT 5 AS v UNION ALL SELECT 5) SELECT SUM(v) / 4 AS m FROM t"
+    ),
+    "quotient_in_group_by": (
+        f"WITH t AS ({AVERAGED_DECIMAL_ROWS})"
+        " SELECT v / CAST(3 AS NUMERIC(10, 2)) AS m, COUNT(*) AS n FROM t"
+        " GROUP BY v / CAST(3 AS NUMERIC(10, 2)) HAVING SUM(v) / COUNT(*) > 0"
+    ),
+    "average_over_window": (
+        f"WITH t AS ({AVERAGED_DECIMAL_ROWS})"
+        " SELECT k, AVG(v) OVER (ORDER BY k) AS m FROM t"
     ),
     "string_agg_ordered": (
         f"WITH t AS ({COLLECTED_ROWS})"
@@ -230,6 +348,7 @@ class CompiledForm(NamedTuple):
     text: str
     input_query: str | None = None
     column_types: dict[str, str] | None = None
+    time_zone: str = "UTC"
 
 
 COMPILED_FORMS: dict[str, CompiledForm] = {
@@ -270,6 +389,12 @@ COMPILED_FORMS: dict[str, CompiledForm] = {
     ),
     "snowflake_array_agg_ignore_nulls": CompiledForm(
         "snowflake", "ARRAY_AGG(v) WITHIN GROUP (ORDER BY k)", COLLECTED_ROWS
+    ),
+    "sapopensql_utcl_current_outside_utc": CompiledForm(
+        "sapopensql",
+        "CASE WHEN utcl_current( ) BETWEEN earliest AND latest THEN 1 ELSE 0 END",
+        UTC_WINDOW_ROWS,
+        time_zone="America/New_York",
     ),
 }
 
@@ -437,20 +562,24 @@ class PostgresDockerClient:
                 self.container_id = None
 
     def query(
-        self, sql: str, setup_statements: list[tuple[str, list[object] | None]] | None = None
+        self,
+        sql: str,
+        setup_statements: list[tuple[str, list[object] | None]] | None = None,
+        time_zone: str = "UTC",
     ) -> tuple[list[str], list[list[JsonValue]], StatementError | None]:
         """Executes one query inside a rolled-back transaction and returns encoded rows.
 
         Args:
             sql: PostgreSQL statement to execute.
             setup_statements: Optional temporary DDL/DML statements executed before sql.
+            time_zone: Session time zone name.
         """
         import psycopg
 
         assert self.connection is not None
         try:
             with self.connection.cursor() as cursor:
-                cursor.execute("SET LOCAL TIME ZONE 'UTC'")
+                cursor.execute(f"SET LOCAL TIME ZONE '{time_zone}'")
                 for statement, params in setup_statements or []:
                     if params is None:
                         cursor.execute(statement)
@@ -742,7 +871,9 @@ def _record_compiled_forms(client: PostgresDockerClient) -> dict[str, ScalarReco
             if input_query is not None
             else f"SELECT {sql} AS value"
         )
-        column_types, rows, error = client.query(executable)
+        column_types, rows, error = client.query(
+            executable, time_zone=COMPILED_FORMS[key].time_zone
+        )
         if error is not None:
             records[key] = {
                 "group": "compiled_form",
@@ -779,11 +910,14 @@ def _record_query_probes(client: PostgresDockerClient) -> dict[str, QueryRecord]
     return records
 
 
-def _record_vectors(client: PostgresDockerClient) -> dict[str, JsonValue]:
+def _record_vectors(
+    client: PostgresDockerClient, vectors: list[TruthVector] = VECTORS
+) -> dict[str, JsonValue]:
     """Executes every compiled truth vector in PostgreSQL 17 and classifies its rows.
 
     Args:
         client: Live PostgreSQL container client.
+        vectors: Truth vectors to run.
     """
     responses = _evaluate_vectors(
         [
@@ -791,13 +925,13 @@ def _record_vectors(client: PostgresDockerClient) -> dict[str, JsonValue]:
                 **_request_payload(vector),
                 "target_dialect": "postgres",
             }
-            for vector in VECTORS
+            for vector in vectors
         ]
     )
 
     results: dict[str, JsonValue] = {}
     skipped: dict[str, str] = {}
-    for vector in VECTORS:
+    for vector in vectors:
         key = vector["id"]
         response = responses[key]
         if response["status"] != "compiled":
@@ -1008,6 +1142,7 @@ def record_snapshot(image: str = DEFAULT_IMAGE) -> dict[str, JsonValue]:
             "scalar_probes": scalar_probes,
             "query_probes": _record_query_probes(client),
             "vectors": _record_vectors(client),
+            FORMS_SECTION: _record_vectors(client, target_vectors("postgres")),
             "sqlglot_pairs": _record_sqlglot_pairs(client),
             "tpc_h_rows": _record_tpch_rows(client),
         }

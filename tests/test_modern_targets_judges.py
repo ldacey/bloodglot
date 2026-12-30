@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import json
 import subprocess
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
 import duckdb
 import pytest
 import sqlglot
+from record_bigquery import _normalize_timestamp_for_classify
+from record_databricks_e4 import _classify_rows
+from recorded_evidence import RECORDED_ENGINES
 from sqlglot import exp
+from target_forms import FORMS_SECTION, TARGET_FORMS, target_vectors
+from test_corpus_truth_vectors import JsonValue, TruthVector, _request_payload
 from test_external_judges import (
     CORPUS_DIR,
     EXTRACTED_LANGUAGE_FILES,
@@ -250,101 +255,145 @@ def test_type_mappings_emit_valid_target_types(
     _assert_sqlglot_parses(sql, target, mode="expr")
 
 
+BIGQUERY_SQL_TEXT = {
+    "duckdb_integer_division": "DIV(a, b)",
+    "databricks_try_divide": "SAFE_DIVIDE(a, b)",
+    "databricks_bround": "ROUND(CAST(2.5 AS BIGNUMERIC), 0, 'ROUND_HALF_EVEN')",
+    "m_query_round": "ROUND(CAST(Price AS BIGNUMERIC), 2, 'ROUND_HALF_EVEN')",
+    "duckdb_split_part": (
+        "CASE WHEN s IS NULL THEN NULL ELSE COALESCE(SPLIT(s, '-')[SAFE_OFFSET(1)],"
+        " '') END"
+    ),
+    "duckdb_split_part_literal": "COALESCE(SPLIT('a-b', '-')[SAFE_OFFSET(1)], '')",
+    "trino_split_part": "SPLIT(s, '-')[SAFE_OFFSET(1)]",
+    "databricks_contains_column": "STRPOS(s, 'abc') > 0",
+    "databricks_endswith_column": "ENDS_WITH(s, '.csv')",
+    "duckdb_concat_ws": "ARRAY_TO_STRING([CAST(a AS STRING), CAST(b AS STRING)], ',')",
+    "duckdb_md5": "TO_HEX(MD5(s))",
+    "duckdb_sha256": "TO_HEX(SHA256(s))",
+    "duckdb_reverse": "REVERSE(s)",
+    "duckdb_date_literal_minus_days": "CAST('1998-12-01' AS DATE) - INTERVAL 90 DAY",
+    "databricks_date_minus_days": "DATE_SUB(d, INTERVAL 90 DAY)",
+    "trino_date_plus_months": "DATE_ADD(d, INTERVAL 3 MONTH)",
+    "duckdb_timestamp_plus_hour": "ts + INTERVAL 1 HOUR",
+    "duckdb_order_by_ascending": "SELECT a FROM t ORDER BY a NULLS LAST",
+    "postgres_order_by_descending": "SELECT a FROM t ORDER BY a DESC NULLS FIRST",
+    "mysql_literal_division": "ROUND(CAST(1 / 3 AS BIGNUMERIC), 4)",
+    "snowflake_average_of_integers": "SELECT ROUND(CAST(AVG(q) AS BIGNUMERIC), 6) FROM t",
+    "mysql_pipes_condition": (
+        "CASE WHEN CAST(q AS BOOL) OR CAST(r AS BOOL) THEN 'p' ELSE 'n' END"
+    ),
+    "informatica_ltrim": "LTRIM(a, ' ')",
+    "ssis_trim": "TRIM(a, ' ')",
+    "informatica_add_to_date": "DATETIME_ADD(CAST(d1 AS DATETIME), INTERVAL 1 MONTH)",
+    "ssis_datediff_month": (
+        "DATETIME_DIFF(DATETIME_TRUNC(CAST(d2 AS DATETIME), MONTH),"
+        " DATETIME_TRUNC(CAST(d1 AS DATETIME), MONTH), MONTH)"
+    ),
+    "ssis_datediff_year": (
+        "DATETIME_DIFF(DATETIME_TRUNC(CAST(d2 AS DATETIME), YEAR),"
+        " DATETIME_TRUNC(CAST(d1 AS DATETIME), YEAR), YEAR)"
+    ),
+    "clickhouse_union_limit": (
+        "SELECT 2 AS x UNION ALL SELECT * FROM (SELECT * FROM (SELECT 1 AS x) AS"
+        " _bg_s ORDER BY x NULLS LAST LIMIT 1) AS _u"
+    ),
+    "postgres_char_equality": (
+        "RTRIM(RPAD(LEFT(CAST('ab' AS STRING), 4), 4, ' '), ' ') = 'ab'"
+    ),
+    "duckdb_column_list": (
+        "WITH c AS (SELECT x AS x, y AS y FROM t ORDER BY x NULLS LAST) SELECT x, y"
+        " FROM c"
+    ),
+    "bigquery_reserved_aliases": "SELECT 1 AS `hash`, 2 AS `at`",
+}
+RECORDED_FORMS: dict[str, dict[str, dict[str, JsonValue]]] = {
+    target: json.loads(
+        RECORDED_ENGINES[target].snapshot_path.read_text(encoding="utf-8")
+    )
+    .get(FORMS_SECTION, {})
+    .get("results", {})
+    for target in PROMOTED_TARGETS
+}
+FORM_VECTORS: dict[tuple[str, str], TruthVector] = {
+    (target, vector["id"]): vector
+    for target in PROMOTED_TARGETS
+    for vector in target_vectors(target)
+}
+
+
+@pytest.fixture(scope="module")
+def compiled_forms() -> dict[tuple[str, str], dict[str, object]]:
+    """Compiles every target form to its real engine dialect."""
+    responses = _run_batch(
+        [
+            {**_request_payload(vector), "target_dialect": target}
+            for (target, _), vector in FORM_VECTORS.items()
+        ]
+    )
+    return dict(zip(FORM_VECTORS, responses, strict=True))
+
+
 @pytest.mark.parametrize(
-    ("source", "target", "expr", "column_types", "expected_sql"),
-    [
-        (
-            "duckdb",
-            "bigquery",
-            "a // b",
-            {"a": "BIGINT", "b": "BIGINT"},
-            "DIV(a, b)",
-        ),
-        (
-            "duckdb",
-            "postgres",
-            "a // b",
-            {"a": "BIGINT", "b": "BIGINT"},
-            "CAST(DIV(CAST(a AS NUMERIC), CAST(b AS NUMERIC)) AS BIGINT)",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "a // b",
-            {"a": "BIGINT", "b": "BIGINT"},
-            "CAST(a AS BIGINT) / CAST(b AS BIGINT)",
-        ),
-        (
-            "databricks",
-            "bigquery",
-            "TRY_DIVIDE(a, b)",
-            {"a": "INT", "b": "INT"},
-            "SAFE_DIVIDE(a, b)",
-        ),
-        (
-            "databricks",
-            "postgres",
-            "TRY_DIVIDE(a, b)",
-            {"a": "INT", "b": "INT"},
-            "CAST(a AS DOUBLE PRECISION) / NULLIF(b, 0)",
-        ),
-        (
-            "databricks",
-            "trino",
-            "TRY_DIVIDE(a, b)",
-            {"a": "INT", "b": "INT"},
-            "CAST(a AS DOUBLE) / NULLIF(b, 0)",
-        ),
-        (
-            "duckdb",
-            "postgres",
-            "5 / 2",
-            None,
-            "CAST(5 AS DOUBLE PRECISION) / 2",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "5 / 2",
-            None,
-            "CAST(5 AS DOUBLE) / 2",
-        ),
-        (
-            "databricks",
-            "bigquery",
-            "BROUND(2.5, 0)",
-            None,
-            "ROUND(CAST(2.5 AS BIGNUMERIC), 0, 'ROUND_HALF_EVEN')",
-        ),
-        (
-            "m_query",
-            "bigquery",
-            "Number.Round([Price], 2)",
-            None,
-            "ROUND(CAST(Price AS BIGNUMERIC), 2, 'ROUND_HALF_EVEN')",
-        ),
-    ],
+    ("target", "key"),
+    [(target, key) for target, key in FORM_VECTORS if key in RECORDED_FORMS[target]],
 )
-def test_division_and_rounding_lowerings(
-    source: str,
-    target: str,
-    expr: str,
-    column_types: dict[str, str] | None,
-    expected_sql: str,
-) -> None:
-    """Checks integer division, safe division, fractional division, and ties-to-even rounding.
+def test_target_form_returns_the_source_rows(target: str, key: str) -> None:
+    """Compares the rows of the real target engine with the rows of the source engine.
 
     Args:
-        source: Source dialect or expression frontend.
-        target: Promoted target SQL dialect.
-        expr: Source expression.
-        column_types: Optional column type schema.
-        expected_sql: Exact expected emitted SQL.
+        target: Target engine name.
+        key: Form name.
     """
-    response = _compile_one(source, target, expr, mode="expr", column_types=column_types)
+    record = RECORDED_FORMS[target][key]
+    assert record["outcome"] != "error", record["error"]
+
+    rows = [
+        [_normalize_timestamp_for_classify(value) for value in row]
+        for row in record["rows"]
+    ]
+    outcome = _classify_rows(rows, FORM_VECTORS[target, key]["expected_rows"])
+    assert outcome == record["outcome"]
+    assert outcome in {"equal", "equal_values"}, (rows, record["sql"])
+
+
+@pytest.mark.parametrize("key", TARGET_FORMS)
+def test_target_form_parses_in_sqlglot(
+    key: str, compiled_forms: dict[tuple[str, str], dict[str, object]]
+) -> None:
+    """Checks that each target form compiles and that sqlglot parses the SQL.
+
+    Args:
+        key: Form name.
+        compiled_forms: Batch responses by target and form name.
+    """
+    for target in TARGET_FORMS[key].targets:
+        response = compiled_forms[target, key]
+        assert response["status"] == "compiled", response
+        _assert_sqlglot_parses(str(response["sql"]), target, TARGET_FORMS[key].mode)
+
+
+@pytest.mark.parametrize("key", sorted(BIGQUERY_SQL_TEXT))
+def test_bigquery_sql_text_is_unchanged(
+    key: str, compiled_forms: dict[tuple[str, str], dict[str, object]]
+) -> None:
+    """Detects a changed BigQuery text and does not prove its value.
+
+    Args:
+        key: Form name.
+        compiled_forms: Batch responses by target and form name.
+    """
+    assert compiled_forms["bigquery", key]["sql"] == BIGQUERY_SQL_TEXT[key]
+
+
+def test_dax_blank_datediff_sql_text_is_unchanged() -> None:
+    """Detects a changed text for a DAX BLANK date, whose result Microsoft does not document."""
+    response = _compile_one("dax", "postgres", "DATEDIFF(BLANK(), TODAY(), YEAR)")
     assert response["status"] == "compiled", response
-    assert response["sql"] == expected_sql
-    _assert_sqlglot_parses(str(response["sql"]), target, mode="expr")
+    assert response["sql"] == (
+        "(CAST(EXTRACT(YEAR FROM CURRENT_DATE) AS BIGINT)"
+        " - CAST(EXTRACT(YEAR FROM CAST(NULL AS TIMESTAMP)) AS BIGINT))"
+    )
 
 
 @pytest.mark.parametrize(
@@ -406,271 +455,6 @@ def test_unsupported_modern_target_forms_fail_closed(
     )
     assert response["status"] == "failed_closed", response
     assert response["reason_code"] == expected_reason, response
-
-
-@pytest.mark.parametrize(
-    ("source", "target", "expr", "expected_sql"),
-    [
-        (
-            "duckdb",
-            "bigquery",
-            "SPLIT_PART(s, '-', 2)",
-            "CASE WHEN s IS NULL THEN NULL ELSE COALESCE(SPLIT(s, '-')[SAFE_OFFSET(1)], '') END",
-        ),
-        (
-            "duckdb",
-            "bigquery",
-            "SPLIT_PART('a-b', '-', 2)",
-            "COALESCE(SPLIT('a-b', '-')[SAFE_OFFSET(1)], '')",
-        ),
-        (
-            "trino",
-            "bigquery",
-            "SPLIT_PART(s, '-', 2)",
-            "SPLIT(s, '-')[SAFE_OFFSET(1)]",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "SPLIT_PART('a-b', '-', 5)",
-            "COALESCE(SPLIT_PART('a-b', '-', 5), '')",
-        ),
-        (
-            "databricks",
-            "postgres",
-            "ENDSWITH(s, '.csv')",
-            "RIGHT(CAST(s AS VARCHAR), LENGTH('.csv')) = '.csv'",
-        ),
-        (
-            "databricks",
-            "postgres",
-            "CONTAINS(s, 'abc')",
-            "STRPOS(CAST(s AS VARCHAR), 'abc') > 0",
-        ),
-        (
-            "databricks",
-            "trino",
-            "CONTAINS(s, 'abc')",
-            "STRPOS(s, 'abc') > 0",
-        ),
-        (
-            "databricks",
-            "bigquery",
-            "CONTAINS(s, 'abc')",
-            "STRPOS(s, 'abc') > 0",
-        ),
-        (
-            "databricks",
-            "trino",
-            "ENDSWITH(s, '.csv')",
-            "ENDS_WITH(s, '.csv')",
-        ),
-        (
-            "databricks",
-            "bigquery",
-            "ENDSWITH(s, '.csv')",
-            "ENDS_WITH(s, '.csv')",
-        ),
-        (
-            "databricks",
-            "postgres",
-            "REGEXP_REPLACE(s, '[0-9]+', 'X')",
-            "REGEXP_REPLACE(s, '[0-9]+', 'X', 'g')",
-        ),
-        (
-            "duckdb",
-            "bigquery",
-            "CONCAT_WS(',', a, b)",
-            "ARRAY_TO_STRING([CAST(a AS STRING), CAST(b AS STRING)], ',')",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "REPEAT('ab', 3)",
-            "ARRAY_JOIN(REPEAT('ab', 3), '')",
-        ),
-        (
-            "duckdb",
-            "bigquery",
-            "MD5(s)",
-            "TO_HEX(MD5(s))",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "MD5(s)",
-            "LOWER(TO_HEX(MD5(TO_UTF8(s))))",
-        ),
-        (
-            "duckdb",
-            "postgres",
-            "MD5(s)",
-            "MD5(s)",
-        ),
-        (
-            "duckdb",
-            "bigquery",
-            "SHA256(s)",
-            "TO_HEX(SHA256(s))",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "SHA256(s)",
-            "LOWER(TO_HEX(SHA256(TO_UTF8(s))))",
-        ),
-        (
-            "duckdb",
-            "postgres",
-            "SHA256(s)",
-            "ENCODE(SHA256(CONVERT_TO(s, 'UTF8')), 'hex')",
-        ),
-        (
-            "duckdb",
-            "bigquery",
-            "REVERSE(s)",
-            "REVERSE(s)",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "ANY_VALUE(x)",
-            "ARBITRARY(x)",
-        ),
-        (
-            "trino",
-            "duckdb",
-            "TRY_CAST('2.7' AS BIGINT)",
-            "CASE WHEN REGEXP_MATCHES(CAST('2.7' AS VARCHAR), '^[ \\t\\r\\n]*[+-]?[0-9]+[ \\t\\r\\n]*$') THEN TRY_CAST('2.7' AS BIGINT) ELSE NULL END",
-        ),
-    ],
-)
-def test_string_predicates_split_part_and_portable_builtins(
-    source: str, target: str, expr: str, expected_sql: str
-) -> None:
-    """Checks SPLIT_PART, ENDS_WITH/CONTAINS, REPEAT, CONCAT_WS, REGEXP_REPLACE, and portable calls.
-
-    Args:
-        source: Source SQL dialect.
-        target: Target SQL dialect.
-        expr: Source expression.
-        expected_sql: Exact expected emitted SQL.
-    """
-    response = _compile_one(source, target, expr, mode="expr")
-    assert response["status"] == "compiled", response
-    assert response["sql"] == expected_sql
-    _assert_sqlglot_parses(str(response["sql"]), target, mode="expr")
-
-
-@pytest.mark.parametrize(
-    ("source", "target", "expr", "column_types", "expected_sql"),
-    [
-        (
-            "duckdb",
-            "postgres",
-            "DATE '1998-12-01' - INTERVAL '90' DAY",
-            None,
-            "CAST('1998-12-01' AS DATE) - INTERVAL '90 DAY'",
-        ),
-        (
-            "databricks",
-            "postgres",
-            "d + INTERVAL '90' DAY",
-            {"d": "DATE"},
-            "CAST(d + INTERVAL '90 DAY' AS DATE)",
-        ),
-        (
-            "duckdb",
-            "postgres",
-            "d + INTERVAL '2' QUARTER",
-            {"d": "DATE"},
-            "d + INTERVAL '6 MONTH'",
-        ),
-        (
-            "duckdb",
-            "postgres",
-            "z + INTERVAL '1' DAY",
-            {"z": "TIMESTAMPTZ"},
-            "z + INTERVAL '1 DAY'",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "DATE '1998-12-01' - INTERVAL '90' DAY",
-            None,
-            "CAST(CAST('1998-12-01' AS DATE) AS TIMESTAMP) - INTERVAL '90' DAY",
-        ),
-        (
-            "databricks",
-            "trino",
-            "d + INTERVAL '2' WEEK",
-            {"d": "DATE"},
-            "d + INTERVAL '14' DAY",
-        ),
-        (
-            "snowflake",
-            "trino",
-            "d + INTERVAL '1 quarter'",
-            {"d": "DATE"},
-            "d + INTERVAL '3' MONTH",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "ts + INTERVAL '250' MILLISECOND",
-            {"ts": "TIMESTAMP"},
-            "DATE_ADD('millisecond', 250, ts)",
-        ),
-        (
-            "duckdb",
-            "bigquery",
-            "DATE '1998-12-01' - INTERVAL '90' DAY",
-            None,
-            "CAST('1998-12-01' AS DATE) - INTERVAL 90 DAY",
-        ),
-        (
-            "databricks",
-            "bigquery",
-            "d - INTERVAL '90' DAY",
-            {"d": "DATE"},
-            "DATE_SUB(d, INTERVAL 90 DAY)",
-        ),
-        (
-            "trino",
-            "bigquery",
-            "d + INTERVAL '3' MONTH",
-            {"d": "DATE"},
-            "DATE_ADD(d, INTERVAL 3 MONTH)",
-        ),
-        (
-            "duckdb",
-            "bigquery",
-            "ts + INTERVAL '1' HOUR",
-            {"ts": "TIMESTAMP"},
-            "ts + INTERVAL 1 HOUR",
-        ),
-    ],
-)
-def test_interval_arithmetic_preserves_types_and_syntax(
-    source: str,
-    target: str,
-    expr: str,
-    column_types: dict[str, str] | None,
-    expected_sql: str,
-) -> None:
-    """Checks cross-dialect interval arithmetic syntax and DATE/TIMESTAMP preservation.
-
-    Args:
-        source: Source SQL dialect.
-        target: Promoted target SQL dialect.
-        expr: Source interval arithmetic expression.
-        column_types: Optional column type schema.
-        expected_sql: Exact expected emitted SQL.
-    """
-    response = _compile_one(source, target, expr, mode="expr", column_types=column_types)
-    assert response["status"] == "compiled", response
-    assert response["sql"] == expected_sql
-    _assert_sqlglot_parses(str(response["sql"]), target, mode="expr")
 
 
 def test_bigquery_derived_and_cte_column_alias_rewriting_and_guards() -> None:
@@ -738,389 +522,22 @@ def test_bigquery_derived_and_cte_column_alias_rewriting_and_guards() -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "target", "sql", "expected_sql"),
-    [
-        (
-            "duckdb",
-            "postgres",
-            "SELECT a FROM t ORDER BY a DESC",
-            "SELECT a FROM t ORDER BY a DESC NULLS LAST",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "SELECT a FROM t ORDER BY a DESC",
-            "SELECT a FROM t ORDER BY a DESC",
-        ),
-        (
-            "duckdb",
-            "bigquery",
-            "SELECT a FROM t ORDER BY a",
-            "SELECT a FROM t ORDER BY a NULLS LAST",
-        ),
-        (
-            "postgres",
-            "bigquery",
-            "SELECT a FROM t ORDER BY a DESC",
-            "SELECT a FROM t ORDER BY a DESC NULLS FIRST",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "SELECT STRING_AGG(v, ',' ORDER BY k) FROM t",
-            "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY k) FROM t",
-        ),
-    ],
-)
-def test_null_ordering_and_trino_listagg(
-    source: str, target: str, sql: str, expected_sql: str
-) -> None:
-    """Checks cross-dialect NULLS FIRST/LAST preservation and Trino LISTAGG lowering.
-
-    Args:
-        source: Source SQL dialect.
-        target: Promoted target SQL dialect.
-        sql: Source query.
-        expected_sql: Exact expected emitted SQL.
-    """
-    response = _compile_one(source, target, sql, mode="stmt")
-    assert response["status"] == "compiled", response
-    assert response["sql"] == expected_sql
-    _assert_sqlglot_parses(str(response["sql"]), target, mode="stmt")
-
-
-@pytest.mark.parametrize(
-    ("source", "target", "mode", "text", "column_types", "expected_sql"),
-    [
-        (
-            "informatica",
-            "postgres",
-            "expr",
-            "TO_INTEGER(x)",
-            None,
-            "CAST(CAST(ROUND(CAST(CAST(x AS DOUBLE PRECISION) AS DECIMAL), 0) AS DOUBLE PRECISION) AS BIGINT)",
-        ),
-        (
-            "mysql",
-            "postgres",
-            "expr",
-            "1 / 0",
-            None,
-            "CAST(ROUND(CAST(CAST(1 AS DECIMAL) / NULLIF(0, 0) AS DECIMAL), 4) AS DECIMAL(38, 4))",
-        ),
-        (
-            "mysql",
-            "postgres",
-            "expr",
-            "1 / 3",
-            None,
-            "CAST(ROUND(CAST(CAST(1 AS DECIMAL) / 3 AS DECIMAL), 4) AS DECIMAL(38, 4))",
-        ),
-        (
-            "snowflake",
-            "postgres",
-            "expr",
-            "1 / 3",
-            None,
-            "CAST(ROUND(CAST(CAST(1 AS DECIMAL) / 3 AS DECIMAL), 6) AS DECIMAL(38, 6))",
-        ),
-        (
-            "mysql",
-            "postgres",
-            "expr",
-            "CASE WHEN q || r THEN 'p' ELSE 'n' END",
-            None,
-            "CASE WHEN CAST(q AS BOOLEAN) OR CAST(r AS BOOLEAN) THEN 'p' ELSE 'n' END",
-        ),
-        (
-            "tsql",
-            "postgres",
-            "expr",
-            "CAST(s AS CHAR(3)) + '!'",
-            None,
-            "RPAD(LEFT(CAST(s AS VARCHAR), 3), 3, ' ') || '!'",
-        ),
-        (
-            "mysql",
-            "trino",
-            "expr",
-            "CASE WHEN q || r THEN 'p' ELSE 'n' END",
-            None,
-            "CASE WHEN CAST(q AS BOOLEAN) OR CAST(r AS BOOLEAN) THEN 'p' ELSE 'n' END",
-        ),
-        (
-            "tsql",
-            "trino",
-            "expr",
-            "CAST(s AS CHAR(3)) + '!'",
-            None,
-            "RPAD(SUBSTR(CAST(s AS VARCHAR), 1, 3), 3, ' ') || '!'",
-        ),
-        (
-            "tsql",
-            "trino",
-            "stmt",
-            "WITH c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 4) SELECT n FROM c",
-            None,
-            "WITH RECURSIVE c(n) AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 4) SELECT n FROM c",
-        ),
-        (
-            "informatica",
-            "trino",
-            "expr",
-            "LTRIM(a)",
-            None,
-            "TRIM(LEADING ' ' FROM a)",
-        ),
-        (
-            "ssis",
-            "trino",
-            "expr",
-            "TRIM(a)",
-            None,
-            "TRIM(a, ' ')",
-        ),
-        (
-            "databricks",
-            "trino",
-            "expr",
-            "CONCAT('a', NULL, 'b')",
-            None,
-            "CONCAT('a', CAST(NULL AS VARCHAR), 'b')",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "stmt",
-            "WITH o AS (SELECT CAST('1995-03-14' AS DATE) AS o_orderdate) SELECT o_orderdate FROM o WHERE o_orderdate < '1995-03-15'",
-            None,
-            "WITH o AS (SELECT CAST('1995-03-14' AS DATE) AS o_orderdate) SELECT o_orderdate FROM o WHERE o_orderdate < CAST('1995-03-15' AS DATE)",
-        ),
-        (
-            "mysql",
-            "bigquery",
-            "expr",
-            "1 / 3",
-            None,
-            "ROUND(CAST(1 / 3 AS BIGNUMERIC), 4)",
-        ),
-        (
-            "snowflake",
-            "bigquery",
-            "stmt",
-            "SELECT AVG(q) FROM t",
-            {"q": "INT"},
-            "SELECT ROUND(CAST(AVG(q) AS BIGNUMERIC), 6) FROM t",
-        ),
-        (
-            "mysql",
-            "bigquery",
-            "expr",
-            "CASE WHEN q || r THEN 'p' ELSE 'n' END",
-            None,
-            "CASE WHEN CAST(q AS BOOL) OR CAST(r AS BOOL) THEN 'p' ELSE 'n' END",
-        ),
-        (
-            "informatica",
-            "bigquery",
-            "expr",
-            "LTRIM(a)",
-            None,
-            "LTRIM(a, ' ')",
-        ),
-        (
-            "ssis",
-            "bigquery",
-            "expr",
-            "TRIM(a)",
-            None,
-            "TRIM(a, ' ')",
-        ),
-        (
-            "informatica",
-            "bigquery",
-            "expr",
-            "ADD_TO_DATE(d1, 'MM', 1)",
-            None,
-            "DATETIME_ADD(CAST(d1 AS DATETIME), INTERVAL 1 MONTH)",
-        ),
-        (
-            "ssis",
-            "bigquery",
-            "expr",
-            'DATEDIFF("MM", d1, d2)',
-            None,
-            "DATETIME_DIFF(DATETIME_TRUNC(CAST(d2 AS DATETIME), MONTH), DATETIME_TRUNC(CAST(d1 AS DATETIME), MONTH), MONTH)",
-        ),
-        (
-            "ssis",
-            "bigquery",
-            "expr",
-            'DATEDIFF("YYYY", d1, d2)',
-            None,
-            "DATETIME_DIFF(DATETIME_TRUNC(CAST(d2 AS DATETIME), YEAR), DATETIME_TRUNC(CAST(d1 AS DATETIME), YEAR), YEAR)",
-        ),
-        (
-            "clickhouse",
-            "bigquery",
-            "stmt",
-            "SELECT 2 AS x UNION ALL SELECT 1 AS x ORDER BY x LIMIT 1",
-            None,
-            "SELECT 2 AS x UNION ALL SELECT * FROM (SELECT * FROM (SELECT 1 AS x) AS _bg_s ORDER BY x NULLS LAST LIMIT 1) AS _u",
-        ),
-        (
-            "bigquery",
-            "postgres",
-            "expr",
-            "DATEADD(day, 10, DATE '2020-05-01')",
-            None,
-            "CAST((CAST('2020-05-01' AS DATE) + 10 * INTERVAL '1 DAY') AS DATE)",
-        ),
-        (
-            "dax",
-            "postgres",
-            "expr",
-            "DATEDIFF([Birthday], TODAY(), YEAR)",
-            None,
-            "(CAST(EXTRACT(YEAR FROM CURRENT_DATE) AS BIGINT) - CAST(EXTRACT(YEAR FROM Birthday) AS BIGINT))",
-        ),
-        (
-            "dax",
-            "postgres",
-            "expr",
-            "DATEDIFF(BLANK(), TODAY(), YEAR)",
-            None,
-            "(CAST(EXTRACT(YEAR FROM CURRENT_DATE) AS BIGINT) - CAST(EXTRACT(YEAR FROM CAST(NULL AS TIMESTAMP)) AS BIGINT))",
-        ),
-        (
-            "tsql",
-            "postgres",
-            "expr",
-            "DATEDIFF(YEAR, NULL, '2021-01-01')",
-            None,
-            "(CAST(EXTRACT(YEAR FROM CAST('2021-01-01' AS TIMESTAMP)) AS BIGINT) - CAST(EXTRACT(YEAR FROM CAST(NULL AS TIMESTAMP)) AS BIGINT))",
-        ),
-        (
-            "mysql",
-            "postgres",
-            "expr",
-            "DATEADD(day, 10, DATE '2020-05-01')",
-            None,
-            "CAST((CAST('2020-05-01' AS DATE) + 10 * INTERVAL '1 DAY') AS DATE)",
-        ),
-        (
-            "dax",
-            "postgres",
-            "expr",
-            "[a] / [b]",
-            None,
-            "CAST(a AS DOUBLE PRECISION) / b",
-        ),
-        (
-            "dax",
-            "trino",
-            "expr",
-            "[a] / [b]",
-            None,
-            "CAST(a AS DOUBLE) / b",
-        ),
-        (
-            "duckdb",
-            "postgres",
-            "expr",
-            "a / b",
-            None,
-            "CAST(a AS DOUBLE PRECISION) / b",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "expr",
-            "a / b",
-            None,
-            "CAST(a AS DOUBLE) / b",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "expr",
-            "REPEAT('ab', -2)",
-            None,
-            "ARRAY_JOIN(REPEAT('ab', GREATEST(-2, 0)), '')",
-        ),
-        (
-            "duckdb",
-            "trino",
-            "expr",
-            "REPEAT(s, n)",
-            None,
-            "CASE WHEN s IS NULL OR n IS NULL THEN NULL ELSE ARRAY_JOIN(REPEAT(CAST(s AS VARCHAR), GREATEST(n, 0)), '') END",
-        ),
-        (
-            "postgres",
-            "bigquery",
-            "expr",
-            "CAST('ab' AS CHAR(4)) = 'ab'",
-            None,
-            "RTRIM(RPAD(LEFT(CAST('ab' AS STRING), 4), 4, ' '), ' ') = 'ab'",
-        ),
-        (
-            "postgres",
-            "trino",
-            "expr",
-            "CAST('ab' AS CHAR(4)) = 'ab'",
-            None,
-            "TRIM(TRAILING ' ' FROM RPAD(SUBSTR(CAST('ab' AS VARCHAR), 1, 4), 4, ' ')) = 'ab'",
-        ),
-        (
-            "duckdb",
-            "bigquery",
-            "stmt",
-            "WITH c(x, y) AS (SELECT x, y FROM t ORDER BY x) SELECT x, y FROM c",
-            None,
-            "WITH c AS (SELECT x AS x, y AS y FROM t ORDER BY x NULLS LAST) SELECT x, y FROM c",
-        ),
-        (
-            "bigquery",
-            "bigquery",
-            "stmt",
-            "SELECT 1 AS hash, 2 AS at",
-            None,
-            "SELECT 1 AS `hash`, 2 AS `at`",
-        ),
-    ],
-)
-def test_round2_real_engine_target_fixes(
-    source: str,
-    target: str,
-    mode: str,
-    text: str,
-    column_types: dict[str, str] | None,
-    expected_sql: str,
-) -> None:
-    """Checks real-engine PostgreSQL 17, Trino 484, and BigQuery ZetaSQL lowering fixes.
-
-    Args:
-        source: Source SQL dialect or ETL frontend.
-        target: Promoted target SQL dialect.
-        mode: Fragment mode ('expr' or 'stmt').
-        text: Source query or expression.
-        column_types: Optional column type schema.
-        expected_sql: Exact expected emitted SQL.
-    """
-    response = _compile_one(source, target, text, mode=mode, column_types=column_types)
-    assert response["status"] == "compiled", response
-    assert response["sql"] == expected_sql
-    _assert_sqlglot_parses(str(response["sql"]), target, mode=mode)
-
-
-@pytest.mark.parametrize(
     ("source", "target", "mode", "text", "expected_reason"),
     [
         ("postgres", "trino", "expr", "SPLIT_PART(a, '-', -1)", "function_unsupported"),
         ("snowflake", "trino", "expr", "SPLIT_PART(a, '-', -1)", "function_unsupported"),
         ("postgres", "trino", "expr", "SPLIT_PART(a, '-', idx)", "function_unsupported"),
         ("trino", "duckdb", "expr", "REPEAT(' ', 2)", "function_unsupported"),
+        ("trino", "duckdb", "expr", "MONTH('2021-03-01')", "function_unsupported"),
+        ("presto", "duckdb", "expr", "YEAR('2021-03-01')", "function_unsupported"),
+        ("trino", "snowflake", "expr", "DAY('2021-03-01')", "function_unsupported"),
+        (
+            "trino",
+            "databricks",
+            "expr",
+            "EXTRACT(MONTH FROM '2021-03-01')",
+            "function_unsupported",
+        ),
         ("trino", "postgres", "expr", "SPLIT_PART(a, '-', 2)", "function_unsupported"),
         ("trino", "snowflake", "expr", "SPLIT_PART(a, '-', 2)", "function_unsupported"),
         ("trino", "databricks", "expr", "SPLIT_PART(a, '-', 2)", "function_unsupported"),
@@ -1147,7 +564,7 @@ def test_round2_real_engine_target_fixes(
 def test_round2_real_engine_fail_closed_guards(
     source: str, target: str, mode: str, text: str, expected_reason: str
 ) -> None:
-    """Checks fail-closed guards for Trino negative SPLIT_PART, array REPEAT, and unnamed recursive CTEs.
+    """Checks fail-closed guards for Trino negative SPLIT_PART, array REPEAT, date parts over text, and unnamed recursive CTEs.
 
     Args:
         source: Source SQL dialect.
@@ -1176,6 +593,7 @@ def test_round2_real_engine_fail_closed_guards(
             "SELECT SUBSTRING(2022::CHAR(4) || LPAD(3::CHAR(2), 2, '0') FROM 3 FOR 4)",
             "2203",
         ),
+        ("trino", "expr", "TRY_CAST('2.7' AS BIGINT)", None),
         ("trino", "expr", "CAST('ab' AS CHAR(4))", "ab  "),
         ("trino", "expr", "LENGTH(CAST('ab' AS CHAR(4)))", 4),
         ("trino", "expr", "CAST('ab' AS CHAR(4)) || '!'", "ab!"),
@@ -1183,6 +601,43 @@ def test_round2_real_engine_fail_closed_guards(
         ("trino", "expr", "SPLIT_PART('a-b-c', '-', 5)", None),
         ("trino", "expr", "SPLIT_PART('a-b-c', '-', 2)", "b"),
         ("trino", "expr", "SPLIT_PART('a-b-c', CAST(NULL AS VARCHAR), 1)", None),
+        ("trino", "expr", "MONTH(DATE '2021-03-01')", 3),
+        (
+            "trino",
+            "expr",
+            "CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))",
+            Decimal("0.3333333333333"),
+        ),
+        (
+            "trino",
+            "expr",
+            "CAST(-2 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))",
+            Decimal("-0.6666666666667"),
+        ),
+        (
+            "trino",
+            "expr",
+            "CAST(1 AS DECIMAL(20, 4)) / CAST(3 AS DECIMAL(10, 2))",
+            Decimal("0.333333333333333"),
+        ),
+        (
+            "trino",
+            "stmt",
+            "SELECT TIMESTAMP '2012-10-31 01:00 -2'",
+            datetime(2012, 10, 31, 3, 0, tzinfo=UTC),
+        ),
+        (
+            "trino",
+            "stmt",
+            "SELECT TIMESTAMP '2012-10-31 01:00+2'",
+            datetime(2012, 10, 30, 23, 0, tzinfo=UTC),
+        ),
+        (
+            "trino",
+            "stmt",
+            "SELECT CAST('2012-10-31 01:00:00.123 -9' AS TIMESTAMP(3) WITH TIME ZONE)",
+            datetime(2012, 10, 31, 10, 0, 0, 123000, tzinfo=UTC),
+        ),
         ("bigquery", "expr", "DATEADD(day, 10, DATE '2020-05-01')", date(2020, 5, 11)),
         ("mysql", "expr", "DATEADD(day, 10, DATE '2020-05-01')", date(2020, 5, 11)),
         ("bigquery", "expr", "CAST(1 AS NUMERIC) / CAST(3 AS NUMERIC)", Decimal("0.333333333")),

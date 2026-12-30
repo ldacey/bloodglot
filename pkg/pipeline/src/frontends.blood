@@ -20,6 +20,7 @@ priv struct ParsePhase {
     pub is_sql: bool
     pub is_atl: bool
     pub all_parsed_cleanly: bool
+    pub frontend_division: bloodglot.rewrite.FrontendDivision = .Sql
     pub stmt_meta: Vec<Option<StmtMeta>> = []
 }
 
@@ -123,6 +124,7 @@ priv fn wrap_expr_frontend(
     move stages: Vec<bloodglot.ir.StageRequirement>,
     move diagnostics: Vec<bloodglot.ir.Diagnostic>,
     is_atl: bool,
+    frontend_division: bloodglot.rewrite.FrontendDivision,
 ) -> ParsePhase {
     let stmt_ids = Vec.with_capacity<bloodglot.ir.StmtId>(1)
     if expr is .Some(expr_id) {
@@ -141,6 +143,7 @@ priv fn wrap_expr_frontend(
         is_sql: false
         is_atl
         all_parsed_cleanly: clean
+        frontend_division
     }
 }
 
@@ -198,6 +201,7 @@ priv fn parse_m_query_stmt(
                 is_sql: false
                 is_atl: false
                 all_parsed_cleanly: true
+                frontend_division: .Float
             }
         }
     }
@@ -401,7 +405,7 @@ priv fn parse_expression_frontend(
             let bindings = build_frontend_bindings(mut store, req, col_schema, false, false)
             let opts = bloodglot.frontend.datastage.Options { collapse_tabs: req.collapse_tabs, max_depth: depth_limit, bindings, max_input_bytes: input_limit }
             let out = bloodglot.frontend.datastage.compile(req.text, opts, mut store)
-            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false, .Float)
         },
         .MQuery => {
             if ascii_lower(req.mode) == "stmt" {
@@ -409,31 +413,31 @@ priv fn parse_expression_frontend(
             }
             let opts = bloodglot.frontend.m_query.Options { max_depth: depth_limit, max_input_bytes: input_limit }
             let out = bloodglot.frontend.m_query.compile(req.text, opts, mut store)
-            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false, .Float)
         },
         .Atl => {
             let bindings = build_frontend_bindings(mut store, req, col_schema, false, false)
             let opts = bloodglot.frontend.atl.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
             let out = bloodglot.frontend.atl.compile(req.text, opts, mut store)
-            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, true)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, true, .ExactDecimal)
         },
         .Informatica => {
             let bindings = build_frontend_bindings(mut store, req, col_schema, false, false)
             let opts = bloodglot.frontend.informatica.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
             let out = bloodglot.frontend.informatica.compile(req.text, opts, mut store)
-            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false, .ExactDecimal)
         },
         .Ssis => {
             let bindings = build_frontend_bindings(mut store, req, col_schema, true, true)
             let opts = bloodglot.frontend.ssis.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
             let out = bloodglot.frontend.ssis.compile(req.text, opts, mut store)
-            wrap_expr_frontend(mut store, text_len, out.status, out.expr, [], move out.diagnostics, false)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, [], move out.diagnostics, false, .ExactDecimal)
         },
         .Dax => {
             let bindings = build_frontend_bindings(mut store, req, col_schema, true, false)
             let opts = bloodglot.frontend.dax.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
             let out = bloodglot.frontend.dax.compile(req.text, opts, mut store)
-            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false, .Float)
         },
         .Abap => {
             if ascii_lower(req.mode) == "stmt" {
@@ -442,7 +446,7 @@ priv fn parse_expression_frontend(
             let bindings = build_frontend_bindings(mut store, req, col_schema, true, false)
             let opts = bloodglot.frontend.abap.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
             let out = bloodglot.frontend.abap.compile(req.text, opts, mut store)
-            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false, .ExactDecimal)
         },
     }
 }

@@ -393,6 +393,46 @@ priv fn is_region_zone_name(text: view str) -> bool {
     has_slash && raw[0] >= 'A' && raw[0] <= 'Z' && raw[raw.len() - 1] != '/'
 }
 
+/// Lowers the current instant at UTC to a timestamp without a time zone that the session time zone cannot change.
+priv fn lower_utc_clock(
+    mut store: bloodglot.ir.Store,
+    now: bloodglot.ir.ExprId,
+    zone: bloodglot.ir.ExprId,
+    target: bloodglot.dialect.Kind,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let clock = match target {
+        .DuckDb | .Postgres => store.push_expr_budgeted(.AtTimeZone { expr: now, zone }, span)?,
+        .Trino => {
+            let zoned = store.push_expr_budgeted(.AtTimeZone { expr: now, zone }, span)?
+            ensure_cast(mut store, zoned, .TimestampDigits { digits: 6 }, span, mut weights)?
+        },
+        .Snowflake => {
+            let zoned = push_target_call(mut store, "CONVERT_TIMEZONE", [zone, now], span)?
+            ensure_cast(mut store, zoned, .Native { name: store.interner.intern("TIMESTAMP_NTZ") }, span, mut weights)?
+        },
+        .BigQuery => push_target_call(mut store, "CURRENT_DATETIME", [zone], span)?,
+        .Databricks | .Spark => {
+            let epoch_text = push_text_literal(mut store, "1970-01-01 00:00:00", span)?
+            let epoch = ensure_cast(mut store, epoch_text, .Native { name: store.interner.intern("TIMESTAMP_NTZ") }, span, mut weights)?
+            let micros = push_target_call(mut store, "UNIX_MICROS", [now], span)?
+            let amount = push_text_literal(mut store, "0.000001", span)?
+            let microsecond = store.push_expr_budgeted(.Interval { amount, unit: .Second, unit_in_text: false }, span)?
+            let elapsed = push_binary(mut store, .Mul, micros, microsecond, span, mut weights)?
+            push_binary(mut store, .Add, epoch, elapsed, span, mut weights)?
+        },
+        _ => { return .Err(rejection(.UnsupportedConstruct, span, "the current UTC time has no proven lowering on the target dialect")) },
+    }
+
+    let weight: u64 = 8
+    charge_tree_weight(mut store, weight, span)?
+    set_weight(mut weights, clock, weight)
+    set_kind(mut kinds, clock, .Timestamp)
+    .Ok(clock)
+}
+
 /// Lowers AT TIME ZONE expressions across Postgres and DuckDB for typed IANA timezone conversions.
 priv fn lower_at_time_zone(
     mut store: bloodglot.ir.Store,
@@ -404,6 +444,7 @@ priv fn lower_at_time_zone(
     mut kinds: Vec<ValueKind>,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
     let is_now = store.expr_at(peel_groups(store, expr)) is .Some(.BuiltinCall { kind: .CurrentTimestamp, .. })
+    if is_now && opts.source_dialect == .SapOpenSql { return lower_utc_clock(mut store, expr, zone, opts.target_dialect, span, mut weights, mut kinds) }
     let operand_kind = if is_now { ValueKind.TimestampTz } else { shifted_operand_kind(store, kinds, expr) }
     if opts.source_dialect != opts.target_dialect {
         let names_region = match store.expr_at(peel_groups(store, zone)) {
@@ -495,7 +536,32 @@ priv fn is_offset_suffix(tail: [u8]) -> bool {
     false
 }
 
-/// Removes the space before a trailing numeric timezone offset so DuckDB parses TIMESTAMPTZ literals cleanly.
+/// Reports whether a byte slice is a sign and one hour digit, the short offset that Trino and PostgreSQL read.
+priv fn is_short_hour_offset(tail: [u8]) -> bool {
+    tail.len() == 2 && (tail[0] == '+' || tail[0] == '-') && is_ascii_digit(tail[1])
+}
+
+/// Finds where a trailing numeric timezone offset starts and where the timestamp text before it ends.
+priv fn find_tz_offset_bounds(raw: [u8]) -> Option<(u64, u64)> {
+    let len = raw.len()
+    let space_idx: Option<u64> = .None
+    let colon_idx: Option<u64> = .None
+    for i in 0..len {
+        if raw[i] == ' ' { space_idx = .Some(i) }
+        if raw[i] == ':' { colon_idx = .Some(i) }
+    }
+
+    if space_idx is .Some(idx) && idx > 0 && is_ascii_digit(raw[idx - 1]) {
+        let tail = raw[(idx + 1)..len]
+        if is_offset_suffix(tail) || is_short_hour_offset(tail) { return .Some((idx, idx + 1)) }
+    }
+    if len >= 3 && is_ascii_digit(raw[len - 3]) && is_short_hour_offset(raw[(len - 2)..len]) {
+        if colon_idx is .Some(colon) && colon < len - 2 { return .Some((len - 2, len - 2)) }
+    }
+    .None
+}
+
+/// Attaches a trailing numeric timezone offset and pads a one-digit hour so DuckDB parses TIMESTAMPTZ literals cleanly.
 priv fn normalize_duckdb_tz_offset_lit(
     mut store: bloodglot.ir.Store,
     expr: bloodglot.ir.ExprId,
@@ -507,18 +573,18 @@ priv fn normalize_duckdb_tz_offset_lit(
     let .Some(resolved) = store.interner.resolve(text) else { return .Ok(expr) }
     let raw: [u8] = resolved
     let len = raw.len()
-    let space_idx: Option<u64> = .None
-    for i in 0..len {
-        if raw[i] == ' ' { space_idx = .Some(i) }
-    }
-    let .Some(idx) = space_idx else { return .Ok(expr) }
-    if idx == 0 || !is_ascii_digit(raw[idx - 1]) { return .Ok(expr) }
-    let tail = raw[(idx + 1)..len]
-    if !is_offset_suffix(tail) { return .Ok(expr) }
+    let .Some((body_end, offset_start)) = find_tz_offset_bounds(raw) else { return .Ok(expr) }
+    let tail = raw[offset_start..len]
 
-    let compact = std.bytes.Bytes.with_capacity(len - 1)
-    compact.push_bytes(raw[0..idx])
-    compact.push_bytes(tail)
+    let compact = std.bytes.Bytes.with_capacity(len + 1)
+    compact.push_bytes(raw[0..body_end])
+    if is_short_hour_offset(tail) {
+        compact.push_byte(tail[0])
+        compact.push_byte('0')
+        compact.push_byte(tail[1])
+    } else {
+        compact.push_bytes(tail)
+    }
     let sym = store.interner.intern(compact.to_str() ?? "")
     let lit = store.push_expr_budgeted(.StringLit { text: sym, national }, span)?
     set_weight(mut weights, lit, 1)

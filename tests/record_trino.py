@@ -29,6 +29,7 @@ from record_snowflake import (
     prepend_seed_ctes,
 )
 from sqlglot import exp
+from target_forms import FORMS_SECTION, target_vectors
 from test_corpus_truth_vectors import (
     VECTORS,
     JsonValue,
@@ -47,7 +48,7 @@ from test_external_judges import (
 )
 
 SNAPSHOT_PATH = Path(__file__).parent / "trino_live.json"
-DEFAULT_IMAGE = "trinodb/trino:latest"
+DEFAULT_IMAGE = "trinodb/trino:484"
 TRINO_PAIR_DIALECTS = frozenset({"trino", "presto", "athena"})
 TABLE_PATTERN = re.compile(r"CREATE TABLE (\w+)", re.IGNORECASE)
 PARAMETER_PATTERN = re.compile(
@@ -78,6 +79,9 @@ SCALAR_PROBES: dict[str, dict[str, str]] = {
         "integer_division_third": "1 / 3",
         "decimal_division": "CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))",
         "wide_decimal_division": "CAST(1 AS DECIMAL(20, 4)) / CAST(3 AS DECIMAL(10, 2))",
+        "decimal_division_past_double": "CAST(99999999.99 AS DECIMAL(10, 2)) / CAST(0.07 AS DECIMAL(10, 2))",
+        "decimal_by_integer_division": "CAST(1 AS DECIMAL(10, 2)) / 3",
+        "integer_by_decimal_division": "1 / CAST(3 AS DECIMAL(10, 2))",
         "decimal_to_int_round_up": "CAST(2.7 AS INTEGER)",
         "negative_decimal_to_int": "CAST(-2.7 AS INTEGER)",
         "decimal_tie_even_to_int": "CAST(2.5 AS INTEGER)",
@@ -137,6 +141,50 @@ SCALAR_PROBES: dict[str, dict[str, str]] = {
     },
 }
 
+
+
+class DecimalDivision(NamedTuple):
+    """Operands of one Trino decimal division with the DECIMAL types that Trino gives them."""
+
+    dividend_sql: str
+    dividend_type: tuple[int, int]
+    divisor_sql: str
+    divisor_type: tuple[int, int]
+
+
+DECIMAL_DIVISIONS: dict[str, DecimalDivision] = {
+    "decimal_by_decimal": DecimalDivision(
+        "CAST(2 AS DECIMAL(10, 2))", (10, 2), "CAST(3 AS DECIMAL(10, 2))", (10, 2)
+    ),
+    "decimal_by_integer": DecimalDivision(
+        "CAST(2 AS DECIMAL(10, 2))", (10, 2), "3", (10, 0)
+    ),
+    "decimal_by_bigint": DecimalDivision(
+        "CAST(2 AS DECIMAL(10, 2))", (10, 2), "CAST(3 AS BIGINT)", (19, 0)
+    ),
+    "integer_by_decimal": DecimalDivision(
+        "2", (10, 0), "CAST(3 AS DECIMAL(10, 2))", (10, 2)
+    ),
+    "narrow_scale_floor": DecimalDivision(
+        "CAST(2 AS DECIMAL(3, 0))", (3, 0), "CAST(3 AS DECIMAL(1, 0))", (1, 0)
+    ),
+    "widened_dividend": DecimalDivision(
+        "CAST(2 AS DECIMAL(17, 9))", (17, 9), "CAST(3 AS DECIMAL(10, 2))", (10, 2)
+    ),
+    "clamped_scale": DecimalDivision(
+        "CAST(2 AS DECIMAL(38, 9))", (38, 9), "CAST(3 AS DECIMAL(38, 9))", (38, 9)
+    ),
+    "partly_clamped_scale": DecimalDivision(
+        "CAST(2 AS DECIMAL(20, 2))", (20, 2), "CAST(3 AS DECIMAL(20, 2))", (20, 2)
+    ),
+    "tie": DecimalDivision(
+        "CAST(1 AS DECIMAL(10, 2))", (10, 2), "CAST(16384 AS DECIMAL(10, 2))", (10, 2)
+    ),
+    "negative_tie": DecimalDivision(
+        "CAST(-1 AS DECIMAL(10, 2))", (10, 2), "CAST(16384 AS DECIMAL(10, 2))", (10, 2)
+    ),
+}
+
 GROUPING_ROWS = (
     "SELECT CAST(NULL AS VARCHAR) AS a, 'x' AS b UNION ALL SELECT 'p', 'x'"
     " UNION ALL SELECT 'p', 'y'"
@@ -150,6 +198,27 @@ COLLECTED_ROWS = (
     " UNION ALL SELECT 3, 'a' UNION ALL SELECT 4, 'b'"
 )
 ONLY_NULL_ROWS = "SELECT CAST(NULL AS VARCHAR) AS v"
+UTC_WINDOW_ROWS = (
+    "SELECT TIMESTAMP '1970-01-01 00:00:00'"
+    " + (TO_UNIXTIME(CURRENT_TIMESTAMP) - 1) * INTERVAL '1' SECOND AS earliest,"
+    " TIMESTAMP '1970-01-01 00:00:00'"
+    " + (TO_UNIXTIME(CURRENT_TIMESTAMP) + 1) * INTERVAL '1' SECOND AS latest"
+)
+DIVIDED_ROWS = (
+    "SELECT CAST(2622.83 AS DECIMAL(10, 2)) AS a, CAST(74.79 AS DECIMAL(10, 2)) AS b,"
+    " 428084 AS k, CAST(926083 AS BIGINT) AS g"
+)
+AVERAGED_ROWS = (
+    "SELECT 1 AS k, CAST(1.00 AS DECIMAL(10, 2)) AS a, CAST(9007199254740993 AS BIGINT) AS g"
+    " UNION ALL SELECT 2, CAST(1.00 AS DECIMAL(10, 2)), CAST(9007199254740993 AS BIGINT)"
+    " UNION ALL SELECT 3, CAST(2.00 AS DECIMAL(10, 2)), CAST(9007199254740994 AS BIGINT)"
+)
+DIVIDED_TYPES = {
+    "a": "DECIMAL(10, 2)",
+    "b": "DECIMAL(10, 2)",
+    "k": "INT",
+    "g": "BIGINT",
+}
 
 QUERY_PROBES: dict[str, str] = {
     "average_of_integers": (
@@ -213,6 +282,7 @@ class CompiledForm(NamedTuple):
     text: str
     input_query: str | None = None
     column_types: dict[str, str] | None = None
+    time_zone: str = "UTC"
 
 
 COMPILED_FORMS: dict[str, CompiledForm] = {
@@ -256,11 +326,113 @@ COMPILED_FORMS: dict[str, CompiledForm] = {
     "databricks_regexp_replace_group": CompiledForm(
         "databricks", "REGEXP_REPLACE('a1b2', '([0-9])', '<$1>')"
     ),
+    "sapopensql_utcl_current_outside_utc": CompiledForm(
+        "sapopensql",
+        "CASE WHEN utcl_current( ) BETWEEN earliest AND latest THEN 1 ELSE 0 END",
+        UTC_WINDOW_ROWS,
+        time_zone="America/New_York",
+    ),
+    "duckdb_decimal_by_integer": CompiledForm(
+        "duckdb", "a / k", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "spark_decimal_by_integer": CompiledForm(
+        "spark", "a / k", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "spark_decimal_by_literal": CompiledForm(
+        "spark", "a / 3", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "databricks_decimal_by_bigint": CompiledForm(
+        "databricks", "a / g", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "databricks_ratio_of_sums": CompiledForm(
+        "databricks", "SUM(a) / SUM(b)", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "snowflake_decimal_by_integer": CompiledForm(
+        "snowflake", "a / k", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "snowflake_bigint_by_integer": CompiledForm(
+        "snowflake", "9007199254740993 / 3"
+    ),
+    "snowflake_int_columns_division": CompiledForm(
+        "snowflake", "k / g", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "bigquery_decimal_by_integer": CompiledForm(
+        "bigquery", "b / g", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "postgres_decimal_by_integer": CompiledForm(
+        "postgres", "a / k", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "tsql_decimal_by_integer": CompiledForm(
+        "tsql", "a / k", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "mysql_decimal_by_integer": CompiledForm(
+        "mysql", "a / k", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "duckdb_avg_decimal": CompiledForm(
+        "duckdb", "AVG(a)", AVERAGED_ROWS, DIVIDED_TYPES
+    ),
+    "databricks_avg_decimal": CompiledForm(
+        "databricks", "AVG(a)", AVERAGED_ROWS, DIVIDED_TYPES
+    ),
+    "databricks_avg_decimal_filter": CompiledForm(
+        "databricks", "AVG(a) FILTER (WHERE k > 0)", AVERAGED_ROWS, DIVIDED_TYPES
+    ),
+    "spark_avg_decimal_window": CompiledForm(
+        "spark", "AVG(a) OVER ()", AVERAGED_ROWS, DIVIDED_TYPES
+    ),
+    "snowflake_avg_decimal": CompiledForm(
+        "snowflake", "AVG(a)", AVERAGED_ROWS, DIVIDED_TYPES
+    ),
+    "snowflake_avg_bigint": CompiledForm(
+        "snowflake", "AVG(g)", AVERAGED_ROWS, DIVIDED_TYPES
+    ),
+    "bigquery_avg_numeric": CompiledForm(
+        "bigquery", "AVG(a)", AVERAGED_ROWS, DIVIDED_TYPES
+    ),
+    "postgres_avg_decimal": CompiledForm(
+        "postgres", "AVG(a)", AVERAGED_ROWS, DIVIDED_TYPES
+    ),
+    "tsql_avg_decimal": CompiledForm(
+        "tsql", "AVG(a)", AVERAGED_ROWS, DIVIDED_TYPES
+    ),
+    "databricks_avg_untyped": CompiledForm(
+        "databricks", "AVG(a)", AVERAGED_ROWS
+    ),
+    "m_query_decimal_division": CompiledForm("m_query", "1.0 / 3.0"),
+    "dax_divide_decimal": CompiledForm("dax", "DIVIDE(1.0, 3.0)"),
+    "datastage_decimal_division": CompiledForm("datastage", "1.0 / 3.0"),
+    "ssis_decimal_division": CompiledForm(
+        "ssis", "(DT_NUMERIC, 10, 2)a / 3", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "informatica_decimal_division": CompiledForm(
+        "informatica", "TO_DECIMAL(a, 2) / 3", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "atl_decimal_division": CompiledForm(
+        "atl", "cast(a, 'decimal(10, 2)') / 3", DIVIDED_ROWS, DIVIDED_TYPES
+    ),
+    "abap_decimal_division": CompiledForm(
+        "abap", "DATA lv_p TYPE p LENGTH 8 DECIMALS 2. lv_p = 10. RESULT = lv_p / 3."
+    ),
+    "mysql_month_of_text": CompiledForm("mysql", "MONTH('2024-05-15')"),
+    "mysql_extract_hour_of_text": CompiledForm(
+        "mysql", "EXTRACT(HOUR FROM '2024-05-15 10:11:12')"
+    ),
+    "spark_year_of_text": CompiledForm("spark", "YEAR('2024-05-15')"),
+    "databricks_day_of_text": CompiledForm("databricks", "DAY('2024-05-15 10:11:12.5')"),
+    "hive_extract_month_of_text": CompiledForm("hive", "EXTRACT(MONTH FROM '2024-05-15')"),
+    "duckdb_month_of_text": CompiledForm("duckdb", "MONTH('2024-05-15')"),
+    "postgres_extract_year_of_text": CompiledForm(
+        "postgres", "EXTRACT(YEAR FROM '2024-05-15')"
+    ),
+    "mysql_month_of_impossible_date": CompiledForm("mysql", "MONTH('2024-02-30')"),
 }
 
 EXPLAIN_CONTROLS: dict[str, str] = {
     "unknown_column": "SELECT nonexistent_col FROM (SELECT 1 AS a) AS good",
     "wrong_argument_type": "SELECT DATE_TRUNC('month', TRUE)",
+    "month_of_text": "SELECT MONTH('2024-05-15')",
+    "extract_of_text": "SELECT EXTRACT(YEAR FROM '2024-05-15')",
+    "extract_hour_of_date": "SELECT EXTRACT(HOUR FROM DATE '2024-05-15')",
 }
 
 
@@ -408,16 +580,17 @@ class TrinoDockerClient:
             self.container_id = None
 
     def query(
-        self, sql: str
+        self, sql: str, time_zone: str = "UTC"
     ) -> tuple[list[str], list[list[JsonValue]], StatementError | None]:
         """Submits one SQL statement over Trino HTTP /v1/statement and collects all rows.
 
         Args:
             sql: Trino SQL statement to execute.
+            time_zone: Session time zone name.
         """
         headers = {
             "X-Trino-User": "bloodglot",
-            "X-Trino-Time-Zone": "UTC",
+            "X-Trino-Time-Zone": time_zone,
             "X-Trino-Client-Capabilities": "PARAMETRIC_DATETIME",
         }
         request = urllib.request.Request(
@@ -737,6 +910,27 @@ def _record_scalar_probes(client: TrinoDockerClient) -> dict[str, ScalarRecord]:
     return dict(results)
 
 
+def _record_decimal_divisions(client: TrinoDockerClient) -> dict[str, ScalarRecord]:
+    """Records the live Trino type and value of every decimal division.
+
+    Args:
+        client: Live Trino container client.
+    """
+    records: dict[str, ScalarRecord] = {}
+    for key, division in DECIMAL_DIVISIONS.items():
+        sql = f"{division.dividend_sql} / {division.divisor_sql}"
+        column_types, rows, error = client.query(f"SELECT {sql} AS value")
+        if error is not None:
+            raise RuntimeError(f"Trino decimal division {key} failed: {error}")
+        records[key] = {
+            "group": "decimal_division",
+            "sql": sql,
+            "type": column_types[0],
+            "value": rows[0][0],
+        }
+    return records
+
+
 def _compile_forms() -> dict[str, dict[str, str]]:
     """Compiles every cross-dialect compiled form probe to Trino."""
     payloads: list[dict[str, object]] = []
@@ -791,7 +985,9 @@ def _record_compiled_forms(client: TrinoDockerClient) -> dict[str, ScalarRecord]
             if input_query is not None
             else f"SELECT {sql} AS value"
         )
-        column_types, rows, error = client.query(executable)
+        column_types, rows, error = client.query(
+            executable, time_zone=COMPILED_FORMS[key].time_zone
+        )
         if error is not None:
             return key, {
                 "group": "compiled_form",
@@ -838,11 +1034,14 @@ def _record_query_probes(client: TrinoDockerClient) -> dict[str, QueryRecord]:
     return dict(results)
 
 
-def _record_vectors(client: TrinoDockerClient) -> dict[str, JsonValue]:
+def _record_vectors(
+    client: TrinoDockerClient, vectors: list[TruthVector] = VECTORS
+) -> dict[str, JsonValue]:
     """Executes every compiled truth vector in Trino in parallel and classifies rows.
 
     Args:
         client: Live Trino container client.
+        vectors: Truth vectors to run.
     """
     responses = _evaluate_vectors(
         [
@@ -850,13 +1049,13 @@ def _record_vectors(client: TrinoDockerClient) -> dict[str, JsonValue]:
                 **_request_payload(vector),
                 "target_dialect": "trino",
             }
-            for vector in VECTORS
+            for vector in vectors
         ]
     )
 
     runnable: list[tuple[TruthVector, str, str]] = []
     skipped: dict[str, str] = {}
-    for vector in VECTORS:
+    for vector in vectors:
         key = vector["id"]
         response = responses[key]
         if response["status"] != "compiled":
@@ -1093,7 +1292,9 @@ def record_snapshot(image: str = DEFAULT_IMAGE) -> dict[str, JsonValue]:
             "engine": _record_engine(client),
             "scalar_probes": scalar_probes,
             "query_probes": _record_query_probes(client),
+            "decimal_divisions": _record_decimal_divisions(client),
             "vectors": _record_vectors(client),
+            FORMS_SECTION: _record_vectors(client, target_vectors("trino")),
             "sqlglot_pairs": _record_sqlglot_pairs(client),
             "tpc_h_rows": _record_tpch_rows(client),
         }

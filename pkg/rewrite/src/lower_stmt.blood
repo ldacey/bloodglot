@@ -293,7 +293,7 @@ priv fn lower_predicate_and_trim_node(
             .Ok(.Some(id))
         },
         .IsDistinctFrom { left, right, negated } => {
-            let aligned = align_trino_literals(mut store, mut ctx, [map_expr(ctx.expr_map, left), map_expr(ctx.expr_map, right)], span)?
+            let aligned = align_compared_operands(mut store, mut ctx, [map_expr(ctx.expr_map, left), map_expr(ctx.expr_map, right)], span)?
             let l_new = aligned[0]
             let r_new = aligned[1]
             check_text_collation_drift([l_new, r_new], ctx.opts, ctx.kinds, span, mut ctx.warnings)?
@@ -305,7 +305,7 @@ priv fn lower_predicate_and_trim_node(
             .Ok(.Some(id))
         },
         .NullIf { left, right } => {
-            let aligned = align_trino_literals(mut store, mut ctx, [map_expr(ctx.expr_map, left), map_expr(ctx.expr_map, right)], span)?
+            let aligned = align_compared_operands(mut store, mut ctx, [map_expr(ctx.expr_map, left), map_expr(ctx.expr_map, right)], span)?
             let l_new = aligned[0]
             let r_new = aligned[1]
             let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
@@ -450,13 +450,23 @@ priv fn lower_expr_node(
         .Coalesce { args } => lower_coalesce_expr(mut store, mut ctx, args, span),
         .Substring { args } => lower_substring_expr(mut store, mut ctx, args, span),
         .Pad { args, is_left } => lower_pad_expr(mut store, mut ctx, args, is_left, span),
-        .BuiltinCall { kind, distinct, args } => lower_builtin_call(mut store, mut ctx, kind, distinct, args, in_window_fn, span),
+        .BuiltinCall { kind, distinct, args } => {
+            let id = lower_builtin_call(mut store, mut ctx, kind, distinct, args, in_window_fn, span)?
+            if exact_call_type(store, ctx, kind, map_list(store, ctx.expr_map, args)) is .Some((result_kind, digits)) {
+                set_kind(mut ctx.kinds, id, result_kind)
+                set_scale(mut ctx.scales, id, .Some(digits))
+            }
+            .Ok(id)
+        },
         .StringAgg { spec_idx } => lower_string_agg(mut store, mut ctx, spec_idx, in_window_fn, span),
         .ArrayAgg { spec_idx } => lower_array_agg(mut store, mut ctx, spec_idx, span),
         .DynamicCall { spec_idx } => lower_dynamic_call(mut store, mut ctx, orig_id, spec_idx, span),
         .VendorCall { op_idx, args } => lower_vendor_call(mut store, mut ctx, orig_id, op_idx, args, span),
         .AggFilter { call, predicate } => {
             let pred_coerced = coerce_numeric_condition(mut store, map_expr(ctx.expr_map, predicate), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+            if !in_window_fn {
+                if lower_exact_duckdb_filtered_average(mut store, mut ctx, map_expr(ctx.expr_map, call), pred_coerced, span)? is .Some(id) { return .Ok(id) }
+            }
             let filtered = lower_aggregate_filter(mut store, mut ctx, map_expr(ctx.expr_map, call), pred_coerced, in_window_fn, span)?
             if in_window_fn { return .Ok(filtered) }
             let int_restored = restore_integer_average(mut store, mut ctx, filtered, filtered, span)?
@@ -564,7 +574,7 @@ priv fn init_lower_ctx(
         weights.push(1)
         let eid = bloodglot.ir.ExprId { raw: i.to_u32() }
         kinds.push(infer_leaf_kind(store, eid, store.exprs[i], effective_col_types, derived_aliases, ident_from_derived, source_spec))
-        scales.push(infer_leaf_scale(store, eid, store.exprs[i], effective_col_types, derived_aliases, ident_from_derived, source_spec))
+        scales.push(infer_leaf_scale(store, eid, store.exprs[i], effective_col_types, derived_aliases, ident_from_derived, source_spec, options))
         let is_fc = if lookup_column_data_type(store, eid, store.exprs[i], effective_col_types, derived_aliases, ident_from_derived, source_spec) is .Some(dt) {
             is_fixed_char_data_type(dt)
         } else {

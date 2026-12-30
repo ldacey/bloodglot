@@ -1,6 +1,14 @@
 /// Public configuration and entrypoints for cross-dialect SQL and legacy expression lowering.
 namespace bloodglot.rewrite
 
+/// Division semantics of a non-SQL expression frontend when dividing decimals or money.
+@derive(Copy, Eq, Show)
+pub enum FrontendDivision {
+    Sql
+    Float
+    ExactDecimal
+}
+
 /// Target lowering configuration flags and explicit node budget override.
 @derive(Copy, Eq, Show)
 pub struct Options {
@@ -11,6 +19,7 @@ pub struct Options {
     pub native_passthrough: bool
     pub reads_sql: bool
     pub strict_collation: bool = false
+    pub frontend_division: FrontendDivision = .Sql
 }
 
 /// Returns default lowering options from a source dialect to a target dialect.
@@ -23,6 +32,7 @@ pub fn Options.for_target(source: bloodglot.dialect.Kind, target: bloodglot.dial
         native_passthrough: false
         reads_sql: true
         strict_collation: false
+        frontend_division: .Sql
     }
 }
 

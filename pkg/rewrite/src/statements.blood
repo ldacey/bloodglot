@@ -462,6 +462,7 @@ priv fn lower_one_column_def(
         col.names_idx
     }
     let new_default = if col.default_expr.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(ctx.expr_map, col.default_expr) }
+    check_quotient_in_table(store, ctx.opts, new_default, span)?
     let new_comment = if col.comment.is_none() { bloodglot.ir.EXPR_NONE } else { map_expr(ctx.expr_map, col.comment) }
 
     let new_checks = if col.checks.len == 0 {
@@ -472,6 +473,7 @@ priv fn lower_one_column_def(
         for ck_off in 0..col.checks.len.to_u64() {
             let ck = store.column_checks[ck_start + ck_off]
             let ck_mapped = coerce_numeric_condition(mut store, map_expr(ctx.expr_map, ck.expr), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+            check_quotient_in_table(store, ctx.opts, ck_mapped, span)?
             mapped_checks.push(bloodglot.ir.ColumnCheck { name: ck.name, name_quoted: ck.name_quoted, expr: ck_mapped })
         }
         store.push_column_checks(mapped_checks)
@@ -563,6 +565,7 @@ priv fn lower_ddl_write_spec(
                     return .Err(no_equivalent(span, "CHECK table constraint"))
                 }
                 let ck_mapped = coerce_numeric_condition(mut store, map_expr(ctx.expr_map, tc.check_expr), ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
+                check_quotient_in_table(store, ctx.opts, ck_mapped, span)?
                 new_constraints.push(bloodglot.ir.TableConstraint {
                     name: tc.name
                     name_quoted: tc.name_quoted

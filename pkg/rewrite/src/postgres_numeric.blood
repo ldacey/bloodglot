@@ -1,0 +1,1077 @@
+/// Exact PostgreSQL NUMERIC division and AVG lowering onto DuckDB HUGEINT arithmetic.
+namespace bloodglot.rewrite
+
+/// Digits that a DuckDB DECIMAL holds.
+priv const RESULT_DIGITS: i64 = 38
+
+/// Fewest fractional digits kept by a DuckDB quotient whose operand types do not fix the PostgreSQL scale.
+priv const LEAST_RESULT_SCALE: i64 = 20
+
+/// Significant digits that PostgreSQL select_div_scale keeps in every numeric quotient.
+priv const QUOTIENT_MIN_DIGITS: i64 = 16
+
+/// Decimal digits of one PostgreSQL NUMERIC base-10000 digit.
+priv const BASE_DIGIT_WIDTH: i64 = 4
+
+/// Long division steps that the lowering writes before it fails closed.
+priv const MAX_DIVISION_STEPS: i64 = 6
+
+/// Exact integer or fixed-scale decimal operand of a PostgreSQL numeric division.
+@derive(Copy)
+priv struct ExactOperand {
+    pub expr: bloodglot.ir.ExprId
+    pub is_integer: bool
+    pub decimal: DecimalScale
+}
+
+/// Static digit counts of one exact quotient.
+@derive(Copy, Eq, Show)
+priv struct QuotientPlan {
+    pub alignment: i64
+    pub result_scale: i64
+    pub widest_scale: i64
+    pub step_digits: i64
+    pub is_guarded: bool
+}
+
+/// Reports whether PostgreSQL numeric quotients are lowered exactly for this dialect pair.
+priv fn lowers_postgres_quotient(opts: Options) -> bool {
+    opts.reads_sql && opts.source_dialect == .Postgres && opts.target_dialect == .DuckDb
+}
+
+/// Reports whether fixed-scale decimal quotients and averages lower to exact HUGEINT arithmetic on DuckDB.
+priv fn lowers_fixed_scale_duckdb(opts: Options) -> bool {
+    opts.reads_sql
+        && opts.target_dialect == .DuckDb
+        && !opts.native_passthrough
+        && (divides_decimals_by_catalyst_rule(opts.source_dialect)
+            || opts.source_dialect == .Snowflake
+            || opts.source_dialect == .BigQuery)
+}
+
+/// Reports whether AVG lowers to exact HUGEINT SUM over COUNT on DuckDB.
+priv fn lowers_exact_duckdb_average(opts: Options) -> bool {
+    lowers_postgres_quotient(opts) || lowers_fixed_scale_duckdb(opts)
+}
+
+/// Reports whether PostgreSQL numeric division and AVG must fail closed on a non-DuckDB target.
+priv fn rejects_postgres_numeric(opts: Options) -> bool {
+    opts.reads_sql && opts.source_dialect == .Postgres && opts.target_dialect != .Postgres && opts.target_dialect != .DuckDb
+}
+
+/// Returns the digits of an integer or fixed-scale decimal value, taking an integer of unknown width as 64-bit.
+priv fn exact_digits(kind: ValueKind, scale: Option<DecimalScale>) -> Option<DecimalScale> {
+    match kind {
+        .Int => .Some(scale ?? DecimalScale { precision: 19, scale: 0 }),
+        .Decimal => scale,
+        _ => .None,
+    }
+}
+
+/// Classifies an expression as an exact operand with a bounded PostgreSQL display scale.
+priv fn exact_operand(expr: bloodglot.ir.ExprId, kind: ValueKind, scale: Option<DecimalScale>) -> Option<ExactOperand> {
+    let .Some(decimal) = exact_digits(kind, scale) else { return .None }
+    .Some(ExactOperand { expr, is_integer: kind == .Int, decimal })
+}
+
+/// Classifies an integer, decimal, or money expression with a known precision and scale for fixed-scale DuckDB division.
+priv fn exact_fixed_operand(expr: bloodglot.ir.ExprId, kind: ValueKind, scale: Option<DecimalScale>) -> Option<ExactOperand> {
+    match kind {
+        .Int => .Some(ExactOperand { expr, is_integer: true, decimal: scale ?? DecimalScale { precision: 19, scale: 0 } }),
+        .Decimal | .Money => if scale is .Some(decimal) {
+            .Some(ExactOperand { expr, is_integer: false, decimal })
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Counts the digits before the decimal point of a fixed-scale decimal.
+priv fn integer_digits(decimal: DecimalScale) -> i64 {
+    if decimal.precision <= decimal.scale { 0 } else { decimal.precision.to_i64() - decimal.scale.to_i64() }
+}
+
+/// Returns the base-10000 weight of the largest value with the given integer digits.
+priv fn highest_weight(digits: i64) -> i64 {
+    if digits <= 0 { -1 } else { (digits - 1) / BASE_DIGIT_WIDTH }
+}
+
+/// Returns the base-10000 weight of the smallest nonzero value with the given fractional digits.
+priv fn lowest_weight(scale: i64) -> i64 {
+    0 - (scale + BASE_DIGIT_WIDTH - 1) / BASE_DIGIT_WIDTH
+}
+
+/// Returns the larger of two digit counts.
+priv fn larger(left: i64, right: i64) -> i64 {
+    std.num.max(left, right)
+}
+
+/// Reports whether the display scale of an operand can raise the PostgreSQL result scale by an amount known only at run time.
+priv fn varying_scale_matters(numerator: DecimalScale, denominator: DecimalScale) -> bool {
+    if !numerator.varies && !denominator.varies { return false }
+    let highest = highest_weight(integer_digits(numerator)) - lowest_weight(denominator.scale.to_i64())
+    QUOTIENT_MIN_DIGITS - BASE_DIGIT_WIDTH * highest < larger(numerator.scale.to_i64(), denominator.scale.to_i64())
+}
+
+/// Plans a quotient whose magnitude has at most the given integer digits, or none when HUGEINT cannot carry the aligned operands.
+priv fn plan_quotient(numerator: DecimalScale, denominator: DecimalScale, quotient_digits: i64) -> Option<QuotientPlan> {
+    let widest_scale = larger(numerator.scale.to_i64(), denominator.scale.to_i64())
+    let alignment = (widest_scale + BASE_DIGIT_WIDTH - 1) / BASE_DIGIT_WIDTH * BASE_DIGIT_WIDTH
+    if alignment >= RESULT_DIGITS - 1 { return .None }
+
+    let lowest = lowest_weight(numerator.scale.to_i64()) - highest_weight(integer_digits(denominator)) - 1
+    let highest_scale = larger(QUOTIENT_MIN_DIGITS - BASE_DIGIT_WIDTH * lowest, widest_scale)
+    let available_scale = larger(larger(RESULT_DIGITS - quotient_digits, LEAST_RESULT_SCALE), widest_scale)
+    let result_scale = std.num.min(std.num.min(highest_scale, available_scale), RESULT_DIGITS - 1)
+
+    let free_digits = RESULT_DIGITS - integer_digits(denominator) - alignment
+    let least_step = (result_scale + MAX_DIVISION_STEPS - 1) / MAX_DIVISION_STEPS
+    let widest_step = larger(free_digits, least_step)
+    let steps = (result_scale + widest_step - 1) / widest_step
+    .Some(QuotientPlan {
+        alignment
+        result_scale
+        widest_scale
+        step_digits: (result_scale + steps - 1) / steps
+        is_guarded: highest_scale > result_scale
+    })
+}
+
+/// Pushes ten raised to an exponent as an integer literal of any width.
+priv fn push_power_of_ten(mut store: bloodglot.ir.Store, exponent: i64, span: bloodglot.ir.Span) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if exponent <= 18 {
+        let value: i64 = 1
+        for _ in 0..exponent { value *= 10 }
+        return push_int(mut store, value, span)
+    }
+    let digits = "1"
+    for _ in 0..exponent { digits.push("0") }
+    store.push_expr_budgeted(.DecimalLit { text: store.interner.intern(digits) }, span)
+}
+
+/// Converts an exact operand into a HUGEINT counted in units of ten to the minus alignment.
+priv fn push_scaled_integer(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    operand: ExactOperand,
+    alignment: i64,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let hugeint: bloodglot.ir.DataType = .Native { name: store.interner.intern("HUGEINT") }
+    let value = peel_groups(store, operand.expr)
+    let own_scale = operand.decimal.scale.to_i64()
+    let unscaled = if operand.is_integer || own_scale == 0 {
+        value
+    } else {
+        let widened = ensure_cast(mut store, value, .Decimal { precision: 38, scale: operand.decimal.scale }, span, mut ctx.weights)?
+        let own_unit = push_power_of_ten(mut store, own_scale, span)?
+        push_binary(mut store, .Mul, widened, own_unit, span, mut ctx.weights)?
+    }
+    let integral = ensure_cast(mut store, unscaled, hugeint, span, mut ctx.weights)?
+    if alignment == own_scale { return .Ok(integral) }
+
+    let unit = push_power_of_ten(mut store, alignment - own_scale, span)?
+    push_binary(mut store, .Mul, integral, unit, span, mut ctx.weights)
+}
+
+/// Converts an exact operand into its unscaled HUGEINT value without decimal multiplication overflow.
+priv fn push_unscaled_hugeint(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    operand: ExactOperand,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let hugeint: bloodglot.ir.DataType = .Native { name: store.interner.intern("HUGEINT") }
+    let value = peel_groups(store, operand.expr)
+    let own_scale = operand.decimal.scale.to_i64()
+    if operand.is_integer || own_scale == 0 {
+        return ensure_cast(mut store, value, hugeint, span, mut ctx.weights)
+    }
+
+    let widened = ensure_cast(mut store, value, .Decimal { precision: 38, scale: operand.decimal.scale }, span, mut ctx.weights)?
+    if operand.decimal.precision.to_i64() + own_scale <= RESULT_DIGITS {
+        let own_unit = push_power_of_ten(mut store, own_scale, span)?
+        let scaled = push_binary(mut store, .Mul, widened, own_unit, span, mut ctx.weights)?
+        return ensure_cast(mut store, scaled, hugeint, span, mut ctx.weights)
+    }
+
+    let as_text = ensure_cast(mut store, widened, .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    let dot = push_text_literal(mut store, ".", span)?
+    let empty = push_text_literal(mut store, "", span)?
+    let digits = push_builtin(mut store, .Replace, [as_text, dot, empty], .String, span, mut ctx.weights, mut ctx.kinds)?
+    ensure_cast(mut store, digits, hugeint, span, mut ctx.weights)
+}
+
+/// Computes the truncated unscaled quotient and final remainder across fixed-scale long-division steps.
+priv fn push_fixed_scale_steps(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    dividend: bloodglot.ir.ExprId,
+    divisor: bloodglot.ir.ExprId,
+    shift: i64,
+    step_digits: i64,
+    span: bloodglot.ir.Span,
+) -> Result<(bloodglot.ir.ExprId, bloodglot.ir.ExprId), bloodglot.ir.Diagnostic> {
+    let digits = push_binary(mut store, .IntDiv, dividend, divisor, span, mut ctx.weights)?
+    let remainder = push_binary(mut store, .Mod, dividend, divisor, span, mut ctx.weights)?
+    let missing = shift
+    while missing > 0 {
+        let step = std.num.min(step_digits, missing)
+        let unit = push_power_of_ten(mut store, step, span)?
+        let shifted = push_binary(mut store, .Mul, remainder, unit, span, mut ctx.weights)?
+        let next_digits = push_binary(mut store, .IntDiv, shifted, divisor, span, mut ctx.weights)?
+        let moved = push_binary(mut store, .Mul, digits, unit, span, mut ctx.weights)?
+        digits = push_binary(mut store, .Add, moved, next_digits, span, mut ctx.weights)?
+        remainder = push_binary(mut store, .Mod, shifted, divisor, span, mut ctx.weights)?
+        missing -= step
+    }
+    .Ok((digits, remainder))
+}
+
+/// Pushes the lambda body that rounds a fixed-scale HUGEINT quotient half away from zero without overflow.
+priv fn push_fixed_scale_body(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    target: DecimalScale,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let dividend = push_bound_value(mut store, mut ctx, 1, span)?
+    let divisor = push_bound_value(mut store, mut ctx, 2, span)?
+    let unrounded = push_bound_value(mut store, mut ctx, 3, span)?
+    let remainder = push_bound_value(mut store, mut ctx, 4, span)?
+
+    let abs_rem = push_builtin(mut store, .Abs, [remainder], .Int, span, mut ctx.weights, mut ctx.kinds)?
+    let abs_div = push_builtin(mut store, .Abs, [divisor], .Int, span, mut ctx.weights, mut ctx.kinds)?
+    let margin = push_binary(mut store, .Sub, abs_div, abs_rem, span, mut ctx.weights)?
+    let rounds_away = push_binary(mut store, .Gte, abs_rem, margin, span, mut ctx.weights)?
+
+    let zero = push_int(mut store, 0, span)?
+    let neg_num_raw = push_binary(mut store, .Lt, dividend, zero, span, mut ctx.weights)?
+    let neg_num = store.push_expr_budgeted(.Group { inner: neg_num_raw }, span)?
+    set_weight(mut ctx.weights, neg_num, 1 + get_weight(ctx.weights, neg_num_raw))
+    let neg_den_raw = push_binary(mut store, .Lt, divisor, zero, span, mut ctx.weights)?
+    let neg_den = store.push_expr_budgeted(.Group { inner: neg_den_raw }, span)?
+    set_weight(mut ctx.weights, neg_den, 1 + get_weight(ctx.weights, neg_den_raw))
+    let diff_sign = push_binary(mut store, .Neq, neg_num, neg_den, span, mut ctx.weights)?
+
+    let one = push_int(mut store, 1, span)?
+    let neg_one = store.push_expr_budgeted(.Unary { op: .Neg, operand: one }, span)?
+    set_weight(mut ctx.weights, neg_one, 2)
+    set_kind(mut ctx.kinds, neg_one, .Int)
+    let sign_weight = 2 + get_weight(ctx.weights, diff_sign) + 3
+    charge_tree_weight(mut store, sign_weight, span)?
+    let sign_branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: diff_sign, then_expr: neg_one }])
+    let sign_step = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: sign_branches, else_expr: one }, span)
+    set_weight(mut ctx.weights, sign_step, sign_weight)
+
+    let round_weight = 2 + get_weight(ctx.weights, rounds_away) + get_weight(ctx.weights, sign_step) + 1
+    charge_tree_weight(mut store, round_weight, span)?
+    let round_branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: rounds_away, then_expr: sign_step }])
+    let round_step = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: round_branches, else_expr: zero }, span)
+    set_weight(mut ctx.weights, round_step, round_weight)
+
+    let rounded = push_binary(mut store, .Add, unrounded, round_step, span, mut ctx.weights)?
+    if target.scale == 0 {
+        return ensure_cast(mut store, rounded, .Decimal { precision: target.precision, scale: 0 }, span, mut ctx.weights)
+    }
+
+    let integral = ensure_cast(mut store, rounded, .Decimal { precision: 38, scale: 0 }, span, mut ctx.weights)?
+    let unit_text = "0."
+    for _ in 1..target.scale.to_i64() { unit_text.push("0") }
+    unit_text.push("1")
+    let unit = store.push_expr_budgeted(.DecimalLit { text: store.interner.intern(unit_text) }, span)?
+    let scaled = push_binary(mut store, .Mul, integral, unit, span, mut ctx.weights)?
+    if target.precision < 38 {
+        return ensure_cast(mut store, scaled, .Decimal { precision: target.precision, scale: target.scale }, span, mut ctx.weights)
+    }
+    .Ok(scaled)
+}
+
+/// Divides two exact operands on DuckDB at a fixed target scale with half-away-from-zero rounding and single operand evaluation.
+priv fn lower_fixed_scale_quotient(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    numerator: ExactOperand,
+    denominator: ExactOperand,
+    target: DecimalScale,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let shift = target.scale.to_i64() + denominator.decimal.scale.to_i64() - numerator.decimal.scale.to_i64()
+    if shift < 0 || shift >= RESULT_DIGITS || target.scale.to_i64() >= RESULT_DIGITS {
+        return .Err(rejection(.TypeUnsupported, span, "exact fixed-scale decimal division on DuckDB cannot fit this shift and scale inside HUGEINT"))
+    }
+
+    let allocated_before = store.budget.allocated
+    let dividend = push_unscaled_hugeint(mut store, mut ctx, numerator, span)?
+    let divisor = push_unscaled_hugeint(mut store, mut ctx, denominator, span)?
+    let operands = push_list(mut store, mut ctx, [dividend, divisor], span)?
+    let bound_operands = push_list(mut store, mut ctx, [operands], span)?
+
+    let bound_dividend = push_bound_value(mut store, mut ctx, 1, span)?
+    let bound_divisor = push_bound_value(mut store, mut ctx, 2, span)?
+    let step_digits = if shift == 0 {
+        1
+    } else {
+        let free_digits = RESULT_DIGITS - denominator.decimal.precision.to_i64()
+        let least_step = (shift + MAX_DIVISION_STEPS - 1) / MAX_DIVISION_STEPS
+        let widest_step = larger(free_digits, least_step)
+        let steps = (shift + widest_step - 1) / widest_step
+        (shift + steps - 1) / steps
+    }
+    let (unrounded, remainder) = push_fixed_scale_steps(mut store, mut ctx, bound_dividend, bound_divisor, shift, step_digits, span)?
+    let stepped = push_list(mut store, mut ctx, [bound_dividend, bound_divisor, unrounded, remainder], span)?
+    let stepped_operands = push_list_transform(mut store, mut ctx, bound_operands, stepped, span)?
+
+    let body = push_fixed_scale_body(mut store, mut ctx, target, span)?
+    let quotients = push_list_transform(mut store, mut ctx, stepped_operands, body, span)?
+    let quotient = push_element(mut store, mut ctx, quotients, 1, span)?
+    set_kind(mut ctx.kinds, quotient, .Decimal)
+    set_scale(mut ctx.scales, quotient, .Some(target))
+
+    let operand_weight = get_weight(ctx.weights, numerator.expr) + get_weight(ctx.weights, denominator.expr)
+    charge_copies(mut store, allocated_before, get_weight(ctx.weights, quotient) - operand_weight, span)?
+    .Ok(quotient)
+}
+
+/// Lowers fixed-scale decimal division from Databricks, Spark, Trino, Snowflake, or BigQuery onto exact DuckDB HUGEINT arithmetic.
+priv fn lower_fixed_scale_division(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if !lowers_fixed_scale_duckdb(ctx.opts) { return .Ok(.None) }
+    let left_kind = get_kind(ctx.kinds, left)
+    let right_kind = get_kind(ctx.kinds, right)
+    let source = ctx.opts.source_dialect
+    let is_snowflake_int_div = source == .Snowflake && left_kind == .Int && right_kind == .Int
+    let has_decimal = left_kind == .Decimal || left_kind == .Money || right_kind == .Decimal || right_kind == .Money
+    if !has_decimal && !is_snowflake_int_div { return .Ok(.None) }
+    if left_kind == .Float || right_kind == .Float || left_kind == .Null || right_kind == .Null { return .Ok(.None) }
+
+    let is_exact = (left_kind == .Decimal || left_kind == .Money || left_kind == .Int)
+        && (right_kind == .Decimal || right_kind == .Money || right_kind == .Int)
+    if !is_exact {
+        let pair = describe_operand_pair(store, left, right)
+        return .Err(rejection(.OperatorAmbiguous, span, "fixed-scale DECIMAL division$pair needs operands with a proven DECIMAL(p, s) or integer type on DuckDB"))
+    }
+
+    let .Some(numerator) = exact_fixed_operand(left, left_kind, get_scale(ctx.scales, left)) else {
+        return .Err(rejection(.TypeUnsupported, span, "fixed-scale DECIMAL division on DuckDB needs operands with a declared precision and scale"))
+    }
+    let .Some(denominator) = exact_fixed_operand(right, right_kind, get_scale(ctx.scales, right)) else {
+        return .Err(rejection(.TypeUnsupported, span, "fixed-scale DECIMAL division on DuckDB needs operands with a declared precision and scale"))
+    }
+    if source == .BigQuery && (!is_bigquery_numeric_scale(numerator.decimal) || !is_bigquery_numeric_scale(denominator.decimal)) {
+        return .Err(rejection(.TypeUnsupported, span, "BigQuery BIGNUMERIC division exceeds NUMERIC(38, 9) and has no exact DuckDB form"))
+    }
+
+    let target = if divides_decimals_by_catalyst_rule(source) {
+        catalyst_div_scale(numerator.decimal, denominator.decimal)
+    } else if source == .Snowflake {
+        snowflake_div_scale(numerator.decimal)
+    } else {
+        DecimalScale { precision: 38, scale: 9 }
+    }
+    .Ok(.Some(lower_fixed_scale_quotient(mut store, mut ctx, numerator, denominator, target, span)?))
+}
+
+/// Fails closed on PostgreSQL NUMERIC division when targeting fixed-scale or float SQL dialects outside DuckDB.
+priv fn lower_postgres_non_duckdb_division(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if !rejects_postgres_numeric(ctx.opts) { return .Ok(()) }
+    let left_kind = get_kind(ctx.kinds, left)
+    let right_kind = get_kind(ctx.kinds, right)
+    if left_kind == .Money || right_kind == .Money {
+        return .Err(rejection(.TypeUnsupported, span, "PostgreSQL MONEY division depends on the lc_monetary setting"))
+    }
+    if left_kind == .Float || right_kind == .Float || left_kind == .Null || right_kind == .Null { return .Ok(()) }
+    if left_kind != .Decimal && right_kind != .Decimal { return .Ok(()) }
+    if (left_kind == .Decimal || left_kind == .Int) && (right_kind == .Decimal || right_kind == .Int) {
+        return .Err(rejection(.UnsupportedConstruct, span, "PostgreSQL NUMERIC division uses a run-time scale that the target dialect cannot match, so cast an operand to DOUBLE PRECISION to divide approximately"))
+    }
+    let pair = describe_operand_pair(store, left, right)
+    .Err(rejection(.OperatorAmbiguous, span, "division of PostgreSQL NUMERIC and an untyped operand$pair is NUMERIC or DOUBLE PRECISION"))
+}
+
+/// Fails closed on PostgreSQL NUMERIC AVG when targeting SQL dialects outside DuckDB.
+priv fn check_postgres_non_duckdb_average(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    argument: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if !rejects_postgres_numeric(ctx.opts) { return .Ok(()) }
+    let argument_kind = get_kind(ctx.kinds, argument)
+    match argument_kind {
+        .Float | .Null => .Ok(()),
+        .Money => .Err(rejection(.TypeUnsupported, span, "PostgreSQL MONEY AVG depends on the lc_monetary setting")),
+        .Decimal | .Int => .Err(rejection(.UnsupportedConstruct, span, "PostgreSQL AVG over integers or NUMERIC uses a run-time scale that the target dialect cannot match, so cast the argument to DOUBLE PRECISION to average approximately")),
+        _ => {
+            let name = describe_expr_name(store, argument)
+            let label = if name.is_empty() { "" } else { " ($name)" }
+            .Err(rejection(.OperatorAmbiguous, span, "PostgreSQL AVG over an untyped argument$label returns NUMERIC or DOUBLE PRECISION"))
+        },
+    }
+}
+
+/// Pushes one budgeted reference to an element of the list bound to the lambda parameter.
+priv fn push_bound_value(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    position: i64,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    charge_tree_weight(mut store, 1, span)?
+    let bound = store.push_lambda_ref(bound_parameter(mut store), span)
+    push_element(mut store, mut ctx, bound, position, span)
+}
+
+/// Names the parameter that every quotient lambda binds.
+priv fn bound_parameter(mut store: bloodglot.ir.Store) -> bloodglot.ir.ColumnRefSpec {
+    bloodglot.ir.ColumnRefSpec {
+        schema: bloodglot.ir.SYM_NONE
+        schema_quoted: false
+        qualifier: bloodglot.ir.SYM_NONE
+        qualifier_quoted: false
+        column: store.interner.intern("q")
+        column_quoted: false
+    }
+}
+
+/// Pushes a one-based list element access.
+priv fn push_element(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    list: bloodglot.ir.ExprId,
+    position: i64,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let index = push_int(mut store, position, span)?
+    let weight = 2 + get_weight(ctx.weights, list)
+    charge_tree_weight(mut store, weight, span)?
+    let element = store.push_subscript(
+        bloodglot.ir.SubscriptSpec {
+            expr: list
+            lower: index
+            upper: bloodglot.ir.EXPR_NONE
+            step: bloodglot.ir.EXPR_NONE
+            is_slice: false
+        },
+        span
+    )
+    set_weight(mut ctx.weights, element, weight)
+    .Ok(element)
+}
+
+/// Pushes a list literal and records its weight.
+priv fn push_list(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    items: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = charge_items(mut store, items, span, ctx.weights)?
+    let list = store.push_expr_budgeted(.ListLit { items: store.push_expr_list(items) }, span)?
+    set_weight(mut ctx.weights, list, weight)
+    .Ok(list)
+}
+
+/// Maps every element of a list through a lambda body that reads the bound parameter.
+priv fn push_list_transform(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    list: bloodglot.ir.ExprId,
+    body: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 3 + get_weight(ctx.weights, list) + get_weight(ctx.weights, body)
+    charge_tree_weight(mut store, weight, span)?
+    let parameter = store.push_lambda_ref(bound_parameter(mut store), span)
+    let lambda = store.push_expr_budgeted(.Lambda { items: store.push_expr_list([parameter, body]), keyword: true }, span)?
+    let call = push_target_call(mut store, "LIST_TRANSFORM", [list, lambda], span)?
+    set_weight(mut ctx.weights, call, weight)
+    .Ok(call)
+}
+
+/// Renders the decimal digits of a HUGEINT magnitude as text.
+priv fn push_magnitude_digits(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    scaled: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let magnitude = push_builtin(mut store, .Abs, [scaled], .Int, span, mut ctx.weights, mut ctx.kinds)?
+    ensure_cast(mut store, magnitude, .Varchar { max_len: 0 }, span, mut ctx.weights)
+}
+
+/// Counts the base-10000 digits of a magnitude from its decimal digit text.
+priv fn push_base_digit_count(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    digits: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let length = push_builtin(mut store, .Length, [digits], .Int, span, mut ctx.weights, mut ctx.kinds)?
+    let round_up = push_int(mut store, BASE_DIGIT_WIDTH - 1, span)?
+    let padded = push_binary(mut store, .Add, length, round_up, span, mut ctx.weights)?
+    let width = push_int(mut store, BASE_DIGIT_WIDTH, span)?
+    push_binary(mut store, .IntDiv, padded, width, span, mut ctx.weights)
+}
+
+/// Reads the most significant base-10000 digit of a magnitude from its decimal digit text.
+priv fn push_leading_base_digit(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    digits: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let length = push_builtin(mut store, .Length, [digits], .Int, span, mut ctx.weights, mut ctx.kinds)?
+    let one = push_int(mut store, 1, span)?
+    let below = push_binary(mut store, .Sub, length, one, span, mut ctx.weights)?
+    let width = push_int(mut store, BASE_DIGIT_WIDTH, span)?
+    let partial = push_binary(mut store, .Mod, below, width, span, mut ctx.weights)?
+    let prefix_length = push_binary(mut store, .Add, partial, one, span, mut ctx.weights)?
+    let prefix = push_builtin(mut store, .Left, [digits, prefix_length], .String, span, mut ctx.weights, mut ctx.kinds)?
+    ensure_cast(mut store, prefix, .Int32, span, mut ctx.weights)
+}
+
+/// Estimates the base-10000 weight of a quotient the way PostgreSQL select_div_scale does.
+priv fn push_quotient_weight(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    dividend: bloodglot.ir.ExprId,
+    divisor: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let dividend_digits = push_magnitude_digits(mut store, mut ctx, dividend, span)?
+    let divisor_digits = push_magnitude_digits(mut store, mut ctx, divisor, span)?
+    let dividend_count = push_base_digit_count(mut store, mut ctx, dividend_digits, span)?
+    let divisor_count = push_base_digit_count(mut store, mut ctx, divisor_digits, span)?
+    let dividend_lead = push_leading_base_digit(mut store, mut ctx, dividend_digits, span)?
+    let divisor_lead = push_leading_base_digit(mut store, mut ctx, divisor_digits, span)?
+
+    let leads_smaller = push_binary(mut store, .Lte, dividend_lead, divisor_lead, span, mut ctx.weights)?
+    let borrow = ensure_cast(mut store, leads_smaller, .Int32, span, mut ctx.weights)?
+    let difference = push_binary(mut store, .Sub, dividend_count, divisor_count, span, mut ctx.weights)?
+    push_binary(mut store, .Sub, difference, borrow, span, mut ctx.weights)
+}
+
+/// Pushes the fractional digits of a quotient at the result scale and the remainder after the last digit.
+priv fn push_fraction_digits(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    dividend: bloodglot.ir.ExprId,
+    divisor: bloodglot.ir.ExprId,
+    plan: QuotientPlan,
+    span: bloodglot.ir.Span,
+) -> Result<(bloodglot.ir.ExprId, bloodglot.ir.ExprId), bloodglot.ir.Diagnostic> {
+    let remainder = push_binary(mut store, .Mod, dividend, divisor, span, mut ctx.weights)?
+    let digits = bloodglot.ir.EXPR_NONE
+    let missing = plan.result_scale
+    while missing > 0 {
+        let step = std.num.min(plan.step_digits, missing)
+        let unit = push_power_of_ten(mut store, step, span)?
+        let shifted = push_binary(mut store, .Mul, remainder, unit, span, mut ctx.weights)?
+        let next_digits = push_binary(mut store, .IntDiv, shifted, divisor, span, mut ctx.weights)?
+        digits = if digits.is_none() {
+            next_digits
+        } else {
+            let moved = push_binary(mut store, .Mul, digits, unit, span, mut ctx.weights)?
+            push_binary(mut store, .Add, moved, next_digits, span, mut ctx.weights)?
+        }
+        remainder = push_binary(mut store, .Mod, shifted, divisor, span, mut ctx.weights)?
+        missing -= step
+    }
+    .Ok((digits, remainder))
+}
+
+/// Rounds the fractional digits half away from zero at the PostgreSQL scale and drops the guard digit.
+priv fn push_rounded_fraction(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    digits: bloodglot.ir.ExprId,
+    remainder: bloodglot.ir.ExprId,
+    divisor: bloodglot.ir.ExprId,
+    source_scale: bloodglot.ir.ExprId,
+    plan: QuotientPlan,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let ten = push_int(mut store, 10, span)?
+    let shifted = push_binary(mut store, .Mul, remainder, ten, span, mut ctx.weights)?
+    let guard_digit = push_binary(mut store, .IntDiv, shifted, divisor, span, mut ctx.weights)?
+    let moved = push_binary(mut store, .Mul, digits, ten, span, mut ctx.weights)?
+    let guarded = push_binary(mut store, .Add, moved, guard_digit, span, mut ctx.weights)?
+
+    let floor = push_int(mut store, plan.widest_scale, span)?
+    let raised = push_builtin(mut store, .Greatest, [source_scale, floor], .Int, span, mut ctx.weights, mut ctx.kinds)?
+    let ceiling = push_int(mut store, plan.result_scale, span)?
+    let kept_scale = push_builtin(mut store, .Least, [raised, ceiling], .Int, span, mut ctx.weights, mut ctx.kinds)?
+    let working_scale = push_int(mut store, plan.result_scale + 1, span)?
+    let dropped = push_binary(mut store, .Sub, kept_scale, working_scale, span, mut ctx.weights)?
+    let precision = ensure_cast(mut store, dropped, .Int32, span, mut ctx.weights)?
+    let rounded = push_builtin(mut store, .Round, [guarded, precision], .Int, span, mut ctx.weights, mut ctx.kinds)?
+    push_binary(mut store, .IntDiv, rounded, ten, span, mut ctx.weights)
+}
+
+/// Raises a conversion error for a quotient whose PostgreSQL digits do not fit the result scale, because DuckDB rejects the volatile ERROR function in window keys.
+priv fn guard_quotient_scale(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    quotient: bloodglot.ir.ExprId,
+    remainder: bloodglot.ir.ExprId,
+    source_scale: bloodglot.ir.ExprId,
+    plan: QuotientPlan,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let limit = push_int(mut store, plan.result_scale, span)?
+    let needs_digits = push_binary(mut store, .Gt, source_scale, limit, span, mut ctx.weights)?
+    let zero = push_int(mut store, 0, span)?
+    let has_digits = push_binary(mut store, .Neq, remainder, zero, span, mut ctx.weights)?
+    let loses_digits = push_binary(mut store, .And, needs_digits, has_digits, span, mut ctx.weights)?
+
+    let message = push_text_literal(mut store, "PostgreSQL keeps more than ${plan.result_scale} fractional digits in this NUMERIC quotient", span)?
+    let failure = store.push_expr_budgeted(
+        .Cast { expr: message, target_type: store.push_type(.Decimal { precision: 38, scale: plan.result_scale.to_u8() }), try_cast: false },
+        span
+    )?
+    set_weight(mut ctx.weights, failure, 2)
+    let weight = 3 + get_weight(ctx.weights, loses_digits) + get_weight(ctx.weights, quotient)
+    charge_tree_weight(mut store, weight, span)?
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: loses_digits, then_expr: failure }])
+    let guarded = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: quotient }, span)
+    set_weight(mut ctx.weights, guarded, weight)
+    .Ok(guarded)
+}
+
+/// Pushes the lambda body that divides the bound operands at the PostgreSQL scale.
+priv fn push_quotient_body(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    plan: QuotientPlan,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let dividend = push_bound_value(mut store, mut ctx, 1, span)?
+    let divisor = push_bound_value(mut store, mut ctx, 2, span)?
+    let quotient_weight = push_bound_value(mut store, mut ctx, 3, span)?
+    let (digits, remainder) = push_fraction_digits(mut store, mut ctx, dividend, divisor, plan, span)?
+
+    let width = push_int(mut store, BASE_DIGIT_WIDTH, span)?
+    let weight_digits = push_binary(mut store, .Mul, width, quotient_weight, span, mut ctx.weights)?
+    let minimum_digits = push_int(mut store, QUOTIENT_MIN_DIGITS, span)?
+    let source_scale = push_binary(mut store, .Sub, minimum_digits, weight_digits, span, mut ctx.weights)?
+    let fraction = push_rounded_fraction(mut store, mut ctx, digits, remainder, divisor, source_scale, plan, span)?
+
+    let whole = push_binary(mut store, .IntDiv, dividend, divisor, span, mut ctx.weights)?
+    let whole_unit = push_power_of_ten(mut store, plan.result_scale, span)?
+    let whole_part = push_binary(mut store, .Mul, whole, whole_unit, span, mut ctx.weights)?
+    let unscaled = push_binary(mut store, .Add, whole_part, fraction, span, mut ctx.weights)?
+    let integral = ensure_cast(mut store, unscaled, .Decimal { precision: 38, scale: 0 }, span, mut ctx.weights)?
+    let unit_text = "0."
+    for _ in 1..plan.result_scale { unit_text.push("0") }
+    unit_text.push("1")
+    let unit = store.push_expr_budgeted(.DecimalLit { text: store.interner.intern(unit_text) }, span)?
+    let quotient = push_binary(mut store, .Mul, integral, unit, span, mut ctx.weights)?
+    if !plan.is_guarded { return .Ok(quotient) }
+    guard_quotient_scale(mut store, mut ctx, quotient, remainder, source_scale, plan, span)
+}
+
+/// Charges the budget for emitted copies of shared nodes that no earlier charge covered.
+priv fn charge_copies(
+    mut store: bloodglot.ir.Store,
+    allocated_before: u64,
+    emitted: u64,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    let charged = store.budget.allocated - allocated_before
+    if emitted <= charged || store.budget.charge(emitted - charged) { return .Ok(()) }
+    .Err(rejection(.LimitOutputNodes, span, "expanded SQL output node budget exceeded"))
+}
+
+/// Divides two exact operands with PostgreSQL scale and rounding rules while each operand is written once.
+priv fn lower_postgres_quotient(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    numerator: ExactOperand,
+    denominator: ExactOperand,
+    plan: QuotientPlan,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let allocated_before = store.budget.allocated
+    let dividend = push_scaled_integer(mut store, mut ctx, numerator, plan.alignment, span)?
+    let divisor = push_scaled_integer(mut store, mut ctx, denominator, plan.alignment, span)?
+    let operands = push_list(mut store, mut ctx, [dividend, divisor], span)?
+    let bound_operands = push_list(mut store, mut ctx, [operands], span)?
+
+    let bound_dividend = push_bound_value(mut store, mut ctx, 1, span)?
+    let bound_divisor = push_bound_value(mut store, mut ctx, 2, span)?
+    let quotient_weight = push_quotient_weight(mut store, mut ctx, bound_dividend, bound_divisor, span)?
+    let weighed = push_list(mut store, mut ctx, [bound_dividend, bound_divisor, quotient_weight], span)?
+    let weighed_operands = push_list_transform(mut store, mut ctx, bound_operands, weighed, span)?
+
+    let body = push_quotient_body(mut store, mut ctx, plan, span)?
+    let quotients = push_list_transform(mut store, mut ctx, weighed_operands, body, span)?
+    let quotient = push_element(mut store, mut ctx, quotients, 1, span)?
+    set_kind(mut ctx.kinds, quotient, .Decimal)
+    set_scale(mut ctx.scales, quotient, .Some(DecimalScale { precision: 38, scale: plan.result_scale.to_u8(), varies: true }))
+
+    let operand_weight = get_weight(ctx.weights, numerator.expr) + get_weight(ctx.weights, denominator.expr)
+    charge_copies(mut store, allocated_before, get_weight(ctx.weights, quotient) - operand_weight, span)?
+    .Ok(quotient)
+}
+
+/// Builds the diagnostic for a NUMERIC operand without a declared precision and scale.
+priv fn unconstrained_numeric(span: bloodglot.ir.Span) -> bloodglot.ir.Diagnostic {
+    rejection(.TypeUnsupported, span, "PostgreSQL NUMERIC division and AVG on DuckDB need operands with a declared NUMERIC(p, s) type that fits HUGEINT")
+}
+
+/// Builds the diagnostic for a quotient whose scale depends on the digits of another quotient.
+priv fn varying_numeric_scale(span: bloodglot.ir.Span) -> bloodglot.ir.Diagnostic {
+    rejection(.UnsupportedConstruct, span, "the PostgreSQL result scale depends on the run-time scale of a nested NUMERIC value, so cast that value to NUMERIC(p, s) first")
+}
+
+/// Lowers PostgreSQL numeric division exactly or fails closed when the operand types do not fix its scale.
+priv fn lower_postgres_division(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    left: bloodglot.ir.ExprId,
+    right: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if !lowers_postgres_quotient(ctx.opts) { return .Ok(.None) }
+    let left_kind = get_kind(ctx.kinds, left)
+    let right_kind = get_kind(ctx.kinds, right)
+    if left_kind == .Money || right_kind == .Money {
+        return .Err(rejection(.TypeUnsupported, span, "PostgreSQL MONEY division depends on the lc_monetary setting"))
+    }
+    if left_kind != .Decimal && right_kind != .Decimal { return .Ok(.None) }
+    for kind in [left_kind, right_kind] {
+        if kind == .Float || kind == .Null { return .Ok(.None) }
+    }
+    for kind in [left_kind, right_kind] {
+        if kind != .Decimal && kind != .Int {
+            let pair = describe_operand_pair(store, left, right)
+            return .Err(rejection(.OperatorAmbiguous, span, "division of NUMERIC and an untyped operand$pair is NUMERIC or DOUBLE PRECISION in PostgreSQL"))
+        }
+    }
+
+    let .Some(numerator) = exact_operand(left, left_kind, get_scale(ctx.scales, left)) else { return .Err(unconstrained_numeric(span)) }
+    let .Some(denominator) = exact_operand(right, right_kind, get_scale(ctx.scales, right)) else { return .Err(unconstrained_numeric(span)) }
+    if varying_scale_matters(numerator.decimal, denominator.decimal) { return .Err(varying_numeric_scale(span)) }
+    let quotient_digits = integer_digits(numerator.decimal) + denominator.decimal.scale.to_i64()
+    let .Some(plan) = plan_quotient(numerator.decimal, denominator.decimal, quotient_digits) else { return .Err(unconstrained_numeric(span)) }
+    .Ok(.Some(lower_postgres_quotient(mut store, mut ctx, numerator, denominator, plan, span)?))
+}
+
+/// Pushes one aggregate call over a single argument and records its weight, kind, and scale.
+priv fn push_aggregate(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    kind: bloodglot.ir.BuiltinFunc,
+    distinct: bool,
+    argument: bloodglot.ir.ExprId,
+    result_kind: ValueKind,
+    result_scale: Option<DecimalScale>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 1 + get_weight(ctx.weights, argument)
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_expr_budgeted(.BuiltinCall { kind, distinct, args: store.push_expr_list([argument]) }, span)?
+    set_weight(mut ctx.weights, id, weight)
+    set_kind(mut ctx.kinds, id, result_kind)
+    set_scale(mut ctx.scales, id, result_scale)
+    .Ok(id)
+}
+
+/// Exact operand types of the SUM and COUNT that PostgreSQL AVG divides.
+@derive(Copy)
+priv struct AveragePlan {
+    pub argument_kind: ValueKind
+    pub sum_type: DecimalScale
+    pub count_type: DecimalScale
+    pub quotient: QuotientPlan
+}
+
+/// Reports whether any node of an expression tree matches a predicate.
+priv fn has_node(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId, matches: (bloodglot.ir.ExprNode) -> bool) -> bool {
+    let stack: Vec<bloodglot.ir.ExprId> = [root]
+    while (try stack.pop()).ok() is .Some(current) {
+        let .Some(node) = store.expr_at(current) else { continue }
+        if matches(node) { return true }
+        store.collect_child_exprs(current, mut stack)
+    }
+    false
+}
+
+/// Reports whether an expression reads a subquery, whose two copies can return different rows.
+priv fn reads_subquery(store: bloodglot.ir.Store, root: bloodglot.ir.ExprId) -> bool {
+    has_node(store, root) { node => node is .Subquery { .. } || node is .InSubquery { .. } }
+}
+
+/// Rejects an exact quotient in a DEFAULT or CHECK expression, where DuckDB accepts no lambda.
+priv fn check_quotient_in_table(
+    store: bloodglot.ir.Store,
+    opts: Options,
+    expr: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<(), bloodglot.ir.Diagnostic> {
+    if opts.target_dialect != .DuckDb || expr.is_none() { return .Ok(()) }
+    let has_lambda = has_node(store, expr) { node => node is .Lambda { .. } }
+    if !has_lambda { return .Ok(()) }
+    .Err(rejection(.UnsupportedConstruct, span, "exact decimal division on DuckDB needs a lambda, which DuckDB rejects in DEFAULT and CHECK expressions"))
+}
+
+/// Exact AVG lowering plan on DuckDB, covering PostgreSQL runtime scale and fixed-scale sources.
+@derive(Copy)
+priv enum ExactAveragePlan {
+    Postgres { plan: AveragePlan }
+    FixedScale {
+        argument_kind: ValueKind
+        sum_type: DecimalScale
+        count_type: DecimalScale
+        target: DecimalScale
+    }
+}
+
+/// Plans fixed-scale AVG over an exact argument on DuckDB as SUM divided by COUNT, or none for DOUBLE averages.
+priv fn plan_fixed_scale_average(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    argument: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<Option<ExactAveragePlan>, bloodglot.ir.Diagnostic> {
+    if !lowers_fixed_scale_duckdb(ctx.opts) { return .Ok(.None) }
+    let source = ctx.opts.source_dialect
+    let argument_kind = get_kind(ctx.kinds, argument)
+    if argument_kind == .Float || argument_kind == .Null { return .Ok(.None) }
+    if argument_kind == .Int && source != .Snowflake { return .Ok(.None) }
+    if argument_kind == .Unknown || argument_kind == .Numeric {
+        let name = describe_expr_name(store, argument)
+        let label = if name.is_empty() { "" } else { " ($name)" }
+        return .Err(rejection(.OperatorAmbiguous, span, "AVG over an untyped argument$label returns DECIMAL or DOUBLE on the source dialect, and DuckDB always returns DOUBLE"))
+    }
+    if argument_kind != .Decimal && argument_kind != .Money && argument_kind != .Int { return .Ok(.None) }
+
+    let .Some(value) = exact_fixed_operand(argument, argument_kind, get_scale(ctx.scales, argument)) else {
+        return .Err(rejection(.TypeUnsupported, span, "fixed-scale DECIMAL AVG on DuckDB needs an argument with a declared precision and scale"))
+    }
+    if source == .BigQuery && !is_bigquery_numeric_scale(value.decimal) {
+        return .Err(rejection(.TypeUnsupported, span, "BigQuery BIGNUMERIC AVG exceeds NUMERIC(38, 9) and has no exact DuckDB form"))
+    }
+    if reads_subquery(store, argument) {
+        return .Err(rejection(.UnsupportedConstruct, span, "exact DECIMAL AVG needs its argument twice on DuckDB, and a subquery can return another row the second time"))
+    }
+
+    let target = if is_spark_family(source) {
+        catalyst_avg_scale(value.decimal)
+    } else if source == .Trino {
+        DecimalScale { precision: value.decimal.precision, scale: value.decimal.scale }
+    } else if source == .Snowflake {
+        snowflake_div_scale(value.decimal)
+    } else {
+        DecimalScale { precision: 38, scale: 9 }
+    }
+    let shift = target.scale.to_i64() - value.decimal.scale.to_i64()
+    if shift < 0 || shift >= RESULT_DIGITS || target.scale.to_i64() >= RESULT_DIGITS {
+        return .Err(rejection(.TypeUnsupported, span, "exact fixed-scale DECIMAL AVG on DuckDB cannot fit this scale inside HUGEINT"))
+    }
+    .Ok(.Some(.FixedScale {
+        argument_kind
+        sum_type: DecimalScale { precision: 38, scale: value.decimal.scale }
+        count_type: DecimalScale { precision: 19, scale: 0 }
+        target
+    }))
+}
+
+/// Plans exact DuckDB AVG lowering for PostgreSQL or fixed-scale decimal sources.
+priv fn plan_exact_duckdb_average(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    argument: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<Option<ExactAveragePlan>, bloodglot.ir.Diagnostic> {
+    if lowers_postgres_quotient(ctx.opts) {
+        let .Some(plan) = plan_postgres_average(store, ctx, argument, span)? else { return .Ok(.None) }
+        return .Ok(.Some(.Postgres { plan }))
+    }
+    plan_fixed_scale_average(store, ctx, argument, span)
+}
+
+/// Plans PostgreSQL AVG over an exact argument as SUM divided by COUNT, or none for other argument kinds.
+priv fn plan_postgres_average(
+    store: bloodglot.ir.Store,
+    ctx: LowerCtx,
+    argument: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<Option<AveragePlan>, bloodglot.ir.Diagnostic> {
+    if !lowers_postgres_quotient(ctx.opts) { return .Ok(.None) }
+    let argument_kind = get_kind(ctx.kinds, argument)
+    if argument_kind == .Unknown || argument_kind == .Numeric {
+        let name = describe_expr_name(store, argument)
+        let label = if name.is_empty() { "" } else { " ($name)" }
+        return .Err(rejection(.OperatorAmbiguous, span, "PostgreSQL AVG over an untyped argument$label returns NUMERIC or DOUBLE PRECISION, and DuckDB always returns DOUBLE"))
+    }
+    if argument_kind != .Int && argument_kind != .Decimal && argument_kind != .Money { return .Ok(.None) }
+    let .Some(value) = exact_operand(argument, argument_kind, get_scale(ctx.scales, argument)) else { return .Err(unconstrained_numeric(span)) }
+    if reads_subquery(store, argument) {
+        return .Err(rejection(.UnsupportedConstruct, span, "PostgreSQL NUMERIC AVG needs its argument twice on DuckDB, and a subquery can return another row the second time"))
+    }
+
+    let widened = value.decimal.precision.to_u64() + 10
+    let sum_type = value.decimal
+    sum_type.precision = if widened > 38 { 38 } else { widened.to_u8() }
+    let count_type = DecimalScale { precision: 19, scale: 0 }
+    if varying_scale_matters(value.decimal, count_type) { return .Err(varying_numeric_scale(span)) }
+    let .Some(quotient) = plan_quotient(sum_type, count_type, integer_digits(value.decimal)) else { return .Err(unconstrained_numeric(span)) }
+    .Ok(.Some(AveragePlan { argument_kind, sum_type, count_type, quotient }))
+}
+
+/// Divides an exact total by an exact row count with PostgreSQL numeric division rules.
+priv fn lower_average_quotient(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    plan: AveragePlan,
+    total: bloodglot.ir.ExprId,
+    rows: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let numerator = ExactOperand { expr: total, is_integer: plan.argument_kind == .Int, decimal: plan.sum_type }
+    let denominator = ExactOperand { expr: rows, is_integer: true, decimal: plan.count_type }
+    charge_copies(mut store, store.budget.allocated, get_weight(ctx.weights, rows), span)?
+    lower_postgres_quotient(mut store, mut ctx, numerator, denominator, plan.quotient, span)
+}
+
+/// Divides an exact total by an exact row count with PostgreSQL or fixed-scale decimal rules on DuckDB.
+priv fn lower_exact_average_quotient(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    plan: ExactAveragePlan,
+    total: bloodglot.ir.ExprId,
+    rows: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    match plan {
+        .Postgres { plan: pg_plan } => lower_average_quotient(mut store, mut ctx, pg_plan, total, rows, span),
+        .FixedScale { argument_kind, sum_type, count_type, target } => {
+            let numerator = ExactOperand { expr: total, is_integer: argument_kind == .Int, decimal: sum_type }
+            let denominator = ExactOperand { expr: rows, is_integer: true, decimal: count_type }
+            charge_copies(mut store, store.budget.allocated, get_weight(ctx.weights, rows), span)?
+            lower_fixed_scale_quotient(mut store, mut ctx, numerator, denominator, target, span)
+        },
+    }
+}
+
+/// Lowers exact DuckDB AVG over an integer or decimal argument as SUM divided by COUNT.
+priv fn lower_exact_duckdb_average(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    argument: bloodglot.ir.ExprId,
+    distinct: bool,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let .Some(plan) = plan_exact_duckdb_average(store, ctx, argument, span)? else { return .Ok(.None) }
+    let (arg_kind, sum_type) = match plan {
+        .Postgres { plan: pg_plan } => (pg_plan.argument_kind, pg_plan.sum_type),
+        .FixedScale { argument_kind, sum_type, .. } => (argument_kind, sum_type),
+    }
+    let total = push_aggregate(mut store, mut ctx, .Sum, distinct, argument, arg_kind, .Some(sum_type), span)?
+    let rows = push_aggregate(mut store, mut ctx, .Count, distinct, argument, .Int, .None, span)?
+    .Ok(.Some(lower_exact_average_quotient(mut store, mut ctx, plan, total, rows, span)?))
+}
+
+/// Argument, DISTINCT flag, and FILTER predicate of a single-argument AVG call.
+@derive(Copy)
+priv struct AverageCall {
+    pub argument: bloodglot.ir.ExprId
+    pub distinct: bool
+    pub predicate: bloodglot.ir.ExprId
+}
+
+/// Reads a single-argument AVG call with an optional FILTER clause.
+priv fn average_call(store: bloodglot.ir.Store, call: bloodglot.ir.ExprId) -> Option<AverageCall> {
+    let predicate = if store.expr_at(call) is .Some(.AggFilter { predicate: kept, .. }) { kept } else { bloodglot.ir.EXPR_NONE }
+    let .Some((.Avg, distinct, args)) = aggregate_call(store, call) else { return .None }
+    if args.len != 1 { return .None }
+    .Some(AverageCall { argument: store.expr_lists[args.start.to_u64()], distinct, predicate })
+}
+
+/// Pushes the SUM and COUNT of an AVG call under its FILTER clause.
+priv fn push_exact_average_parts(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    call: AverageCall,
+    plan: ExactAveragePlan,
+    in_window: bool,
+    span: bloodglot.ir.Span,
+) -> Result<(bloodglot.ir.ExprId, bloodglot.ir.ExprId), bloodglot.ir.Diagnostic> {
+    let (arg_kind, sum_type) = match plan {
+        .Postgres { plan: pg_plan } => (pg_plan.argument_kind, pg_plan.sum_type),
+        .FixedScale { argument_kind, sum_type, .. } => (argument_kind, sum_type),
+    }
+    let total = push_aggregate(mut store, mut ctx, .Sum, call.distinct, call.argument, arg_kind, .Some(sum_type), span)?
+    let rows = push_aggregate(mut store, mut ctx, .Count, call.distinct, call.argument, .Int, .None, span)?
+    if call.predicate.is_none() { return .Ok((total, rows)) }
+    if reads_subquery(store, call.predicate) {
+        return .Err(rejection(.UnsupportedConstruct, span, "exact DECIMAL AVG needs its FILTER twice on DuckDB, and a subquery can return another row the second time"))
+    }
+    let filtered_total = lower_aggregate_filter(mut store, mut ctx, total, call.predicate, in_window, span)?
+    let filtered_rows = lower_aggregate_filter(mut store, mut ctx, rows, call.predicate, in_window, span)?
+    .Ok((filtered_total, filtered_rows))
+}
+
+/// Lowers exact DuckDB AVG with a FILTER clause as filtered SUM divided by filtered COUNT.
+priv fn lower_exact_duckdb_filtered_average(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    call: bloodglot.ir.ExprId,
+    predicate: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let .Some(average) = average_call(store, call) else { return .Ok(.None) }
+    average.predicate = predicate
+    let .Some(plan) = plan_exact_duckdb_average(store, ctx, average.argument, span)? else { return .Ok(.None) }
+    let (total, rows) = push_exact_average_parts(mut store, mut ctx, average, plan, false, span)?
+    .Ok(.Some(lower_exact_average_quotient(mut store, mut ctx, plan, total, rows, span)?))
+}
+
+/// Pushes one aggregate call over a window and records its weight.
+priv fn push_windowed_aggregate(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    call: bloodglot.ir.ExprId,
+    window: bloodglot.ir.WindowSpec,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 1 + get_weight(ctx.weights, call)
+    let start = window.partition_by.start.to_u64()
+    for offset in 0..window.partition_by.len.to_u64() { weight += get_weight(ctx.weights, store.expr_lists[start + offset]) }
+    let first_key = window.order_by.start.to_u64()
+    for offset in 0..window.order_by.len.to_u64() { weight += get_weight(ctx.weights, store.sort_keys[first_key + offset].expr) }
+    charge_tree_weight(mut store, weight, span)?
+    let id = store.push_window(call, window, span)
+    set_weight(mut ctx.weights, id, weight)
+    .Ok(id)
+}
+
+/// Lowers exact DuckDB AVG over a window as windowed SUM divided by windowed COUNT.
+priv fn lower_exact_duckdb_window_average(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    call: bloodglot.ir.ExprId,
+    window: bloodglot.ir.WindowSpec,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let .Some(average) = average_call(store, call) else { return .Ok(.None) }
+    let .Some(plan) = plan_exact_duckdb_average(store, ctx, average.argument, span)? else { return .Ok(.None) }
+    let (total_call, rows_call) = push_exact_average_parts(mut store, mut ctx, average, plan, true, span)?
+    let total = push_windowed_aggregate(mut store, mut ctx, total_call, window, span)?
+    let rows = push_windowed_aggregate(mut store, mut ctx, rows_call, window, span)?
+    .Ok(.Some(lower_exact_average_quotient(mut store, mut ctx, plan, total, rows, span)?))
+}

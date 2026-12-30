@@ -2,7 +2,7 @@ namespace bloodglot.pipeline
 
 test "pipeline keeps the fraction of integer averages unless the source truncates" {
     let query: str = "SELECT AVG(n) FROM t"
-    assert typed_sql("postgres", .DuckDb, query) == query
+    assert typed_sql("postgres", .Snowflake, query) == "failed: unsupported_construct"
     assert typed_sql("trino", .Databricks, query) == query
     assert typed_sql("teradata", .Snowflake, query) == query
     assert typed_sql("tsql", .DuckDb, query) == "SELECT CAST(TRUNC(AVG(n)) AS BIGINT) FROM t"
@@ -10,7 +10,7 @@ test "pipeline keeps the fraction of integer averages unless the source truncate
     assert typed_sql("tsql", .DuckDb, "SELECT AVG(n) OVER (PARTITION BY d) FROM t") == "SELECT CAST(TRUNC(AVG(n) OVER (PARTITION BY d)) AS BIGINT) FROM t"
     assert typed_sql("redshift", .DuckDb, "SELECT AVG(n) OVER (PARTITION BY d) FROM t") == "failed: unsupported_construct"
     assert typed_sql("db2", .DuckDb, query) == "failed: unsupported_construct"
-    assert sql_text("postgres", .DuckDb, "SELECT AVG(x) FROM t") == "SELECT AVG(x) FROM t"
+    assert sql_text("postgres", .DuckDb, "SELECT AVG(x) FROM t") == "failed: operator_ambiguous"
     assert sql_text("duckdb", .TSql, "SELECT AVG(x) FROM t") == "failed: operator_ambiguous"
 }
 

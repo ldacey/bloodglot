@@ -453,6 +453,20 @@ test "pipeline separates zoned and naive timestamps" {
         assert out == "SELECT CAST('2012-10-31 01:00 $zone' AS TIMESTAMP(0) WITH TIME ZONE)"
     }
     assert sql_text("trino", .Trino, "SELECT TIMESTAMP '2012-10-31 01:00'") == "SELECT CAST('2012-10-31 01:00' AS TIMESTAMP(0))"
+    let duckdb_zones: Vec<(str, str)> = [
+        ("01:00 -2", "01:00-02"),
+        ("01:00 +2", "01:00+02"),
+        ("01:00+2", "01:00+02"),
+        ("01:00:00.123 -9", "01:00:00.123-09"),
+        ("01:00 +02", "01:00+02"),
+        ("01:00 +02:30", "01:00+02:30"),
+        ("01:00 UTC", "01:00 UTC"),
+    ]
+    for (written, expected) in duckdb_zones {
+        let out: str = sql_text("trino", .DuckDb, "SELECT CAST('2012-10-31 $written' AS TIMESTAMP WITH TIME ZONE)")
+        assert out == "SELECT CAST('2012-10-31 $expected' AS TIMESTAMPTZ)"
+    }
+    assert sql_text("trino", .DuckDb, "SELECT CAST('2012-10-3' AS TIMESTAMP WITH TIME ZONE)") == "SELECT CAST('2012-10-3' AS TIMESTAMPTZ)"
     assert sql_text("trino", .Trino, "SELECT TIMESTAMP '2026-03-01 00:00:00.123456'") == "SELECT CAST('2026-03-01 00:00:00.123456' AS TIMESTAMP(6))"
     assert sql_text("trino", .DuckDb, "SELECT TIMESTAMP '2026-03-01 00:00:00.123456'") == "SELECT CAST('2026-03-01 00:00:00.123456' AS TIMESTAMP)"
     assert sql_text("oracle", .Oracle, "SELECT DATE '2024-02-29'") == "SELECT DATE '2024-02-29'"

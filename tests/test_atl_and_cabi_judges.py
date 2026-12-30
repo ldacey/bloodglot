@@ -366,7 +366,7 @@ def test_atl_e0_sqlglot_multi_dialect_parse_acceptance(
         ("merge_transform_col", "Merge.AMOUNT", {}),
         ("merge_slash_col", 'Merge."/BIC/MAT_CODE"', {}),
         ("three_part_col", "Mapping1.ORDERS.GROSS_AMT - Mapping1.ORDERS.TAX_AMT", {}),
-        ("quoted_path", '"Source View"."Net Value" / 2.5', {}),
+        ("quoted_path", 'cast("Source View"."Net Value", \'double\') / 2.5', {}),
         ("global_var", "$G_START_DATE", {}),
         ("string_escapes", "'it''s' || ' ' || 'it\\'s'", {}),
         (

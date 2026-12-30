@@ -343,3 +343,54 @@ def test_try_cast_and_array_agg_parity_between_spark_and_duckdb(
                 duck_rendered,
                 spark_res["rows"][0][0],
             )
+
+
+@pytest.mark.parametrize("target_dialect", ["databricks", "spark"])
+@pytest.mark.parametrize(
+    "instant",
+    [
+        "CURRENT_TIMESTAMP",
+        "TIMESTAMP '2024-11-03 05:30:00.123456Z'",
+        "TIMESTAMP '2024-11-03 06:30:00.123456Z'",
+        "TIMESTAMP '2024-03-10 02:30:00Z'",
+    ],
+)
+def test_utcl_current_ignores_the_spark_session_zone(
+    client: SparkClient, instant: str, target_dialect: str
+) -> None:
+    """Checks the UTC clock of ABAP SQL in New York, also around both daylight saving changes.
+
+    Args:
+        client: Local Spark client.
+        instant: Spark expression that replaces the clock.
+        target_dialect: Spark family target name.
+    """
+    response = _evaluate_vectors(
+        [
+            {
+                "id": "utc",
+                "mode": "expr",
+                "source_lang": "sapopensql",
+                "target_dialect": target_dialect,
+                "text": "utcl_current( )",
+            }
+        ]
+    )["utc"]
+    assert response["status"] == "compiled", response
+    assert response["sql"].count("CURRENT_TIMESTAMP") == 1
+    clock_sql = response["sql"].replace("CURRENT_TIMESTAMP", instant)
+
+    started = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    client.session.conf.set("spark.sql.session.timeZone", "America/New_York")
+    try:
+        value, type_name = client.session.sql(
+            f"SELECT {clock_sql}, typeof({clock_sql})"
+        ).collect()[0]
+    finally:
+        client.session.conf.set("spark.sql.session.timeZone", "UTC")
+
+    assert type_name == "timestamp_ntz"
+    if instant == "CURRENT_TIMESTAMP":
+        assert abs(value - started) < dt.timedelta(minutes=1)
+    else:
+        assert value == dt.datetime.fromisoformat(instant.split("'")[1].removesuffix("Z"))

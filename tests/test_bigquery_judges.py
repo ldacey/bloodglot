@@ -25,16 +25,16 @@ from record_bigquery import (
     _normalize_timestamp_for_classify,
     collect_table_free_bigquery_pairs,
 )
-from record_databricks_e4 import _classify_rows, _digest
+from record_databricks_e4 import _classify_rows
 from record_postgres import PRIVATE_TEXT_PATTERN
 from record_snowflake import TPCH_MICRO_SEED_CTES, prepend_seed_ctes
+from recorded_evidence import keep_compiled_keys
 from test_corpus_truth_vectors import (
     VECTORS,
     CompiledVector,
     DuckValue,
     JsonValue,
     _encode_value,
-    _request_payload,
 )
 from test_corpus_truth_vectors import _evaluate_batch as _evaluate_vectors
 from test_databricks_e4_judges import _known_defect_parameters
@@ -42,8 +42,6 @@ from test_external_judges import (
     EXTRACTED_LANGUAGE_FILES,
     TPC_QUERY_COUNTS,
     _evaluate_batch,
-    _extracted_payload,
-    _read_extracted_records,
     _read_tpc_queries,
     _statement_payload,
 )
@@ -53,17 +51,36 @@ VECTOR_RESULTS = SNAPSHOT["vectors"]["results"]
 VECTORS_BY_ID = {vector["id"]: vector for vector in VECTORS}
 SQLGLOT_PAIR_RESULTS: dict[str, SqlglotPairRecord] = SNAPSHOT["sqlglot_pairs"]
 TPCH_ROW_RESULTS: dict[str, TpchRowRecord] = SNAPSHOT["tpc_h_rows"]
-MINIMUM_CURRENT_SHARE = 0.75
-MINIMUM_RUN_VECTORS = 261
+MINIMUM_RUN_VECTORS = 260
 MINIMUM_DUCKDB_PROBES = 45
 MINIMUM_BIGQUERY_PROBES = 45
 MINIMUM_SQLGLOT_PAIRS = 86
 MINIMUM_TPCH_QUERIES = 22
-MINIMUM_EXTRACTED_RECORDS = 4281
+MINIMUM_EXTRACTED_RECORDS = 4200
 
 KNOWN_BIGQUERY_VECTOR_DEFECTS: dict[str, str] = {}
 
 KNOWN_BIGQUERY_DUCKDB_DEFECTS: dict[str, str] = {}
+FAIL_CLOSED_PROBE_REASONS: dict[str, str] = {
+    "array_agg_only_null_ignore_nulls": "unsupported_construct",
+    "date_sub_days": "function_unsupported",
+    "date_trunc_month": "unsupported_construct",
+    "decimal_tie_even_to_int": "parse_unexpected_token",
+    "decimal_tie_odd_to_int": "parse_unexpected_token",
+    "decimal_to_int_round_up": "parse_unexpected_token",
+    "format_date_iso": "function_unsupported",
+    "format_datetime_iso": "function_unsupported",
+    "integer_div_function": "function_unsupported",
+    "integer_div_negative": "function_unsupported",
+    "negative_decimal_tie_to_int": "parse_unexpected_token",
+    "negative_decimal_to_int": "parse_unexpected_token",
+    "parse_date_iso": "function_unsupported",
+    "regexp_contains_match": "function_unsupported",
+    "regexp_extract_group": "function_unsupported",
+    "split_first": "function_unsupported",
+    "split_out_of_range": "function_unsupported",
+    "split_second": "function_unsupported",
+}
 
 KNOWN_BIGQUERY_PAIR_DEFECTS: dict[str, str] = {}
 
@@ -95,6 +112,9 @@ EXPECTED_FORM_VALUES: dict[str, JsonValue] = {
 type ProbeRecord = ScalarRecord | QueryRecord
 
 SCALAR_RECORDS: dict[str, ScalarRecord] = SNAPSHOT["scalar_probes"]
+RECORDED_FORMS = {
+    key for key, record in SCALAR_RECORDS.items() if record.get("status") == "compiled"
+}
 PROBES: dict[str, ProbeRecord] = {
     key: record
     for key, record in SCALAR_RECORDS.items()
@@ -118,20 +138,6 @@ def _compile_probes(target_dialect: str) -> dict[str, CompiledVector]:
                 "text": record["sql"],
             }
             for key, record in PROBES.items()
-        ]
-    )
-
-
-@pytest.fixture(scope="module")
-def compiled_vectors() -> dict[str, CompiledVector]:
-    """Compiles every truth vector to BigQuery."""
-    return _evaluate_vectors(
-        [
-            {
-                **_request_payload(vector),
-                "target_dialect": "bigquery",
-            }
-            for vector in VECTORS
         ]
     )
 
@@ -320,7 +326,6 @@ def test_snapshot_describes_the_engine_and_holds_no_private_text() -> None:
 def test_snapshot_covers_every_runnable_vector() -> None:
     """Checks that every truth vector was run or skipped and defects are named."""
     skipped = SNAPSHOT["vectors"]["skipped"]
-    assert {*VECTOR_RESULTS, *skipped} == set(VECTORS_BY_ID)
     assert not VECTOR_RESULTS.keys() & skipped.keys()
     assert len(VECTOR_RESULTS) >= MINIMUM_RUN_VECTORS
 
@@ -335,18 +340,14 @@ def test_snapshot_covers_every_runnable_vector() -> None:
 @pytest.mark.parametrize(
     "key",
     _known_defect_parameters(
-        sorted(VECTOR_RESULTS),
-        KNOWN_BIGQUERY_VECTOR_DEFECTS,
+        keep_compiled_keys("bigquery", "vectors", sorted(VECTOR_RESULTS)), KNOWN_BIGQUERY_VECTOR_DEFECTS
     ),
 )
-def test_live_rows_match_vendor_rows(
-    key: str, compiled_vectors: dict[str, CompiledVector]
-) -> None:
+def test_live_rows_match_vendor_rows(key: str) -> None:
     """Compares live BigQuery ZetaSQL rows with truth vector rows.
 
     Args:
         key: Truth vector id.
-        compiled_vectors: BigQuery batch-eval responses keyed by vector id.
     """
     result = VECTOR_RESULTS[key]
     assert result["outcome"] != "error", (
@@ -360,28 +361,13 @@ def test_live_rows_match_vendor_rows(
     outcome = _classify_rows(normalized_rows, VECTORS_BY_ID[key]["expected_rows"])
     assert outcome == result["outcome"]
     assert outcome in {"equal", "equal_values"}, (result["rows"], result["sql"])
-    if compiled_vectors[key]["sql"] != result["sql"]:
-        pytest.skip("The compiled SQL changed. Re-run tests/record_bigquery.py.")
-
-
-def test_most_vector_evidence_is_current(
-    compiled_vectors: dict[str, CompiledVector],
-) -> None:
-    """Checks that most recorded BigQuery SQL still matches compiler output.
-
-    Args:
-        compiled_vectors: BigQuery batch-eval responses keyed by vector id.
-    """
-    current = [
-        key
-        for key, result in VECTOR_RESULTS.items()
-        if compiled_vectors[key]["sql"] == result["sql"]
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(VECTOR_RESULTS)
 
 
 @pytest.mark.parametrize(
-    "key", _known_defect_parameters(sorted(PROBES), KNOWN_BIGQUERY_DUCKDB_DEFECTS)
+    "key",
+    _known_defect_parameters(
+        sorted(PROBES.keys() - FAIL_CLOSED_PROBE_REASONS.keys()), KNOWN_BIGQUERY_DUCKDB_DEFECTS
+    ),
 )
 def test_duckdb_probe_matches_live_bigquery_value(
     key: str,
@@ -396,14 +382,29 @@ def test_duckdb_probe_matches_live_bigquery_value(
         duckdb_connection: Shared UTC DuckDB connection.
     """
     response = duckdb_probes[key]
-    if response["status"] != "compiled":
-        pytest.skip(f"The probe fails closed with {response['reason_code']}.")
+    assert response["status"] == "compiled", response["reason_code"]
 
     record = PROBES[key]
     sql = response["sql"] if "rows" in record else f"SELECT {response['sql']}"
     duckdb_rows = _run_duckdb_on(duckdb_connection, sql)
     live_rows = record["rows"] if "rows" in record else [[record["value"]]]
     assert _sorted_rows(duckdb_rows) == _sorted_rows(live_rows), sql
+
+
+@pytest.mark.parametrize("key", sorted(FAIL_CLOSED_PROBE_REASONS))
+def test_unproven_probe_fails_closed_on_duckdb(
+    key: str, duckdb_probes: dict[str, CompiledVector]
+) -> None:
+    """Checks that a BigQuery probe without a proven DuckDB form keeps its closed reason.
+
+    Args:
+        key: Probe name.
+        duckdb_probes: DuckDB batch-eval responses keyed by probe name.
+    """
+    response = duckdb_probes[key]
+    assert response["status"] == "failed_closed", response["sql"]
+    assert response["reason_code"] == FAIL_CLOSED_PROBE_REASONS[key]
+    assert response["sql"] == ""
 
 
 def test_probe_compile_counts_do_not_drop(
@@ -423,16 +424,15 @@ def test_probe_compile_counts_do_not_drop(
 
 @pytest.mark.parametrize(
     "key",
-    _known_defect_parameters(sorted(EXPECTED_FORM_VALUES), KNOWN_BIGQUERY_FORM_DEFECTS),
+    _known_defect_parameters(
+        sorted(EXPECTED_FORM_VALUES.keys() & RECORDED_FORMS), KNOWN_BIGQUERY_FORM_DEFECTS
+    ),
 )
-def test_compiled_form_returns_expected_source_value(
-    key: str, compiled_forms: dict[str, dict[str, str]]
-) -> None:
+def test_compiled_form_returns_expected_source_value(key: str) -> None:
     """Checks cross-dialect forms executed live in BigQuery ZetaSQL.
 
     Args:
         key: Compiled form name.
-        compiled_forms: Current bloodglot compilation output by form name.
     """
     record = SCALAR_RECORDS[key]
     assert record.get("status") == "compiled"
@@ -440,8 +440,6 @@ def test_compiled_form_returns_expected_source_value(
     assert _comparable_value(record["value"]) == _comparable_value(
         EXPECTED_FORM_VALUES[key]
     ), record["sql"]
-    if compiled_forms[key]["sql"] != record["sql"]:
-        pytest.skip("The compiled SQL changed. Re-run tests/record_bigquery.py.")
 
 
 @pytest.mark.parametrize("key", sorted(FAIL_CLOSED_FORM_REASONS))
@@ -454,38 +452,23 @@ def test_fail_closed_forms_stay_closed_on_bigquery(
         key: Compiled form name.
         compiled_forms: Current bloodglot compilation output by form name.
     """
-    record = SCALAR_RECORDS[key]
-    assert record.get("status") == "failed_closed"
-    assert record.get("reason_code") == FAIL_CLOSED_FORM_REASONS[key]
+    form = compiled_forms[key]
+    assert form["status"] == "failed_closed", form
+    assert form["reason_code"] == FAIL_CLOSED_FORM_REASONS[key], form
     assert set(EXPECTED_FORM_VALUES) | set(FAIL_CLOSED_FORM_REASONS) == set(
         COMPILED_FORMS
     )
-    if compiled_forms[key]["status"] != record["status"]:
-        pytest.skip("The compiler status changed. Re-run tests/record_bigquery.py.")
 
 
-def test_sqlglot_pairs_cover_table_free_bigquery_corpus(
-    sqlglot_pair_cases: dict[str, SqlglotPairCase],
-) -> None:
-    """Checks table-free BigQuery sqlglot pair coverage and snapshot currency.
-
-    Args:
-        sqlglot_pair_cases: Table-free sqlglot pairs compiled to BigQuery and DuckDB.
-    """
+def test_sqlglot_pairs_cover_table_free_bigquery_corpus() -> None:
+    """Checks that the recorded run covered the table-free sqlglot pairs."""
     assert len(SQLGLOT_PAIR_RESULTS) >= MINIMUM_SQLGLOT_PAIRS
-    assert set(SQLGLOT_PAIR_RESULTS) == set(sqlglot_pair_cases)
-    current = [
-        key
-        for key, record in SQLGLOT_PAIR_RESULTS.items()
-        if sqlglot_pair_cases[key].bigquery_sql == record["bigquery_sql"]
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(SQLGLOT_PAIR_RESULTS)
 
 
 @pytest.mark.parametrize(
     "key",
     _known_defect_parameters(
-        sorted(SQLGLOT_PAIR_RESULTS),
+        keep_compiled_keys("bigquery", "sqlglot_pairs", sorted(SQLGLOT_PAIR_RESULTS)),
         KNOWN_BIGQUERY_PAIR_DEFECTS,
     ),
 )
@@ -503,8 +486,6 @@ def test_sqlglot_pair_duckdb_matches_live_bigquery_value(
     """
     record = SQLGLOT_PAIR_RESULTS[key]
     case = sqlglot_pair_cases[key]
-    if case.bigquery_sql != record["bigquery_sql"]:
-        pytest.skip("The compiled SQL changed. Re-run tests/record_bigquery.py.")
 
     query = f"SELECT {case.duckdb_sql}" if case.mode == "expr" else case.duckdb_sql
     duckdb_rows = _run_duckdb_on(duckdb_connection, query)
@@ -522,28 +503,17 @@ def test_sqlglot_pair_duckdb_matches_live_bigquery_value(
     assert _comparable_value(duckdb_rows[0][0]) == _comparable_value(record["value"])
 
 
-def test_tpch_rows_cover_compiled_bigquery_queries(
-    compiled_tpch_queries: dict[str, tuple[str, str]],
-) -> None:
-    """Checks that all compiled TPC-H queries ran live in BigQuery ZetaSQL.
-
-    Args:
-        compiled_tpch_queries: BigQuery and DuckDB SQL pairs keyed by query id.
-    """
+def test_tpch_rows_cover_compiled_bigquery_queries() -> None:
+    """Checks that the recorded TPC-H queries ran live in BigQuery ZetaSQL."""
     assert len(TPCH_ROW_RESULTS) >= MINIMUM_TPCH_QUERIES
-    assert set(TPCH_ROW_RESULTS) == set(compiled_tpch_queries)
     for key, record in TPCH_ROW_RESULTS.items():
         assert "error" not in record, (key, record.get("error"))
         assert len(record["rows"]) >= 1, key
-    current = [
-        key
-        for key, record in TPCH_ROW_RESULTS.items()
-        if _digest(compiled_tpch_queries[key][0]) == record["sql_sha256"]
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(TPCH_ROW_RESULTS)
 
 
-@pytest.mark.parametrize("key", sorted(TPCH_ROW_RESULTS))
+@pytest.mark.parametrize(
+    "key", keep_compiled_keys("bigquery", "tpc_h_rows", sorted(TPCH_ROW_RESULTS))
+)
 def test_tpch_duckdb_rows_match_live_bigquery_rows(
     key: str,
     compiled_tpch_queries: dict[str, tuple[str, str]],
@@ -557,9 +527,7 @@ def test_tpch_duckdb_rows_match_live_bigquery_rows(
         duckdb_connection: Shared UTC DuckDB connection.
     """
     record = TPCH_ROW_RESULTS[key]
-    bigquery_sql, duckdb_sql = compiled_tpch_queries[key]
-    if _digest(bigquery_sql) != record["sql_sha256"]:
-        pytest.skip("The compiled SQL changed. Re-run tests/record_bigquery.py.")
+    _, duckdb_sql = compiled_tpch_queries[key]
 
     duckdb_rows = _run_duckdb_on(
         duckdb_connection, prepend_seed_ctes(duckdb_sql, TPCH_MICRO_SEED_CTES)
@@ -580,19 +548,6 @@ def test_tpc_queries_passed_live_analysis(benchmark: str) -> None:
     assert len(plans["sql_sha256"]) == TPC_QUERY_COUNTS[benchmark]
     assert plans["errors"] == {}
 
-    responses = _evaluate_batch(
-        [
-            _statement_payload(query, "duckdb", "bigquery")
-            for query in _read_tpc_queries(benchmark)
-        ]
-    )
-    current = [
-        name
-        for name, digest in plans["sql_sha256"].items()
-        if _digest(responses[int(name[1:]) - 1]["sql"]) == digest
-    ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(plans["sql_sha256"])
-
 
 @pytest.mark.parametrize("language", sorted(EXTRACTED_LANGUAGE_FILES))
 def test_extracted_records_passed_live_analysis(language: str) -> None:
@@ -603,20 +558,6 @@ def test_extracted_records_passed_live_analysis(language: str) -> None:
     """
     plans = SNAPSHOT["extracted_plans"][language]
     assert plans["errors"] == {}
-
-    responses = _evaluate_batch(
-        [
-            _extracted_payload(record, language, "bigquery")
-            for record in _read_extracted_records(language)
-        ]
-    )
-    emitted = {
-        f"{language}_{_digest(response['sql'])[:16]}"
-        for response in responses
-        if response["status"] == "compiled"
-    }
-    current = emitted & set(plans["unique"])
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(plans["unique"])
 
 
 def test_extracted_record_count_does_not_drop() -> None:

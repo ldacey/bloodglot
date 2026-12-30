@@ -92,17 +92,284 @@ test "pipeline preserves decimal scale for avg and division across dialects" {
     req_sf.mode = "expr"
     req_sf.column_types = [ColumnType { name: "q", type_sql: "INTEGER" }, ColumnType { name: "r", type_sql: "INTEGER" }]
     let sf_div: Outcome = compile(req_sf)
-    assert sf_div.status == .Compiled && sf_div.sql == "CAST(ROUND(q / r, 6) AS DECIMAL(38, 6))"
+    assert sf_div.status == .Compiled && sf_div.sql.starts_with("LIST_TRANSFORM(LIST_TRANSFORM([[CAST(q AS HUGEINT), CAST(r AS HUGEINT)]]") && sf_div.sql.contains("* 0.000001)[1]")
 
     let dbx_div: Outcome = compile_expr("databricks", .DuckDb, "CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))")
-    assert dbx_div.status == .Compiled && dbx_div.sql == "CAST(ROUND(CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2)), 13) AS DECIMAL(23, 13))"
+    assert dbx_div.status == .Compiled && dbx_div.sql.starts_with("LIST_TRANSFORM(LIST_TRANSFORM(") && dbx_div.sql.contains("AS DECIMAL(23, 13))")
+
+    let trino_div: Outcome = compile_expr("trino", .DuckDb, "CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))")
+    assert trino_div.status == .Compiled && trino_div.sql.starts_with("LIST_TRANSFORM(LIST_TRANSFORM(") && trino_div.sql.contains("AS DECIMAL(23, 13))")
+
+    let trino_int_div: Outcome = compile_expr("trino", .DuckDb, "CAST(1 AS DECIMAL(10, 2)) / 3")
+    assert trino_int_div.status == .Compiled && trino_int_div.sql.starts_with("LIST_TRANSFORM(LIST_TRANSFORM(") && trino_int_div.sql.contains("AS DECIMAL(21, 13))")
+
+    let trino_wide_div: Outcome = compile_expr("trino", .DuckDb, "CAST(1 AS DECIMAL(38, 10)) / CAST(3 AS DECIMAL(10, 2))")
+    assert trino_wide_div.status == .Compiled && trino_wide_div.sql.starts_with("LIST_TRANSFORM(LIST_TRANSFORM(") && trino_wide_div.sql.contains("* 0.00000001)[1]")
+
+    let trino_spark_div: Outcome = compile_expr("trino", .Databricks, "CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))")
+    assert trino_spark_div.status == .Compiled && trino_spark_div.sql == "CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))"
+
+    let trino_mixed_div: Outcome = compile_expr("trino", .DuckDb, "CAST(1 AS DECIMAL(10, 2)) / 3e0")
+    assert trino_mixed_div.status == .Compiled && trino_mixed_div.sql == "CAST(1 AS DECIMAL(10, 2)) / 3e0"
 
     let dbx_avg: Outcome = compile(Request.sql(
         "databricks",
         .DuckDb,
         "WITH t AS (SELECT CAST(1 AS DECIMAL(10, 2)) AS v) SELECT AVG(v) AS m FROM t"
     ))
-    assert dbx_avg.status == .Compiled && dbx_avg.sql.contains("CAST(ROUND(AVG(v), 6) AS DECIMAL(14, 6))")
+    assert dbx_avg.status == .Compiled && dbx_avg.sql.contains("LIST_TRANSFORM(LIST_TRANSFORM(") && dbx_avg.sql.contains("AS DECIMAL(14, 6))")
+}
+
+priv fn postgres_weighed_operands(dividend: str, divisor: str) -> str {
+    let dividend_digits: str = "CAST(ABS(q[1]) AS VARCHAR)"
+    let divisor_digits: str = "CAST(ABS(q[2]) AS VARCHAR)"
+    let dividend_lead: str = "CAST(LEFT($dividend_digits, (LENGTH($dividend_digits) - 1) % 4 + 1) AS INT)"
+    let divisor_lead: str = "CAST(LEFT($divisor_digits, (LENGTH($divisor_digits) - 1) % 4 + 1) AS INT)"
+    let weight: str = "(LENGTH($dividend_digits) + 3) // 4 - (LENGTH($divisor_digits) + 3) // 4 - CAST($dividend_lead <= $divisor_lead AS INT)"
+    "LIST_TRANSFORM([[$dividend, $divisor]], LAMBDA q : [q[1], q[2], $weight])"
+}
+
+priv fn postgres_average_opens_with(total: str, rows: str) -> str {
+    "SELECT LIST_TRANSFORM(${postgres_weighed_operands(total, rows)}, LAMBDA q : CASE WHEN 16 - 4 * q[3] > "
+}
+
+priv fn postgres_typed_sql(target: bloodglot.dialect.Kind, text: str) -> str {
+    let request: Request = Request.sql("postgres", target, text)
+    request.allow_unverified_target = true
+    request.column_types = [
+        ColumnType { name: "q", type_sql: "INTEGER" },
+        ColumnType { name: "p", type_sql: "INTEGER" },
+        ColumnType { name: "g", type_sql: "BIGINT" },
+        ColumnType { name: "f", type_sql: "DOUBLE PRECISION" },
+        ColumnType { name: "a", type_sql: "NUMERIC(10, 2)" },
+        ColumnType { name: "b", type_sql: "NUMERIC(10, 2)" },
+        ColumnType { name: "u", type_sql: "NUMERIC" },
+        ColumnType { name: "v", type_sql: "NUMERIC" },
+        ColumnType { name: "m", type_sql: "MONEY" },
+        ColumnType { name: "d", type_sql: "DATE" },
+    ]
+    let out: Outcome = compile(request)
+    if out.status == .Compiled { out.sql } else { "failed: ${out.reason_code.as_str()}" }
+}
+
+test "pipeline divides postgres numerics on exact duckdb hugeint arithmetic" {
+    let dividend: str = "CAST(CAST(a AS DECIMAL(38, 2)) * 100 AS HUGEINT) * 100"
+    let divisor: str = "CAST(CAST(b AS DECIMAL(38, 2)) * 100 AS HUGEINT) * 100"
+    let step: str = "100000000000000"
+    let remainder: str = "q[1] % q[2] * $step % q[2] * $step"
+    let digits: str = "(q[1] % q[2] * $step // q[2] * $step + $remainder // q[2]) * 10 + $remainder % q[2] * 10 // q[2]"
+    let scale: str = "CAST(LEAST(GREATEST(16 - 4 * q[3], 2), 28) - 29 AS INT)"
+    let body: str = "CAST(q[1] // q[2] * 10000000000000000000000000000 + ROUND($digits, $scale) // 10 AS DECIMAL(38, 0)) * 0.0000000000000000000000000001"
+    assert postgres_typed_sql(.DuckDb, "SELECT a / b FROM t") == "SELECT LIST_TRANSFORM(${postgres_weighed_operands(dividend, divisor)}, LAMBDA q : $body)[1] FROM t"
+
+    let mixed: str = postgres_typed_sql(.DuckDb, "SELECT 1 / b FROM t")
+    assert mixed.starts_with("SELECT LIST_TRANSFORM(${postgres_weighed_operands("CAST(1 AS HUGEINT) * 10000", divisor)}, ")
+}
+
+test "pipeline guards postgres quotients that can keep more digits than duckdb holds" {
+    let wide: str = postgres_typed_sql(.DuckDb, "SELECT SUM(a) / SUM(b) FROM t")
+    assert wide.contains("LAMBDA q : CASE WHEN 16 - 4 * q[3] > 20 AND ")
+    assert wide.contains("<> 0 THEN CAST('PostgreSQL keeps more than 20 fractional digits in this NUMERIC quotient' AS DECIMAL(38, 20)) ELSE CAST(")
+    assert !postgres_typed_sql(.DuckDb, "SELECT a / b FROM t").contains("CASE WHEN")
+}
+
+test "pipeline writes each operand of a postgres quotient once" {
+    let cases: Vec<(str, str)> = [
+        ("SELECT CAST((SELECT x FROM s LIMIT 1) AS NUMERIC(10, 2)) / b FROM t", "(SELECT x FROM s LIMIT 1)"),
+        ("SELECT SUM(a) OVER (PARTITION BY q ORDER BY p) / b FROM t", "OVER (PARTITION BY q ORDER BY p)"),
+        ("SELECT a / NULLIF(b, 0) FROM t", "NULLIF(b, 0)"),
+        ("SELECT AVG(a) FROM t", "SUM(a)"),
+        ("SELECT AVG(a) FROM t", "COUNT(a)"),
+    ]
+    for (query, operand) in cases {
+        let sql: str = postgres_typed_sql(.DuckDb, query)
+        assert sql.starts_with("SELECT LIST_TRANSFORM(") && sql.split(operand).len() == 2
+    }
+    assert postgres_typed_sql(.DuckDb, "SELECT AVG(CAST((SELECT x FROM s LIMIT 1) AS NUMERIC(10, 2))) FROM t") == "failed: unsupported_construct"
+    assert postgres_typed_sql(.DuckDb, "SELECT AVG(a) FILTER (WHERE q > (SELECT x FROM s LIMIT 1)) FROM t") == "failed: unsupported_construct"
+    for volatile_call in ["random()", "nextval('s')", "clock_timestamp()"] {
+        assert postgres_typed_sql(.DuckDb, "SELECT CAST($volatile_call AS NUMERIC(10, 2)) / b FROM t").starts_with("failed: ")
+    }
+}
+
+test "pipeline keeps a hundred postgres quotients inside the output budget" {
+    let items: str = "a / b"
+    for _ in 0..99 { items.push(", a / b") }
+    let sql: str = postgres_typed_sql(.DuckDb, "SELECT $items FROM t")
+    assert sql.split("CAST(CAST(a AS DECIMAL(38, 2)) * 100 AS HUGEINT)").len() == 101
+}
+
+test "pipeline averages postgres numerics as an exact sum over count on duckdb" {
+    let plain: str = postgres_average_opens_with("CAST(SUM(q) AS HUGEINT)", "CAST(COUNT(q) AS HUGEINT)")
+    assert postgres_typed_sql(.DuckDb, "SELECT AVG(q) FROM t").starts_with(plain)
+
+    let distinct: str = postgres_average_opens_with("CAST(SUM(DISTINCT q) AS HUGEINT)", "CAST(COUNT(DISTINCT q) AS HUGEINT)")
+    assert postgres_typed_sql(.DuckDb, "SELECT AVG(DISTINCT q) FROM t").starts_with(distinct)
+
+    let filtered: str = postgres_average_opens_with("CAST(SUM(q) FILTER (WHERE p > 1) AS HUGEINT)", "CAST(COUNT(q) FILTER (WHERE p > 1) AS HUGEINT)")
+    assert postgres_typed_sql(.DuckDb, "SELECT AVG(q) FILTER (WHERE p > 1) FROM t").starts_with(filtered)
+
+    let windowed: str = postgres_average_opens_with("CAST(SUM(q) OVER (PARTITION BY p) AS HUGEINT)", "CAST(COUNT(q) OVER (PARTITION BY p) AS HUGEINT)")
+    assert postgres_typed_sql(.DuckDb, "SELECT AVG(q) OVER (PARTITION BY p) FROM t").starts_with(windowed)
+
+    let total: str = "CAST(CAST(SUM(a) FILTER (WHERE q > 0) OVER (PARTITION BY q) AS DECIMAL(38, 2)) * 100 AS HUGEINT) * 100"
+    let rows: str = "CAST(COUNT(a) FILTER (WHERE q > 0) OVER (PARTITION BY q) AS HUGEINT) * 10000"
+    assert postgres_typed_sql(.DuckDb, "SELECT AVG(a) FILTER (WHERE q > 0) OVER (PARTITION BY q) FROM t").starts_with(postgres_average_opens_with(total, rows))
+}
+
+test "pipeline fails closed on postgres numerics whose scale the types do not fix" {
+    let cases: Vec<(str, str)> = [
+        ("u / v", "type_unsupported"),
+        ("a / u", "type_unsupported"),
+        ("AVG(u)", "type_unsupported"),
+        ("a / m", "type_unsupported"),
+        ("(a / b) * (b / a)", "type_unsupported"),
+        ("a / x", "operator_ambiguous"),
+        ("AVG(x)", "operator_ambiguous"),
+        ("a / (SELECT MAX(b) FROM t)", "operator_ambiguous"),
+        ("(a / b) / a", "unsupported_construct"),
+        ("a / b / 7", "unsupported_construct"),
+        ("a / (b / 7)", "unsupported_construct"),
+        ("AVG(a / b)", "unsupported_construct"),
+        ("AVG(AVG(a)) OVER ()", "unsupported_construct"),
+        ("CAST(a / b AS TEXT)", "unsupported_construct"),
+        ("'x' || (a / b)", "unsupported_construct"),
+        ("CAST(COALESCE(a, 0) AS TEXT)", "unsupported_construct"),
+    ]
+    for (text, reason) in cases { assert postgres_typed_sql(.DuckDb, "SELECT $text FROM t") == "failed: $reason" }
+
+    for text in ["ROUND(a / b, 4) / a", "CAST(a / b AS NUMERIC(18, 6)) / a", "COALESCE(a, 0) / b", "SUM(CASE WHEN q = 1 THEN a ELSE 0 END) / SUM(a)", "SUM(g) / 3", "EXTRACT(YEAR FROM d) / 4", "COUNT(*) / SUM(COUNT(*)) OVER ()"] {
+        assert postgres_typed_sql(.DuckDb, "SELECT $text FROM t").starts_with("SELECT LIST_TRANSFORM(")
+    }
+}
+
+test "pipeline fails closed on postgres quotients in duckdb table expressions" {
+    for column in ["c NUMERIC(10, 2) DEFAULT 1.0 / 3", "c NUMERIC(10, 2) CHECK (c / 3 > 1)", "c NUMERIC(10, 2), CHECK (c / 3 > 1)"] {
+        let failed: Outcome = compile(Request.sql("postgres", .DuckDb, "CREATE TABLE s ($column)"))
+        assert failed.status == .FailedClosed
+    }
+    let typed_check: str = postgres_typed_sql(.DuckDb, "CREATE TABLE s (a NUMERIC(10, 2), CHECK (a / 3 > 1))")
+    assert typed_check == "failed: unsupported_construct"
+    assert postgres_typed_sql(.DuckDb, "CREATE TABLE s (a NUMERIC(10, 2) DEFAULT 1.0 / 3)") == "failed: unsupported_construct"
+    assert postgres_typed_sql(.DuckDb, "CREATE TABLE s (q INT DEFAULT 7 / 2)") == "CREATE TABLE s (q INT DEFAULT 7 // 2)"
+}
+
+test "pipeline fails closed on postgres numeric division and avg outside duckdb" {
+    let division: str = "CAST(1 AS NUMERIC(10, 2)) / CAST(3 AS NUMERIC(10, 2))"
+    let plain: str = "CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2))"
+    for target in [bloodglot.dialect.Kind.Snowflake, .Databricks, .Spark, .BigQuery, .Trino] {
+        let div_out: Outcome = compile_expr("postgres", target, division)
+        assert div_out.status == .FailedClosed && div_out.reason_code == .UnsupportedConstruct
+        assert postgres_typed_sql(target, "SELECT a / x FROM t") == "failed: operator_ambiguous"
+        assert postgres_typed_sql(target, "SELECT AVG(a) FROM t") == "failed: unsupported_construct"
+        assert postgres_typed_sql(target, "SELECT AVG(q) OVER (PARTITION BY p) FROM t") == "failed: unsupported_construct"
+        assert postgres_typed_sql(target, "SELECT AVG(x) FROM t") == "failed: operator_ambiguous"
+        assert postgres_typed_sql(target, "SELECT SUM(g) / 3 FROM t") == "failed: unsupported_construct"
+        assert postgres_typed_sql(target, "SELECT a / f, AVG(f) FROM t") == "SELECT a / f, AVG(f) FROM t"
+    }
+    assert compile_expr("duckdb", .DuckDb, plain).sql == plain
+
+    assert compile_expr("postgres", .DuckDb, "7 / 2").sql == "7 // 2"
+    assert postgres_typed_sql(.DuckDb, "SELECT SUM(q) / 3, COUNT(*) / 2 FROM t") == "SELECT SUM(q) // 3, COUNT(*) // 2 FROM t"
+    assert postgres_typed_sql(.DuckDb, "SELECT a / f, AVG(f) FROM t") == "SELECT a / f, AVG(f) FROM t"
+}
+
+priv fn trino_division_sql(source: str, text: str) -> str {
+    let request: Request = Request.sql(source, .Trino, "SELECT $text FROM t")
+    request.column_types = [
+        ColumnType { name: "k", type_sql: "INT" },
+        ColumnType { name: "g", type_sql: "BIGINT" },
+        ColumnType { name: "a", type_sql: "DECIMAL(10, 2)" },
+        ColumnType { name: "b", type_sql: "DECIMAL(10, 2)" },
+        ColumnType { name: "w", type_sql: "DECIMAL(38, 9)" },
+    ]
+    let out: Outcome = compile(request)
+    if out.status == .Compiled { out.sql } else { "failed: ${out.reason_code.as_str()}" }
+}
+
+test "pipeline divides decimals on trino at the scale of the source dialect" {
+    let cases: Vec<(str, str, str)> = [
+        ("duckdb", "a / k", "CAST(a AS DOUBLE) / CAST(k AS DOUBLE)"),
+        ("duckdb", "x / 7.0", "CAST(x AS DOUBLE) / CAST(7.0 AS DOUBLE)"),
+        ("spark", "a / k", "CAST(a AS DECIMAL(10, 2)) / CAST(k AS DECIMAL(10, 0))"),
+        ("databricks", "a / g", "CAST(a AS DECIMAL(10, 2)) / CAST(g AS DECIMAL(20, 0))"),
+        ("databricks", "a / 3", "CAST(a AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(1, 0))"),
+        ("databricks", "SUM(a) / COUNT(*)", "CAST(SUM(a) AS DECIMAL(20, 2)) / CAST(COUNT(*) AS DECIMAL(20, 0))"),
+        ("snowflake", "a / k", "CAST(a AS DECIMAL(38, 8)) / CAST(k AS DECIMAL(19, 0))"),
+        ("snowflake", "k / g", "CAST(k AS DECIMAL(38, 6)) / CAST(g AS DECIMAL(19, 0))"),
+        ("snowflake", "9007199254740993 / 3", "CAST(9007199254740993 AS DECIMAL(38, 6)) / CAST(3 AS DECIMAL(1, 0))"),
+        ("bigquery", "a / b", "CAST(a AS DECIMAL(36, 9)) / CAST(b AS DECIMAL(10, 2))"),
+        ("trino", "a / k", "a / k"),
+        ("tsql", "a / CAST(k AS FLOAT)", "a / CAST(k AS DOUBLE)"),
+        ("postgres", "k / 2", "k / 2"),
+    ]
+    for (source, text, expected) in cases { assert trino_division_sql(source, text) == "SELECT $expected FROM t" }
+}
+
+test "pipeline lowers decimal avg to trino or fails closed" {
+    let cases: Vec<(str, str, str)> = [
+        ("duckdb", "AVG(a)", "AVG(CAST(a AS DOUBLE))"),
+        ("duckdb", "AVG(x)", "AVG(CAST(x AS DOUBLE))"),
+        ("duckdb", "AVG(k)", "AVG(k)"),
+        ("databricks", "AVG(a)", "AVG(CAST(a AS DECIMAL(14, 6)))"),
+        ("spark", "AVG(a) OVER (PARTITION BY k)", "AVG(CAST(a AS DECIMAL(14, 6))) OVER (PARTITION BY k)"),
+        ("databricks", "AVG(a) FILTER (WHERE k > 0)", "AVG(CAST(a AS DECIMAL(14, 6))) FILTER (WHERE k > 0)"),
+        ("snowflake", "AVG(a)", "AVG(CAST(a AS DECIMAL(38, 8)))"),
+        ("snowflake", "AVG(k)", "AVG(CAST(k AS DECIMAL(38, 6)))"),
+        ("bigquery", "AVG(a)", "AVG(CAST(a AS DECIMAL(38, 9)))"),
+        ("trino", "AVG(a)", "AVG(a)"),
+    ]
+    for (source, text, expected) in cases { assert trino_division_sql(source, text) == "SELECT $expected FROM t" }
+
+    for source in ["postgres", "tsql", "oracle", "teradata", "redshift", "db2", "mysql", "hive", "clickhouse", "sqlite", "netezza"] {
+        assert trino_division_sql(source, "AVG(a)") == "failed: unsupported_construct"
+    }
+    for source in ["databricks", "spark", "snowflake", "bigquery", "postgres"] {
+        assert trino_division_sql(source, "AVG(x)") == "failed: operator_ambiguous"
+    }
+    assert trino_division_sql("snowflake", "AVG(w)") == "failed: type_unsupported"
+    assert trino_division_sql("bigquery", "AVG(CAST(a AS DECIMAL(20, 12)))") == "failed: type_unsupported"
+}
+
+test "pipeline applies expression frontend division rules on trino and duckdb" {
+    for lang in ["m_query", "dax", "datastage"] {
+        let trino_out: Outcome = compile_expr(lang, .Trino, "1.5 / 3")
+        assert trino_out.status == .Compiled && trino_out.sql == "CAST(1.5 AS DOUBLE) / CAST(3 AS DOUBLE)"
+        let duck_out: Outcome = compile_expr(lang, .DuckDb, "1.5 / 3")
+        assert duck_out.status == .Compiled && duck_out.sql == "1.5 / 3"
+    }
+    let dax_div: Outcome = compile_expr("dax", .Trino, "DIVIDE(1.5, 3)")
+    assert dax_div.status == .Compiled && dax_div.sql.contains("CAST(1.5 AS DOUBLE) / CAST(3 AS DOUBLE)")
+
+    let m_cur_req: Request = Request.sql("m_query", .Trino, "[a] / 3")
+    m_cur_req.mode = "expr"
+    m_cur_req.column_types = [ColumnType { name: "a", type_sql: "DECIMAL(19, 4)" }]
+    let m_cur: Outcome = compile(m_cur_req)
+    assert m_cur.status == .Compiled && m_cur.sql == "CAST(a AS DOUBLE) / CAST(3 AS DOUBLE)"
+
+    for (lang, expr) in [
+        ("ssis", "(DT_NUMERIC, 10, 2)a / 3"),
+        ("informatica", "TO_DECIMAL(a, 2) / 3"),
+        ("atl", "cast(a, 'decimal(10, 2)') / 3"),
+        ("abap", "DATA lv_p TYPE p LENGTH 8 DECIMALS 2. lv_p = 10. RESULT = lv_p / 3."),
+    ] {
+        for target in [bloodglot.dialect.Kind.Trino, .DuckDb] {
+            let failed: Outcome = compile_expr(lang, target, expr)
+            assert failed.status == .FailedClosed && failed.reason_code == .UnsupportedConstruct
+        }
+    }
+    let ssis_float: Outcome = compile_expr("ssis", .Trino, "(DT_R8)a / 3")
+    assert ssis_float.status == .Compiled
+}
+
+test "pipeline fails closed on decimal division that trino cannot match" {
+    for source in ["postgres", "tsql", "oracle", "teradata", "redshift", "db2", "mysql", "hive", "clickhouse", "sqlite", "netezza"] {
+        assert trino_division_sql(source, "a / k") == "failed: unsupported_construct"
+    }
+    assert trino_division_sql("spark", "a / x") == "failed: operator_ambiguous"
+    assert trino_division_sql("snowflake", "a / x") == "failed: operator_ambiguous"
+    assert trino_division_sql("snowflake", "w / b") == "failed: type_unsupported"
+    assert trino_division_sql("bigquery", "CAST(a AS NUMERIC) / b") == "failed: type_unsupported"
 }
 
 test "pipeline emits collation warnings by default and fails closed with strict_collation" {
@@ -184,18 +451,18 @@ test "pipeline rejects tsql datetimeoffset local clock extraction outside tsql a
 test "pipeline fixes live snowflake number, dateadd, float tie, and listagg semantics" {
     let num_div: Outcome = compile_expr("snowflake", .DuckDb, "CAST(1 AS NUMBER(10, 2)) / CAST(3 AS NUMBER(10, 2))")
     assert num_div.status == .Compiled
-    assert num_div.sql == "CAST(ROUND(CAST(1 AS DECIMAL(10, 2)) / CAST(3 AS DECIMAL(10, 2)), 8) AS DECIMAL(38, 8))"
+    assert num_div.sql.starts_with("LIST_TRANSFORM(LIST_TRANSFORM(") && num_div.sql.contains("* 0.00000001)[1]")
 
     let wide_div: Outcome = compile_expr("snowflake", .DuckDb, "CAST(1 AS NUMBER(20, 4)) / CAST(3 AS NUMBER(10, 2))")
     assert wide_div.status == .Compiled
-    assert wide_div.sql == "CAST(ROUND(CAST(1 AS DECIMAL(20, 4)) / CAST(3 AS DECIMAL(10, 2)), 10) AS DECIMAL(38, 10))"
+    assert wide_div.sql.starts_with("LIST_TRANSFORM(LIST_TRANSFORM(") && wide_div.sql.contains("* 0.0000000001)[1]")
 
     let num_avg: Outcome = compile(Request.sql(
         "snowflake",
         .DuckDb,
         "WITH t AS (SELECT CAST(1 AS NUMBER(10, 2)) AS v) SELECT AVG(v) AS m FROM t"
     ))
-    assert num_avg.status == .Compiled && num_avg.sql.contains("CAST(ROUND(AVG(v), 8) AS DECIMAL(38, 8))")
+    assert num_avg.status == .Compiled && num_avg.sql.contains("LIST_TRANSFORM(LIST_TRANSFORM(") && num_avg.sql.contains("* 0.00000001)[1]")
 
     let bare_num_sf: Outcome = compile_expr("snowflake", .DuckDb, "CAST(x AS NUMBER)")
     assert bare_num_sf.status == .Compiled && bare_num_sf.sql == "CAST(x AS DECIMAL(38, 0))"

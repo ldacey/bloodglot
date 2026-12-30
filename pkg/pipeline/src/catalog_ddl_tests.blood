@@ -245,12 +245,18 @@ test "identity columns warn when the target changes their type or accepts explic
 
 test "ALTER TABLE keeps caller type hints for other tables and drops them for the altered column" {
     let hinted = Request.sql("postgres", .Databricks, "ALTER TABLE a RENAME COLUMN qty TO amount;\nSELECT amount / 2 FROM b;\nSELECT amount / 2 FROM a")
-    hinted.column_types = [ColumnType { name: "qty", type_sql: "INT" }, ColumnType { name: "amount", type_sql: "DECIMAL(10,2)" }]
+    hinted.column_types = [ColumnType { name: "qty", type_sql: "INT" }, ColumnType { name: "amount", type_sql: "DOUBLE PRECISION" }]
     let renamed: Outcome = compile(hinted)
     assert renamed.statements[1].sql == "SELECT amount / 2 FROM b"
     assert renamed.statements[2].sql == "SELECT amount DIV 2 FROM a"
 
-    let dropped_request = Request.sql("postgres", .Databricks, "CREATE TABLE a (id INT, qty INT);\nALTER TABLE a DROP COLUMN qty;\nALTER TABLE a ADD COLUMN qty DECIMAL(10,2);\nSELECT qty / 2 FROM a;\nSELECT qty / 2 FROM b")
+    let decimal_hinted = Request.sql("postgres", .Databricks, "ALTER TABLE a RENAME COLUMN qty TO amount;\nSELECT amount / 2 FROM b;\nSELECT amount / 2 FROM a")
+    decimal_hinted.column_types = [ColumnType { name: "qty", type_sql: "INT" }, ColumnType { name: "amount", type_sql: "DECIMAL(10,2)" }]
+    let decimal_renamed: Outcome = compile(decimal_hinted)
+    assert decimal_renamed.statements[1].status == "failed_closed" && decimal_renamed.statements[1].reason_code == "unsupported_construct"
+    assert decimal_renamed.statements[2].sql == "SELECT amount DIV 2 FROM a"
+
+    let dropped_request = Request.sql("postgres", .Databricks, "CREATE TABLE a (id INT, qty INT);\nALTER TABLE a DROP COLUMN qty;\nALTER TABLE a ADD COLUMN qty DOUBLE PRECISION;\nSELECT qty / 2 FROM a;\nSELECT qty / 2 FROM b")
     dropped_request.column_types = [ColumnType { name: "qty", type_sql: "INT" }]
     let dropped: Outcome = compile(dropped_request)
     assert dropped.statements[3].sql == "SELECT qty / 2 FROM a"

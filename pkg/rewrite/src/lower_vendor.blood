@@ -232,6 +232,7 @@ priv fn lower_vendor_call(
         },
         .MEq | .MNeq => {
             if mapped.len() != 2 { return .Ok(orig_id) }
+            if mixes_text_and_number(ctx, mapped) { return lower_mixed_m_equality(mut store, mut ctx, mapped[0], mapped[1], vop == .MEq, span) }
             let w = 1 + get_weight(ctx.weights, mapped[0]) + get_weight(ctx.weights, mapped[1])
             charge_tree_weight(mut store, w, span)?
             let id = store.push_expr_budgeted(.IsDistinctFrom { left: mapped[0], right: mapped[1], negated: vop == .MEq }, span)?

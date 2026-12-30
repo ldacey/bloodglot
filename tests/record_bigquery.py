@@ -40,6 +40,7 @@ from record_snowflake import (
     prepend_seed_ctes,
 )
 from sqlglot import exp
+from target_forms import FORMS_SECTION, target_vectors
 from test_corpus_truth_vectors import (
     VECTORS,
     JsonValue,
@@ -1099,11 +1100,14 @@ def _normalize_timestamp_for_classify(value: JsonValue) -> JsonValue:
     return value
 
 
-def _record_vectors(client: BigQueryClient) -> dict[str, JsonValue]:
+def _record_vectors(
+    client: BigQueryClient, vectors: list[TruthVector] = VECTORS
+) -> dict[str, JsonValue]:
     """Executes every compiled truth vector in BigQuery ZetaSQL and classifies rows.
 
     Args:
         client: Live BigQuery client.
+        vectors: Truth vectors to run.
     """
     responses = _evaluate_vectors(
         [
@@ -1111,13 +1115,13 @@ def _record_vectors(client: BigQueryClient) -> dict[str, JsonValue]:
                 **_request_payload(vector),
                 "target_dialect": "bigquery",
             }
-            for vector in VECTORS
+            for vector in vectors
         ]
     )
 
     runnable: list[tuple[TruthVector, str, str]] = []
     skipped: dict[str, str] = {}
-    for vector in VECTORS:
+    for vector in vectors:
         key = vector["id"]
         response = responses[key]
         if response["status"] != "compiled":
@@ -1587,6 +1591,7 @@ def _assemble_snapshot(client: BigQueryClient) -> dict[str, JsonValue]:
         "scalar_probes": scalar_probes,
         "query_probes": _record_query_probes(client),
         "vectors": _record_vectors(client),
+        FORMS_SECTION: _record_vectors(client, target_vectors("bigquery")),
         "sqlglot_pairs": _record_sqlglot_pairs(client),
         "tpc_h_rows": _record_tpch_rows(client),
         "tpc_plans": _record_tpc_plans(client),
