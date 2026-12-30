@@ -146,13 +146,13 @@ Any tag outside `0..17` returns `-2`. For `bloodglot_transpile_into` and `bloodg
 | `bloodglot_eval_json_into` | `< -1000` | Output buffer `out_len` is too small. Compute `needed = (size_t)(-rc - 1000)`, allocate at least `needed` bytes, and retry. |
 | `bloodglot_eval_ipc_into` | `>= 0` | Arrow IPC stream byte count written to `out_ptr`. |
 | `bloodglot_eval_ipc_into` | `-1` | Input Arrow IPC stream is malformed or missing a `text` or `expression` column, or a dialect or table name slice is invalid UTF-8. |
-| `bloodglot_eval_ipc_into` | `-2` | Unrecognized or source-only `default_target_dialect` (must be `databricks`, `duckdb`, `spark`, or `snowflake`) or unknown `table_name` (valid tables: `""` / `"outcomes"`, `"outputs"`, `"statements"`, `"stages"`, `"diagnostics"`). |
+| `bloodglot_eval_ipc_into` | `-2` | Unrecognized or source-only `default_target_dialect` (must be `databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, or `bigquery`) or unknown `table_name` (valid tables: `""` / `"outcomes"`, `"outputs"`, `"statements"`, `"stages"`, `"diagnostics"`). |
 | `bloodglot_eval_ipc_into` | `< -1000` | Output buffer `out_len` is too small. Required length is `needed = (size_t)(-rc - 1000)`. |
 | `bloodglot_transpile_into` / `bloodglot_fingerprint_into` | `>= 0` | UTF-8 SQL or 64-byte hex SHA-256 digest length written to `out_ptr` when `blood_last_trap_code() == 0`. |
 | `bloodglot_transpile_into` / `bloodglot_fingerprint_into` | `-1` | Input slice failed UTF-8 validation or compilation returned `FailedClosed`. |
-| `bloodglot_transpile_into` / `bloodglot_fingerprint_into` | `-2` | Unknown `source_dialect_tag`, or unknown or source-only (`4..17`) `target_dialect_tag`. |
+| `bloodglot_transpile_into` / `bloodglot_fingerprint_into` | `-2` | Unknown `source_dialect_tag`, or unknown or source-only (`4..7` or `11..17`) `target_dialect_tag`. |
 | `bloodglot_transpile_into` / `bloodglot_fingerprint_into` | `< -1000` | Output buffer is too small. Required length is `needed = (size_t)(-rc - 1000)`. |
-| `bloodglot_transpile_sql` / `bloodglot_fingerprint_len` | `>= 0`, `-1`, `-2` | Byte length of emitted SQL or 64-byte digest without copying into an output buffer, `-1` on invalid UTF-8 or compile failure, or `-2` on invalid dialect tag or source-only `target_dialect_tag` (`4..17`). |
+| `bloodglot_transpile_sql` / `bloodglot_fingerprint_len` | `>= 0`, `-1`, `-2` | Byte length of emitted SQL or 64-byte digest without copying into an output buffer, `-1` on invalid UTF-8 or compile failure, or `-2` on invalid dialect tag or source-only `target_dialect_tag` (`4..7` or `11..17`). |
 
 A caller may also pass `(NULL, 0)` as the output buffer to probe the required byte count before allocating. For example, transpiling `SELECT TOP (5) ISNULL(a, 0) FROM t` from tag `4` (`tsql`) to tag `0` (`duckdb`) with `(NULL, 0)` returns `-1036`, indicating that `36` bytes are required.
 
@@ -330,7 +330,7 @@ node -e 'const fs = require("node:fs"); const mod = new WebAssembly.Module(fs.re
 
 ### Exports
 
-The module exports one linear memory (`17` initial 64 KiB pages, unbounded growth) and 10 functions:
+The module exports one linear memory (`17` initial 64 KiB pages, unbounded growth) and 11 functions:
 
 | Export Name | Kind | Wasm Signature | Role |
 |---|---|---|---|
@@ -352,7 +352,7 @@ The module exports one linear memory (`17` initial 64 KiB pages, unbounded growt
 1. **Initialize once**: Instantiate `build/bloodglot.wasm` with `{}` and call `exports.__wasm_call_ctors()` once before any allocation or evaluation call.
 2. **Allocate disjoint buffers**: Allocate an input buffer with `blood_alloc(inputCapacity, 1)` and a separate output buffer with `blood_alloc(outputCapacity, 1)`. Never pass overlapping pointers into any `*_into` function, because aliased pointers trap in WebAssembly with `WebAssembly.RuntimeError: unreachable` and write trap code `9` into the `Int32` word at `__blood_last_trap_ptr()`.
 3. **Always construct fresh typed-array views**: Any `blood_alloc` or evaluation call can grow `exports.memory`, which detaches previous `ArrayBuffer` references in JavaScript. Always construct `new Uint8Array(exports.memory.buffer, ptr, len)` immediately before copying input bytes or decoding output bytes.
-4. **Handle `BigInt` return codes**: Because `bloodglot_eval_json_into`, `bloodglot_transpile_into`, and `bloodglot_fingerprint_into` return `i64`, JavaScript receives a `BigInt`. When `written < -1000n`, compute `const needed = Number(-written - 1000n)`, free the undersized output buffer with `blood_free(outputPtr, outputCapacity)`, allocate `blood_alloc(needed, 1)`, and retry.
+4. **Handle `BigInt` return codes**: Because `bloodglot_eval_json_into`, `bloodglot_eval_ipc_into`, `bloodglot_transpile_into`, and `bloodglot_fingerprint_into` return `i64`, JavaScript receives a `BigInt`. When `written < -1000n`, compute `const needed = Number(-written - 1000n)`, free the undersized output buffer with `blood_free(outputPtr, outputCapacity)`, allocate `blood_alloc(needed, 1)`, and retry.
 5. **Reuse buffers across calls**: Hold persistent input and output buffers on a wrapper object and reallocate only when a request or response exceeds the current capacity. Calling `blood_free` on old buffers before reallocation and on disposal prevents linear memory growth across repeated calls.
 
 ### TypeScript Types
@@ -368,6 +368,16 @@ export interface BloodglotWasmExports extends WebAssembly.Exports {
   bloodglot_eval_json_into(
     requestPtr: number,
     requestLen: number,
+    outPtr: number,
+    outLen: number
+  ): bigint;
+  bloodglot_eval_ipc_into(
+    requestIpcPtr: number,
+    requestIpcLen: number,
+    defaultTargetDialectPtr: number,
+    defaultTargetDialectLen: number,
+    tableNamePtr: number,
+    tableNameLen: number,
     outPtr: number,
     outLen: number
   ): bigint;
@@ -743,7 +753,7 @@ class BloodglotClient:
         Args:
             source_sql: Input SQL statement text.
             source_dialect_tag: Integer tag of the source SQL dialect (0..17).
-            target_dialect_tag: Integer tag of a target SQL dialect (0..3).
+            target_dialect_tag: Integer tag of a verified target SQL dialect (0..3 or 8..10).
         """
         if self._closed:
             raise RuntimeError("BloodglotClient is closed")

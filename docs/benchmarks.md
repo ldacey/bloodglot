@@ -10,13 +10,13 @@ Median elapsed time per iteration in milliseconds (lower is better). Speedups co
 
 | Workload | Queries | `bloodglot` (C library) | `bloodglot` (CLI batch) | `sqlglot[c]` | `sqlglot` (Python) | vs `sqlglot[c]` | vs `sqlglot` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cross-Dialect SQL Pairs | 2,962 | 29.99 ms | 19.12 ms | 126.06 ms | 398.35 ms | 6.59x | 20.84x |
-| TPC-H Transpilation (`22 x 3`) | 66 | 2.87 ms | 3.43 ms | 17.97 ms | 49.60 ms | 6.26x | 17.27x |
-| TPC-DS Transpilation (`98 x 3`) | 294 | 29.60 ms | 31.46 ms | 167.25 ms | 499.67 ms | 5.65x | 16.88x |
-| TPC-H Column Lineage (76 outputs) | 22 | 1.39 ms | 1.82 ms | 32.06 ms | 58.19 ms | 23.05x | 41.84x |
-| AST Fingerprinting (TPC-H + TPC-DS) | 121 | 11.95 ms | 12.88 ms | 56.43 ms | 171.98 ms | 4.72x | 14.39x |
+| Cross-Dialect SQL Pairs | 5,916 | 56.00 ms | 38.36 ms | 247.06 ms | 953.42 ms | 6.44x | 24.86x |
+| TPC-H Transpilation (`22 x 3`) | 66 | 3.08 ms | 3.51 ms | 18.68 ms | 52.86 ms | 6.06x | 17.16x |
+| TPC-DS Transpilation (`98 x 3`) | 294 | 32.44 ms | 32.36 ms | 164.12 ms | 505.00 ms | 5.07x | 15.61x |
+| TPC-H Column Lineage (76 outputs) | 22 | 1.40 ms | 1.88 ms | 33.23 ms | 60.44 ms | 23.67x | 43.05x |
+| AST Fingerprinting (TPC-H + TPC-DS) | 121 | 13.07 ms | 13.56 ms | 57.54 ms | 176.82 ms | 4.40x | 13.53x |
 
-On 2,962 small queries (`Cross-Dialect SQL Pairs`), CLI batch (`19.12 ms`, `154,941` queries/s) beats per-query C library calls (`29.99 ms`, `98,783` queries/s) because sending one Arrow IPC buffer avoids 2,962 Python `ctypes` calls and UTF-8 string round-trips. On fewer, larger queries (TPC-H, TPC-DS, lineage, and fingerprinting), calling `libbloodglot.so` in-process avoids subprocess startup and is fastest.
+On 5,916 small queries (`Cross-Dialect SQL Pairs`), CLI batch (`38.36 ms`, `154,235` queries/s) beats per-query C library calls (`56.00 ms`, `105,649` queries/s) because sending one Arrow IPC buffer avoids 5,916 Python `ctypes` calls and UTF-8 string round-trips. On fewer, larger queries (TPC-H, lineage, and fingerprinting), calling `libbloodglot.so` in-process avoids subprocess startup and is fastest.
 
 ## Cold Start
 
@@ -24,12 +24,12 @@ Fresh child-process startup through completion of one `duckdb` to `databricks` q
 
 | Runtime | Median (ms) | Speedup vs `sqlglot[c]` | Speedup vs `sqlglot` |
 | --- | ---: | ---: | ---: |
-| `bloodglot` CLI (`transpile`) | 0.41 | 163.23x | 174.95x |
-| `bloodglot` C library (fresh Python + `ctypes`) | 7.61 | 8.84x | 9.48x |
-| `sqlglot[c]` (fresh Python + `import sqlglot`) | 67.25 | 1.00x | 1.07x |
-| `sqlglot` (fresh Python + `import sqlglot`) | 72.08 | 0.93x | 1.00x |
+| `bloodglot` CLI (`transpile`) | 0.44 | 156.87x | 171.40x |
+| `bloodglot` C library (fresh Python + `ctypes`) | 7.69 | 8.87x | 9.69x |
+| `sqlglot[c]` (fresh Python + `import sqlglot`) | 68.24 | 1.00x | 1.09x |
+| `sqlglot` (fresh Python + `import sqlglot`) | 74.56 | 0.92x | 1.00x |
 
-`bloodglot --help` alone completes in `0.32 ms`.
+`bloodglot --help` alone completes in `0.34 ms`.
 
 ## Peak Memory
 
@@ -37,10 +37,10 @@ Peak resident set size in an isolated child process running all 294 TPC-DS trans
 
 | Runtime | Peak RSS (MiB) | Batch Time (ms) | Notes |
 | --- | ---: | ---: | --- |
-| `bloodglot` (C library) | 29.11 | 31.17 | Reuses one caller buffer, one query at a time |
-| `bloodglot` (CLI batch) | 78.79 | 28.76 | Buffers all 294 outcomes to emit one Arrow `RecordBatch` |
-| `sqlglot[c]` | 79.49 | 193.48 | Compiled `mypyc` C extensions |
-| `sqlglot` (Python) | 48.43 | 527.50 | Pure Python |
+| `bloodglot` (C library) | 30.58 | 35.25 | Reuses one caller buffer, one query at a time |
+| `bloodglot` (CLI batch) | 88.36 | 37.13 | Buffers all 294 outcomes to emit one Arrow `RecordBatch` |
+| `sqlglot[c]` | 79.53 | 206.61 | Compiled `mypyc` C extensions |
+| `sqlglot` (Python) | 48.41 | 542.07 | Pure Python |
 
 Streaming line-by-line `bloodglot batch` JSONL drops each row immediately after writing its line rather than holding the entire Arrow `RecordBatch` in memory.
 
@@ -50,9 +50,9 @@ The single `bloodglot` compiler core builds into three independent targets. You 
 
 | Target or Package | Size (MiB) | Size (Bytes) | Notes |
 | --- | ---: | ---: | --- |
-| `bloodglot` CLI (`bloodglot`) | 2.96 | 3,103,728 | Standalone native binary (`--release --opt 3 --lto thin`) |
-| `bloodglot` C library (`libbloodglot.so`) | 2.94 | 3,083,616 | Shared library linking only `libc.so.6` (`bloodglot.h` is 2,577 bytes) |
-| `bloodglot` WebAssembly (`bloodglot.wasm`) | 2.71 | 2,844,990 | Freestanding `wasm32-unknown-unknown` module, zero host imports |
+| `bloodglot` CLI (`bloodglot`) | 4.28 | 4,486,256 | Standalone native binary (`--release --opt 3 --lto thin`) |
+| `bloodglot` C library (`libbloodglot.so`) | 4.15 | 4,349,176 | Shared library linking only `libc.so.6` (`bloodglot.h` is 2,577 bytes) |
+| `bloodglot` WebAssembly (`bloodglot.wasm`) | 3.90 | 4,085,758 | Freestanding `wasm32-unknown-unknown` module, zero host imports |
 | `sqlglot` (pure Python) | 3.31 | 3,471,708 | Installed `site-packages` files (excludes Python runtime) |
 | `sqlglot[c]` (`sqlglot` + `sqlglotc`) | 61.08 | 64,049,618 | Compiled `mypyc` `.so` extensions (excludes Python runtime) |
 
@@ -68,7 +68,7 @@ The single `bloodglot` compiler core builds into three independent targets. You 
 | Secret isolation | Tracks `secret_params` with `Secrecy.Secret` and emits `SECRET('<name>')` placeholders so credential values never appear in SQL or diagnostics | Not built into the parser or emitter |
 | Safety budgets | Hard `1 MiB` input cap, depth ceiling `256`, parser step budget `16 * tokens + 256`, and rewrite `OutputBudget` `64 * input_nodes + 1024` | Unbounded Python recursion and memory growth on deeply nested SQL |
 | AST rewriting and optimization | Bounded lowering passes for semantic preservation across targets with a fixed JSON, Arrow IPC, and C-ABI surface | Python AST manipulation API (`exp.*`, `.transform()`, `optimizer.optimize`, custom rules, `sqlglot.diff`, SQL executor) |
-| Deployment targets | ~3 MiB native CLI, C11 shared library (`libc`-only), or freestanding WebAssembly module | Python wheel (`pip` / `uv`), optional 61.08 MiB `mypyc` compiled extension wheel (`sqlglot[c]`) |
+| Deployment targets | ~4 MiB native CLI, C11 shared library (`libc`-only), or freestanding WebAssembly module | Python wheel (`pip` / `uv`), optional 61.08 MiB `mypyc` compiled extension wheel (`sqlglot[c]`) |
 
 - **`bloodglot`** fits batch migrations targeting Databricks, DuckDB, Spark, Snowflake, PostgreSQL, Trino, or BigQuery where ambiguous or unmapped constructs must stop with a reason code instead of emitting approximate SQL, legacy ETL and BI expression translation, single-pass column lineage, sub-millisecond CLI startup, and C11 or WebAssembly embedding.
 - **`sqlglot` and `sqlglot[c]`** fit broad bidirectional parsing across 31+ SQL dialects (including administrative DDL and procedural commands), Python AST manipulation (`exp.*`, `.transform()`, custom optimizer rules), and structural SQL diffing (`sqlglot.diff`).
@@ -85,7 +85,7 @@ The single `bloodglot` compiler core builds into three independent targets. You 
 ### Workloads and Harness Rules
 
 - **Identical query sets**: Every workload filters to queries that compile cleanly across all four runners, so every runner executes the exact same query count per iteration.
-- **Cross-Dialect SQL Pairs (2,962)**: Unique source statements from `corpus/sql/sqlglot/sql_pairs.jsonl` transpiled to each distinct Tier 1 target (`duckdb`, `databricks`, `snowflake`, `spark`). The C library calls `bloodglot_transpile_into` once per pair, the CLI batch runner streams all 2,962 pairs in one Arrow IPC batch, and `sqlglot` calls `sqlglot.transpile(sql, read=source, write=target)[0]`.
+- **Cross-Dialect SQL Pairs (5,916)**: Unique source statements from `corpus/sql/sqlglot/sql_pairs.jsonl` transpiled to each distinct Tier 1 target (`duckdb`, `databricks`, `snowflake`, `spark`, `postgres`, `trino`, `bigquery`). The C library calls `bloodglot_transpile_into` once per pair, the CLI batch runner streams all 5,916 pairs in one Arrow IPC batch, and `sqlglot` calls `sqlglot.transpile(sql, read=source, write=target)[0]`.
 - **TPC-H (66) and TPC-DS (294)**: All 22 TPC-H queries (`corpus/sql/sqlglot/fixtures/optimizer/tpc-h/tpc-h.sql`) and 98 TPC-DS queries (`corpus/sql/sqlglot/fixtures/optimizer/tpc-ds/tpc-ds.sql`) transpiled from `duckdb` to `databricks`, `snowflake`, and `spark`.
 - **TPC-H Column Lineage (22 queries, 76 outputs)**: Schema-bound base-table column provenance using `tests/tpc_schemas.json`. `bloodglot` evaluates an Arrow IPC request batch (`bloodglot_eval_ipc_into` or `batch --ipc --table outputs`) and returns the 76-row flat `outputs` Arrow table, while `sqlglot` runs `parse_one`, `qualify(..., schema=...)`, `build_scope(tree)`, and `lineage(..., copy=False)` per output column.
 - **AST Fingerprinting (121)**: 64-character SHA-256 structural digest across all 22 TPC-H and 99 TPC-DS queries (`bloodglot_fingerprint_into` or `batch --ipc` versus `sqlglot.parse_one(...).sql(...)` + `hashlib.sha256`).

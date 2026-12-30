@@ -46,7 +46,7 @@ Preserve the strict downward dependency graph. Higher layers may import lower la
 
 ## Verification
 
-- Run native `blood` commands (`blood check`, `blood lint --dead`, `blood test`, `blood test --fuzz 5s`) during development, and run `just check` before considering any change finished. The `just check` gate runs `blood check`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just corpus-verify`, `just coverage-check`, and `just pytest`.
+- Run native `blood` commands (`blood check`, `blood lint`, `blood lint --dead`, `blood test`, `blood test --fuzz 5s`) during development, and run `just check` before considering any change finished. The `just check` gate runs `blood check`, `blood lint`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just cli`, `just corpus-verify`, `just coverage-check`, and `just pytest`.
 - Differential tests against reference engines (`sqlglot[c]`, DuckDB live execution, PySpark via `just pytest-spark`, independent vendor reference evaluators in `tests/`, and recorded Databricks, Snowflake, PostgreSQL, Trino, and ZetaSQL BigQuery snapshots) verify AST parsing, lineage, and value semantics outside the compiler.
 - Never store client company names, client paths, report IDs, or client object names anywhere in this repository.
 

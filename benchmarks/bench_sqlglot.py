@@ -31,7 +31,15 @@ TPC_FIXTURES_DIR = CORPUS_DIR / "sql" / "sqlglot" / "fixtures" / "optimizer"
 TPC_SCHEMAS_PATH = REPO_ROOT / "tests" / "tpc_schemas.json"
 DEFAULT_OUTPUT_PATH = BUILD_DIR / "bench_sqlglot.json"
 
-TIER1_TARGETS = ("duckdb", "databricks", "snowflake", "spark")
+TIER1_TARGETS = (
+    "duckdb",
+    "databricks",
+    "snowflake",
+    "spark",
+    "postgres",
+    "trino",
+    "bigquery",
+)
 TPC_TARGETS = ("databricks", "snowflake", "spark")
 COLD_START_QUERY = (
     "SELECT o.order_id, COALESCE(o.discount, 0) AS discount "
@@ -1359,12 +1367,22 @@ def format_report_text(report: dict[str, object]) -> str:
     )
     lines.append("")
 
+    dataset_counts = report["dataset_counts"]
+    assert isinstance(dataset_counts, dict)
+    tpch_count = dataset_counts["tpch_queries"]
+    tpcds_count = dataset_counts["tpcds_queries"]
+    fp_count = dataset_counts["fingerprint_queries"]
+    tpc_target_count = len(TPC_TARGETS)
+
     workload_labels = (
         ("cross_dialect_sql_pairs", "1. Cross-Dialect SQL Pairs"),
-        ("tpch_transpile", "2. TPC-H Transpilation (22 x 3)"),
-        ("tpcds_transpile", "3. TPC-DS Transpilation (98 x 3)"),
-        ("tpch_schema_lineage", "4. TPC-H Schema-Bound Lineage (22 queries, 76 outputs)"),
-        ("tpc_fingerprint", "5. Canonical AST Fingerprinting (121 TPC queries)"),
+        ("tpch_transpile", f"2. TPC-H Transpilation ({tpch_count} x {tpc_target_count})"),
+        ("tpcds_transpile", f"3. TPC-DS Transpilation ({tpcds_count} x {tpc_target_count})"),
+        (
+            "tpch_schema_lineage",
+            f"4. TPC-H Schema-Bound Lineage ({tpch_count} queries, {dataset_counts['tpch_lineage_outputs']} outputs)",
+        ),
+        ("tpc_fingerprint", f"5. Canonical AST Fingerprinting ({fp_count} TPC queries)"),
     )
     workloads = report["workloads"]
     assert isinstance(workloads, dict)
@@ -1402,7 +1420,9 @@ def format_report_text(report: dict[str, object]) -> str:
 
     peak_rss = report["tpcds_peak_rss"]
     assert isinstance(peak_rss, dict)
-    lines.append("=== 6b. Peak RSS (TPC-DS 294 Compilations) ===")
+    lines.append(
+        f"=== 6b. Peak RSS (TPC-DS {dataset_counts['tpcds_compilations']} Compilations) ==="
+    )
     for name, stats in peak_rss.items():
         assert isinstance(stats, dict)
         lines.append(

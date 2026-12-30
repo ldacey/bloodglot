@@ -137,11 +137,11 @@ Measured against pure-Python `sqlglot` (`30.41.0`) and `mypyc`-compiled `sqlglot
 
 | Workload | Queries | `bloodglot` (C library) | `bloodglot` (CLI batch) | `sqlglot[c]` | `sqlglot` (Python) |
 |---|---:|---:|---:|---:|---:|
-| Cross-Dialect SQL Pairs | 2,962 | 29.99 ms | 19.12 ms | 126.06 ms | 398.35 ms |
-| TPC-H Transpilation (`22 x 3`) | 66 | 2.87 ms | 3.43 ms | 17.97 ms | 49.60 ms |
-| TPC-DS Transpilation (`98 x 3`) | 294 | 29.60 ms | 31.46 ms | 167.25 ms | 499.67 ms |
-| TPC-H Column Lineage (76 outputs) | 22 | 1.39 ms | 1.82 ms | 32.06 ms | 58.19 ms |
-| AST Fingerprinting (TPC-H + TPC-DS) | 121 | 11.95 ms | 12.88 ms | 56.43 ms | 171.98 ms |
+| Cross-Dialect SQL Pairs | 5,916 | 56.00 ms | 38.36 ms | 247.06 ms | 953.42 ms |
+| TPC-H Transpilation (`22 x 3`) | 66 | 3.08 ms | 3.51 ms | 18.68 ms | 52.86 ms |
+| TPC-DS Transpilation (`98 x 3`) | 294 | 32.44 ms | 32.36 ms | 164.12 ms | 505.00 ms |
+| TPC-H Column Lineage (76 outputs) | 22 | 1.40 ms | 1.88 ms | 33.23 ms | 60.44 ms |
+| AST Fingerprinting (TPC-H + TPC-DS) | 121 | 13.07 ms | 13.56 ms | 57.54 ms | 176.82 ms |
 
 Cold-start latency, memory usage, binary sizes, and trade-offs (including when `sqlglot` is the better choice) are in [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -153,7 +153,7 @@ The `corpus/` directory holds 6,417 committed files from 49 open-source reposito
 
 ## Build from Source
 
-Building from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.26`), Clang 16 or newer, and `just` (plus optional `uv` to run the external Python test suites and benchmarks):
+Building from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.26`), Clang 16 or newer, and `just` (plus `uv` and Node.js with `npm` to run the external test suites and benchmarks):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh

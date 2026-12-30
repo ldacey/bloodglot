@@ -12,7 +12,7 @@ just check
 
 | Tier | Command | Requirements |
 | --- | --- | --- |
-| Typecheck and lint | `blood check && blood lint --dead` | Blood `v0.0.26` (`blood-lint.json` enforces zero findings and zero dead definitions) |
+| Typecheck and lint | `blood check && blood lint && blood lint --dead` | Blood `v0.0.26` (`blood-lint.json` enforces zero findings and zero dead definitions) |
 | Unit and property | `blood test` (`blood test --fuzz 5s` for fuzz sweeps) | Blood `v0.0.26` |
 | Freestanding Wasm | `just wasm` | Clang 16+ (`wasm32-unknown-unknown`, zero host imports) |
 | Native targets | `just cabi && just cli` | Clang 16+ |

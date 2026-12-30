@@ -80,12 +80,12 @@ Tier 2: Source-Only SQL Dialects (source_only; modes: stmt, expr)
 
 Tier 3: Source-Only Legacy Expression Frontends (source_only; modes: expr)
   datastage  aliases: datastage, ds
-  m_query  aliases: m_query, m, powerquery
+  m_query  aliases: m_query, m, powerquery, power_query_m  [modes: expr, stmt]
   atl  aliases: atl, bods
   informatica  aliases: informatica, infa, powercenter
   ssis  aliases: ssis, dtsx
   dax  aliases: dax, powerbi_dax
-  abap  aliases: abap, bw_abap, abap_routine
+  abap  aliases: abap, bw_abap, abap_routine  [modes: expr, stmt]
 ```
 
 ## Examples
@@ -399,6 +399,17 @@ Both commands print the same digest:
 967e757dccdbca43bec93895e9118a98ff6260e34d8b972958222ea5271e8cb9
 ```
 
+### File Input (`-f`) and Directory Scanning (`--dir`)
+
+Pass `-f` / `--file` to `transpile`, `lineage`, or `fingerprint` to compile a `.sql`, `.pq`, `.m`, `.dax`, or `.abap` file from disk (inferring source language and `stmt` or `expr` mode automatically when `--from` is omitted, or reading `stdin` with `-f -`). Pass `-f`, `--dir`, or positional paths to `bloodglot batch` to scan directories recursively in deterministic lexicographic order into JSON Lines or Arrow IPC (`--ipc`):
+
+```sh
+bloodglot transpile --from tsql --to databricks -f queries/orders.sql
+bloodglot lineage -f etl/transform.pq --to duckdb
+bloodglot batch --from tsql --to databricks --dir queries/
+bloodglot batch --ipc --from tsql --to databricks --table outcomes --dir queries/ > outcomes.ipc
+```
+
 ### Batch Evaluation (`batch`)
 
 `bloodglot batch` reads newline-delimited JSON requests from `stdin` and writes one JSON response line per request to `stdout` (or to `--out <path>`). One process can evaluate mixed SQL dialects, legacy expression languages, `secret_params`, `needs_stage` lookups, and `failed_closed` diagnostics without spawning a subprocess per query:
@@ -430,7 +441,7 @@ bloodglot batch --ipc --to databricks --table outcomes < catalog/expressions.ipc
 
 ## Building from Source
 
-Building `bloodglot` from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.26`), Clang 16 or newer, and `just` (plus optional `uv` to run the external Python test suites, coverage checks, and benchmarks):
+Building `bloodglot` from source requires [Blood](https://github.com/anomalyco/blood/releases) (`v0.0.26`), Clang 16 or newer, and `just` (plus `uv` and Node.js with `npm` to run the external Python differential test suites, `@abaplint/core` oracle, coverage checks, and benchmarks):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
@@ -443,7 +454,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 | `just release` | `build/` | Builds optimized CLI, C11 shared library and header, and WebAssembly module. |
 | `just dist` | `build/dist/bloodglot-<target>.tar.gz` | Packages the stripped release CLI, shared library, header, WebAssembly module, `LICENSE`, and `README.md`. |
 | `just cli` / `just cabi` / `just wasm` | `build/` | Builds an individual target during development. |
-| `just check` | Full offline gate | Runs `blood check`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just corpus-verify`, `just coverage-check`, and `just pytest`. |
+| `just check` | Full offline gate | Runs `blood check`, `blood lint`, `blood lint --dead`, `blood test`, `just wasm`, `just cabi`, `just cli`, `just corpus-verify`, `just coverage-check`, and `just pytest`. |
 | `just coverage` | `docs/coverage.md` | Measures corpus compilation rates and updates `docs/coverage.md`. |
 | `just bench` | `build/bench_sqlglot.json` | Builds release artifacts and benchmarks against `sqlglot` and `sqlglot[c]`. |
 
