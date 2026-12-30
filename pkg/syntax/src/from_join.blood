@@ -22,11 +22,20 @@ priv fn parse_relation_alias(
     }
     let cand_tok = peek(state, tokens)
     let cand_upper = token_upper(source, cand_tok)
-    let next_upper = token_upper(source, peek_offset(state, tokens, 1))
+    let next_tok = peek_offset(state, tokens, 1)
+    let next_upper = token_upper(source, next_tok)
     if state.spec.kind == .ClickHouse && cand_tok.kind == .Ident
         && (cand_upper == "FINAL" || cand_upper == "PREWHERE" || cand_upper == "SETTINGS" || cand_upper == "FORMAT") {
         fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "ClickHouse table or query modifier is not yet modeled")
         return .None
+    }
+    if cand_tok.kind == .Ident && next_tok.kind == .LParen {
+        let is_time_travel = (state.spec.kind == .Snowflake || state.spec.kind == .DuckDb) && (cand_upper == "AT" || cand_upper == "BEFORE")
+        let is_sample = (state.spec.kind == .Snowflake || state.spec.kind == .Oracle || state.spec.kind == .ClickHouse) && cand_upper == "SAMPLE"
+        if is_time_travel || is_sample {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "time-travel or SAMPLE table clause is not yet modeled")
+            return .None
+        }
     }
     if cand_tok.kind == .Ident && is_unsupported_join_modifier(cand_upper) && is_join_start_keyword(next_upper) {
         fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported JOIN modifier is not yet modeled")
@@ -62,6 +71,52 @@ priv fn parse_derived_table(
     parse_column_aliases(mut state, mut store, source, tokens, scan, !alias.is_none())
 }
 
+/// Attaches a DuckDB leading colon alias onto a parsed FROM relation node.
+priv fn attach_leading_relation_alias(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    tokens: Token.SoA,
+    rel: bloodglot.ir.RelId,
+    alias: bloodglot.ir.SymId,
+    alias_quoted: bool,
+    start: u32,
+) -> Option<bloodglot.ir.RelId> {
+    let span = span_from(state, tokens, start)
+    match store.rel_at(rel) {
+        .Some(.TableScan { spec_idx }) => {
+            let .Some(scan) = store.table_scan_at(spec_idx) else { return .None }
+            if !scan.alias.is_none() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate table alias")
+                return .None
+            }
+            scan.alias = alias
+            scan.alias_quoted = alias_quoted
+            .Some(store.push_table_scan(scan, span))
+        },
+        .Some(.SubqueryScan { rel: inner, alias: existing, lateral, .. }) => {
+            if !existing.is_none() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate derived table alias")
+                return .None
+            }
+            .Some(store.push_rel(.SubqueryScan { rel: inner, alias, alias_quoted, lateral }, span))
+        },
+        .Some(.TableFunction { spec_idx }) => {
+            let .Some(called) = store.table_function_at(spec_idx) else { return .None }
+            if !called.function.alias.is_none() {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "duplicate table function alias")
+                return .None
+            }
+            called.function.alias = alias
+            called.function.alias_quoted = alias_quoted
+            .Some(store.push_table_function(called, span))
+        },
+        _ => {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "cannot attach leading alias to this relation")
+            .None
+        },
+    }
+}
+
 /// Parses a FROM table reference, derived subquery, bare VALUES table, or table function.
 priv fn parse_table_ref(
     mut state: State,
@@ -72,6 +127,15 @@ priv fn parse_table_ref(
 ) -> Option<bloodglot.ir.RelId> {
     if !check_depth(mut state, tokens, depth) { return .None }
     let start_tok = peek(state, tokens)
+    if state.spec.kind == .DuckDb && (start_tok.kind == .Ident || start_tok.kind == .QuotedIdent) {
+        let colon_kind = peek_offset(state, tokens, 1).kind
+        if (colon_kind == .Colon || colon_kind == .ParamColon) && (start_tok.kind == .QuotedIdent || !is_reserved_keyword(token_upper(source, start_tok))) {
+            let .Some((alias_sym, alias_quoted, _)) = parse_ident_sym(mut state, mut store, source, tokens, false) else { return .None }
+            let _ = consume_colon(mut state, tokens)
+            let .Some(inner_rel) = parse_table_ref(mut state, mut store, source, tokens, depth + 1) else { return .None }
+            return attach_leading_relation_alias(mut state, mut store, tokens, inner_rel, alias_sym, alias_quoted, start_tok.start)
+        }
+    }
     if is_table_function_start(source, start_tok, peek_offset(state, tokens, 1)) {
         return parse_prefixed_table_function(mut state, mut store, source, tokens, depth)
     }
@@ -433,6 +497,14 @@ priv fn parse_grouping_element(
     parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1)
 }
 
+/// Reports whether an uppercase keyword is an unmodeled hint or modifier inside a JOIN sequence.
+priv fn is_unsupported_inner_join_word(upper: view str) -> bool {
+    match upper {
+        "HASH" | "LOOP" | "REMOTE" | "MERGE" | "DIRECTED" | "ARRAY" | "ANY" | "ASOF" | "ALL" | "APPLY" => true,
+        _ => false,
+    }
+}
+
 /// Consumes a JOIN keyword sequence (INNER/LEFT/RIGHT/FULL/CROSS/SEMI/ANTI JOIN).
 priv fn parse_join_keyword(mut state: State, source: [u8], tokens: Token.SoA, look: Token) -> Option<bloodglot.ir.JoinKind> {
     if token_is_keyword(source, look, "JOIN") {
@@ -443,8 +515,13 @@ priv fn parse_join_keyword(mut state: State, source: [u8], tokens: Token.SoA, lo
         || token_is_keyword(source, look, "INNER") || token_is_keyword(source, look, "CROSS") {
         let word = token_upper(source, look)
         state.cursor += 1
-        if !token_is_keyword(source, peek(state, tokens), "JOIN") {
-            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected JOIN after $word")
+        let next = peek(state, tokens)
+        if !token_is_keyword(source, next, "JOIN") {
+            if next.kind == .Ident && is_unsupported_inner_join_word(token_upper(source, next)) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported JOIN hint or APPLY modifier is not yet modeled")
+            } else {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected JOIN after $word")
+            }
             return .None
         }
         state.cursor += 1
@@ -460,16 +537,26 @@ priv fn parse_join_keyword(mut state: State, source: [u8], tokens: Token.SoA, lo
         if token_is_keyword(source, peek(state, tokens), "SEMI") || token_is_keyword(source, peek(state, tokens), "ANTI") {
             let sub = token_upper(source, peek(state, tokens))
             state.cursor += 1
-            if !token_is_keyword(source, peek(state, tokens), "JOIN") {
-                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected JOIN after LEFT $sub")
+            let after_sub = peek(state, tokens)
+            if !token_is_keyword(source, after_sub, "JOIN") {
+                if after_sub.kind == .Ident && is_unsupported_inner_join_word(token_upper(source, after_sub)) {
+                    fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported JOIN hint or modifier is not yet modeled")
+                } else {
+                    fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected JOIN after LEFT $sub")
+                }
                 return .None
             }
             state.cursor += 1
             return if sub == "SEMI" { .Some(.LeftSemi) } else { .Some(.LeftAnti) }
         }
         if token_is_keyword(source, peek(state, tokens), "OUTER") { state.cursor += 1 }
-        if !token_is_keyword(source, peek(state, tokens), "JOIN") {
-            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected JOIN after LEFT")
+        let next = peek(state, tokens)
+        if !token_is_keyword(source, next, "JOIN") {
+            if next.kind == .Ident && is_unsupported_inner_join_word(token_upper(source, next)) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported JOIN hint or modifier is not yet modeled")
+            } else {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected JOIN after LEFT")
+            }
             return .None
         }
         state.cursor += 1
@@ -479,8 +566,13 @@ priv fn parse_join_keyword(mut state: State, source: [u8], tokens: Token.SoA, lo
         let is_right = token_is_keyword(source, look, "RIGHT")
         state.cursor += 1
         if token_is_keyword(source, peek(state, tokens), "OUTER") { state.cursor += 1 }
-        if !token_is_keyword(source, peek(state, tokens), "JOIN") {
-            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, if is_right { "expected JOIN after RIGHT" } else { "expected JOIN after FULL" })
+        let next = peek(state, tokens)
+        if !token_is_keyword(source, next, "JOIN") {
+            if next.kind == .Ident && is_unsupported_inner_join_word(token_upper(source, next)) {
+                fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported JOIN hint or modifier is not yet modeled")
+            } else {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, if is_right { "expected JOIN after RIGHT" } else { "expected JOIN after FULL" })
+            }
             return .None
         }
         state.cursor += 1

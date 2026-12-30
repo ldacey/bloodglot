@@ -216,6 +216,16 @@ priv fn push_trim_function(
     store.push_expr(.Trim { expr, chars, mode }, span)
 }
 
+/// Reports whether a TIME literal string contains an explicit timezone offset or zone name.
+priv fn time_text_has_zone(text: view str) -> bool {
+    let raw: [u8] = text.trim()
+    for b in raw {
+        let is_letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if b == '+' || b == '-' || is_letter { return true }
+    }
+    false
+}
+
 /// Reports whether a TIMESTAMP literal string contains an explicit timezone offset or zone name.
 priv fn timestamp_text_has_zone(text: view str) -> bool {
     let raw: [u8] = text.trim()
@@ -360,7 +370,9 @@ priv fn parse_single_stmt(
     if tok.kind == .Eof { return .None }
 
     let is_values_query = bloodglot.dialect.has_values_query(state.spec.kind) && starts_values(state, source, tokens)
-    if token_is_keyword(source, tok, "SELECT") || token_is_keyword(source, tok, "WITH") || tok.kind == .LParen || is_values_query {
+    let is_from_query = state.spec.kind == .DuckDb && token_is_keyword(source, tok, "FROM")
+    let is_table_query = starts_table_query(state, source, tokens)
+    if token_is_keyword(source, tok, "SELECT") || token_is_keyword(source, tok, "WITH") || tok.kind == .LParen || is_values_query || is_from_query || is_table_query {
         let .Some(rel) = parse_query(mut state, mut store, source, tokens, 0) else { return .None }
         let end_pos = peek(state, tokens).start
         if state.insert_after_with is .Some(target) {

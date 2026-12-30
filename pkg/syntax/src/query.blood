@@ -69,6 +69,41 @@ priv fn parse_select_header(
     .Some((distinct, top_limit))
 }
 
+/// Reports whether tok terminates a SELECT projection list after an optional trailing comma.
+priv fn ends_select_list(source: [u8], tok: Token) -> bool {
+    match tok.kind {
+        .Eof | .Semicolon | .RParen => true,
+        .Ident => match token_upper(source, tok) {
+            "FROM" | "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "QUALIFY"
+            | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "UNION" | "INTERSECT" | "EXCEPT" | "INTO" | "FOR" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Reports whether the dialect supports ANSI `TABLE tbl` as a query arm.
+priv fn supports_table_query(kind: bloodglot.dialect.Kind) -> bool {
+    kind == .Postgres || kind == .DuckDb || kind == .MySQL
+}
+
+/// Reports whether the cursor begins an ANSI `TABLE tbl` shorthand query.
+priv fn starts_table_query(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    if !supports_table_query(state.spec.kind) || !token_is_keyword(source, peek(state, tokens), "TABLE") { return false }
+    let next = peek_offset(state, tokens, 1)
+    next.kind == .Ident || next.kind == .QuotedIdent
+}
+
+/// Reports whether the cursor starts a query head (SELECT, WITH, VALUES, TABLE, or DuckDB FROM).
+priv fn starts_query_head(state: State, source: [u8], tokens: Token.SoA) -> bool {
+    let tok = peek(state, tokens)
+    token_is_keyword(source, tok, "SELECT")
+        || token_is_keyword(source, tok, "WITH")
+        || starts_values(state, source, tokens)
+        || starts_table_query(state, source, tokens)
+        || (state.spec.kind == .DuckDb && token_is_keyword(source, tok, "FROM"))
+}
+
 /// Parses the comma-separated SELECT projection list with optional aliases and star edits.
 priv fn parse_select_projection(
     mut state: State,
@@ -77,6 +112,7 @@ priv fn parse_select_projection(
     tokens: Token.SoA,
     depth: u32,
 ) -> Option<Vec<bloodglot.ir.ProjectItem>> {
+    let allows_trailing_comma = state.spec.kind == .DuckDb || state.spec.kind == .BigQuery || state.spec.kind == .Snowflake
     let proj_items: Vec<bloodglot.ir.ProjectItem> = []
     loop {
         if !charge_step(mut state, tokens) { return .None }
@@ -90,17 +126,26 @@ priv fn parse_select_projection(
             return .None
         }
 
-        let handled_tsql_eq = false
+        let handled_leading_alias = false
         if state.spec.kind == .TSql && (item_tok.kind == .Ident || item_tok.kind == .QuotedIdent) && peek_offset(state, tokens, 1).kind == .Eq {
             if item_tok.kind == .QuotedIdent || !is_reserved_keyword(token_upper(source, item_tok)) {
                 let .Some((alias_sym, alias_quoted, _)) = parse_ident_sym(mut state, mut store, source, tokens, false) else { return .None }
                 state.cursor += 1
                 let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
                 proj_items.push(bloodglot.ir.ProjectItem { expr, alias: alias_sym, quoted: alias_quoted })
-                handled_tsql_eq = true
+                handled_leading_alias = true
+            }
+        } else if state.spec.kind == .DuckDb && (item_tok.kind == .Ident || item_tok.kind == .QuotedIdent) {
+            let colon_kind = peek_offset(state, tokens, 1).kind
+            if (colon_kind == .Colon || colon_kind == .ParamColon) && (item_tok.kind == .QuotedIdent || !is_reserved_keyword(token_upper(source, item_tok))) {
+                let .Some((alias_sym, alias_quoted, _)) = parse_ident_sym(mut state, mut store, source, tokens, false) else { return .None }
+                let _ = consume_colon(mut state, tokens)
+                let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+                proj_items.push(bloodglot.ir.ProjectItem { expr, alias: alias_sym, quoted: alias_quoted })
+                handled_leading_alias = true
             }
         }
-        if !handled_tsql_eq {
+        if !handled_leading_alias {
             let .Some(parsed) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
             let .Some(expr) = parse_star_edits(mut state, mut store, source, tokens, parsed, depth + 1) else { return .None }
             let alias = bloodglot.ir.SYM_NONE
@@ -121,7 +166,12 @@ priv fn parse_select_projection(
             }
             proj_items.push(bloodglot.ir.ProjectItem { expr, alias, quoted })
         }
-        if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+        if peek(state, tokens).kind == .Comma {
+            state.cursor += 1
+            if allows_trailing_comma && ends_select_list(source, peek(state, tokens)) { break }
+        } else {
+            break
+        }
     }
     .Some(proj_items)
 }
@@ -138,6 +188,12 @@ priv fn parse_group_by_having(
 ) -> Option<bloodglot.ir.RelId> {
     let group_items: Vec<bloodglot.ir.ExprId> = []
     let groups_by_all = false
+    let having_expr = bloodglot.ir.EXPR_NONE
+    if state.spec.kind == .Oracle && token_is_keyword(source, peek(state, tokens), "HAVING") {
+        state.cursor += 1
+        let .Some(h) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        having_expr = h
+    }
     if token_is_keyword(source, peek(state, tokens), "GROUP") {
         state.cursor += 1
         if !token_is_keyword(source, peek(state, tokens), "BY") {
@@ -154,8 +210,7 @@ priv fn parse_group_by_having(
         }
     }
 
-    let having_expr = bloodglot.ir.EXPR_NONE
-    if token_is_keyword(source, peek(state, tokens), "HAVING") {
+    if having_expr.is_none() && token_is_keyword(source, peek(state, tokens), "HAVING") {
         state.cursor += 1
         let .Some(h) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
         having_expr = h
@@ -170,6 +225,98 @@ priv fn parse_group_by_having(
     .Some(plan)
 }
 
+/// Parses a DuckDB FROM-first query block (`FROM tbl [WHERE ...] [SELECT ...]`).
+priv fn parse_duckdb_from_first(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start_tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    let first_window_use = state.window_uses.len()
+    let .Some(from_plan) = parse_from_clause(mut state, mut store, source, tokens, start_tok.start, depth) else { return .None }
+    if store.rel_at(from_plan) is .Some(.Join { .. }) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "DuckDB FROM-first queries with joins are not yet modeled")
+        return .None
+    }
+    let plan = from_plan
+    let distinct = false
+    let proj_items: Vec<bloodglot.ir.ProjectItem> = []
+    let has_select = false
+
+    if token_is_keyword(source, peek(state, tokens), "SELECT") {
+        state.cursor += 1
+        let .Some((sel_distinct, _)) = parse_select_header(mut state, mut store, source, tokens, depth) else { return .None }
+        let .Some(items) = parse_select_projection(mut state, mut store, source, tokens, depth) else { return .None }
+        distinct = sel_distinct
+        proj_items = move items
+        has_select = true
+    }
+    if token_is_keyword(source, peek(state, tokens), "WHERE") {
+        state.cursor += 1
+        let .Some(pred) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        plan = store.push_rel(.Filter { input: plan, predicate: pred }, bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start))
+    }
+    let .Some(agg_plan) = parse_group_by_having(mut state, mut store, source, tokens, start_tok.start, plan, depth) else { return .None }
+    plan = agg_plan
+
+    let .Some(window_defs) = parse_window_clause(mut state, mut store, source, tokens, depth) else { return .None }
+    let qualify_pred = bloodglot.ir.EXPR_NONE
+    if token_is_keyword(source, peek(state, tokens), "QUALIFY") {
+        state.cursor += 1
+        let .Some(pred) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        qualify_pred = pred
+    }
+    if !has_select {
+        let star = store.push_expr(
+            .Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN },
+            bloodglot.ir.Span.new(start_tok.start, start_tok.start + start_tok.len)
+        )
+        proj_items.push(bloodglot.ir.ProjectItem { expr: star, alias: bloodglot.ir.SYM_NONE, quoted: false })
+    }
+    let select_end = peek(state, tokens).start
+    if !resolve_window_uses(mut state, mut store, tokens, window_defs, first_window_use, false) { return .None }
+    if !window_defs.is_empty() {
+        plan = store.push_rel(.Windows { input: plan, defs: store.push_window_defs(window_defs) }, bloodglot.ir.Span.new(start_tok.start, select_end))
+    }
+    plan = store.push_rel(.Project { input: plan, items: store.push_project_items(proj_items), distinct }, bloodglot.ir.Span.new(start_tok.start, select_end))
+    if !qualify_pred.is_none() {
+        plan = store.push_rel(.Qualify { input: plan, predicate: qualify_pred }, bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start))
+    }
+    .Some(plan)
+}
+
+/// Parses an ANSI `TABLE tbl` shorthand as `SELECT * FROM tbl`.
+priv fn parse_table_shorthand(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start_tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    state.cursor += 1
+    let .Some(scan) = parse_table_scan(mut state, mut store, source, tokens, peek(state, tokens), depth + 1) else { return .None }
+    let is_plain_table = match store.rel_at(scan) {
+        .Some(.TableScan { spec_idx }) => match store.table_scan_at(spec_idx) {
+            .Some(spec) => spec.alias.is_none(),
+            .None => false,
+        },
+        _ => false,
+    }
+    if !is_plain_table {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "TABLE shorthand does not accept an alias or table function")
+        return .None
+    }
+    let star = store.push_expr(
+        .Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN },
+        bloodglot.ir.Span.new(start_tok.start, start_tok.start + start_tok.len)
+    )
+    let items = store.push_project_items([bloodglot.ir.ProjectItem { expr: star, alias: bloodglot.ir.SYM_NONE, quoted: false }])
+    .Some(store.push_rel(.Project { input: scan, items, distinct: false }, bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)))
+}
+
 /// Parses a single SELECT block from SELECT through QUALIFY/WINDOW.
 priv fn parse_select_core(
     mut state: State,
@@ -180,6 +327,12 @@ priv fn parse_select_core(
 ) -> Option<bloodglot.ir.RelId> {
     if !check_depth(mut state, tokens, depth) { return .None }
     let start_tok = peek(state, tokens)
+    if state.spec.kind == .DuckDb && token_is_keyword(source, start_tok, "FROM") {
+        return parse_duckdb_from_first(mut state, mut store, source, tokens, start_tok, depth)
+    }
+    if starts_table_query(state, source, tokens) {
+        return parse_table_shorthand(mut state, mut store, source, tokens, start_tok, depth)
+    }
     if !token_is_keyword(source, start_tok, "SELECT") {
         fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected SELECT")
         return .None
@@ -367,6 +520,19 @@ priv fn parse_set_quantifier(mut state: State, source: [u8], tokens: Token.SoA, 
     op != .Union && state.spec.bare_intersect_except_keeps_duplicates
 }
 
+/// Rejects unmodeled set operation modifiers such as BY NAME or CORRESPONDING.
+priv fn reject_unsupported_set_modifier(mut state: State, source: [u8], tokens: Token.SoA) -> bool {
+    let tok = peek(state, tokens)
+    let is_by_name = token_is_keyword(source, tok, "BY") && token_is_keyword(source, peek_offset(state, tokens, 1), "NAME")
+    let is_corr = token_is_keyword(source, tok, "CORRESPONDING")
+        || (token_is_keyword(source, tok, "STRICT") && token_is_keyword(source, peek_offset(state, tokens, 1), "CORRESPONDING"))
+    if is_by_name || is_corr {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "set operation BY NAME and CORRESPONDING modifiers are not yet modeled")
+        return true
+    }
+    false
+}
+
 /// Parses a left-associative chain of INTERSECT set operations.
 priv fn parse_intersect_level(
     mut state: State,
@@ -382,6 +548,7 @@ priv fn parse_intersect_level(
         if !token_is_keyword(source, peek(state, tokens), "INTERSECT") { break .Some(acc) }
         state.cursor += 1
         let all = parse_set_quantifier(mut state, source, tokens, .Intersect)
+        if reject_unsupported_set_modifier(mut state, source, tokens) { break .None }
         let .Some(right) = parse_set_arm(mut state, mut store, source, tokens, depth + 1) else { break .None }
         continue(store.push_rel(.SetOp { op: .Intersect, left: acc, right, all }, bloodglot.ir.Span.new(start_pos, peek(state, tokens).start)))
     }
@@ -413,6 +580,7 @@ priv fn parse_union_except_level(
             let .Some(op) = set_op else { break .Some(acc) }
             state.cursor += 1
             let all = parse_set_quantifier(mut state, source, tokens, op)
+            if reject_unsupported_set_modifier(mut state, source, tokens) { break .None }
             let .Some(right) = parse_set_arm(mut state, mut store, source, tokens, depth + 1) else { break .None }
             continue(store.push_rel(.SetOp { op, left: acc, right, all }, bloodglot.ir.Span.new(start_pos, peek(state, tokens).start)))
         }
@@ -432,6 +600,7 @@ priv fn parse_union_except_level(
         let .Some(op) = set_op else { break .Some(acc) }
         state.cursor += 1
         let all = parse_set_quantifier(mut state, source, tokens, op)
+        if reject_unsupported_set_modifier(mut state, source, tokens) { break .None }
         let .Some(right) = parse_intersect_level(mut state, mut store, source, tokens, start_pos, depth + 1) else { break .None }
         continue(store.push_rel(.SetOp { op, left: acc, right, all }, bloodglot.ir.Span.new(start_pos, peek(state, tokens).start)))
     }

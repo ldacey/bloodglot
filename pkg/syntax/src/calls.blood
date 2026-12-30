@@ -25,6 +25,10 @@ priv fn parse_call_postfixes(
         let .Some(treated) = apply_null_treatment(mut state, mut store, source, tokens, call_expr, treatment, false, start) else { return .None }
         call_expr = treated
     }
+    if token_is_keyword(source, peek(state, tokens), "WITHIN") && token_is_keyword(source, peek_offset(state, tokens, 1), "GROUP") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "WITHIN GROUP is not yet modeled on this function")
+        return .None
+    }
     if token_is_keyword(source, peek(state, tokens), "OVER") {
         state.cursor += 1
         let .Some(spec) = parse_window_spec(mut state, mut store, source, tokens, depth + 1) else { return .None }
@@ -55,6 +59,10 @@ priv fn parse_cast_call(
     state.cursor += 1
     let .Some(target_type) = parse_data_type(mut state, mut store, source, tokens, depth) else { return .None }
     let close = peek(state, tokens)
+    if token_is_keyword(source, close, "FORMAT") {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "CAST FORMAT clause is not yet modeled")
+        return .None
+    }
     if close.kind != .RParen {
         fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing CAST")
         return .None
@@ -312,6 +320,155 @@ priv fn parse_datepart_extract_call(
     .Some(store.push_expr(.BuiltinCall { kind: .Extract, distinct: false, args: range }, bloodglot.ir.Span.new(name_tok.start, close.start + close.len)))
 }
 
+/// Reports whether a dialect supports functional `LIKE(...)` or `ILIKE(...)` call syntax.
+priv fn is_functional_like(kind: bloodglot.dialect.Kind, upper_name: view str) -> bool {
+    match upper_name {
+        "LIKE" => match kind {
+            .Snowflake | .ClickHouse | .Spark | .Databricks | .SQLite => true,
+            _ => false,
+        },
+        "ILIKE" => match kind {
+            .Snowflake | .ClickHouse | .Spark | .Databricks => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Parses functional `LIKE(a, b [, escape])` and `ILIKE(a, b [, escape])` calls into grouped LikeSpec nodes.
+priv fn parse_like_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    is_ilike: bool,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let args: Vec<bloodglot.ir.ExprId> = []
+    if peek(state, tokens).kind != .RParen {
+        loop {
+            let .Some(arg) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            args.push(arg)
+            if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+        }
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing LIKE/ILIKE call")
+        return .None
+    }
+    state.cursor += 1
+    let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+    let allows_escape = state.spec.kind != .ClickHouse
+    if args.len() < 2 || args.len() > 3 || (args.len() == 3 && !allows_escape) {
+        state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "functional LIKE/ILIKE has an unsupported argument count" })
+        return .None
+    }
+    let pattern_first = state.spec.kind == .SQLite
+    let subject = if pattern_first { args[1] } else { args[0] }
+    let pattern = if pattern_first { args[0] } else { args[1] }
+    let escape = if args.len() == 3 { args[2] } else { bloodglot.ir.EXPR_NONE }
+    let like_id = store.push_like(
+        bloodglot.ir.LikeSpec { expr: subject, pattern, escape, ilike: is_ilike, negated: false },
+        span
+    )
+    .Some(store.push_expr(.Group { inner: like_id }, span))
+}
+
+/// Reports whether a date part is supported by BigQuery 3-argument DATE_DIFF without renaming to DATETIME_DIFF.
+priv fn is_bigquery_date_diff_part(part: bloodglot.ir.DatePart) -> bool {
+    match part {
+        .Year | .Quarter | .Month | .Week | .Day => true,
+        _ => false,
+    }
+}
+
+/// Parses BigQuery 3-argument `DATE_DIFF(end_expr, start_expr, PART)` into canonical DateDiff IR.
+priv fn parse_bigquery_date_diff_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if peek(state, tokens).kind == .RParen {
+        fail_at_cursor(mut state, tokens, .ArityInvalid, "BigQuery DATE_DIFF requires 3 arguments (end_date, start_date, unit)")
+        return .None
+    }
+    let .Some(later) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    if peek(state, tokens).kind != .Comma {
+        fail_at_cursor(mut state, tokens, .ArityInvalid, "BigQuery DATE_DIFF requires 3 arguments (end_date, start_date, unit)")
+        return .None
+    }
+    state.cursor += 1
+    let .Some(earlier) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    if peek(state, tokens).kind != .Comma {
+        fail_at_cursor(mut state, tokens, .ArityInvalid, "BigQuery DATE_DIFF requires 3 arguments (end_date, start_date, unit)")
+        return .None
+    }
+    state.cursor += 1
+
+    let unit_tok = peek(state, tokens)
+    if unit_tok.kind != .Ident || peek_offset(state, tokens, 1).kind != .RParen {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "BigQuery DATE_DIFF unit must be a bare supported date part keyword")
+        return .None
+    }
+    let .Some(part) = parse_date_part(token_upper(source, unit_tok), .BigQuery) else {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "unsupported date part in BigQuery DATE_DIFF")
+        return .None
+    }
+    if !is_bigquery_date_diff_part(part) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "BigQuery DATE_DIFF supports YEAR, QUARTER, MONTH, WEEK, and DAY units")
+        return .None
+    }
+    state.cursor += 1
+    let close = peek(state, tokens)
+    state.cursor += 1
+    let dp_id = store.push_expr(.DatePartLit { part }, bloodglot.ir.Span.new(unit_tok.start, unit_tok.start + unit_tok.len))
+    let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+    .Some(store.push_expr(.BuiltinCall { kind: .DateDiff, distinct: false, args: store.push_expr_list([dp_id, earlier, later]) }, span))
+}
+
+/// Reports whether an uppercase function name is an aggregate that accepts a leading `ALL` quantifier.
+priv fn is_aggregate_call_name(upper_name: view str) -> bool {
+    match upper_name {
+        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+        | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "STDEV" | "STDEVP"
+        | "VARIANCE" | "VAR_POP" | "VAR_SAMP" | "VARP"
+        | "ANY_VALUE" | "CORR" | "COVAR_POP" | "COVAR_SAMP"
+        | "PERCENTILE" | "PERCENTILE_APPROX" | "APPROX_PERCENTILE" | "APPROX_COUNT_DISTINCT"
+        | "MEDIAN" | "MODE" | "GROUP_CONCAT" | "ARRAY_UNION_AGG" | "ARRAY_CONCAT_AGG"
+        | "BIT_AND" | "BIT_OR" | "BIT_XOR" | "BOOL_AND" | "BOOL_OR" | "EVERY"
+        | "HISTOGRAM_NUMERIC" | "KURTOSIS" | "SKEWNESS"
+        | "REGR_AVGX" | "REGR_AVGY" | "REGR_COUNT" | "REGR_INTERCEPT"
+        | "REGR_R2" | "REGR_SLOPE" | "REGR_SXX" | "REGR_SXY" | "REGR_SYY" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether an expression is a string literal after peeling enclosing parentheses.
+priv fn is_string_literal_expr(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let curr = id
+    while store.expr_at(curr) is .Some(.Group { inner }) { curr = inner }
+    store.expr_at(curr) is .Some(.StringLit { .. })
+}
+
+/// Reports whether tok can begin an expression argument immediately after an `ALL` quantifier.
+priv fn starts_quantified_arg(source: [u8], tok: Token) -> bool {
+    match tok.kind {
+        .Ident => match token_upper(source, tok) {
+            "AND" | "OR" | "IS" | "IN" | "BETWEEN" | "LIKE" | "ILIKE" | "AS" | "FROM" | "ORDER" | "OVER" | "THEN" | "ELSE" | "END" => false,
+            _ => true,
+        },
+        .QuotedIdent | .Int | .Number | .String | .NationalString | .HexLit
+        | .LParen | .LBracket | .LBrace | .Star | .Plus | .Minus
+        | .ParamAt | .ParamColon | .ParamHash | .Question => true,
+        _ => false,
+    }
+}
+
 /// Parses `DATEADD`, `DATE_ADD`, `DATE_SUB`, `DATEDIFF`, and `DATE_DIFF` calls.
 priv fn parse_date_add_diff_call(
     mut state: State,
@@ -322,6 +479,9 @@ priv fn parse_date_add_diff_call(
     alias: bloodglot.dialect.FunctionAlias,
     depth: u32,
 ) -> Option<bloodglot.ir.ExprId> {
+    if state.spec.kind == .BigQuery && alias == .DateDiff {
+        return parse_bigquery_date_diff_call(mut state, mut store, source, tokens, name_tok, depth)
+    }
     let args: Vec<bloodglot.ir.ExprId> = []
     let first_tok = peek(state, tokens)
     let first_was_ident_unit = false
@@ -356,6 +516,14 @@ priv fn parse_date_add_diff_call(
     finish_date_add_diff_call(mut state, mut store, source, name_tok, first_tok, first_was_ident_unit, alias, mut args, span)
 }
 
+/// Reports whether a date part can lower MySQL `DATE_ADD(expr, INTERVAL n UNIT)` into canonical DateAdd.
+priv fn is_mysql_date_add_part(part: bloodglot.ir.DatePart) -> bool {
+    match part {
+        .Year | .Quarter | .Month | .Week | .Day | .Hour | .Minute | .Second => true,
+        _ => false,
+    }
+}
+
 /// Validates arity and builds the canonical IR node for DATEADD/DATE_SUB/DATEDIFF.
 priv fn finish_date_add_diff_call(
     mut state: State,
@@ -376,7 +544,21 @@ priv fn finish_date_add_diff_call(
         }
         return .Some(store.push_expr(.BuiltinCall { kind: .DateSubDays, distinct: false, args: store.push_expr_list(args) }, span))
     }
-    if alias == .DateAdd && args.len() == 2 && store.expr_at(args[1]) is .Some(.Interval { .. }) {
+    if alias == .DateAdd && args.len() == 2 && store.expr_at(args[1]) is .Some(.Interval { amount, unit, unit_in_text }) {
+        let lowers_interval = !unit_in_text && match state.spec.kind {
+            .BigQuery => is_bigquery_date_diff_part(unit),
+            .MySQL => is_mysql_date_add_part(unit) && !is_string_literal_expr(store, args[0]),
+            _ => false,
+        }
+        if lowers_interval {
+            let dp_id = store.push_expr(.DatePartLit { part: unit }, span)
+            let safe_amount = if store.expr_at(amount) is .Some(.Binary { .. }) {
+                store.push_expr(.Group { inner: amount }, store.expr_span_at(amount) ?? span)
+            } else {
+                amount
+            }
+            return .Some(store.push_expr(.BuiltinCall { kind: .DateAdd, distinct: false, args: store.push_expr_list([dp_id, safe_amount, args[0]]) }, span))
+        }
         let callee = store.interner.intern(token_text(source, name_tok))
         return .Some(store.push_dynamic_call(
             bloodglot.ir.DynamicCallSpec {
@@ -443,6 +625,9 @@ priv fn parse_function_call(
     if upper_name == "TRIM" {
         return parse_trim_call(mut state, mut store, source, tokens, name_tok, depth)
     }
+    if is_functional_like(state.spec.kind, upper_name) {
+        return parse_like_call(mut state, mut store, source, tokens, name_tok, upper_name == "ILIKE", depth)
+    }
 
     let alias = bloodglot.dialect.resolve_function_alias(state.spec.kind, upper_name)
     if alias is .StringAgg { is_listagg } {
@@ -469,6 +654,10 @@ priv fn parse_function_call(
         if token_is_keyword(source, peek(state, tokens), "DISTINCT") {
             state.cursor += 1
             distinct = true
+        } else if is_aggregate_call_name(upper_name)
+            && token_is_keyword(source, peek(state, tokens), "ALL")
+            && starts_quantified_arg(source, peek_offset(state, tokens, 1)) {
+            state.cursor += 1
         }
         loop {
             let .Some(arg) = parse_call_argument(mut state, mut store, source, tokens, upper_name, depth + 1) else { return .None }

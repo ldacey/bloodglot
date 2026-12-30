@@ -251,12 +251,11 @@ priv fn parse_paren_prefix(
     depth: u32,
 ) -> Option<bloodglot.ir.ExprId> {
     state.cursor += 1
-    let inner_tok = peek(state, tokens)
     if starts_signed_values(state, source, tokens) {
         fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "VALUES before a sign can be a row or a column name")
         return .None
     }
-    if token_is_keyword(source, inner_tok, "SELECT") || token_is_keyword(source, inner_tok, "WITH") || starts_values(state, source, tokens) {
+    if starts_query_head(state, source, tokens) {
         let .Some(rel) = parse_query(mut state, mut store, source, tokens, depth + 1) else { return .None }
         let close = peek(state, tokens)
         if close.kind != .RParen {
@@ -321,6 +320,39 @@ priv fn parse_temporal_prefix(
         let lit_id = store.push_expr(.StringLit { text: sym, national: false }, bloodglot.ir.Span.new(str_tok.start, str_tok.start + str_tok.len))
         let date_tid = store.push_type(.Date)
         return .Some(store.push_expr(.Cast { expr: lit_id, target_type: date_tid, try_cast: false }, bloodglot.ir.Span.new(tok.start, str_tok.start + str_tok.len)))
+    }
+    if upper == "TIME" && peek_offset(state, tokens, 1).kind == .String {
+        state.cursor += 1
+        let str_tok = peek(state, tokens)
+        let decoded = decode_string_literal(source, str_tok, state.spec)
+        if time_text_has_zone(decoded) {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "TIME literal with time zone is not yet modeled")
+            return .None
+        }
+        state.cursor += 1
+        let written_digits: Option<i64> = if state.spec.kind == .Trino { .Some(fraction_digit_count(decoded).to_i64()) } else { .None }
+        let time_dtype = bloodglot.dialect.resolve_type_alias(state.spec.kind, "TIME", written_digits, .None, false) ?? .Time
+        let sym = store.interner.intern(decoded)
+        let lit_id = store.push_expr(.StringLit { text: sym, national: false }, bloodglot.ir.Span.new(str_tok.start, str_tok.start + str_tok.len))
+        return .Some(store.push_expr(.Cast { expr: lit_id, target_type: store.push_type(time_dtype), try_cast: false }, bloodglot.ir.Span.new(tok.start, str_tok.start + str_tok.len)))
+    }
+    if upper == "DATETIME" && (state.spec.kind == .BigQuery || state.spec.kind == .MySQL) && peek_offset(state, tokens, 1).kind == .String {
+        state.cursor += 1
+        let str_tok = peek(state, tokens)
+        state.cursor += 1
+        let sym = store.interner.intern(decode_string_literal(source, str_tok, state.spec))
+        let lit_id = store.push_expr(.StringLit { text: sym, national: false }, bloodglot.ir.Span.new(str_tok.start, str_tok.start + str_tok.len))
+        return .Some(store.push_expr(.Cast { expr: lit_id, target_type: store.push_type(.Timestamp), try_cast: false }, bloodglot.ir.Span.new(tok.start, str_tok.start + str_tok.len)))
+    }
+    if upper == "TIMESTAMPTZ"
+        && (state.spec.kind == .DuckDb || state.spec.kind == .Postgres || state.spec.kind == .Snowflake || state.spec.kind == .Redshift)
+        && peek_offset(state, tokens, 1).kind == .String {
+        state.cursor += 1
+        let str_tok = peek(state, tokens)
+        state.cursor += 1
+        let sym = store.interner.intern(decode_string_literal(source, str_tok, state.spec))
+        let lit_id = store.push_expr(.StringLit { text: sym, national: false }, bloodglot.ir.Span.new(str_tok.start, str_tok.start + str_tok.len))
+        return .Some(store.push_expr(.Cast { expr: lit_id, target_type: store.push_type(.TimestampTz), try_cast: false }, bloodglot.ir.Span.new(tok.start, str_tok.start + str_tok.len)))
     }
     if upper == "TIMESTAMP" && peek_offset(state, tokens, 1).kind == .String {
         state.cursor += 1
@@ -395,8 +427,9 @@ priv fn parse_ident_prefix(
     if starts_nested_literal(state, tokens, upper) { return parse_nested_prefix(mut state, mut store, source, tokens, upper, depth) }
 
     if peek_offset(state, tokens, 1).kind == .LParen {
-        let is_range_call = upper == "RANGE" && state.spec.kind == .DuckDb
-        if is_reserved_keyword(upper) && !is_range_call && upper != "LEFT" && upper != "RIGHT" && upper != "VALUES" && upper != "ISNULL" && !calls_exists {
+        let is_range_call = upper == "RANGE" && (state.spec.kind == .DuckDb || state.spec.kind == .BigQuery)
+        let is_like_call = is_functional_like(state.spec.kind, upper)
+        if is_reserved_keyword(upper) && !is_range_call && !is_like_call && upper != "LEFT" && upper != "RIGHT" && upper != "VALUES" && upper != "ISNULL" && !calls_exists {
             state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ParseUnexpectedToken, span, message: "unexpected reserved keyword before '('" })
             return .None
         }

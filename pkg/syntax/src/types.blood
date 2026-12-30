@@ -112,6 +112,12 @@ priv fn parse_type_timezone(
     state.cursor += 1
     if token_is_keyword(source, peek(state, tokens), "TIME") && token_is_keyword(source, peek_offset(state, tokens, 1), "ZONE") {
         state.cursor += 2
+        if upper == "TIME" && !with_tz {
+            if bloodglot.dialect.resolve_type_alias(state.spec.kind, "TIME", arg1, arg2, is_max) is .Some(dtype) {
+                if !consume_nullable_close(mut state, tokens, unwrap_nullable) { return .None }
+                return .Some(store.push_type(dtype))
+            }
+        }
         let zone_name = if with_tz { "TIMESTAMPTZ" } else { "TIMESTAMP_NTZ" }
         let zoned = bloodglot.dialect.resolve_type_alias(state.spec.kind, zone_name, arg1, arg2, is_max)
         if upper == "TIMESTAMP" && zoned is .Some(dtype) {

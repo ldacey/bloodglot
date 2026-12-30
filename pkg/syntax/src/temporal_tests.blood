@@ -79,3 +79,58 @@ test "nested interval amounts respect the depth budget" {
     let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
     assert parse_temporal(.DuckDb, text.to_str() ?? "", mut store) == "limit_depth"
 }
+
+test "bigquery date_diff and interval date_add parse into canonical temporal builtins" {
+    let cases: Vec<(bloodglot.dialect.Kind, str, bloodglot.ir.BuiltinFunc)> = [
+        (.BigQuery, "DATE_DIFF(DATE '2021-02-01', DATE '2021-01-31', MONTH)", .DateDiff),
+        (.BigQuery, "DATE_DIFF(end_dt, start_dt, DAY)", .DateDiff),
+        (.BigQuery, "DATE_ADD(DATE '2020-05-06', INTERVAL 5 DAY)", .DateAdd),
+        (.MySQL, "DATE_ADD(d, INTERVAL 2 HOUR)", .DateAdd),
+    ]
+    for (kind, sql, expected_func) in cases {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.for_target(.Expr), mut store)
+        assert out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+        let .Some(.ExprFragment { expr }) = store.stmt_at(out.stmts[0]) else { assert false }
+        let .Some(.BuiltinCall { kind: got_func, args, .. }) = store.expr_at(expr) else { assert false }
+        assert got_func == expected_func && args.len == 3
+    }
+
+    let str_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let str_out: ParseOutput = parse("DATE_ADD('2020-05-06', INTERVAL 5 DAY)", bloodglot.dialect.spec_for(.MySQL), ParseOptions.for_target(.Expr), mut str_store)
+    assert str_out.diagnostics.is_empty() && bloodglot.ir.verify_ir(str_store).is_ok()
+    let .Some(.ExprFragment { expr: str_expr }) = str_store.stmt_at(str_out.stmts[0]) else { assert false }
+    assert str_store.expr_at(str_expr) is .Some(.DynamicCall { .. })
+}
+
+test "bigquery date_diff rejects subday and parameterized units cleanly" {
+    let bad: Vec<str> = [
+        "DATE_DIFF(DATE '2021-02-01', DATE '2021-01-31', MINUTE)",
+        "DATE_DIFF(DATE '2021-02-01', DATE '2021-01-31', WEEK(MONDAY))",
+        "DATE_DIFF(DATE '2021-02-01', DATE '2021-01-31', ISOWEEK)",
+    ]
+    for sql in bad {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(.BigQuery), ParseOptions.for_target(.Expr), mut store)
+        assert !out.diagnostics.is_empty() && out.diagnostics[0].code == .UnsupportedConstruct
+    }
+}
+
+test "datetime, timestamptz, and naive time literals parse and zoned time fails closed" {
+    let good: Vec<(bloodglot.dialect.Kind, str)> = [
+        (.BigQuery, "SELECT DATETIME '2024-01-15 12:00:00'"),
+        (.MySQL, "SELECT DATETIME '2024-01-15 12:00:00'"),
+        (.DuckDb, "SELECT TIMESTAMPTZ '1992-09-20 20:38:48', TIME '14:21:13'"),
+        (.Trino, "SELECT TIME '01:02:03.1234'"),
+        (.BigQuery, "SELECT TIME '23:59:59'"),
+    ]
+    for (kind, sql) in good {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: ParseOutput = parse(sql, bloodglot.dialect.spec_for(kind), ParseOptions.default(), mut store)
+        assert out.diagnostics.is_empty() && bloodglot.ir.verify_ir(store).is_ok()
+    }
+
+    let zoned_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let zoned_out: ParseOutput = parse("SELECT TIME '01:02:03.456 -08:00'", bloodglot.dialect.spec_for(.Trino), ParseOptions.default(), mut zoned_store)
+    assert !zoned_out.diagnostics.is_empty() && zoned_out.diagnostics[0].code == .UnsupportedConstruct
+}

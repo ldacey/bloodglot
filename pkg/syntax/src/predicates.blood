@@ -1,9 +1,9 @@
 /// Pratt infix operator climbing and SQL predicate parsing (IS, IN, BETWEEN, LIKE).
 namespace bloodglot.syntax
 
-/// Reports whether a dialect supports PostgreSQL/DuckDB `->` and `->>` JSON arrows.
+/// Reports whether a dialect supports PostgreSQL/DuckDB/SQLite `->` and `->>` JSON arrows.
 priv fn has_json_arrows(kind: bloodglot.dialect.Kind) -> bool {
-    kind == .DuckDb || kind == .Postgres
+    kind == .DuckDb || kind == .Postgres || kind == .SQLite
 }
 
 /// Reports whether a dialect supports the postfix `COLLATE` operator.
@@ -41,9 +41,9 @@ priv fn names_lambda_parameters(store: bloodglot.ir.Store, id: bloodglot.ir.Expr
 /// Returns `(left_bp, right_bp, BinaryOp)` for a standard infix operator token.
 priv fn infix_bp(source: [u8], tok: Token, spec: bloodglot.dialect.Spec) -> Option<(u8, u8, bloodglot.ir.BinaryOp)> {
     match tok.kind {
-        .PipePipe => if spec.kind == .MySQL { .Some((10, 11, .Or)) } else { .Some((40, 41, .Concat)) },
-        .Arrow => if has_json_arrows(spec.kind) { .Some((40, 41, .JsonGet)) } else { .None },
-        .LongArrow => if has_json_arrows(spec.kind) { .Some((40, 41, .JsonGetText)) } else { .None },
+        .PipePipe => if spec.kind == .MySQL { .Some((10, 11, .Or)) } else if spec.kind == .SQLite { .Some((65, 66, .Concat)) } else { .Some((40, 41, .Concat)) },
+        .Arrow => if has_json_arrows(spec.kind) { .Some(if spec.kind == .SQLite { (65, 66, .JsonGet) } else { (40, 41, .JsonGet) }) } else { .None },
+        .LongArrow => if has_json_arrows(spec.kind) { .Some(if spec.kind == .SQLite { (65, 66, .JsonGetText) } else { (40, 41, .JsonGetText) }) } else { .None },
         .Plus => .Some((50, 51, .Add)),
         .Minus => .Some((50, 51, .Sub)),
         .Star => .Some((60, 61, .Mul)),
@@ -171,9 +171,8 @@ priv fn parse_in_predicate(
         return .None
     }
     state.cursor += 1
-    let inside_tok = peek(state, tokens)
     let is_signed_values = starts_signed_values(state, source, tokens)
-    if token_is_keyword(source, inside_tok, "SELECT") || token_is_keyword(source, inside_tok, "WITH") || starts_values(state, source, tokens) {
+    if starts_query_head(state, source, tokens) {
         let .Some(rel) = parse_query(mut state, mut store, source, tokens, depth + 1) else { return .None }
         let close = peek(state, tokens)
         if close.kind != .RParen {
@@ -236,6 +235,12 @@ priv fn parse_keyword_predicate(
     }
     let is_ilike = token_is_keyword(source, op_tok, "ILIKE")
     state.cursor += 1
+    let rhs_tok = peek(state, tokens)
+    if peek_offset(state, tokens, 1).kind == .LParen
+        && (token_is_keyword(source, rhs_tok, "ALL") || token_is_keyword(source, rhs_tok, "ANY") || token_is_keyword(source, rhs_tok, "SOME")) {
+        fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "LIKE ANY/ALL/SOME is not yet modeled")
+        return .None
+    }
     let .Some(pattern) = parse_expr_bp(mut state, mut store, source, tokens, 31, depth + 1) else { return .None }
     let escape_expr = bloodglot.ir.EXPR_NONE
     let end_span = store.expr_span_at(pattern) ?? left_span
