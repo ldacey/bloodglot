@@ -71,6 +71,8 @@ pub fn compile(source: [u8], options: Options, mut store: bloodglot.ir.Store) ->
         var_scopes: []
         current_scope: 0
         defining_vars: []
+        row_tables: []
+        table_exprs: Map.new()
         expansion: budget
         stages: []
         diagnostics: []

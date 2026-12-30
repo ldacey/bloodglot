@@ -150,8 +150,6 @@ test "dax lowers scalar text, math, date, and aggregate builtins" {
     assert compiles("COMBINEVALUES(\",\", \"a\", BLANK(), \"b\")")
     assert compiles("COMBINEVALUES(\"\", \"a\", BLANK(), \"b\")")
     assert compiles("ABS([x]) + ROUND([x], 2) + TRUNC([x], 1) + ROUNDDOWN([x], 0) + INT([x]) + SIGN([x]) + QUOTIENT([a], [b])")
-    assert compiles("HASONEVALUE('Sales'[Region])")
-    assert compiles("SELECTEDVALUE('Sales'[Region], \"All\")")
     assert compiles("CEILING([x], 1) + FLOOR([x], 1) + MOD([x], 3) + DIVIDE([a], [b], 0)")
     assert compiles("YEAR([d]) + MONTH([d]) + DAY([d]) + HOUR([d]) + MINUTE([d]) + SECOND([d])")
     assert compiles("EOMONTH([d], 0)")
@@ -183,9 +181,18 @@ test "dax emits needs_stage for related and calculate" {
     let calc_sv_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
     let calc_sv_out: Result = compile("CALCULATE(SELECTEDVALUE('DimProduct'[Category], \"All\"), 'Date'[Year] = 2024)", Options.default(), mut calc_sv_store)
     assert calc_sv_out.status == .NeedsStage
-    assert calc_sv_out.stages.len() == 1
-    let .FilteredMeasure { base: sv_base, .. } = calc_sv_out.stages[0] else { assert false }
+    assert calc_sv_out.stages.len() == 2
+    let .FilteredMeasure { base: sv_base, predicate: sv_value, .. } = calc_sv_out.stages[0] else { assert false }
     assert calc_sv_store.interner.resolve(sv_base) == .Some("SELECTEDVALUE(DimProduct.Category)")
+    assert calc_sv_store.expr_at(sv_value) is .Some(.Case { .. })
+
+    let has_one_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let has_one_out: Result = compile("IF(HASONEVALUE('Product'[Color]), 1, 0)", Options.default(), mut has_one_store)
+    assert has_one_out.status == .NeedsStage && has_one_out.stages.len() == 1
+    assert bloodglot.ir.verify_ir(has_one_store).is_ok()
+    let .FilteredMeasure { base: has_one_base, predicate: has_one_value, .. } = has_one_out.stages[0] else { assert false }
+    assert has_one_store.interner.resolve(has_one_base) == .Some("HASONEVALUE(Product.Color)")
+    assert has_one_store.expr_at(has_one_value) is .Some(.Binary { op: .Eq, .. })
 
     let lv_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
     let lv_out: Result = compile("LOOKUPVALUE('DimProduct'[Category], 'DimProduct'[Code], 'Sales'[ProductCode], \"Unknown\")", Options.default(), mut lv_store)
@@ -204,27 +211,24 @@ test "dax emits needs_stage for related and calculate" {
 
 test "dax fails closed on unsupported functions, arities, and excessive depth" {
     for unsupported in [
-        "SUMX('Sales', 'Sales'[Qty] * 'Sales'[Price])",
-        "AVERAGEX('Sales', [Amount])",
-        "FILTER('Sales', 'Sales'[Amount] > 0)",
-        "ALL('Date'[Year])",
-        "ALLEXCEPT('Sales', 'Sales'[Region])",
-        "REMOVEFILTERS('Sales')",
-        "VALUES('Date'[Year])",
-        "TOTALYTD(SUM('Sales'[Amount]), 'Date'[Date])",
-        "DATESYTD('Date'[Date])",
-        "SAMEPERIODLASTYEAR('Date'[Date])",
-        "USERELATIONSHIP('Sales'[ShipDate], 'Date'[Date])",
-        "CALCULATE([Sales], ALL('Date'[Year]))",
+        "IFERROR([a], 0)",
+        "FORMAT([a], \"0.0\")",
+        "UNION('Sales', 'Sales')",
+        "DATATABLE(\"x\", INTEGER, {{1}})",
+        "GENERATESERIES(1, 10)",
         "SUBSTITUTE([s], \"a\", \"b\", 1)",
         "FIND(\"a\", [s], 1)",
         "FIND(\"a\", [s], 1, 0)",
         "CEILING([x], 5)",
         "FLOOR([x], 0.5)",
         "SQRT([x])",
+        "CONTAINSSTRING([s], [pattern])",
+        "CONTAINSSTRING([s], \"50%*\")",
+        "CONTAINSSTRING([s], \"bad~x\")",
     ] {
         assert reason_for(unsupported) == .FunctionUnsupported
     }
+    assert reason_for("EVALUATE 'Sales'") == .NameUnresolved
 
     let deep: str = "1"
     for _ in 0..300 { deep = "($deep)" }
@@ -247,4 +251,476 @@ test "dax compares text without case" {
         }
         assert folds_column && folds_literal
     }
+}
+
+test "dax lowers exact, containsstring, parity, even, odd, and convert scalars" {
+    assert compiles("EXACT([a], \"ABC\")")
+    assert compiles("EXACT(BLANK(), \"\")")
+    assert compiles("CONTAINSSTRINGEXACT([a], \"Hello\")")
+    assert compiles("CONTAINSSTRINGEXACT(BLANK(), \"\")")
+    assert compiles("CONTAINSSTRING([a], \"Hello\")")
+    assert compiles("CONTAINSSTRING([a], \"a*b\")")
+    assert compiles("CONTAINSSTRING([a], \"a?b\")")
+    assert compiles("CONTAINSSTRING([a], \"50%~*off\")")
+    assert compiles("CONTAINSSTRING([a], BLANK())")
+    assert compiles("ISEVEN([x])")
+    assert compiles("ISODD([x])")
+    assert compiles("ISEVEN(BLANK())")
+    assert compiles("ISODD(-3.9)")
+    assert compiles("EVEN([x])")
+    assert compiles("ODD([x])")
+    assert compiles("EVEN(BLANK()) + ODD(0)")
+    assert compiles("CONVERT([x], INTEGER)")
+    assert compiles("CONVERT([x], DOUBLE)")
+    assert compiles("CONVERT([x], STRING)")
+    assert compiles("CONVERT([x], BOOLEAN)")
+    assert compiles("CONVERT([x], DATETIME)")
+    assert compiles("CONVERT([x], CURRENCY)")
+
+    assert reason_for("EXACT([a])") == .ArityInvalid
+    assert reason_for("CONTAINSSTRINGEXACT([a])") == .ArityInvalid
+    assert reason_for("CONTAINSSTRING([a])") == .ArityInvalid
+    assert reason_for("ISEVEN([a], 1)") == .ArityInvalid
+    assert reason_for("ISODD()") == .ArityInvalid
+    assert reason_for("EVEN()") == .ArityInvalid
+    assert reason_for("ODD([a], 1)") == .ArityInvalid
+    assert reason_for("CONVERT([x])") == .ArityInvalid
+    assert reason_for("CONVERT([x], INTEGER, 1)") == .ArityInvalid
+    assert reason_for("CONVERT([x], 123)") == .ParseUnexpectedToken
+    assert reason_for("CONVERT([x], VARIANT)") == .TypeUnsupported
+
+    let exact_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let exact_out: Result = compile("EXACT([a], \"ABC\")", Options.default(), mut exact_store)
+    assert exact_out.status == .Compiled
+    for node in exact_store.exprs {
+        assert !(node is .BuiltinCall { kind: .Lower, .. })
+    }
+}
+
+test "dax enforces output budgets on duplicated scalar arguments" {
+    let nested_even: str = "[x]"
+    for _ in 0..16 { nested_even = "EVEN($nested_even)" }
+    assert reason_for(nested_even) == .LimitOutputNodes
+
+    let nested_odd: str = "[x]"
+    for _ in 0..16 { nested_odd = "ODD($nested_odd)" }
+    assert reason_for(nested_odd) == .LimitOutputNodes
+
+    let nested_iseven: str = "VAR a0 = [x]\n"
+    for i in 1..22 {
+        let prev: u64 = i - 1
+        nested_iseven.push("VAR a$i = a$prev + a$prev\n")
+    }
+    nested_iseven.push("RETURN ISEVEN(a21)")
+    assert reason_for(nested_iseven) == .LimitOutputNodes
+
+    let nested_isodd: str = "VAR a0 = [x]\n"
+    for i in 1..22 {
+        let prev: u64 = i - 1
+        nested_isodd.push("VAR a$i = a$prev + a$prev\n")
+    }
+    nested_isodd.push("RETURN ISODD(a21)")
+    assert reason_for(nested_isodd) == .LimitOutputNodes
+
+    let exact_bomb: str = "VAR a0 = [s]\n"
+    for i in 1..28 {
+        let prev: u64 = i - 1
+        exact_bomb.push("VAR a$i = a$prev & a$prev\n")
+    }
+    exact_bomb.push("RETURN EXACT(a27, a27)")
+    assert reason_for(exact_bomb) == .LimitOutputNodes
+
+    let contains_bomb: str = "VAR a0 = [s]\n"
+    for i in 1..28 {
+        let prev: u64 = i - 1
+        contains_bomb.push("VAR a$i = a$prev & a$prev\n")
+    }
+    contains_bomb.push("RETURN CONTAINSSTRINGEXACT(a27, a27)")
+    assert reason_for(contains_bomb) == .LimitOutputNodes
+}
+
+test "dax stages time intelligence, filter modifiers, relationships, and hierarchy scope" {
+    let calc_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let calc_out: Result = compile(
+        "CALCULATE([Sales], ALLEXCEPT('Sales', 'Sales'[Region]), DATEADD('Date'[Date], -1, YEAR), 'Date'[Year] = 2024)",
+        Options.default(),
+        mut calc_store
+    )
+    assert calc_out.status == .NeedsStage
+    assert calc_out.stages.len() == 3
+    assert bloodglot.ir.verify_ir(calc_store).is_ok()
+    assert calc_out.stages[0] is .FilteredMeasure { .. }
+    assert calc_out.stages[1] is .FilteredMeasure { .. }
+    assert calc_out.stages[2] is .FilteredMeasure { .. }
+
+    let scope_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let scope_out: Result = compile("IF(ISINSCOPE('Dim'[Category]), [MeasureA], [MeasureB])", Options.default(), mut scope_store)
+    assert scope_out.status == .NeedsStage
+    assert scope_out.stages.len() == 1
+    assert bloodglot.ir.verify_ir(scope_store).is_ok()
+    let .FilteredMeasure { base: scope_base, .. } = scope_out.stages[0] else { assert false }
+    assert scope_store.interner.resolve(scope_base) == .Some("ISINSCOPE(Dim.Category)")
+
+    for staged in [
+        "DATEADD('Date'[Date], -1, YEAR)",
+        "DATEADD('Date'[Date], -3, QUARTER)",
+        "DATEADD('Date'[Date], 1, MONTH)",
+        "DATEADD('Date'[Date], -7, DAY)",
+        "SAMEPERIODLASTYEAR('Date'[Date])",
+        "PREVIOUSDAY('Date'[Date])",
+        "PREVIOUSMONTH('Date'[Date])",
+        "PREVIOUSQUARTER('Date'[Date])",
+        "PREVIOUSYEAR('Date'[Date])",
+        "PREVIOUSYEAR('Date'[Date], \"6/30\")",
+        "NEXTDAY('Date'[Date])",
+        "NEXTMONTH('Date'[Date])",
+        "NEXTQUARTER('Date'[Date])",
+        "NEXTYEAR('Date'[Date], \"3/31\")",
+        "DATESYTD('Date'[Date])",
+        "DATESYTD('Date'[Date], \"6/30\")",
+        "DATESQTD('Date'[Date])",
+        "DATESMTD('Date'[Date])",
+        "DATESBETWEEN('Date'[Date], MIN('Date'[Date]), MAX('Date'[Date]))",
+        "DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -12, MONTH)",
+        "TOTALYTD(SUM('Sales'[Amount]), 'Date'[Date])",
+        "TOTALYTD(SUM('Sales'[Amount]), 'Date'[Date], 'Region'[Code] = \"US\", \"6/30\")",
+        "TOTALQTD(SUM('Sales'[Amount]), 'Date'[Date])",
+        "TOTALMTD(SUM('Sales'[Amount]), 'Date'[Date], 'Region'[Code] = \"US\")",
+        "ALL()",
+        "ALL('Date')",
+        "ALL('Date'[Year], 'Date'[Month])",
+        "ALLEXCEPT('Sales', 'Sales'[Region])",
+        "ALLEXCEPT(Sales, Sales[Region], Sales[Channel])",
+        "ALLSELECTED()",
+        "ALLSELECTED('Calendar')",
+        "ALLSELECTED('Date'[Year])",
+        "ALLNOBLANKROW('Date'[Year])",
+        "REMOVEFILTERS()",
+        "REMOVEFILTERS('Sales')",
+        "REMOVEFILTERS('Date'[Year], 'Date'[Month])",
+        "KEEPFILTERS('Region'[Code] = \"US\")",
+        "USERELATIONSHIP('Sales'[ShipDate], 'Date'[Date])",
+        "CROSSFILTER('Sales'[ProductId], 'Product'[Id], BOTH)",
+        "CROSSFILTER('Sales'[ProductId], 'Product'[Id], ONEWAY_LEFTFILTERS)",
+        "ISINSCOPE('Dim'[Category])",
+        "ISFILTERED('Date')",
+        "ISFILTERED('Date'[Year])",
+        "ISCROSSFILTERED('Date')",
+        "CALCULATE([Sales], ALL('Date'[Year]))",
+        "CALCULATE([Sales], REMOVEFILTERS('Date'), USERELATIONSHIP('Sales'[ShipDate], 'Date'[Date]))",
+        "CALCULATE([Sales], KEEPFILTERS('Region'[Code] = \"US\"), CROSSFILTER('Sales'[ProductId], 'Product'[Id], NONE))",
+    ] {
+        let st_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let st_out: Result = compile(staged, Options.default(), mut st_store)
+        assert st_out.status == .NeedsStage
+        assert !st_out.stages.is_empty()
+        assert bloodglot.ir.verify_ir(st_store).is_ok()
+    }
+
+    assert reason_for("DATEADD('Date'[Date], -1)") == .ArityInvalid
+    assert reason_for("DATEADD('Date'[Date], -1, YEAR, 0)") == .ArityInvalid
+    assert reason_for("DATEADD([Unqualified], -1, YEAR)") == .UnsupportedConstruct
+    assert reason_for("DATEADD('Date'[Date], -1, HOUR)") == .InvalidRequest
+    assert reason_for("DATEADD('Date'[Date], -1, \"YEAR\")") == .ParseUnexpectedToken
+    assert reason_for("DATESINPERIOD('Date'[Date], TODAY(), -1, HOUR)") == .InvalidRequest
+    assert reason_for("DATESINPERIOD('Date'[Date], TODAY(), -1)") == .ArityInvalid
+    assert reason_for("USERELATIONSHIP('Sales'[ShipDate])") == .ArityInvalid
+    assert reason_for("USERELATIONSHIP([Unqualified], 'Date'[Date])") == .UnsupportedConstruct
+    assert reason_for("CROSSFILTER('Sales'[Id], 'Dim'[Id], INVALID)") == .InvalidRequest
+    assert reason_for("CROSSFILTER('Sales'[Id], 'Dim'[Id])") == .ArityInvalid
+    assert reason_for("ALLEXCEPT('Sales')") == .ArityInvalid
+    assert reason_for("ALLEXCEPT('Sales'[Region], 'Sales'[Year])") == .UnsupportedConstruct
+    assert reason_for("ALLEXCEPT('Sales', 'Sales')") == .UnsupportedConstruct
+    assert reason_for("ALLEXCEPT('Sales', 'Date'[Year])") == .UnsupportedConstruct
+    assert reason_for("ALL('Sales', 'Sales'[Region])") == .UnsupportedConstruct
+    assert reason_for("ISINSCOPE('Dim')") == .UnsupportedConstruct
+    assert reason_for("ISINSCOPE([Unqualified])") == .UnsupportedConstruct
+    assert reason_for("ISFILTERED()") == .ArityInvalid
+    assert reason_for("ISCROSSFILTERED('Date', 'Sales')") == .ArityInvalid
+    assert reason_for("TOTALYTD([Sales])") == .ArityInvalid
+    assert reason_for("TOTALQTD([Sales], 'Date'[Date], \"6/30\")") == .UnsupportedConstruct
+    assert reason_for("TOTALMTD([Sales], 'Date'[Date], \"6/30\")") == .UnsupportedConstruct
+    assert reason_for("TOTALQTD([Sales], 'Date'[Date], 'Region'[Code] = \"US\", \"6/30\")") == .ArityInvalid
+    assert reason_for("TOTALMTD([Sales], 'Date'[Date], 'Region'[Code] = \"US\", \"6/30\")") == .ArityInvalid
+    assert reason_for("DATESYTD('Date'[Date], 630)") == .UnsupportedConstruct
+    assert reason_for("DATEADD('Date'[Date], -1, YEAR") == .ParseUnexpectedToken
+    assert reason_for("DATEADD('Date'[Date]") == .ParseUnexpectedToken
+    assert reason_for("DATESINPERIOD('Date'[Date], TODAY(), -1, MONTH") == .ParseUnexpectedToken
+    assert reason_for("CROSSFILTER('Sales'[Id], 'Dim'[Id], BOTH") == .ParseUnexpectedToken
+    assert reason_for("CONVERT([x], INTEGER") == .ParseUnexpectedToken
+    assert reason_for("CONVERT([x]") == .ParseUnexpectedToken
+}
+
+test "dax lowers pathlength, pathitem, and edate scalars" {
+    assert compiles("PATHLENGTH([p])")
+    assert compiles("PATHLENGTH(BLANK())")
+    assert compiles("PATHLENGTH(\"\")")
+    assert compiles("PATHLENGTH(\"100\")")
+    assert compiles("PATHLENGTH(\"100|200|300\")")
+    assert compiles("PATHITEM([p], 1)")
+    assert compiles("PATHITEM([p], 2, TEXT)")
+    assert compiles("PATHITEM([p], 2, 0)")
+    assert compiles("PATHITEM([p], 3, INTEGER)")
+    assert compiles("PATHITEM([p], 3, 1)")
+    assert compiles("PATHITEM([p], 0, INTEGER)")
+    assert compiles("PATHITEM([p], -1)")
+    assert compiles("PATHITEM(BLANK(), 1)")
+    assert compiles("PATHITEM([p], BLANK())")
+    assert compiles("VAR idx = 2 RETURN PATHITEM([p], idx, INTEGER)")
+    assert compiles("EDATE([d], 0)")
+    assert compiles("EDATE([d], 1)")
+    assert compiles("EDATE([d], -12)")
+    assert compiles("EDATE([d], BLANK())")
+    assert compiles("EDATE(BLANK(), 3)")
+
+    assert reason_for("PATHLENGTH()") == .ArityInvalid
+    assert reason_for("PATHLENGTH([a], [b])") == .ArityInvalid
+    assert reason_for("PATHITEM([p])") == .ArityInvalid
+    assert reason_for("PATHITEM([p], 1, TEXT, 0)") == .ArityInvalid
+    assert reason_for("PATHITEM([p], 1, FLOAT)") == .InvalidRequest
+    assert reason_for("PATHITEM([p], 1, 2)") == .InvalidRequest
+    assert reason_for("PATHITEM([p], [pos])") == .FunctionUnsupported
+    assert reason_for("EDATE([d])") == .ArityInvalid
+    assert reason_for("EDATE([d], 1, 2)") == .ArityInvalid
+    assert reason_for("EDATE([d], [m])") == .FunctionUnsupported
+    assert reason_for("EDATE([d], 1.5)") == .FunctionUnsupported
+
+    let path_bomb: str = "VAR a0 = [p]\n"
+    for i in 1..28 {
+        let prev: u64 = i - 1
+        path_bomb.push("VAR a$i = a$prev & a$prev\n")
+    }
+    path_bomb.push("RETURN PATHLENGTH(a27)")
+    assert reason_for(path_bomb) == .LimitOutputNodes
+
+    let item_bomb: str = "VAR a0 = [p]\n"
+    for i in 1..28 {
+        let prev: u64 = i - 1
+        item_bomb.push("VAR a$i = a$prev & a$prev\n")
+    }
+    item_bomb.push("RETURN PATHITEM(a27, 1)")
+    assert reason_for(item_bomb) == .LimitOutputNodes
+}
+
+priv fn link_column(mut store: bloodglot.ir.Store, name: str) -> bloodglot.ir.Binding {
+    bloodglot.ir.Binding { name: store.interner.intern(name), kind: .LinkColumn, data_type: .Int64, secrecy: .Public }
+}
+
+priv fn staged_args(source: str) -> Vec<str> {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(source, Options.default(), mut store)
+    assert out.status == .NeedsStage && bloodglot.ir.verify_ir(store).is_ok()
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.VendorCall { args, .. }) = store.expr_at(root) else { assert false }
+    let texts: Vec<str> = []
+    for offset in 0..args.len.to_u64() {
+        let arg = store.expr_lists[args.start.to_u64() + offset]
+        texts.push(match store.expr_at(bloodglot.ir.unwrap_group_expr(store, arg)) {
+            .Some(.StringLit { text, .. }) => "'${store.interner.resolve(text) ?? ""}'",
+            .Some(.Ident { name, .. }) => (store.interner.resolve(name) ?? "").to_owned(),
+            .Some(.IntLit { value }) => "$value",
+            .Some(.NullLit) => "NULL",
+            _ => "?",
+        })
+    }
+    texts
+}
+
+test "dax stages keep sort direction, ties mode, output names, and omitted argument positions" {
+    assert staged_args("TOPN(5, 'Sales', [Amount], DESC)") == ["5", "Amount", "'DESC'"]
+    assert staged_args("TOPN(5, 'Sales', [Amount], 1)") == ["5", "Amount", "'ASC'"]
+    assert staged_args("TOPN(5, 'Sales', [Amount], FALSE(), [Name])") == ["5", "Amount", "'DESC'", "Name"]
+
+    assert staged_args("SELECTCOLUMNS('Sales', \"Net\", [Region])") == ["'Net'", "Region"]
+    assert staged_args("ADDCOLUMNS('Sales', \"A\", [x], \"B\", [y])") == ["'A'", "x", "'B'", "y"]
+    assert staged_args("SUMMARIZE('Sales', \"Total\", [x])") == ["'Total'", "x"]
+
+    assert staged_args("CONCATENATEX(T, [a], [b])") == ["a", "b"]
+    assert staged_args("CONCATENATEX(T, [a], , [b])") == ["a", "NULL", "b"]
+    assert staged_args("CONCATENATEX(T, [a], \"; \", [b], TRUE)") == ["a", "'; '", "b", "'ASC'"]
+
+    assert staged_args("RANKX(T, [a], [b])") == ["a", "b"]
+    assert staged_args("RANKX(T, [a], , ASC)") == ["a", "NULL", "'ASC'"]
+    assert staged_args("RANKX(T, [a], , , Dense)") == ["a", "NULL", "NULL", "'DENSE'"]
+    assert staged_args("RANKX(T, [a], [b], 0, SKIP)") == ["a", "b", "'DESC'", "'SKIP'"]
+    assert reason_for("RANKX(T, [a], BLANK(), ASC)") == .UnsupportedConstruct
+}
+
+test "dax qualifies a bare name in row context only when the schema has that column" {
+    for source in [
+        "RANKX(ALL('Product'[Name]), [Total Sales], , DESC, Dense)",
+        "SUMX('Product', [Total Sales])",
+        "FILTER('Product', [Total Sales] > 0)",
+        "TOPN(3, 'Product', [Total Sales], DESC)",
+    ] {
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let options: Options = Options {
+            max_depth: 256
+            bindings: [link_column(mut store, "Product.Name"), link_column(mut store, "Sales.Total Sales")]
+        }
+        let out: Result = compile(source, options, mut store)
+        assert out.status == .NeedsStage
+        for reference in store.col_refs {
+            assert store.interner.resolve(reference.column) != .Some("Total Sales")
+        }
+    }
+
+    let known_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let known_options: Options = Options { max_depth: 256, bindings: [link_column(mut known_store, "Product.Price")] }
+    let known_out: Result = compile("SUMX('Product', [Price])", known_options, mut known_store)
+    assert known_out.status == .NeedsStage && known_store.col_refs.len() == 1
+    assert known_store.interner.resolve(known_store.col_refs[0].qualifier) == .Some("Product")
+}
+
+test "dax stages table expressions, iterators, row context, and table vars" {
+    let filter_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let filter_opts: Options = Options {
+        max_depth: 256
+        bindings: [link_column(mut filter_store, "Sales.Qty"), link_column(mut filter_store, "sales.price")]
+    }
+    let filter_out: Result = compile(
+        "VAR factor = 2 RETURN SUMX(FILTER(Sales, [Qty] > 0), [Qty] * [Price] * factor)",
+        filter_opts,
+        mut filter_store
+    )
+    assert filter_out.status == .NeedsStage
+    assert filter_out.stages.len() == 2
+    assert bloodglot.ir.verify_ir(filter_store).is_ok()
+    let .FilteredMeasure { base: f_base, .. } = filter_out.stages[0] else { assert false }
+    let .FilteredMeasure { base: s_base, .. } = filter_out.stages[1] else { assert false }
+    assert filter_store.interner.resolve(f_base) == .Some("FILTER(Sales)")
+    assert filter_store.interner.resolve(s_base) == .Some("SUMX(FILTER(Sales))")
+
+    let saw_sales_qty: bool = false
+    let saw_sales_price: bool = false
+    for cref in filter_store.col_refs {
+        let q = filter_store.interner.resolve(cref.qualifier)
+        let c = filter_store.interner.resolve(cref.column)
+        if q == .Some("Sales") && c == .Some("Qty") { saw_sales_qty = true }
+        if q == .Some("Sales") && c == .Some("Price") { saw_sales_price = true }
+    }
+    assert saw_sales_qty && saw_sales_price
+
+    for staged in [
+        "COUNTROWS('Sales')",
+        "COUNTROWS(Sales)",
+        "COUNTROWS(FILTER('Sales', [Amount] > 0))",
+        "SUMX('Sales', 'Sales'[Qty] * 'Sales'[Price])",
+        "AVERAGEX('Sales', [Amount])",
+        "MINX('Sales', [Amount])",
+        "MAXX('Sales', [OrderDate])",
+        "COUNTX('Sales', [OrderId])",
+        "COUNTAX('Sales', [Notes])",
+        "MINX({ MIN('A'[Date]), MIN('B'[Date]) }, [Value])",
+        "CONCATENATEX('Product', [Name], \", \", [SortOrder], ASC)",
+        "CONCATENATEX('Product', [Name], \"; \")",
+        "CONCATENATEX('Product', [Name])",
+        "RANKX(ALL('Product'[Name]), [Total Sales], , DESC, Dense)",
+        "RANKX(ALL('Product'), [Total Sales], [Benchmark], ASC, Skip)",
+        "RANKX(ALL('Product'), [Total Sales], , 0, DENSE)",
+        "RANKX(ALL('Product'), [Total Sales], , , SKIP)",
+        "VALUES('Date')",
+        "VALUES('Date'[Year])",
+        "DISTINCT('Date')",
+        "DISTINCT('Date'[Year])",
+        "DISTINCT(SELECTCOLUMNS('Sales', \"Region\", [Region]))",
+        "FILTER('Sales', 'Sales'[Amount] > 0)",
+        "FILTER(KEEPFILTERS(VALUES('Store'[Type])), 'Store'[Type] = \"Online\")",
+        "CALCULATETABLE('Sales')",
+        "CALCULATETABLE('Sales', 'Date'[Year] = 2024, REMOVEFILTERS('Region'))",
+        "ADDCOLUMNS('Sales', \"Margin\", [Revenue] - [Cost], \"DoubleQty\", [Qty] * 2)",
+        "SELECTCOLUMNS('Sales', \"Region\", [Region], \"Net\", [Amount])",
+        "SUMMARIZE('Sales', 'Sales'[Region], \"Total\", SUM('Sales'[Amount]))",
+        "SUMMARIZE('Sales', 'Sales'[Region], 'Date'[Year])",
+        "TOPN(5, 'Sales', [Amount], DESC)",
+        "TOPN(3, ALL('Product'[Name]), [Total Sales], DESC, [Name], ASC)",
+        "TOPN(1, 'Sales')",
+        "CALCULATE(SUM('Sales'[Amount]), VALUES('Date'[Year]))",
+        "CALCULATE(SUM('Sales'[Amount]), FILTER('Sales', [Qty] > 10))",
+        "CALCULATE(SUM('Sales'[Amount]), CALCULATETABLE(VALUES('Date'[Year]), 'Date'[Year] >= 2020))",
+        "VAR Active = FILTER('Sales', [Qty] > 0) RETURN COUNTROWS(Active) + SUMX(Active, [Amount])",
+        "VAR Years = VALUES('Date'[Year]) RETURN IF('Date'[Year] IN Years, 1, 0)",
+        "\"Export\" IN VALUES('Flow'[Direction])",
+        "'Product'[Id] IN (CALCULATETABLE(VALUES('Sales'[ProductId]), 'Date'[Year] = 2024))",
+        "PARALLELPERIOD('Date'[Date], -1, YEAR)",
+        "PARALLELPERIOD('Date'[Date], -2, QUARTER)",
+        "PARALLELPERIOD('Date'[Date], 3, MONTH)",
+        "FIRSTDATE('Date'[Date])",
+        "LASTDATE('Date'[Date])",
+        "STARTOFMONTH('Date'[Date])",
+        "STARTOFQUARTER('Date'[Date])",
+        "STARTOFYEAR('Date'[Date])",
+        "STARTOFYEAR('Date'[Date], \"6/30\")",
+        "ENDOFMONTH('Date'[Date])",
+        "ENDOFQUARTER('Date'[Date])",
+        "ENDOFYEAR('Date'[Date])",
+        "ENDOFYEAR('Date'[Date], \"12/31\")",
+        "SELECTEDMEASURE()",
+        "CALCULATE(SELECTEDMEASURE(), DATESYTD('Date'[Date]))",
+        "ISSELECTEDMEASURE([Total Sales])",
+        "ISSELECTEDMEASURE([Total Sales], [Margin %])",
+        "USERCULTURE()",
+        "USERNAME()",
+        "USERPRINCIPALNAME()",
+        "CUSTOMDATA()",
+    ] {
+        let st_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let st_out: Result = compile(staged, Options.default(), mut st_store)
+        assert st_out.status == .NeedsStage
+        assert !st_out.stages.is_empty()
+        assert bloodglot.ir.verify_ir(st_store).is_ok()
+    }
+
+    assert compiles("[code] IN {\"US\", \"CA\"}")
+    assert compiles("[code] IN ({\"US\", \"CA\"})")
+
+    assert reason_for("COUNTROWS()") == .ArityInvalid
+    assert reason_for("COUNTROWS('Sales', 'Date')") == .ArityInvalid
+    assert reason_for("COUNTROWS('Sales'[Amount])") == .UnsupportedConstruct
+    assert reason_for("COUNTROWS(Sales[Amount])") == .UnsupportedConstruct
+    assert reason_for("COUNTROWS(ABS([x]))") == .UnsupportedConstruct
+    assert reason_for("VAR n = 5 RETURN COUNTROWS(n)") == .UnsupportedConstruct
+    assert reason_for("SUMX('Sales')") == .ArityInvalid
+    assert reason_for("AVERAGEX('Sales', [a], [b])") == .ArityInvalid
+    assert reason_for("FILTER('Sales')") == .ArityInvalid
+    assert reason_for("FILTER('Sales', [a] > 0, [b] > 0)") == .ArityInvalid
+    assert reason_for("CALCULATETABLE()") == .ArityInvalid
+    assert reason_for("VALUES()") == .ArityInvalid
+    assert reason_for("VALUES('Date'[Year], 'Date'[Month])") == .ArityInvalid
+    assert reason_for("DISTINCT()") == .ArityInvalid
+    assert reason_for("ADDCOLUMNS('Sales')") == .ArityInvalid
+    assert reason_for("ADDCOLUMNS('Sales', \"Col\")") == .ArityInvalid
+    assert reason_for("ADDCOLUMNS('Sales', 123, [Amount])") == .UnsupportedConstruct
+    assert reason_for("SELECTCOLUMNS('Sales', \"A\", [A], \"B\")") == .ArityInvalid
+    assert reason_for("SELECTCOLUMNS('Sales', [A], [B])") == .UnsupportedConstruct
+    assert reason_for("SUMMARIZE('Sales')") == .ArityInvalid
+    assert reason_for("SUMMARIZE('Sales', \"Total\")") == .ArityInvalid
+    assert reason_for("SUMMARIZE('Sales', [Unqualified])") == .UnsupportedConstruct
+    assert reason_for("TOPN(5)") == .ArityInvalid
+    assert reason_for("TOPN(5, 'Sales', [Amount], INVALID)") == .InvalidRequest
+    assert reason_for("TOPN(5, 'Sales', [Amount], 2)") == .InvalidRequest
+    assert reason_for("CONCATENATEX('Sales')") == .ArityInvalid
+    assert reason_for("CONCATENATEX('Sales', [Name], \",\", [Ord], BADDIR)") == .InvalidRequest
+    assert reason_for("CONCATENATEX('Sales', [Name], \",\", [Ord], ASC, 1)") == .ArityInvalid
+    assert reason_for("RANKX('Sales')") == .ArityInvalid
+    assert reason_for("RANKX('Sales', [Amt], , BADDIR)") == .InvalidRequest
+    assert reason_for("RANKX('Sales', [Amt], , DESC, BADTIES)") == .InvalidRequest
+    assert reason_for("RANKX('Sales', [Amt], 1, DESC, DENSE, 99)") == .ArityInvalid
+    assert reason_for("PARALLELPERIOD('Date'[Date], -1)") == .ArityInvalid
+    assert reason_for("PARALLELPERIOD('Date'[Date], -1, DAY)") == .InvalidRequest
+    assert reason_for("PARALLELPERIOD([Unqualified], -1, MONTH)") == .UnsupportedConstruct
+    assert reason_for("FIRSTDATE([Unqualified])") == .UnsupportedConstruct
+    assert reason_for("LASTDATE('Date'[Date], 1)") == .ArityInvalid
+    assert reason_for("STARTOFYEAR('Date'[Date], 630)") == .UnsupportedConstruct
+    assert reason_for("ENDOFYEAR('Date'[Date], \"12/31\", 1)") == .ArityInvalid
+    assert reason_for("SELECTEDMEASURE(1)") == .ArityInvalid
+    assert reason_for("ISSELECTEDMEASURE()") == .ArityInvalid
+    assert reason_for("ISSELECTEDMEASURE('Sales'[Amount])") == .UnsupportedConstruct
+    assert reason_for("ISSELECTEDMEASURE(\"Sales\")") == .UnsupportedConstruct
+    assert reason_for("USERCULTURE(1)") == .ArityInvalid
+    assert reason_for("USERNAME(1)") == .ArityInvalid
+    assert reason_for("USERPRINCIPALNAME(1)") == .ArityInvalid
+    assert reason_for("CUSTOMDATA(1)") == .ArityInvalid
+    assert reason_for("[x] IN 123") == .ParseUnexpectedToken
+    assert reason_for("[x] IN 'Sales'[Col]") == .UnsupportedConstruct
 }

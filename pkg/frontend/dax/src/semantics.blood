@@ -73,6 +73,17 @@ priv fn lookup_column_kind(store: bloodglot.ir.Store, bindings: [bloodglot.ir.Bi
     fallback
 }
 
+/// Reports whether a link column binding names the table-qualified column `table_name.col_name`.
+priv fn has_table_column(store: bloodglot.ir.Store, bindings: [bloodglot.ir.Binding], table_name: view str, col_name: view str) -> bool {
+    let qualified = "$table_name.$col_name"
+    for binding in bindings {
+        if binding.kind != .LinkColumn { continue }
+        let .Some(binding_text) = store.interner.resolve(binding.name) else { continue }
+        if bloodglot.ir.eq_ignore_ascii_case(strip_brackets(binding_text), qualified) { return true }
+    }
+    false
+}
+
 /// Reports whether an expression unwraps to a NullLit (DAX BLANK).
 priv fn is_null_lit(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
     store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) is .Some(.NullLit)

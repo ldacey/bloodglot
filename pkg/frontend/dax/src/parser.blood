@@ -17,6 +17,12 @@ priv struct VarScope {
     pub slots: Vec<u64>
 }
 
+/// Metadata recorded for a staged table-returning expression handle.
+priv struct TableExprInfo {
+    pub label: str
+    pub base_table: Option<str>
+}
+
 /// Mutable parser state tracking cursor, budgets, metadata, VAR scopes, stages, and diagnostics.
 priv struct Parser {
     pub cursor: u64
@@ -32,6 +38,8 @@ priv struct Parser {
     pub var_scopes: Vec<VarScope>
     pub current_scope: u64
     pub defining_vars: Vec<bloodglot.ir.SymId>
+    pub row_tables: Vec<Option<str>>
+    pub table_exprs: Map<u64, TableExprInfo>
     pub expansion: bloodglot.ir.OutputBudget
     pub stages: Vec<bloodglot.ir.StageRequirement>
     pub diagnostics: Vec<bloodglot.ir.Diagnostic>
@@ -102,6 +110,33 @@ priv fn record_meta(mut parser: Parser, id: bloodglot.ir.ExprId, span: bloodglot
 priv fn push_node(mut parser: Parser, mut store: bloodglot.ir.Store, node: bloodglot.ir.ExprNode, span: bloodglot.ir.Span, weight: u64, kind: ExprKind, non_null: bool) -> Option<bloodglot.ir.ExprId> {
     let id = store.push_expr(node, span)
     record_meta(mut parser, id, span, weight, kind, non_null)
+}
+
+/// Records table-stage label and row-context base table metadata for a staged table expression handle.
+priv fn record_table_expr(mut parser: Parser, expr: bloodglot.ir.ExprId, label: view str, base_table: Option<str>) {
+    parser.table_exprs.insert(expr.index(), TableExprInfo { label: label.to_owned(), base_table: base_table.clone() })
+}
+
+/// Looks up recorded table-stage metadata for an expression handle if it represents a staged table.
+priv fn find_table_expr_info(parser: Parser, expr: bloodglot.ir.ExprId) -> Option<TableExprInfo> {
+    let .Some(info) = parser.table_exprs.get_view(expr.index()) else { return .None }
+    .Some(TableExprInfo { label: info.label.clone(), base_table: info.base_table.clone() })
+}
+
+/// Parses an expression with base_table pushed onto the active row-context stack, always popping on exit.
+priv fn parse_row_context_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    base_table: Option<str>,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    parser.row_tables.push(base_table.clone())
+    let parsed = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth)
+    let _ = parser.row_tables.pop() catch { NotFound { .. } => .None }
+    parsed
 }
 
 /// Increments parser steps and enforces the step budget.
@@ -365,6 +400,63 @@ priv fn parse_dax_call(
     if fn_upper == "DATEDIFF" {
         return parse_datediff_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
     }
+    if fn_upper == "CONVERT" {
+        return parse_convert_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "PATHITEM" {
+        return parse_pathitem_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "DATEADD" {
+        return parse_dateadd_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "PARALLELPERIOD" {
+        return parse_parallelperiod_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "DATESINPERIOD" {
+        return parse_datesinperiod_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "CROSSFILTER" {
+        return parse_crossfilter_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "KEEPFILTERS" {
+        return parse_keepfilters_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "ISSELECTEDMEASURE" {
+        return parse_isselectedmeasure_call(mut parser, mut store, source, tokens, tok.start)
+    }
+    if fn_upper == "ALL" || fn_upper == "ALLEXCEPT" || fn_upper == "ALLSELECTED" || fn_upper == "ALLNOBLANKROW" || fn_upper == "REMOVEFILTERS" || fn_upper == "ISFILTERED" || fn_upper == "ISCROSSFILTERED" {
+        return parse_table_or_col_stage_call(mut parser, mut store, source, tokens, bindings, tok.start, fn_upper)
+    }
+    if fn_upper == "VALUES" || fn_upper == "DISTINCT" {
+        return parse_values_or_distinct_call(mut parser, mut store, source, tokens, bindings, tok.start, fn_upper, depth)
+    }
+    if fn_upper == "FILTER" {
+        return parse_filter_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "CALCULATETABLE" {
+        return parse_calculatetable_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "ADDCOLUMNS" || fn_upper == "SELECTCOLUMNS" {
+        return parse_projected_table_call(mut parser, mut store, source, tokens, bindings, tok.start, fn_upper, depth)
+    }
+    if fn_upper == "SUMMARIZE" {
+        return parse_summarize_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "TOPN" {
+        return parse_topn_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "COUNTROWS" {
+        return parse_countrows_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "SUMX" || fn_upper == "AVERAGEX" || fn_upper == "MINX" || fn_upper == "MAXX" || fn_upper == "COUNTX" || fn_upper == "COUNTAX" {
+        return parse_binary_iterator_call(mut parser, mut store, source, tokens, bindings, tok.start, fn_upper, depth)
+    }
+    if fn_upper == "CONCATENATEX" {
+        return parse_concatenatex_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
+    if fn_upper == "RANKX" {
+        return parse_rankx_call(mut parser, mut store, source, tokens, bindings, tok.start, depth)
+    }
     if !is_supported_dax_function(fn_upper) {
         return parse_unsupported_dax_call(mut parser, mut store, source, tokens, bindings, tok.start, fn_upper, depth)
     }
@@ -493,6 +585,11 @@ priv fn parse_primary(
                 let col_sym = store.interner.intern(col_name)
                 return push_node(mut parser, mut store, .Ident { name: col_sym, quoted: !bloodglot.ir.is_simple_sql_ident(col_name) }, span, 1, kind, false)
             }
+            if !parser.row_tables.is_empty() {
+                if parser.row_tables[parser.row_tables.len() - 1].clone() is .Some(base_table) && has_table_column(store, bindings, base_table, col_name) {
+                    return emit_table_col_ref(mut parser, mut store, bindings, base_table, col_name, span)
+                }
+            }
             let col_sym = store.interner.intern(col_name)
             push_node(mut parser, mut store, .Ident { name: col_sym, quoted: !bloodglot.ir.is_simple_sql_ident(col_name) }, span, 1, .Unknown, false)
         },
@@ -516,7 +613,7 @@ priv fn parse_primary(
     }
 }
 
-/// Parses a postfix `IN { ... }` or `IN ({ ... })` DAX membership expression.
+/// Parses a postfix `IN { ... }`, `IN ({ ... })`, or `IN <table_expr>` DAX membership expression.
 priv fn parse_in_expr(
     mut parser: Parser,
     mut store: bloodglot.ir.Store,
@@ -530,8 +627,24 @@ priv fn parse_in_expr(
     parser.cursor += 1
     let wrapped_paren = false
     if peek(parser, tokens).kind == .LParen { wrapped_paren = true; parser.cursor += 1 }
-    let lbrace = peek(parser, tokens)
-    if lbrace.kind != .LBrace { return fail_at(mut parser, .ParseUnexpectedToken, tok_span(lbrace), "expected '{' after DAX IN operator") }
+    let next = peek(parser, tokens)
+    if next.kind != .LBrace {
+        if !can_start_dax_table_arg(source, tokens, parser.cursor) {
+            return fail_at(mut parser, .ParseUnexpectedToken, tok_span(next), "expected '{' or table expression after DAX IN operator")
+        }
+        let .Some(table_arg) = parse_dax_table_arg(mut parser, mut store, source, tokens, bindings, "IN", depth + 1) else { return .None }
+        let end_pos = table_arg.span.end
+        if wrapped_paren {
+            let rparen = peek(parser, tokens)
+            if rparen.kind != .RParen { return fail_at(mut parser, .ParseUnexpectedToken, tok_span(rparen), "expected ')' closing parenthesized DAX IN table expression") }
+            parser.cursor += 1
+            end_pos = rparen.start + rparen.len
+        }
+        let ls = store.expr_span_at(acc) ?? fallback_span
+        let full_span = bloodglot.ir.Span.new(ls.start, end_pos)
+        let hole_args: Vec<bloodglot.ir.ExprId> = if table_arg.stage_expr is .Some(th) { [acc, th] } else { [acc] }
+        return emit_filtered_stage(mut parser, mut store, "IN(${table_arg.label})", acc, hole_args, full_span, .Bool, true)
+    }
     parser.cursor += 1
     let items: Vec<bloodglot.ir.ExprId> = []
     if peek(parser, tokens).kind != .RBrace {

@@ -16,6 +16,15 @@ BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
 DAX_CORPUS_ROOT = REPO_ROOT / "corpus" / "powerbi" / "dax"
 EXTRACTED_PATH = REPO_ROOT / "corpus" / "extracted" / "powerbi_expressions.jsonl"
 TARGET_DIALECTS = ("duckdb", "databricks", "spark", "snowflake")
+ALL_TIER1_TARGETS = (
+    "duckdb",
+    "databricks",
+    "spark",
+    "snowflake",
+    "postgres",
+    "trino",
+    "bigquery",
+)
 
 ROW_COLUMNS = {
     "amount": "DOUBLE",
@@ -386,6 +395,163 @@ def eval_dax_selectedvalue(
     return values[0]
 
 
+def eval_dax_exact(left: object, right: object) -> bool:
+    """Evaluates DAX EXACT case-sensitive equality with BLANK coerced to empty string.
+
+    Args:
+        left: Left text value or None for BLANK().
+        right: Right text value or None for BLANK().
+    """
+    left_text = "" if left is None else str(left)
+    right_text = "" if right is None else str(right)
+    return left_text == right_text
+
+
+def eval_dax_containsstringexact(within: object, find: object) -> bool:
+    """Evaluates DAX CONTAINSSTRINGEXACT case-sensitive literal substring containment.
+
+    Args:
+        within: Haystack value or None for BLANK().
+        find: Needle value or None for BLANK().
+    """
+    within_text = "" if within is None else str(within)
+    find_text = "" if find is None else str(find)
+    return find_text in within_text
+
+
+def eval_dax_containsstring(within: object, find: object) -> bool:
+    """Evaluates DAX CONTAINSSTRING case-insensitive wildcard substring containment.
+
+    Args:
+        within: Haystack value or None for BLANK().
+        find: Wildcard pattern supporting *, ?, and ~ escapes, or None for BLANK().
+    """
+    import re
+
+    within_text = ("" if within is None else str(within)).lower()
+    find_text = ("" if find is None else str(find)).lower()
+    regex_parts: list[str] = []
+    index = 0
+    while index < len(find_text):
+        char = find_text[index]
+        if char == "~" and index + 1 < len(find_text):
+            regex_parts.append(re.escape(find_text[index + 1]))
+            index += 2
+            continue
+        if char == "*":
+            regex_parts.append(".*")
+        elif char == "?":
+            regex_parts.append(".")
+        else:
+            regex_parts.append(re.escape(char))
+        index += 1
+    pattern = "".join(regex_parts)
+    return re.search(pattern, within_text, re.DOTALL) is not None
+
+
+def eval_dax_iseven(value: float | None) -> bool:
+    """Evaluates DAX ISEVEN truncating toward zero with BLANK coerced to 0.
+
+    Args:
+        value: Numeric value or None for BLANK().
+    """
+    effective = 0.0 if value is None else value
+    return math.trunc(effective) % 2 == 0
+
+
+def eval_dax_isodd(value: float | None) -> bool:
+    """Evaluates DAX ISODD truncating toward zero with BLANK coerced to 0.
+
+    Args:
+        value: Numeric value or None for BLANK().
+    """
+    return not eval_dax_iseven(value)
+
+
+def eval_dax_even(value: float | None) -> int:
+    """Evaluates DAX EVEN rounding away from zero to the nearest even integer.
+
+    Args:
+        value: Numeric value or None for BLANK().
+    """
+    effective = 0.0 if value is None else value
+    if effective >= 0:
+        return math.ceil(effective / 2.0) * 2
+    return math.floor(effective / 2.0) * 2
+
+
+def eval_dax_odd(value: float | None) -> int:
+    """Evaluates DAX ODD rounding away from zero to the nearest odd integer.
+
+    Args:
+        value: Numeric value or None for BLANK().
+    """
+    effective = 0.0 if value is None else value
+    if effective >= 0:
+        return math.ceil((effective - 1.0) / 2.0) * 2 + 1
+    return math.floor((effective + 1.0) / 2.0) * 2 - 1
+
+
+def eval_dax_pathlength(path: object) -> int | None:
+    """Evaluates DAX PATHLENGTH counting pipe-delimited segments with BLANK on empty.
+
+    Args:
+        path: Hierarchy path value or None for BLANK().
+    """
+    if path is None:
+        return None
+    text = str(path)
+    if text == "":
+        return None
+    return text.count("|") + 1
+
+
+def eval_dax_pathitem(
+    path: object,
+    position: int | None,
+    return_integer: bool = False,
+) -> str | int | None:
+    """Evaluates DAX PATHITEM returning BLANK when path is empty or position is out of bounds.
+
+    Args:
+        path: Hierarchy path value or None for BLANK().
+        position: 1-based segment index or None for BLANK().
+        return_integer: Whether to return an integer instead of text.
+    """
+    if path is None or position is None or position < 1:
+        return None
+    text = str(path)
+    if text == "":
+        return None
+    parts = text.split("|")
+    if position > len(parts):
+        return None
+    segment = parts[position - 1]
+    if segment == "":
+        return None
+    return int(segment) if return_integer else segment
+
+
+def eval_dax_edate(value: datetime | date | None, months: int | None) -> date | None:
+    """Evaluates DAX EDATE shifting calendar months and clamping month-end dates.
+
+    Args:
+        value: Input date or timestamp, or None for BLANK().
+        months: Integer month offset, or None for BLANK() (coerced to 0).
+    """
+    import calendar
+
+    if value is None:
+        return None
+    offset = 0 if months is None else months
+    total_months = (value.year * 12 + (value.month - 1)) + offset
+    year, month_zero = divmod(total_months, 12)
+    month = month_zero + 1
+    last_day = calendar.monthrange(year, month)[1]
+    day = min(value.day, last_day)
+    return date(year, month, day)
+
+
 def run_over_rows(sql: str, dialect: str = "duckdb") -> list[object]:
     """Executes a lowered SQL expression over ROWS in DuckDB and returns row-ordered values.
 
@@ -436,6 +602,10 @@ def values_match(actual: list[object], expected: list[object]) -> bool:
             want, (int, float, Decimal)
         ):
             if not math.isclose(float(got), float(want), rel_tol=1e-9, abs_tol=1e-9):
+                return False
+            continue
+        if isinstance(got, datetime) and isinstance(want, datetime):
+            if got.replace(tzinfo=None) != want.replace(tzinfo=None):
                 return False
             continue
         if got != want:
@@ -622,18 +792,235 @@ ROW_CASES: list[tuple[str, Callable[[Row], object]]] = [
         "VAR t = 100 RETURN (VAR a = (VAR t = 1 RETURN t) VAR b = 2 RETURN t)",
         lambda _row: 100,
     ),
+    (
+        'EXACT([label], "US")',
+        lambda row: eval_dax_exact(row[2], "US"),
+    ),
+    (
+        'EXACT([label], "us")',
+        lambda row: eval_dax_exact(row[2], "us"),
+    ),
+    (
+        'EXACT([label], "")',
+        lambda row: eval_dax_exact(row[2], ""),
+    ),
+    (
+        'EXACT(BLANK(), "")',
+        lambda _row: eval_dax_exact(None, ""),
+    ),
+    (
+        'CONTAINSSTRINGEXACT([label], "hello")',
+        lambda row: eval_dax_containsstringexact(row[2], "hello"),
+    ),
+    (
+        'CONTAINSSTRINGEXACT([label], "HELLO")',
+        lambda row: eval_dax_containsstringexact(row[2], "HELLO"),
+    ),
+    (
+        'CONTAINSSTRINGEXACT([label], "")',
+        lambda row: eval_dax_containsstringexact(row[2], ""),
+    ),
+    (
+        'CONTAINSSTRINGEXACT(BLANK(), "")',
+        lambda _row: eval_dax_containsstringexact(None, ""),
+    ),
+    (
+        'CONTAINSSTRINGEXACT(BLANK(), "a")',
+        lambda _row: eval_dax_containsstringexact(None, "a"),
+    ),
+    (
+        'CONTAINSSTRING([label], "HELLO")',
+        lambda row: eval_dax_containsstring(row[2], "HELLO"),
+    ),
+    (
+        'CONTAINSSTRING([label], "H*D")',
+        lambda row: eval_dax_containsstring(row[2], "H*D"),
+    ),
+    (
+        'CONTAINSSTRING([label], "?s")',
+        lambda row: eval_dax_containsstring(row[2], "?s"),
+    ),
+    (
+        'CONTAINSSTRING([label], BLANK())',
+        lambda row: eval_dax_containsstring(row[2], None),
+    ),
+    (
+        'CONTAINSSTRING("50%*off", "50%~*OFF")',
+        lambda _row: eval_dax_containsstring("50%*off", "50%~*OFF"),
+    ),
+    (
+        "ISEVEN([amount])",
+        lambda row: eval_dax_iseven(row[0]),
+    ),
+    (
+        "ISODD([amount])",
+        lambda row: eval_dax_isodd(row[0]),
+    ),
+    (
+        "ISEVEN(BLANK())",
+        lambda _row: eval_dax_iseven(None),
+    ),
+    (
+        "ISEVEN(-2.9)",
+        lambda _row: eval_dax_iseven(-2.9),
+    ),
+    (
+        "ISODD(-3.9)",
+        lambda _row: eval_dax_isodd(-3.9),
+    ),
+    (
+        "EVEN([amount])",
+        lambda row: eval_dax_even(row[0]),
+    ),
+    (
+        "ODD([amount])",
+        lambda row: eval_dax_odd(row[0]),
+    ),
+    (
+        "EVEN(1.5) + EVEN(3) + EVEN(-1.5) + EVEN(0) + EVEN(BLANK())",
+        lambda _row: (
+            eval_dax_even(1.5)
+            + eval_dax_even(3.0)
+            + eval_dax_even(-1.5)
+            + eval_dax_even(0.0)
+            + eval_dax_even(None)
+        ),
+    ),
+    (
+        "ODD(1.5) + ODD(2) + ODD(0) + ODD(-1.5) + ODD(BLANK())",
+        lambda _row: (
+            eval_dax_odd(1.5)
+            + eval_dax_odd(2.0)
+            + eval_dax_odd(0.0)
+            + eval_dax_odd(-1.5)
+            + eval_dax_odd(None)
+        ),
+    ),
+    (
+        "CONVERT([amount], DOUBLE)",
+        lambda row: None if row[0] is None else float(row[0]),
+    ),
+    (
+        "CONVERT([amount], CURRENCY)",
+        lambda row: None if row[0] is None else Decimal(str(row[0])),
+    ),
+    (
+        "CONVERT(BLANK(), INTEGER)",
+        lambda _row: None,
+    ),
+    (
+        "CONVERT(BLANK(), STRING)",
+        lambda _row: None,
+    ),
+    (
+        "CONVERT([flag], BOOLEAN)",
+        lambda row: row[3],
+    ),
+]
+
+
+TRANSPILED_SCALAR_CASES: list[tuple[str, Callable[[Row], object]]] = [
+    ('EXACT([label], "US")', lambda row: eval_dax_exact(row[2], "US")),
+    ('EXACT(BLANK(), "")', lambda _row: eval_dax_exact(None, "")),
+    (
+        'CONTAINSSTRINGEXACT([label], "hello")',
+        lambda row: eval_dax_containsstringexact(row[2], "hello"),
+    ),
+    (
+        'CONTAINSSTRING([label], "HELLO")',
+        lambda row: eval_dax_containsstring(row[2], "HELLO"),
+    ),
+    (
+        'CONTAINSSTRING([label], "h*d")',
+        lambda row: eval_dax_containsstring(row[2], "h*d"),
+    ),
+    ("ISEVEN([amount])", lambda row: eval_dax_iseven(row[0])),
+    ("ISODD([amount])", lambda row: eval_dax_isodd(row[0])),
+    ("EVEN([amount])", lambda row: eval_dax_even(row[0])),
+    ("ODD([amount])", lambda row: eval_dax_odd(row[0])),
+    ("CONVERT(2.9, INTEGER)", lambda _row: 3),
+    ("CONVERT([amount], DOUBLE)", lambda row: None if row[0] is None else float(row[0])),
+    ("CONVERT([amount], CURRENCY)", lambda row: None if row[0] is None else Decimal(str(row[0]))),
+    ("CONVERT([flag], BOOLEAN)", lambda row: row[3]),
+    (
+        'CONVERT("2024-01-15 08:15:45", DATETIME)',
+        lambda _row: datetime.fromisoformat("2024-01-15T08:15:45"),
+    ),
+    ("CONVERT(BLANK(), STRING)", lambda _row: None),
+    ("PATHLENGTH([label])", lambda row: eval_dax_pathlength(row[2])),
+    ("PATHLENGTH(BLANK())", lambda _row: eval_dax_pathlength(None)),
+    ('PATHLENGTH("")', lambda _row: eval_dax_pathlength("")),
+    ('PATHLENGTH("100")', lambda _row: eval_dax_pathlength("100")),
+    ('PATHLENGTH("100|200|300")', lambda _row: eval_dax_pathlength("100|200|300")),
+    ("PATHITEM([label], 1)", lambda row: eval_dax_pathitem(row[2], 1)),
+    ("PATHITEM([label], 2, TEXT)", lambda row: eval_dax_pathitem(row[2], 2, False)),
+    ("PATHITEM(BLANK(), 1)", lambda _row: eval_dax_pathitem(None, 1)),
+    ('PATHITEM("", 1)', lambda _row: eval_dax_pathitem("", 1)),
+    ('PATHITEM("100|200|300", 0)', lambda _row: eval_dax_pathitem("100|200|300", 0)),
+    (
+        'PATHITEM("100|200|300", -1, INTEGER)',
+        lambda _row: eval_dax_pathitem("100|200|300", -1, True),
+    ),
+    ('PATHITEM("100", 1)', lambda _row: eval_dax_pathitem("100", 1)),
+    ('PATHITEM("100", 2)', lambda _row: eval_dax_pathitem("100", 2)),
+    (
+        'PATHITEM("100|200|300", 2, INTEGER)',
+        lambda _row: eval_dax_pathitem("100|200|300", 2, True),
+    ),
+    (
+        'PATHITEM("100|200|300", 3, 1)',
+        lambda _row: eval_dax_pathitem("100|200|300", 3, True),
+    ),
+    (
+        'PATHITEM("100|200|300", 4, INTEGER)',
+        lambda _row: eval_dax_pathitem("100|200|300", 4, True),
+    ),
+    ("EDATE([started], 0)", lambda row: eval_dax_edate(row[4], 0)),
+    ("EDATE([started], 1)", lambda row: eval_dax_edate(row[4], 1)),
+    ("EDATE([started], -1)", lambda row: eval_dax_edate(row[4], -1)),
+    ("EDATE([started], 12)", lambda row: eval_dax_edate(row[4], 12)),
+    ("EDATE([started], BLANK())", lambda row: eval_dax_edate(row[4], None)),
+    ("EDATE(BLANK(), 2)", lambda _row: eval_dax_edate(None, 2)),
+    (
+        'EDATE("2023-01-31", 1)',
+        lambda _row: eval_dax_edate(date(2023, 1, 31), 1),
+    ),
 ]
 
 
 @pytest.mark.parametrize("target_dialect", TARGET_DIALECTS)
 @pytest.mark.parametrize(("text", "reference"), ROW_CASES)
-def test_dax_execution_matches_reference(
+def test_dax_execution_matches_reference_on_duckdb_after_transpile(
     dax_client: DaxBatchClient,
     text: str,
     reference: Callable[[Row], object],
     target_dialect: str,
 ) -> None:
-    """Verifies lowered DAX SQL executes identically to the Python reference across targets.
+    """Checks lowered DAX SQL on DuckDB after sqlglot transpiles each target dialect; no other engine runs.
+
+    Args:
+        dax_client: Persistent bloodglot batch client.
+        text: DAX expression text.
+        reference: Clean-room Python reference evaluator over one row.
+        target_dialect: Target SQL dialect name.
+    """
+    sql = dax_client.compile_sql(text, target_dialect, column_types=ROW_COLUMNS)
+    actual = run_over_rows(sql, target_dialect)
+    expected = [reference(row) for row in ROWS]
+    assert values_match(actual, expected), (
+        f"{target_dialect} mismatch for {text!r}: sql={sql!r} got={actual!r} want={expected!r}"
+    )
+
+
+@pytest.mark.parametrize("target_dialect", ALL_TIER1_TARGETS)
+@pytest.mark.parametrize(("text", "reference"), TRANSPILED_SCALAR_CASES)
+def test_dax_new_scalars_match_reference_on_duckdb_after_transpile(
+    dax_client: DaxBatchClient,
+    text: str,
+    reference: Callable[[Row], object],
+    target_dialect: str,
+) -> None:
+    """Checks new DAX scalars on DuckDB after sqlglot transpiles each target dialect; no other engine runs.
 
     Args:
         dax_client: Persistent bloodglot batch client.
@@ -719,6 +1106,28 @@ def test_dax_negative_mutations_diverge_from_naive_sql(
     assert naive_concat_ws[0] == "a,b"
     assert combine_dax != naive_concat_ws
 
+    exact_blank_dax = run_over_rows(
+        dax_client.compile_sql('EXACT([label], "")', "duckdb", column_types=ROW_COLUMNS)
+    )
+    naive_eq_empty = run_over_rows("label = ''")
+    assert exact_blank_dax[1] is True
+    assert naive_eq_empty[1] is None
+    assert exact_blank_dax != naive_eq_empty
+
+    exact_case_dax = run_over_rows(
+        dax_client.compile_sql('EXACT([label], "us")', "duckdb", column_types=ROW_COLUMNS)
+    )
+    loose_case_dax = run_over_rows(
+        dax_client.compile_sql('[label] = "us"', "duckdb", column_types=ROW_COLUMNS)
+    )
+    assert exact_case_dax[3] is False
+    assert loose_case_dax[3] is True
+
+    isodd_neg_dax = run_over_rows(dax_client.compile_sql("ISODD(-3.9)", "duckdb"))
+    naive_isodd_neg = run_over_rows("CAST(TRUNC(-3.9) AS BIGINT) % 2 = 1")
+    assert isodd_neg_dax[0] is True
+    assert naive_isodd_neg[0] is False
+
 
 @pytest.mark.parametrize("target_dialect", TARGET_DIALECTS)
 def test_dax_hasonevalue_and_selectedvalue_five_table_states(
@@ -741,11 +1150,18 @@ def test_dax_hasonevalue_and_selectedvalue_five_table_states(
         [None, None],
         [],
     ]
-    hov_sql = dax_client.compile_sql("HASONEVALUE(Items[val])", target_dialect)
-    sv_default_sql = dax_client.compile_sql("SELECTEDVALUE(Items[val])", target_dialect)
-    sv_alt_sql = dax_client.compile_sql(
-        "SELECTEDVALUE(Items[val], -999)", target_dialect
-    )
+    stage_sql: list[str] = []
+    for text, relation in (
+        ("HASONEVALUE(Items[val])", "HASONEVALUE(Items.val)"),
+        ("SELECTEDVALUE(Items[val])", "SELECTEDVALUE(Items.val)"),
+        ("SELECTEDVALUE(Items[val], -999)", "SELECTEDVALUE(Items.val)"),
+    ):
+        response = dax_client.evaluate(text, target_dialect)
+        assert response["status"] == "needs_stage", (target_dialect, response)
+        assert [stage["relation"] for stage in response["stages"]] == [relation]
+        assert response["used_columns"] == ["items.val"]
+        stage_sql.append(response["stages"][0]["key_sql"])
+    hov_sql, sv_default_sql, sv_alt_sql = stage_sql
 
     for sql in (hov_sql, sv_default_sql, sv_alt_sql):
         assert sqlglot.parse_one(sql, read=target_dialect) is not None
@@ -953,21 +1369,249 @@ def test_dax_related_calculate_secrets_and_safety_budgets(
     assert elapsed_ms < 50.0, f"exponential VAR bomb took {elapsed_ms:.2f} ms"
 
     for unsupported in (
-        "SUMX('Sales', 'Sales'[Qty] * 'Sales'[Price])",
-        "AVERAGEX('Sales', [Amount])",
-        "FILTER('Sales', 'Sales'[Amount] > 0)",
-        "ALL('Date'[Year])",
-        "ALLEXCEPT('Sales', 'Sales'[Region])",
-        "REMOVEFILTERS('Sales')",
-        "VALUES('Date'[Year])",
-        "TOTALYTD(SUM('Sales'[Amount]), 'Date'[Date])",
-        "DATESYTD('Date'[Date])",
-        "SAMEPERIODLASTYEAR('Date'[Date])",
-        "USERELATIONSHIP('Sales'[ShipDate], 'Date'[Date])",
+        "IFERROR([amount], 0)",
+        'FORMAT([amount], "0.0")',
+        "UNION('Sales', 'Sales')",
+        'DATATABLE("x", INTEGER, {{1}})',
+        "GENERATESERIES(1, 10)",
+        "CONTAINSSTRING([label], [label])",
+        'CONTAINSSTRING([label], "50%*")',
+        "PATHITEM([label], [amount])",
+        "EDATE([started], [divisor])",
+        "EDATE([started], 1.5)",
     ):
         resp = dax_client.evaluate(unsupported, "duckdb")
         assert resp["status"] == "failed_closed", unsupported
         assert resp["reason_code"] == "function_unsupported", (unsupported, resp)
+
+    evaluate_query = dax_client.evaluate("EVALUATE 'Sales'", "duckdb")
+    assert evaluate_query["status"] == "failed_closed"
+    assert evaluate_query["reason_code"] == "name_unresolved"
+
+    validation_failures = (
+        ("DATEADD('Date'[Date], -1)", "arity_invalid"),
+        ("DATEADD('Date'[Date], -1, HOUR)", "invalid_request"),
+        ("DATEADD([amount], -1, YEAR)", "unsupported_construct"),
+        ("PARALLELPERIOD('Date'[Date], -1)", "arity_invalid"),
+        ("PARALLELPERIOD('Date'[Date], -1, DAY)", "invalid_request"),
+        ("PARALLELPERIOD([amount], -1, MONTH)", "unsupported_construct"),
+        ("DATESINPERIOD('Date'[Date], TODAY(), -1, HOUR)", "invalid_request"),
+        ("USERELATIONSHIP('Sales'[ShipDate])", "arity_invalid"),
+        ("USERELATIONSHIP([amount], 'Date'[Date])", "unsupported_construct"),
+        ("CROSSFILTER('Sales'[Id], 'Dim'[Id], BADDIR)", "invalid_request"),
+        ("ALLEXCEPT('Sales')", "arity_invalid"),
+        ("ALLEXCEPT('Sales'[Region], 'Sales'[Year])", "unsupported_construct"),
+        ("ALLEXCEPT('Sales', 'Date'[Year])", "unsupported_construct"),
+        ("CONVERT([amount], VARIANT)", "type_unsupported"),
+        ("CONVERT([amount], 123)", "parse_unexpected_token"),
+        ("CONVERT([amount], INTEGER", "parse_unexpected_token"),
+        ("DATEADD('Date'[Date], -1, YEAR", "parse_unexpected_token"),
+        ("DATESINPERIOD('Date'[Date], TODAY(), -1, MONTH", "parse_unexpected_token"),
+        ("CROSSFILTER('Sales'[Id], 'Dim'[Id], BOTH", "parse_unexpected_token"),
+        ('TOTALQTD([amount], \'Date\'[Date], "6/30")', "unsupported_construct"),
+        ('TOTALMTD([amount], \'Date\'[Date], "6/30")', "unsupported_construct"),
+        (
+            'TOTALQTD([amount], \'Date\'[Date], \'Region\'[Code] = "US", "6/30")',
+            "arity_invalid",
+        ),
+        (
+            'TOTALMTD([amount], \'Date\'[Date], \'Region\'[Code] = "US", "6/30")',
+            "arity_invalid",
+        ),
+        ("ISINSCOPE('Dim')", "unsupported_construct"),
+        ("CALCULATETABLE()", "arity_invalid"),
+        ("COUNTROWS()", "arity_invalid"),
+        ("COUNTROWS('Sales', 'Date')", "arity_invalid"),
+        ("COUNTROWS('Sales'[Amount])", "unsupported_construct"),
+        ("SUMX('Sales')", "arity_invalid"),
+        ("FILTER('Sales')", "arity_invalid"),
+        ('ADDCOLUMNS(\'Sales\', "Col")', "arity_invalid"),
+        ("ADDCOLUMNS('Sales', 123, [Amount])", "unsupported_construct"),
+        ('SELECTCOLUMNS(\'Sales\', "Col", [Amount], "Orphan")', "arity_invalid"),
+        ("SUMMARIZE('Sales')", "arity_invalid"),
+        ("SUMMARIZE('Sales', [Unqualified])", "unsupported_construct"),
+        ("TOPN(5)", "arity_invalid"),
+        ("TOPN(5, 'Sales', [Amount], BADDIR)", "invalid_request"),
+        ("RANKX('Sales', [Amount], , BADDIR)", "invalid_request"),
+        ("RANKX('Sales', [Amount], , DESC, BADTIES)", "invalid_request"),
+        ("SELECTEDMEASURE(1)", "arity_invalid"),
+        ("ISSELECTEDMEASURE()", "arity_invalid"),
+        ("ISSELECTEDMEASURE('Sales'[Amount])", "unsupported_construct"),
+        ("USERCULTURE(1)", "arity_invalid"),
+        ("PATHLENGTH()", "arity_invalid"),
+        ("PATHITEM([label], 1, BADTYPE)", "invalid_request"),
+        ("PATHITEM([label], 1, 2)", "invalid_request"),
+        ("[label] IN 123", "parse_unexpected_token"),
+        ("[label] IN 'Sales'[Col]", "unsupported_construct"),
+    )
+    for invalid_expr, expected_code in validation_failures:
+        resp = dax_client.evaluate(invalid_expr, "duckdb")
+        assert resp["status"] == "failed_closed", (invalid_expr, resp)
+        assert resp["reason_code"] == expected_code, (invalid_expr, resp)
+
+
+@pytest.mark.parametrize("target_dialect", ALL_TIER1_TARGETS)
+def test_dax_filter_context_and_time_intelligence_staging_across_all_seven_targets(
+    dax_client: DaxBatchClient,
+    target_dialect: str,
+) -> None:
+    """Verifies DAX time-intelligence, filter-modifier, and scope staging across all 7 Tier 1 targets.
+
+    Args:
+        dax_client: Persistent bloodglot batch client.
+        target_dialect: Target SQL dialect name.
+    """
+    import sqlglot
+
+    combined_resp = dax_client.evaluate(
+        "CALCULATE([Sales], ALLEXCEPT('Sales', 'Sales'[Region]), DATEADD('Date'[Date], -1, YEAR), 'Date'[Year] = 2024)",
+        target_dialect,
+    )
+    assert combined_resp["status"] == "needs_stage", (target_dialect, combined_resp)
+    assert combined_resp["reason_code"] == "needs_lookup"
+    assert len(combined_resp["stages"]) == 3
+    assert all(stage["kind"] == "filtered_measure" for stage in combined_resp["stages"])
+    assert set(combined_resp["used_columns"]) == {
+        "date.date",
+        "date.year",
+        "sales",
+        "sales.region",
+    }
+    assert sqlglot.parse_one(combined_resp["sql"], read=target_dialect) is not None
+
+    scope_resp = dax_client.evaluate(
+        "IF(ISINSCOPE('Dim'[Category]), [MeasureA], [MeasureB])",
+        target_dialect,
+    )
+    assert scope_resp["status"] == "needs_stage", (target_dialect, scope_resp)
+    assert scope_resp["reason_code"] == "needs_lookup"
+    assert len(scope_resp["stages"]) == 1
+    assert scope_resp["stages"][0]["kind"] == "filtered_measure"
+    assert scope_resp["stages"][0]["relation"] == "ISINSCOPE(Dim.Category)"
+    assert set(scope_resp["used_columns"]) == {
+        "dim.category",
+        "measurea",
+        "measureb",
+    }
+    assert sqlglot.parse_one(scope_resp["sql"], read=target_dialect) is not None
+
+    staged_cases = (
+        "DATEADD('Date'[Date], -1, QUARTER)",
+        "SAMEPERIODLASTYEAR('Date'[Date])",
+        "PREVIOUSDAY('Date'[Date])",
+        "PREVIOUSMONTH('Date'[Date])",
+        "PREVIOUSQUARTER('Date'[Date])",
+        'PREVIOUSYEAR(\'Date\'[Date], "6/30")',
+        "NEXTDAY('Date'[Date])",
+        "NEXTMONTH('Date'[Date])",
+        "NEXTQUARTER('Date'[Date])",
+        "NEXTYEAR('Date'[Date])",
+        "DATESYTD('Date'[Date])",
+        "DATESQTD('Date'[Date])",
+        "DATESMTD('Date'[Date])",
+        "DATESBETWEEN('Date'[Date], MIN('Date'[Date]), MAX('Date'[Date]))",
+        "DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -12, MONTH)",
+        "TOTALYTD(SUM('Sales'[Amount]), 'Date'[Date])",
+        "TOTALQTD(SUM('Sales'[Amount]), 'Date'[Date])",
+        "TOTALMTD(SUM('Sales'[Amount]), 'Date'[Date])",
+        "ALL()",
+        "ALL('Date'[Year])",
+        "ALLEXCEPT('Sales', 'Sales'[Region])",
+        "ALLSELECTED('Calendar')",
+        "ALLNOBLANKROW('Date'[Year])",
+        "REMOVEFILTERS('Sales')",
+        'KEEPFILTERS(\'Region\'[Code] = "US")',
+        "USERELATIONSHIP('Sales'[ShipDate], 'Date'[Date])",
+        "CROSSFILTER('Sales'[ProductId], 'Product'[Id], BOTH)",
+        "ISFILTERED('Date')",
+        "ISCROSSFILTERED('Date')",
+    )
+    for staged_expr in staged_cases:
+        resp = dax_client.evaluate(staged_expr, target_dialect)
+        assert resp["status"] == "needs_stage", (target_dialect, staged_expr, resp)
+        assert resp["reason_code"] == "needs_lookup"
+        assert len(resp["stages"]) >= 1
+        assert sqlglot.parse_one(resp["sql"], read=target_dialect) is not None
+
+
+@pytest.mark.parametrize("target_dialect", ALL_TIER1_TARGETS)
+def test_dax_iterators_table_staging_and_calc_groups_across_all_seven_targets(
+    dax_client: DaxBatchClient,
+    target_dialect: str,
+) -> None:
+    """Verifies DAX table expressions, iterators, row-context scoping, IN, and calc-group staging across all 7 Tier 1 targets.
+
+    Args:
+        dax_client: Persistent bloodglot batch client.
+        target_dialect: Target SQL dialect name.
+    """
+    import sqlglot
+
+    row_ctx_resp = dax_client.evaluate(
+        "VAR factor = 2 RETURN SUMX(FILTER('Sales', [Qty] > 0), [Qty] * [Price] * factor)",
+        target_dialect,
+        column_types={"Sales.Qty": "BIGINT", "Sales.Price": "DOUBLE"},
+    )
+    assert row_ctx_resp["status"] == "needs_stage", (target_dialect, row_ctx_resp)
+    assert [stage["relation"] for stage in row_ctx_resp["stages"]] == [
+        "FILTER(Sales)",
+        "SUMX(FILTER(Sales))",
+    ]
+    assert set(row_ctx_resp["used_columns"]) == {"sales.price", "sales.qty"}
+    assert sqlglot.parse_one(row_ctx_resp["sql"], read=target_dialect) is not None
+
+    measure_resp = dax_client.evaluate(
+        "RANKX(ALL('Product'[Name]), [Total Sales], , DESC, Dense)",
+        target_dialect,
+        column_types={"Product.Name": "VARCHAR"},
+    )
+    assert measure_resp["status"] == "needs_stage", (target_dialect, measure_resp)
+    assert set(measure_resp["used_columns"]) == {"product.name", "total sales"}
+
+    staged_cases = (
+        "COUNTROWS('Sales')",
+        "COUNTROWS(FILTER('Sales', [Qty] > 0))",
+        "SUMX('Sales', 'Sales'[Qty] * 'Sales'[Price])",
+        "AVERAGEX('Sales', [Amount])",
+        "MINX('Sales', [Amount])",
+        "MAXX('Sales', [Amount])",
+        "COUNTX('Sales', [Id])",
+        "COUNTAX('Sales', [Notes])",
+        "MINX({ MIN('A'[Date]), MIN('B'[Date]) }, [Value])",
+        'CONCATENATEX(\'Product\', [Name], ", ", [SortOrder], ASC)',
+        "RANKX(ALL('Product'[Name]), [Total Sales], , DESC, Dense)",
+        "VALUES('Date'[Year])",
+        "DISTINCT(SELECTCOLUMNS('Sales', \"Region\", [Region]))",
+        "CALCULATETABLE('Sales', 'Date'[Year] = 2024, REMOVEFILTERS('Region'))",
+        'ADDCOLUMNS(\'Sales\', "Margin", [Revenue] - [Cost])',
+        'SELECTCOLUMNS(\'Sales\', "Region", [Region], "Net", [Amount])',
+        'SUMMARIZE(\'Sales\', \'Sales\'[Region], "Total", SUM(\'Sales\'[Amount]))',
+        "TOPN(5, 'Sales', [Amount], DESC)",
+        "VAR Active = FILTER('Sales', [Qty] > 0) RETURN COUNTROWS(Active) + SUMX(Active, [Amount])",
+        '"Export" IN VALUES(\'Flow\'[Direction])',
+        "VAR Years = VALUES('Date'[Year]) RETURN IF('Date'[Year] IN Years, 1, 0)",
+        "PARALLELPERIOD('Date'[Date], -1, YEAR)",
+        "FIRSTDATE('Date'[Date])",
+        "LASTDATE('Date'[Date])",
+        "STARTOFMONTH('Date'[Date])",
+        "STARTOFQUARTER('Date'[Date])",
+        'STARTOFYEAR(\'Date\'[Date], "6/30")',
+        "ENDOFMONTH('Date'[Date])",
+        "ENDOFQUARTER('Date'[Date])",
+        'ENDOFYEAR(\'Date\'[Date], "12/31")',
+        "CALCULATE(SELECTEDMEASURE(), DATESYTD('Date'[Date]))",
+        "IF(ISSELECTEDMEASURE([Total Sales], [Margin]), 1, 0)",
+        "USERCULTURE()",
+        "USERNAME()",
+        "USERPRINCIPALNAME()",
+        "CUSTOMDATA()",
+    )
+    for staged_expr in staged_cases:
+        resp = dax_client.evaluate(staged_expr, target_dialect)
+        assert resp["status"] == "needs_stage", (target_dialect, staged_expr, resp)
+        assert resp["reason_code"] == "needs_lookup"
+        assert len(resp["stages"]) >= 1
+        assert sqlglot.parse_one(resp["sql"], read=target_dialect) is not None
 
 
 def test_dax_full_real_corpus_sweep_and_ratchet(
@@ -1006,7 +1650,7 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
             assert response["reason_code"] != ""
 
     assert file_compiled >= 99, f"dax file compiled ratchet dropped to {file_compiled}"
-    assert file_needs_stage >= 22, (
+    assert file_needs_stage >= 68, (
         f"dax file needs_stage ratchet dropped to {file_needs_stage}"
     )
 
@@ -1049,9 +1693,9 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
             assert target_resp["status"] == response["status"]
             assert sqlglot.parse_one(target_resp["sql"], read=dialect) is not None
 
-    assert rec_compiled >= 2511, (
+    assert rec_compiled >= 2518, (
         f"extracted DAX compiled ratchet dropped to {rec_compiled}"
     )
-    assert rec_needs_stage >= 301, (
+    assert rec_needs_stage >= 2258, (
         f"extracted DAX needs_stage ratchet dropped to {rec_needs_stage}"
     )

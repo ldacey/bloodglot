@@ -18,13 +18,27 @@ priv fn parse_dax_datediff_unit(upper_unit: view str) -> Option<bloodglot.ir.Dat
 priv fn is_supported_dax_function(upper: view str) -> bool {
     match upper {
         "TRUE" | "FALSE" | "BLANK" | "TODAY" | "NOW" |
-        "IF" | "SWITCH" | "COALESCE" | "ISBLANK" | "AND" | "OR" | "NOT" | "DIVIDE" |
+        "IF" | "SWITCH" | "COALESCE" | "ISBLANK" | "AND" | "OR" | "NOT" | "DIVIDE" | "CONVERT" |
         "TRIM" | "LEN" | "UPPER" | "LOWER" | "LEFT" | "RIGHT" | "MID" |
         "SUBSTITUTE" | "FIND" | "REPT" | "CONCATENATE" | "COMBINEVALUES" |
+        "EXACT" | "CONTAINSSTRINGEXACT" | "CONTAINSSTRING" | "PATHLENGTH" | "PATHITEM" |
         "ABS" | "ROUND" | "TRUNC" | "ROUNDDOWN" | "INT" | "CEILING" | "FLOOR" | "MOD" | "SIGN" | "QUOTIENT" |
-        "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "EOMONTH" | "DATEDIFF" |
+        "ISEVEN" | "ISODD" | "EVEN" | "ODD" |
+        "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "EDATE" | "EOMONTH" | "DATEDIFF" |
         "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "DISTINCTCOUNT" |
-        "HASONEVALUE" | "SELECTEDVALUE" | "RELATED" | "LOOKUPVALUE" | "CALCULATE" => true,
+        "COUNTROWS" | "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" | "CONCATENATEX" | "RANKX" |
+        "HASONEVALUE" | "SELECTEDVALUE" | "RELATED" | "LOOKUPVALUE" | "CALCULATE" | "CALCULATETABLE" |
+        "FILTER" | "VALUES" | "DISTINCT" | "ADDCOLUMNS" | "SELECTCOLUMNS" | "SUMMARIZE" | "TOPN" |
+        "DATEADD" | "PARALLELPERIOD" | "SAMEPERIODLASTYEAR" |
+        "PREVIOUSDAY" | "PREVIOUSMONTH" | "PREVIOUSQUARTER" | "PREVIOUSYEAR" |
+        "NEXTDAY" | "NEXTMONTH" | "NEXTQUARTER" | "NEXTYEAR" | "DATESYTD" | "DATESQTD" | "DATESMTD" |
+        "FIRSTDATE" | "LASTDATE" | "STARTOFMONTH" | "STARTOFQUARTER" | "STARTOFYEAR" |
+        "ENDOFMONTH" | "ENDOFQUARTER" | "ENDOFYEAR" |
+        "DATESBETWEEN" | "DATESINPERIOD" | "TOTALYTD" | "TOTALQTD" | "TOTALMTD" |
+        "ALL" | "ALLEXCEPT" | "ALLSELECTED" | "ALLNOBLANKROW" | "REMOVEFILTERS" | "KEEPFILTERS" |
+        "USERELATIONSHIP" | "CROSSFILTER" | "ISINSCOPE" | "ISFILTERED" | "ISCROSSFILTERED" |
+        "SELECTEDMEASURE" | "ISSELECTEDMEASURE" |
+        "USERCULTURE" | "USERNAME" | "USERPRINCIPALNAME" | "CUSTOMDATA" => true,
         _ => false,
     }
 }
@@ -35,27 +49,6 @@ priv fn is_dax_reserved_keyword(upper: view str) -> bool {
         "NOT" | "AND" | "OR" | "IN" | "RETURN" | "VAR" | "TRUE" | "FALSE" => true,
         _ => false,
     }
-}
-
-/// Extracts the target column handle from a lowered `HASONEVALUE(col)` predicate expression.
-priv fn extract_hasonevalue_col(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<bloodglot.ir.ExprId> {
-    let .Some(.Binary { op: .Eq, left, right }) = store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) else { return .None }
-    if store.expr_at(right) != .Some(.IntLit { value: 1 }) { return .None }
-    let .Some(.Binary { op: .Add, left: count_dist, .. }) = store.expr_at(bloodglot.ir.unwrap_group_expr(store, left)) else { return .None }
-    let .Some(.BuiltinCall { kind: .Count, distinct: true, args }) = store.expr_at(count_dist) else { return .None }
-    if args.len != 1 { return .None }
-    .Some(store.expr_lists[args.start.to_u64()])
-}
-
-/// Extracts the target column handle from a lowered `SELECTEDVALUE(col[, alt])` CASE expression.
-priv fn extract_selectedvalue_col(store: bloodglot.ir.Store, spec_idx: u32) -> Option<bloodglot.ir.ExprId> {
-    let .Some(cs) = store.case_spec_at(spec_idx) else { return .None }
-    if !cs.operand.is_none() || cs.branches.len != 1 { return .None }
-    let br = store.case_branches[cs.branches.start.to_u64()]
-    let .Some(col) = extract_hasonevalue_col(store, br.when_expr) else { return .None }
-    let .Some(.BuiltinCall { kind: .Min, distinct: false, args }) = store.expr_at(br.then_expr) else { return .None }
-    if args.len != 1 || store.expr_lists[args.start.to_u64()] != col { return .None }
-    .Some(col)
 }
 
 /// Produces a stable summary name for the base expression inside `CALCULATE(...)`.
@@ -90,22 +83,6 @@ priv fn describe_calculate_base(store: bloodglot.ir.Store, id: bloodglot.ir.Expr
                 if !fname.is_empty() && args.len == 1 {
                     prefixes.push(fname)
                     curr = store.expr_lists[args.start.to_u64()]
-                } else {
-                    break
-                }
-            },
-            .Some(.Binary { .. }) => {
-                if extract_hasonevalue_col(store, raw) is .Some(col) {
-                    prefixes.push("HASONEVALUE")
-                    curr = col
-                } else {
-                    break
-                }
-            },
-            .Some(.Case { spec_idx }) => {
-                if extract_selectedvalue_col(store, spec_idx) is .Some(col) {
-                    prefixes.push("SELECTEDVALUE")
-                    curr = col
                 } else {
                     break
                 }
@@ -225,7 +202,232 @@ priv fn lower_divide(mut parser: Parser, mut store: bloodglot.ir.Store, args: Ve
     record_meta(mut parser, id, call_span, total_w, .Numeric, false)
 }
 
-/// Lowers DAX text functions (`TRIM`, `LEN`, `UPPER`, `LOWER`, `LEFT`, `RIGHT`, `MID`, `SUBSTITUTE`, `FIND`, `REPT`, `CONCATENATE`).
+/// Lowers DAX `CONTAINSSTRING(within_text, find_text)` for constant patterns with wildcard support.
+priv fn lower_dax_containsstring(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 2, call_span, "CONTAINSSTRING") { return .None }
+    let raw_needle = if is_null_lit(store, args[1]) {
+        ""
+    } else if string_literal_value(store, args[1]) is .Some(s) {
+        s
+    } else {
+        return fail_at(mut parser, .FunctionUnsupported, call_span, "DAX CONTAINSSTRING requires a constant string pattern because wildcards cannot be validated dynamically")
+    }
+
+    let raw_bytes: [u8] = raw_needle
+    let lit_buf = std.bytes.Bytes.with_capacity(raw_bytes.len())
+    let like_buf = std.bytes.Bytes.with_capacity(raw_bytes.len() + 2)
+    let has_wildcard = false
+    let has_sql_like_special = false
+    let pos: u64 = 0
+    while pos < raw_bytes.len() {
+        let b = raw_bytes[pos]
+        if b == '~' {
+            if pos + 1 >= raw_bytes.len() {
+                return fail_at(mut parser, .FunctionUnsupported, call_span, "dangling '~' escape in DAX CONTAINSSTRING pattern")
+            }
+            let next = raw_bytes[pos + 1]
+            if next != '*' && next != '?' && next != '~' {
+                return fail_at(mut parser, .FunctionUnsupported, call_span, "unsupported '~' escape sequence in DAX CONTAINSSTRING pattern")
+            }
+            lit_buf.push_byte(next)
+            like_buf.push_byte(next)
+            pos += 2
+            continue
+        }
+        if b == '*' {
+            has_wildcard = true
+            like_buf.push_byte('%')
+            pos += 1
+            continue
+        }
+        if b == '?' {
+            has_wildcard = true
+            like_buf.push_byte('_')
+            pos += 1
+            continue
+        }
+        if b == '%' || b == '_' || b == '\\' { has_sql_like_special = true }
+        lit_buf.push_byte(b)
+        like_buf.push_byte(b)
+        pos += 1
+    }
+
+    let .Some(within_str) = coerce_concat_operand(mut parser, mut store, args[0], call_span) else { return .None }
+    let .Some(within_low) = fold_text_case(mut parser, mut store, within_str, call_span) else { return .None }
+
+    if !has_wildcard {
+        let lit_str = lit_buf.to_str() ?? ""
+        let lit_sym = store.interner.intern(lit_str)
+        let .Some(lit_node) = push_node(mut parser, mut store, .StringLit { text: lit_sym, national: false }, call_span, 1, .String, true) else { return .None }
+        let .Some(needle_low) = fold_text_case(mut parser, mut store, lit_node, call_span) else { return .None }
+        let pos_args = store.push_expr_list([within_low, needle_low])
+        let pos_w = add_weight(1, add_weight(weight_of(parser, within_low), weight_of(parser, needle_low)))
+        let .Some(pos_expr) = push_node(mut parser, mut store, .BuiltinCall { kind: .StrPosition, distinct: false, args: pos_args }, call_span, pos_w, .Numeric, true) else { return .None }
+        let .Some(zero_lit) = push_node(mut parser, mut store, .IntLit { value: 0 }, call_span, 1, .Numeric, true) else { return .None }
+        return push_node(mut parser, mut store, .Binary { op: .Gt, left: pos_expr, right: zero_lit }, call_span, add_weight(2, weight_of(parser, pos_expr)), .Bool, true)
+    }
+
+    if has_sql_like_special {
+        return fail_at(mut parser, .FunctionUnsupported, call_span, "DAX CONTAINSSTRING wildcard pattern containing literal '%', '_', or '\\' is not portable across SQL targets")
+    }
+
+    let like_core = like_buf.to_str() ?? ""
+    let pat_buf = std.bytes.Bytes.with_capacity(like_core.len() + 2)
+    if !like_core.starts_with("%") { pat_buf.push_byte('%') }
+    pat_buf.push_str(like_core)
+    if !like_core.ends_with("%") { pat_buf.push_byte('%') }
+    let pat_sym = store.interner.intern(pat_buf.to_str() ?? "%")
+    let .Some(pat_node) = push_node(mut parser, mut store, .StringLit { text: pat_sym, national: false }, call_span, 1, .String, true) else { return .None }
+    let .Some(pat_low) = fold_text_case(mut parser, mut store, pat_node, call_span) else { return .None }
+    let id = store.push_like(bloodglot.ir.LikeSpec { expr: within_low, pattern: pat_low, escape: bloodglot.ir.EXPR_NONE, ilike: false, negated: false }, call_span)
+    record_meta(mut parser, id, call_span, add_weight(2, add_weight(weight_of(parser, within_low), weight_of(parser, pat_low))), .Bool, true)
+}
+
+/// Lowers DAX `PATHLENGTH(path)` counting `|`-delimited segments with BLANK on NULL or empty string.
+priv fn lower_dax_pathlength(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 1, call_span, "PATHLENGTH") { return .None }
+    if is_null_lit(store, args[0]) {
+        let bigint_tid = store.push_type(.Int64)
+        let null_id = store.push_expr(.NullLit, call_span)
+        return push_node(mut parser, mut store, .Cast { expr: null_id, target_type: bigint_tid, try_cast: false }, call_span, 2, .Numeric, false)
+    }
+    let p_str = if kind_of(parser, args[0]) == .String {
+        args[0]
+    } else {
+        let varchar_tid = store.push_type(.Varchar { max_len: 0 })
+        let .Some(casted) = push_node(mut parser, mut store, .Cast { expr: args[0], target_type: varchar_tid, try_cast: false }, call_span, add_weight(1, weight_of(parser, args[0])), .String, is_non_null(parser, args[0])) else {
+            return .None
+        }
+        casted
+    }
+    let total_w = add_weight(12, mul_weight(weight_of(parser, p_str), 3))
+    if total_w > parser.max_output_nodes {
+        return fail_at(mut parser, .LimitOutputNodes, call_span, "DAX PATHLENGTH expansion exceeded output node budget")
+    }
+    let len_check = store.push_expr(.BuiltinCall { kind: .Length, distinct: false, args: store.push_expr_list([p_str]) }, call_span)
+    let zero_lit = store.push_expr(.IntLit { value: 0 }, call_span)
+    let has_chars = store.push_expr(.Binary { op: .Gt, left: len_check, right: zero_lit }, call_span)
+    let full_len = store.push_expr(.BuiltinCall { kind: .Length, distinct: false, args: store.push_expr_list([p_str]) }, call_span)
+    let pipe_lit = store.push_expr(.StringLit { text: store.interner.intern("|"), national: false }, call_span)
+    let empty_lit = store.push_expr(.StringLit { text: store.interner.intern(""), national: false }, call_span)
+    let stripped = store.push_expr(.BuiltinCall { kind: .Replace, distinct: false, args: store.push_expr_list([p_str, pipe_lit, empty_lit]) }, call_span)
+    let stripped_len = store.push_expr(.BuiltinCall { kind: .Length, distinct: false, args: store.push_expr_list([stripped]) }, call_span)
+    let pipes_count = store.push_expr(.Binary { op: .Sub, left: full_len, right: stripped_len }, call_span)
+    let one_lit = store.push_expr(.IntLit { value: 1 }, call_span)
+    let seg_count = store.push_expr(.Binary { op: .Add, left: pipes_count, right: one_lit }, call_span)
+    let null_else = store.push_expr(.NullLit, call_span)
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: has_chars, then_expr: seg_count }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: null_else }, call_span)
+    record_meta(mut parser, id, call_span, total_w, .Numeric, false)
+}
+
+/// Parses and lowers DAX `PATHITEM(path, position[, TEXT|INTEGER|0|1])` across all 7 SQL targets.
+priv fn parse_pathitem_call(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    bindings: [bloodglot.ir.Binding],
+    start_pos: u32,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    if peek(parser, tokens).kind == .RParen {
+        return fail_at(mut parser, .ArityInvalid, tok_span(peek(parser, tokens)), "DAX PATHITEM requires 2 or 3 arguments")
+    }
+    let .Some(path_expr) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+    if !expect_arg_comma(mut parser, tokens, "PATHITEM", "DAX PATHITEM requires 2 or 3 arguments") { return .None }
+    let .Some(pos_expr) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+
+    let return_int = false
+    if peek(parser, tokens).kind == .Comma {
+        parser.cursor += 1
+        let type_tok = peek(parser, tokens)
+        let handled_kw = if type_tok.kind == .Ident {
+            let kw = bloodglot.ir.ascii_upper(tok_text(source, type_tok))
+            let kw_sym = store.interner.intern(kw)
+            if find_var_slot(parser, kw_sym).is_none() && lookup_binding(store, bindings, kw).is_none() {
+                parser.cursor += 1
+                if kw == "TEXT" {
+                    return_int = false
+                    true
+                } else if kw == "INTEGER" {
+                    return_int = true
+                    true
+                } else {
+                    return fail_at(mut parser, .InvalidRequest, tok_span(type_tok), "invalid DAX PATHITEM type keyword: $kw")
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !handled_kw {
+            let .Some(type_expr) = parse_expr(mut parser, mut store, source, tokens, bindings, 0, depth + 1) else { return .None }
+            let type_span = store.expr_span_at(type_expr) ?? tok_span(type_tok)
+            if bloodglot.ir.signed_int_literal(store, type_expr) is .Some(tv) && (tv == 0 || tv == 1) {
+                return_int = tv == 1
+            } else {
+                return fail_at(mut parser, .InvalidRequest, type_span, "DAX PATHITEM third argument must be TEXT (0) or INTEGER (1)")
+            }
+        }
+    }
+
+    let .Some(close_tok) = expect_call_close(mut parser, tokens, "PATHITEM", "DAX PATHITEM accepts 2 or 3 arguments") else {
+        return .None
+    }
+    let call_span = bloodglot.ir.Span.new(start_pos, close_tok.start + close_tok.len)
+    let out_kind: ExprKind = if return_int { .Numeric } else { .String }
+
+    let pos_val: i64 = if is_null_lit(store, pos_expr) {
+        0
+    } else if bloodglot.ir.signed_int_literal(store, pos_expr) is .Some(v) {
+        v
+    } else {
+        return fail_at(mut parser, .FunctionUnsupported, call_span, "DAX PATHITEM requires a constant integer position across SQL targets")
+    }
+
+    if pos_val < 1 || is_null_lit(store, path_expr) {
+        let null_tid = store.push_type(if return_int { .Int64 } else { .Varchar { max_len: 0 } })
+        let null_id = store.push_expr(.NullLit, call_span)
+        return push_node(mut parser, mut store, .Cast { expr: null_id, target_type: null_tid, try_cast: false }, call_span, 2, out_kind, false)
+    }
+
+    let p_str = if kind_of(parser, path_expr) == .String {
+        path_expr
+    } else {
+        let varchar_tid = store.push_type(.Varchar { max_len: 0 })
+        let .Some(casted) = push_node(mut parser, mut store, .Cast { expr: path_expr, target_type: varchar_tid, try_cast: false }, call_span, add_weight(1, weight_of(parser, path_expr)), .String, is_non_null(parser, path_expr)) else {
+            return .None
+        }
+        casted
+    }
+    let total_w = add_weight(8, mul_weight(weight_of(parser, p_str), 2))
+    if total_w > parser.max_output_nodes {
+        return fail_at(mut parser, .LimitOutputNodes, call_span, "DAX PATHITEM expansion exceeded output node budget")
+    }
+    let pipe_lit = store.push_expr(.StringLit { text: store.interner.intern("|"), national: false }, call_span)
+    let pos_lit = store.push_expr(.IntLit { value: pos_val }, call_span)
+    let split_expr = store.push_expr(.BuiltinCall { kind: .SplitPart, distinct: false, args: store.push_expr_list([p_str, pipe_lit, pos_lit]) }, call_span)
+    let empty_lit = store.push_expr(.StringLit { text: store.interner.intern(""), national: false }, call_span)
+    if !return_int {
+        return push_node(mut parser, mut store, .NullIf { left: split_expr, right: empty_lit }, call_span, total_w, .String, false)
+    }
+    let non_empty = store.push_expr(.NullIf { left: split_expr, right: empty_lit }, call_span)
+    let bigint_tid = store.push_type(.Int64)
+    push_node(mut parser, mut store, .Cast { expr: non_empty, target_type: bigint_tid, try_cast: false }, call_span, add_weight(1, total_w), .Numeric, false)
+}
+/// Lowers DAX text functions (`TRIM`..`CONTAINSSTRING`, `PATHLENGTH`).
 priv fn lower_text_function(
     mut parser: Parser,
     mut store: bloodglot.ir.Store,
@@ -235,6 +437,24 @@ priv fn lower_text_function(
     call_span: bloodglot.ir.Span,
 ) -> Option<bloodglot.ir.ExprId> {
     match upper_name {
+        "PATHLENGTH" => lower_dax_pathlength(mut parser, mut store, args, call_span),
+        "EXACT" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "EXACT") { return .None }
+            let .Some(l_str) = coerce_concat_operand(mut parser, mut store, args[0], call_span) else { return .None }
+            let .Some(r_str) = coerce_concat_operand(mut parser, mut store, args[1], call_span) else { return .None }
+            push_node(mut parser, mut store, .Binary { op: .Eq, left: l_str, right: r_str }, call_span, add_weight(add_weight(1, weight_of(parser, l_str)), weight_of(parser, r_str)), .Bool, true)
+        },
+        "CONTAINSSTRINGEXACT" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "CONTAINSSTRINGEXACT") { return .None }
+            let .Some(within_str) = coerce_concat_operand(mut parser, mut store, args[0], call_span) else { return .None }
+            let .Some(find_str) = coerce_concat_operand(mut parser, mut store, args[1], call_span) else { return .None }
+            let pos_args = store.push_expr_list([within_str, find_str])
+            let pos_w = add_weight(1, add_weight(weight_of(parser, within_str), weight_of(parser, find_str)))
+            let .Some(pos_expr) = push_node(mut parser, mut store, .BuiltinCall { kind: .StrPosition, distinct: false, args: pos_args }, call_span, pos_w, .Numeric, true) else { return .None }
+            let .Some(zero_lit) = push_node(mut parser, mut store, .IntLit { value: 0 }, call_span, 1, .Numeric, true) else { return .None }
+            push_node(mut parser, mut store, .Binary { op: .Gt, left: pos_expr, right: zero_lit }, call_span, add_weight(2, weight_of(parser, pos_expr)), .Bool, true)
+        },
+        "CONTAINSSTRING" => lower_dax_containsstring(mut parser, mut store, args, call_span),
         "TRIM" => {
             if !require_arity(mut parser, args.len(), 1, call_span, "TRIM") { return .None }
             let range = store.push_expr_list(args)
@@ -317,7 +537,102 @@ priv fn lower_text_function(
     }
 }
 
-/// Lowers DAX math functions (`ABS`, `ROUND`, `TRUNC`, `ROUNDDOWN`, `INT`, `CEILING`, `FLOOR`, `MOD`).
+/// Lowers DAX `ISEVEN(n)` and `ISODD(n)` using truncation toward zero and BLANK-to-0 coercion.
+priv fn lower_dax_parity(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    is_even: bool,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let fname = if is_even { "ISEVEN" } else { "ISODD" }
+    if !require_arity(mut parser, args.len(), 1, call_span, fname) { return .None }
+    let .Some(n_eff) = coerce_to_zero_if_null(mut parser, mut store, args[0], call_span) else { return .None }
+    let total_w = add_weight(12, mul_weight(weight_of(parser, n_eff), 3))
+    if total_w > parser.max_output_nodes {
+        return fail_at(mut parser, .LimitOutputNodes, call_span, "DAX $fname expansion exceeded output node budget")
+    }
+    let zero_cmp = store.push_expr(.IntLit { value: 0 }, call_span)
+    let is_nonneg = store.push_expr(.Binary { op: .Gte, left: n_eff, right: zero_cmp }, call_span)
+    let fl_expr = store.push_expr(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([n_eff]) }, call_span)
+    let bigint_pos = store.push_type(.Int64)
+    let fl_int = store.push_expr(.Cast { expr: fl_expr, target_type: bigint_pos, try_cast: false }, call_span)
+    let ce_expr = store.push_expr(.BuiltinCall { kind: .Ceil, distinct: false, args: store.push_expr_list([n_eff]) }, call_span)
+    let bigint_neg = store.push_type(.Int64)
+    let ce_int = store.push_expr(.Cast { expr: ce_expr, target_type: bigint_neg, try_cast: false }, call_span)
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: is_nonneg, then_expr: fl_int }])
+    let as_int = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: ce_int }, call_span)
+    let two_lit = store.push_expr(.IntLit { value: 2 }, call_span)
+    let rem = store.push_expr(.Binary { op: .Mod, left: as_int, right: two_lit }, call_span)
+    let zero_lit = store.push_expr(.IntLit { value: 0 }, call_span)
+    let cmp_op: bloodglot.ir.BinaryOp = if is_even { .Eq } else { .Neq }
+    push_node(mut parser, mut store, .Binary { op: cmp_op, left: rem, right: zero_lit }, call_span, total_w, .Bool, true)
+}
+
+/// Lowers DAX `EVEN(n)` and `ODD(n)` rounding away from zero with BLANK-to-0 coercion.
+priv fn lower_dax_even_odd(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    is_even: bool,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let fname = if is_even { "EVEN" } else { "ODD" }
+    if !require_arity(mut parser, args.len(), 1, call_span, fname) { return .None }
+    let .Some(x_eff) = coerce_to_zero_if_null(mut parser, mut store, args[0], call_span) else { return .None }
+    let base_w: u64 = if is_even { 14 } else { 18 }
+    let total_w = add_weight(base_w, mul_weight(weight_of(parser, x_eff), 3))
+    if total_w > parser.max_output_nodes {
+        return fail_at(mut parser, .LimitOutputNodes, call_span, "DAX $fname expansion exceeded output node budget")
+    }
+    let zero_lit = store.push_expr(.IntLit { value: 0 }, call_span)
+    let is_nonneg = store.push_expr(.Binary { op: .Gte, left: x_eff, right: zero_lit }, call_span)
+    let two_dec_sym = store.interner.intern("2.0")
+    let two_dec_pos = store.push_expr(.DecimalLit { text: two_dec_sym }, call_span)
+    let two_dec_neg = store.push_expr(.DecimalLit { text: two_dec_sym }, call_span)
+    let bigint_pos = store.push_type(.Int64)
+    let bigint_neg = store.push_type(.Int64)
+    let two_int_pos = store.push_expr(.IntLit { value: 2 }, call_span)
+    let two_int_neg = store.push_expr(.IntLit { value: 2 }, call_span)
+
+    let (pos_res, neg_res) = if is_even {
+        let pos_div = store.push_expr(.Binary { op: .Div, left: x_eff, right: two_dec_pos }, call_span)
+        let pos_ceil = store.push_expr(.BuiltinCall { kind: .Ceil, distinct: false, args: store.push_expr_list([pos_div]) }, call_span)
+        let pos_cast = store.push_expr(.Cast { expr: pos_ceil, target_type: bigint_pos, try_cast: false }, call_span)
+        let pr = store.push_expr(.Binary { op: .Mul, left: pos_cast, right: two_int_pos }, call_span)
+
+        let neg_div = store.push_expr(.Binary { op: .Div, left: x_eff, right: two_dec_neg }, call_span)
+        let neg_floor = store.push_expr(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([neg_div]) }, call_span)
+        let neg_cast = store.push_expr(.Cast { expr: neg_floor, target_type: bigint_neg, try_cast: false }, call_span)
+        let nr = store.push_expr(.Binary { op: .Mul, left: neg_cast, right: two_int_neg }, call_span)
+        (pr, nr)
+    } else {
+        let one_sub = store.push_expr(.IntLit { value: 1 }, call_span)
+        let pos_shift = store.push_expr(.Binary { op: .Sub, left: x_eff, right: one_sub }, call_span)
+        let pos_div = store.push_expr(.Binary { op: .Div, left: pos_shift, right: two_dec_pos }, call_span)
+        let pos_ceil = store.push_expr(.BuiltinCall { kind: .Ceil, distinct: false, args: store.push_expr_list([pos_div]) }, call_span)
+        let pos_cast = store.push_expr(.Cast { expr: pos_ceil, target_type: bigint_pos, try_cast: false }, call_span)
+        let pos_mul = store.push_expr(.Binary { op: .Mul, left: pos_cast, right: two_int_pos }, call_span)
+        let one_add = store.push_expr(.IntLit { value: 1 }, call_span)
+        let pr = store.push_expr(.Binary { op: .Add, left: pos_mul, right: one_add }, call_span)
+
+        let one_neg_add = store.push_expr(.IntLit { value: 1 }, call_span)
+        let neg_shift = store.push_expr(.Binary { op: .Add, left: x_eff, right: one_neg_add }, call_span)
+        let neg_div = store.push_expr(.Binary { op: .Div, left: neg_shift, right: two_dec_neg }, call_span)
+        let neg_floor = store.push_expr(.BuiltinCall { kind: .Floor, distinct: false, args: store.push_expr_list([neg_div]) }, call_span)
+        let neg_cast = store.push_expr(.Cast { expr: neg_floor, target_type: bigint_neg, try_cast: false }, call_span)
+        let neg_mul = store.push_expr(.Binary { op: .Mul, left: neg_cast, right: two_int_neg }, call_span)
+        let one_neg_sub = store.push_expr(.IntLit { value: 1 }, call_span)
+        let nr = store.push_expr(.Binary { op: .Sub, left: neg_mul, right: one_neg_sub }, call_span)
+        (pr, nr)
+    }
+
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: is_nonneg, then_expr: pos_res }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: neg_res }, call_span)
+    record_meta(mut parser, id, call_span, total_w, .Numeric, true)
+}
+
+/// Lowers DAX math functions (`ABS`, `ROUND`, `TRUNC`, `ROUNDDOWN`, `INT`, `CEILING`, `FLOOR`, `MOD`, `SIGN`, `QUOTIENT`, `ISEVEN`, `ISODD`, `EVEN`, `ODD`).
 priv fn lower_math_function(
     mut parser: Parser,
     mut store: bloodglot.ir.Store,
@@ -327,6 +642,10 @@ priv fn lower_math_function(
     call_span: bloodglot.ir.Span,
 ) -> Option<bloodglot.ir.ExprId> {
     match upper_name {
+        "ISEVEN" => lower_dax_parity(mut parser, mut store, true, args, call_span),
+        "ISODD" => lower_dax_parity(mut parser, mut store, false, args, call_span),
+        "EVEN" => lower_dax_even_odd(mut parser, mut store, true, args, call_span),
+        "ODD" => lower_dax_even_odd(mut parser, mut store, false, args, call_span),
         "ABS" | "INT" => {
             if !require_arity(mut parser, args.len(), 1, call_span, upper_name) { return .None }
             let kind: bloodglot.ir.BuiltinFunc = if upper_name == "ABS" { .Abs } else { .Floor }
@@ -444,6 +763,26 @@ priv fn lower_date_or_agg_function(
             let int_tid = store.push_type(.Int32)
             push_node(mut parser, mut store, .Cast { expr: floored, target_type: int_tid, try_cast: false }, call_span, add_weight(4, args_weight), .Numeric, false)
         },
+        "EDATE" => {
+            if !require_arity(mut parser, args.len(), 2, call_span, "EDATE") { return .None }
+            let months: i64 = if is_null_lit(store, args[1]) {
+                0
+            } else if bloodglot.ir.signed_int_literal(store, args[1]) is .Some(m) {
+                m
+            } else {
+                return fail_at(mut parser, .FunctionUnsupported, call_span, "DAX EDATE requires a constant integer months argument across SQL targets")
+            }
+            let base_date_tid = store.push_type(.Date)
+            let base_date = store.push_expr(.Cast { expr: args[0], target_type: base_date_tid, try_cast: false }, call_span)
+            if months == 0 {
+                return record_meta(mut parser, base_date, call_span, add_weight(1, weight_of(parser, args[0])), .Temporal, false)
+            }
+            let part_lit = store.push_expr(.DatePartLit { part: .Month }, call_span)
+            let months_lit = store.push_expr(.IntLit { value: months }, call_span)
+            let shifted = store.push_expr(.BuiltinCall { kind: .DateAdd, distinct: false, args: store.push_expr_list([part_lit, months_lit, base_date]) }, call_span)
+            let out_date_tid = store.push_type(.Date)
+            push_node(mut parser, mut store, .Cast { expr: shifted, target_type: out_date_tid, try_cast: false }, call_span, add_weight(5, weight_of(parser, args[0])), .Temporal, false)
+        },
         "EOMONTH" => {
             if !require_arity(mut parser, args.len(), 2, call_span, "EOMONTH") { return .None }
             let target_date = if is_zero_literal(store, args[1]) {
@@ -524,7 +863,7 @@ priv fn require_qualified_column(
     .Some((col, cr))
 }
 
-/// Lowers DAX `HASONEVALUE(Table[Col])` and `SELECTEDVALUE(Table[Col][, alt])`.
+/// Stages DAX `HASONEVALUE(Table[Col])` and `SELECTEDVALUE(Table[Col][, alt])` with their aggregate as the predicate.
 priv fn lower_hasonevalue_or_selectedvalue(
     mut parser: Parser,
     mut store: bloodglot.ir.Store,
@@ -534,16 +873,17 @@ priv fn lower_hasonevalue_or_selectedvalue(
 ) -> Option<bloodglot.ir.ExprId> {
     if upper_name == "HASONEVALUE" {
         if !require_arity(mut parser, args.len(), 1, call_span, "HASONEVALUE") { return .None }
-        let .Some((col, _)) = require_qualified_column(mut parser, store, args[0], call_span, "DAX HASONEVALUE requires a column reference") else {
+        let .Some((col, cr)) = require_qualified_column(mut parser, store, args[0], call_span, "DAX HASONEVALUE requires a column reference") else {
             return .None
         }
-        return build_hasonevalue_predicate(mut parser, mut store, col, call_span)
+        let .Some(has_one) = build_hasonevalue_predicate(mut parser, mut store, col, call_span) else { return .None }
+        return emit_filtered_stage(mut parser, mut store, "HASONEVALUE(${format_col_ref(store, cr)})", has_one, [col], call_span, .Bool, true)
     }
 
     if args.len() < 1 || args.len() > 2 {
         return fail_at(mut parser, .ArityInvalid, call_span, "DAX SELECTEDVALUE requires 1 or 2 arguments")
     }
-    let .Some((col, _)) = require_qualified_column(mut parser, store, args[0], call_span, "DAX SELECTEDVALUE requires a column reference") else {
+    let .Some((col, cr)) = require_qualified_column(mut parser, store, args[0], call_span, "DAX SELECTEDVALUE requires a column reference") else {
         return .None
     }
     let .Some(has_one) = build_hasonevalue_predicate(mut parser, mut store, col, call_span) else { return .None }
@@ -560,7 +900,10 @@ priv fn lower_hasonevalue_or_selectedvalue(
     let min_col = store.push_expr(.BuiltinCall { kind: .Min, distinct: false, args: store.push_expr_list([col]) }, call_span)
     let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: has_one, then_expr: min_col }])
     let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: alt }, call_span)
-    record_meta(mut parser, id, call_span, total_w, merge_kinds([kind_of(parser, col), kind_of(parser, alt)]), false)
+    let out_kind = merge_kinds([kind_of(parser, col), kind_of(parser, alt)])
+    let .Some(selected) = record_meta(mut parser, id, call_span, total_w, out_kind, false) else { return .None }
+    let hole_args: Vec<bloodglot.ir.ExprId> = if args.len() == 2 { [col, alt] } else { [col] }
+    emit_filtered_stage(mut parser, mut store, "SELECTEDVALUE(${format_col_ref(store, cr)})", selected, hole_args, call_span, out_kind, false)
 }
 
 /// Lowers single-key DAX `LOOKUPVALUE(result_col, search_col, search_val[, alt])` into a LookupJoin stage.
@@ -632,7 +975,12 @@ priv fn lower_related_or_calculate(
     let base_expr = args[0]
     let predicate = bloodglot.ir.EXPR_NONE
     for idx in 1..args.len() {
-        let .Some(f_cond) = coerce_dax_condition(mut parser, mut store, args[idx], call_span) else { return .None }
+        let f_cond = if is_stage_hole(store, args[idx]) {
+            args[idx]
+        } else {
+            let .Some(c) = coerce_dax_condition(mut parser, mut store, args[idx], call_span) else { return .None }
+            c
+        }
         predicate = if predicate.is_none() {
             f_cond
         } else {
@@ -682,15 +1030,26 @@ priv fn lower_dax_function(
         },
         "IF" | "SWITCH" => lower_if_or_switch(mut parser, mut store, upper_name, args, call_span),
         "DIVIDE" => lower_divide(mut parser, mut store, args, call_span),
-        "TRIM" | "LEN" | "UPPER" | "LOWER" | "LEFT" | "RIGHT" | "MID" | "SUBSTITUTE" | "FIND" | "REPT" | "CONCATENATE" | "COMBINEVALUES" => {
+        "TRIM" | "LEN" | "UPPER" | "LOWER" | "LEFT" | "RIGHT" | "MID" | "SUBSTITUTE" | "FIND" | "REPT" | "CONCATENATE" | "COMBINEVALUES" | "EXACT" | "CONTAINSSTRINGEXACT" | "CONTAINSSTRING" | "PATHLENGTH" => {
             lower_text_function(mut parser, mut store, upper_name, args, args_weight, call_span)
         },
-        "ABS" | "ROUND" | "TRUNC" | "ROUNDDOWN" | "INT" | "CEILING" | "FLOOR" | "MOD" | "SIGN" | "QUOTIENT" => {
+        "ABS" | "ROUND" | "TRUNC" | "ROUNDDOWN" | "INT" | "CEILING" | "FLOOR" | "MOD" | "SIGN" | "QUOTIENT" | "ISEVEN" | "ISODD" | "EVEN" | "ODD" => {
             lower_math_function(mut parser, mut store, upper_name, args, args_weight, call_span)
         },
         "HASONEVALUE" | "SELECTEDVALUE" => lower_hasonevalue_or_selectedvalue(mut parser, mut store, upper_name, args, call_span),
         "LOOKUPVALUE" => lower_lookupvalue(mut parser, mut store, args, call_span),
         "RELATED" | "CALCULATE" => lower_related_or_calculate(mut parser, mut store, upper_name, args, call_span),
+        "SAMEPERIODLASTYEAR" | "PREVIOUSDAY" | "PREVIOUSMONTH" | "PREVIOUSQUARTER" | "PREVIOUSYEAR"
+        | "NEXTDAY" | "NEXTMONTH" | "NEXTQUARTER" | "NEXTYEAR"
+        | "DATESYTD" | "DATESQTD" | "DATESMTD" | "DATESBETWEEN"
+        | "FIRSTDATE" | "LASTDATE" | "STARTOFMONTH" | "STARTOFQUARTER" | "STARTOFYEAR"
+        | "ENDOFMONTH" | "ENDOFQUARTER" | "ENDOFYEAR"
+        | "TOTALYTD" | "TOTALQTD" | "TOTALMTD"
+        | "USERELATIONSHIP" | "ISINSCOPE"
+        | "SELECTEDMEASURE"
+        | "USERCULTURE" | "USERNAME" | "USERPRINCIPALNAME" | "CUSTOMDATA" => {
+            lower_staged_filter_function(mut parser, mut store, upper_name, args, call_span)
+        },
         _ => lower_date_or_agg_function(mut parser, mut store, upper_name, args, args_weight, call_span),
     }
 }
