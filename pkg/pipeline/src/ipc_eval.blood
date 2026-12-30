@@ -51,8 +51,19 @@ priv struct InputColumns {
     pub secret_params_col: Option<u64>
 }
 
+/// Comparison, source, and budget defaults applied to every request of an Arrow IPC batch.
+@derive(Eq, Show)
+pub struct IpcOptions {
+    pub default_source_lang: str = "duckdb"
+    pub default_mode: str = "stmt"
+    pub allow_unverified_target: bool = false
+    pub rtrim_comparisons: bool = false
+    pub strict_collation: bool = false
+    pub max_input_bytes: u64 = bloodglot.ir.MAX_INPUT_BYTES
+}
+
 /// One evaluated request paired with its correlation id.
-priv struct EvaluatedRow {
+pub struct EvaluatedRow {
     pub id: str
     pub outcome: Outcome
 }
@@ -198,7 +209,7 @@ priv fn parse_ipc_str_list(raw: view str, field_label: view str) -> Result<Vec<s
 }
 
 /// Constructs a failed-closed Outcome with a single diagnostic at byte offset zero.
-priv fn ipc_row_error(code: bloodglot.ir.ReasonCode, message: view str, text: view str) -> Outcome {
+pub fn rejected_outcome(code: bloodglot.ir.ReasonCode, message: view str, text: view str) -> Outcome {
     let diag = bloodglot.ir.Diagnostic {
         code
         span: bloodglot.ir.Span.new(0, 0)
@@ -212,7 +223,7 @@ priv fn evaluate_ipc_rows(
     batches: Vec<arrow.RecordBatch>,
     cols: InputColumns,
     default_target: bloodglot.dialect.Kind,
-    allow_unverified_target: bool,
+    options: IpcOptions,
     key: std.crypto.SipKey,
 ) -> Result<Vec<EvaluatedRow>, IpcError> {
     let results = Vec.with_capacity<EvaluatedRow>(0)
@@ -225,10 +236,10 @@ priv fn evaluate_ipc_rows(
     for batch in batches {
         for row in 0..batch.num_rows() {
             let id = read_cell_text(batch, cols.id_col, row, "$global_row")?
-            let source_lang_raw = read_cell_text(batch, cols.source_lang_col, row, "duckdb")?
-            let source_lang = if source_lang_raw.is_empty() { "duckdb" } else { source_lang_raw }
-            let mode_raw = read_cell_text(batch, cols.mode_col, row, "stmt")?
-            let mode = if mode_raw.is_empty() { "stmt" } else { mode_raw }
+            let source_lang_raw = read_cell_text(batch, cols.source_lang_col, row, "")?
+            let source_lang = if source_lang_raw.is_empty() { options.default_source_lang.clone() } else { source_lang_raw }
+            let mode_raw = read_cell_text(batch, cols.mode_col, row, "")?
+            let mode = if mode_raw.is_empty() { options.default_mode.clone() } else { mode_raw }
             let text = read_cell_text(batch, cols.text_col, row, "")?
             let target_raw = read_cell_text(batch, cols.target_col, row, "")?
             let ctypes_raw = read_cell_text(batch, cols.column_types_col, row, "")?
@@ -243,7 +254,7 @@ priv fn evaluate_ipc_rows(
                 bloodglot.dialect.Kind.from_name(target_raw)
             }
             let .Some(target_dialect) = target_opt else {
-                let outcome = ipc_row_error(.UnsupportedDialect, "unsupported target dialect: $target_raw", text)
+                let outcome = rejected_outcome(.UnsupportedDialect, "unsupported target dialect: $target_raw", text)
                 results.push(EvaluatedRow { id, outcome })
                 continue
             }
@@ -260,7 +271,7 @@ priv fn evaluate_ipc_rows(
                         items
                     },
                     .Err(msg) => {
-                        results.push(EvaluatedRow { id, outcome: ipc_row_error(.InvalidRequest, msg, text) })
+                        results.push(EvaluatedRow { id, outcome: rejected_outcome(.InvalidRequest, msg, text) })
                         continue
                     },
                 }
@@ -278,7 +289,7 @@ priv fn evaluate_ipc_rows(
                         items
                     },
                     .Err(msg) => {
-                        results.push(EvaluatedRow { id, outcome: ipc_row_error(.InvalidRequest, msg, text) })
+                        results.push(EvaluatedRow { id, outcome: rejected_outcome(.InvalidRequest, msg, text) })
                         continue
                     },
                 }
@@ -287,7 +298,7 @@ priv fn evaluate_ipc_rows(
             let param_names = match parse_ipc_str_list(params_raw, "params") {
                 .Ok(items) => items,
                 .Err(msg) => {
-                    results.push(EvaluatedRow { id, outcome: ipc_row_error(.InvalidRequest, msg, text) })
+                    results.push(EvaluatedRow { id, outcome: rejected_outcome(.InvalidRequest, msg, text) })
                     continue
                 },
             }
@@ -295,7 +306,7 @@ priv fn evaluate_ipc_rows(
             let secret_param_names = match parse_ipc_str_list(secrets_raw, "secret_params") {
                 .Ok(items) => items,
                 .Err(msg) => {
-                    results.push(EvaluatedRow { id, outcome: ipc_row_error(.InvalidRequest, msg, text) })
+                    results.push(EvaluatedRow { id, outcome: rejected_outcome(.InvalidRequest, msg, text) })
                     continue
                 },
             }
@@ -305,14 +316,16 @@ priv fn evaluate_ipc_rows(
                 source_lang
                 target_dialect
                 text
-                rtrim_comparisons: false
+                rtrim_comparisons: options.rtrim_comparisons
                 collapse_tabs: true
                 max_depth: 256
                 param_names
                 secret_param_names
                 column_types
                 schemas
-                allow_unverified_target
+                strict_collation: options.strict_collation
+                max_input_bytes: options.max_input_bytes
+                allow_unverified_target: options.allow_unverified_target
             }
             results.push(EvaluatedRow { id, outcome: compile_with_key(req, key) })
         }
@@ -546,29 +559,8 @@ priv fn encode_diagnostics_table(rows: Vec<EvaluatedRow>) -> Result<Vec<u8>, Ipc
     ], count)
 }
 
-/// Evaluates an in-memory Arrow IPC request stream with explicit unverified-target and SipHash options.
-pub fn eval_ipc_stream_with_options(
-    request_ipc: [u8],
-    default_target_dialect: view str,
-    table_name: view str,
-    allow_unverified_target: bool,
-    key: std.crypto.SipKey,
-) -> Result<Vec<u8>, IpcError> {
-    let target_name = if default_target_dialect.is_empty() { "duckdb" } else { default_target_dialect.to_owned() }
-    let .Some(default_target) = bloodglot.dialect.Kind.from_name(target_name) else {
-        return .Err(.InvalidDialect { name: target_name })
-    }
-    if !default_target.is_supported_target() && !allow_unverified_target {
-        return .Err(.UnverifiedTarget { target: default_target })
-    }
-    let .Some(table) = IpcTable.from_name(table_name) else {
-        return .Err(.UnknownTable { name: table_name.to_owned() })
-    }
-    let (schema, batches) = arrow.read_stream(request_ipc) catch {
-        _ => { return .Err(.MalformedIpc { message: "malformed input Arrow IPC stream" }) },
-    }
-    let cols = resolve_input_columns(schema)?
-    let rows = evaluate_ipc_rows(batches, cols, default_target, allow_unverified_target, key)?
+/// Encodes evaluated rows into the selected flat Arrow IPC output table.
+pub fn encode_rows_ipc(rows: Vec<EvaluatedRow>, table: IpcTable) -> Result<Vec<u8>, IpcError> {
     match table {
         .Outcomes => encode_outcomes_table(rows),
         .Outputs => encode_outputs_table(rows),
@@ -578,6 +570,32 @@ pub fn eval_ipc_stream_with_options(
     }
 }
 
+/// Evaluates an in-memory Arrow IPC request stream with explicit batch options and SipHash key.
+pub fn eval_ipc_stream_with_options(
+    request_ipc: [u8],
+    default_target_dialect: view str,
+    table_name: view str,
+    options: IpcOptions,
+    key: std.crypto.SipKey,
+) -> Result<Vec<u8>, IpcError> {
+    let target_name = if default_target_dialect.is_empty() { "duckdb" } else { default_target_dialect.to_owned() }
+    let .Some(default_target) = bloodglot.dialect.Kind.from_name(target_name) else {
+        return .Err(.InvalidDialect { name: target_name })
+    }
+    if !default_target.is_supported_target() && !options.allow_unverified_target {
+        return .Err(.UnverifiedTarget { target: default_target })
+    }
+    let .Some(table) = IpcTable.from_name(table_name) else {
+        return .Err(.UnknownTable { name: table_name.to_owned() })
+    }
+    let (schema, batches) = arrow.read_stream(request_ipc) catch {
+        _ => { return .Err(.MalformedIpc { message: "malformed input Arrow IPC stream" }) },
+    }
+    let cols = resolve_input_columns(schema)?
+    let rows = evaluate_ipc_rows(batches, cols, default_target, options, key)?
+    encode_rows_ipc(rows, table)
+}
+
 /// Evaluates an in-memory Arrow IPC request stream with an explicit SipHash key and returns an Arrow IPC stream.
 pub fn eval_ipc_stream_with_key(
     request_ipc: [u8],
@@ -585,7 +603,7 @@ pub fn eval_ipc_stream_with_key(
     table_name: view str,
     key: std.crypto.SipKey,
 ) -> Result<Vec<u8>, IpcError> {
-    eval_ipc_stream_with_options(request_ipc, default_target_dialect, table_name, false, key)
+    eval_ipc_stream_with_options(request_ipc, default_target_dialect, table_name, IpcOptions {}, key)
 }
 
 /// Evaluates an in-memory Arrow IPC request stream with a deterministic SipHash key.

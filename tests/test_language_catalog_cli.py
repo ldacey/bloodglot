@@ -318,8 +318,8 @@ def test_unverified_target_cap_enforced_by_default_with_explicit_opt_in(
 
     batch_to_denied = _run_cli(["batch", "--to", "oracle"], stdin_text="")
     assert batch_to_denied.returncode == 1
-    assert "unsupported_dialect" in batch_to_denied.stdout
-    assert "--allow-unverified-target" in batch_to_denied.stdout
+    assert "unsupported_dialect" in batch_to_denied.stderr
+    assert "--allow-unverified-target" in batch_to_denied.stderr
 
     batch_lines = "\n".join(
         [

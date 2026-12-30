@@ -39,6 +39,21 @@ test "batch jsonl evaluator handles valid queries, numeric ids, invalid utf8, ma
     let unverified_opt_in: str = eval_batch_line("{\"id\":\"u2\",\"source_lang\":\"tsql\",\"target_dialect\":\"oracle\",\"allow_unverified_target\":true,\"text\":\"SELECT TOP 5 a FROM dbo.t\"}", key)
     assert unverified_opt_in.contains("\"status\":\"compiled\"")
     assert unverified_opt_in.contains("SELECT a FROM dbo.t FETCH FIRST 5 ROWS ONLY")
+
+    let cli_defaults = bloodglot.pipeline.JsonDefaults {
+        source_lang: "tsql"
+        mode: "stmt"
+        target_dialect: "databricks"
+        rtrim_comparisons: true
+        strict_collation: true
+        max_input_bytes: 32
+    }
+    let strict_resp = eval_batch_bytes_with_defaults("{\"id\":\"s1\",\"text\":\"SELECT a FROM t WHERE b = 'x'\"}", key, cli_defaults)
+    assert strict_resp.contains("\"status\":\"failed_closed\"")
+    assert strict_resp.contains("\"reason_code\":\"unsupported_construct\"")
+    let budget_resp = eval_batch_bytes_with_defaults("{\"id\":\"s2\",\"text\":\"SELECT 1234567890, 1234567890 FROM t\"}", key, cli_defaults)
+    assert budget_resp.contains("\"status\":\"failed_closed\"")
+    assert budget_resp.contains("\"reason_code\":\"limit_input\"")
 }
 
 test "cli help, languages, and source-only expression target error formatting" {
@@ -84,6 +99,8 @@ test "cli help, languages, and source-only expression target error formatting" {
     assert lang_text.contains("databricks")
     assert lang_text.contains("tsql")
     assert lang_text.contains("datastage")
+    assert lang_text.contains("m_query  aliases: m_query, m, powerquery, power_query_m  [modes: expr, stmt]")
+    assert lang_text.contains("abap  aliases: abap, bw_abap, abap_routine  [modes: expr, stmt]")
 
     let .Some((json_code, json_text)) = eval_info_command(["languages", "--json"]) else { assert false; return }
     assert json_code == 0
@@ -97,4 +114,129 @@ test "cli help, languages, and source-only expression target error formatting" {
     assert format_target_dialect_error("POWERQUERY") == "error: source-only expression frontend cannot be a target dialect: POWERQUERY"
     assert format_target_dialect_error("abap") == "error: source-only expression frontend cannot be a target dialect: abap"
     assert format_target_dialect_error("unknown_dialect") == "error: unsupported target dialect: unknown_dialect"
+    assert help_text.contains("--file")
+    assert help_text.contains("--dir")
+}
+
+test "file extension recognition and single versus batch source language inference" {
+    assert file_extension_lower("queries/orders.SQL") == "sql"
+    assert file_extension_lower("etl/transform.Pq") == "pq"
+    assert file_extension_lower("etl/query.M") == "m"
+    assert file_extension_lower("model/margin.DAX") == "dax"
+    assert file_extension_lower("sap/z_extract.ABAP") == "abap"
+    assert file_extension_lower(".gitignore") == ""
+    assert file_extension_lower("dir/.sql") == ""
+    assert file_extension_lower("-") == ""
+
+    assert is_recognized_source_file("a.sql")
+    assert is_recognized_source_file("a.PQ")
+    assert is_recognized_source_file("a.m")
+    assert is_recognized_source_file("a.DAX")
+    assert is_recognized_source_file("a.abap")
+    assert !is_recognized_source_file("export.atl")
+    assert !is_recognized_source_file("job.dsx")
+    assert !is_recognized_source_file("pkg.dtsx")
+    assert !is_recognized_source_file("map.xml")
+    assert !is_recognized_source_file("model.pbix")
+    assert !is_recognized_source_file("bundle.zip")
+
+    assert infer_single_file_source("q.sql", .None, false) == ("duckdb", "stmt")
+    assert infer_single_file_source("q.sql", .None, true) == ("duckdb", "expr")
+    assert infer_single_file_source("q.pq", .None, false) == ("m_query", "stmt")
+    assert infer_single_file_source("q.m", .None, true) == ("m_query", "expr")
+    assert infer_single_file_source("q.dax", .None, false) == ("dax", "expr")
+    assert infer_single_file_source("q.abap", .None, false) == ("abap", "stmt")
+    assert infer_single_file_source("q.abap", .None, true) == ("abap", "expr")
+    assert infer_single_file_source("q.custom", .None, false) == ("duckdb", "stmt")
+    assert infer_single_file_source("q.dax", .Some("duckdb"), false) == ("duckdb", "stmt")
+    assert infer_single_file_source("q.sql", .Some("dax"), false) == ("dax", "expr")
+
+    assert infer_batch_file_source("a.sql", .Some("tsql"), false) == ("tsql", "stmt")
+    assert infer_batch_file_source("b.pq", .Some("tsql"), false) == ("m_query", "stmt")
+    assert infer_batch_file_source("c.m", .Some("tsql"), true) == ("m_query", "expr")
+    assert infer_batch_file_source("d.dax", .Some("tsql"), false) == ("dax", "expr")
+    assert infer_batch_file_source("e.abap", .Some("tsql"), false) == ("abap", "stmt")
+    assert infer_batch_file_source("f.txt", .Some("datastage"), false) == ("datastage", "expr")
+}
+
+test "in-memory recursive directory scan and bounded file reads" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs() } {
+            std.sys.Fs.make_dir_all("work/a")?
+            std.sys.Fs.make_dir_all("work/.git")?
+            std.sys.Fs.make_dir_all("work/.venv")?
+            std.sys.Fs.make_dir_all("work/.blood")?
+            std.sys.Fs.make_dir_all("work/node_modules")?
+            std.sys.Fs.make_dir_all("work/__pycache__")?
+            std.sys.Fs.make_dir_all("work/build")?
+            std.sys.Fs.make_dir_all("work/target")?
+
+            std.sys.write_text("work/a_1.m", "let x = 1 in x")?
+            std.sys.write_text("work/a/z.pq", "let y = 2 in y")?
+            std.sys.write_text("work/a-1.sql", "SELECT 1 AS one")?
+            std.sys.write_text("work/calc.dax", "1 + 2")?
+            std.sys.write_text("work/unit.abap", "SELECT mandt FROM t000 INTO TABLE @DATA(lt_t).")?
+            std.sys.write_text("work/.hidden.sql", "SELECT 99")?
+            std.sys.write_text("work/export.atl", "CREATE JOB")?
+            std.sys.write_text("work/export.dsx", "BEGIN HEADER")?
+            std.sys.write_text("work/export.dtsx", "<Executable/>")?
+            std.sys.write_text("work/export.xml", "<POWERMART/>")?
+            std.sys.write_text("work/.git/ignored.sql", "SELECT 1")?
+            std.sys.write_text("work/.venv/ignored.sql", "SELECT 1")?
+            std.sys.write_text("work/.blood/ignored.sql", "SELECT 1")?
+            std.sys.write_text("work/node_modules/ignored.sql", "SELECT 1")?
+            std.sys.write_text("work/__pycache__/ignored.sql", "SELECT 1")?
+            std.sys.write_text("work/build/ignored.sql", "SELECT 1")?
+            std.sys.write_text("work/target/ignored.sql", "SELECT 1")?
+            std.sys.Fs.write("work/bad.bin", [0xFF, 0xFE, 0x41])?
+
+            let key = std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+            let budget = ScanBudget {}
+            let .Ok(scanned) = collect_batch_files([.Dir { path: "work/" }], mut budget, key) else {
+                assert false
+                return
+            }
+            let scanned_paths: Vec<str> = []
+            for input in scanned {
+                assert input.failure.is_none()
+                scanned_paths.push(input.path.clone())
+            }
+            assert scanned_paths == [
+                "work/a-1.sql",
+                "work/a/z.pq",
+                "work/a_1.m",
+                "work/calc.dax",
+                "work/unit.abap",
+            ]
+
+            assert budget.entries == 6
+            assert budget.bytes == 94
+
+            let entry_budget = ScanBudget { max_entries: 5 }
+            assert collect_batch_files([.Dir { path: "work" }], mut entry_budget, key) == .Err("batch paths hold more than 5 files and directories; select smaller directories")
+            let byte_budget = ScanBudget { max_bytes: 93 }
+            assert collect_batch_files([.Dir { path: "work" }], mut byte_budget, key) == .Err("batch files hold more than 93 bytes; select smaller directories")
+            let repeat_budget = ScanBudget { max_entries: 1 }
+            assert collect_batch_files([.File { path: "work/a-1.sql" }, .Auto { path: "work/calc.dax" }], mut repeat_budget, key).is_err()
+
+            let .Ok(sql_text) = read_file_text_bounded("work/a-1.sql", 64) else {
+                assert false
+                return
+            }
+            assert sql_text == "SELECT 1 AS one"
+            assert read_file_text_bounded("work/a-1.sql", 4) == .Err(.TooLarge { size: 15, limit: 4 })
+            assert read_file_text_bounded("work/bad.bin", 64) == .Err(.InvalidUtf8)
+            assert read_file_text_bounded("work/missing.sql", 64).is_err()
+            assert read_file_text_bounded("work/a", 64).is_err()
+
+            let stdin_budget = ScanBudget {}
+            let .Ok(stdin_targets) = collect_batch_files([.File { path: "-" }, .Auto { path: "-" }, .File { path: "work/a-1.sql" }], mut stdin_budget, key) else {
+                assert false
+                return
+            }
+            assert stdin_targets.len() == 2
+            assert stdin_targets[0] == BatchInput { path: "-" }
+            assert stdin_targets[1] == BatchInput { path: "work/a-1.sql" }
+        }
+    }
 }

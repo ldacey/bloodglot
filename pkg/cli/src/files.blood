@@ -1,0 +1,414 @@
+/// Bounded file reading, extension language inference, and recursive directory scanning.
+namespace bloodglot.cli
+
+/// Filesystem path selector supplied to `bloodglot batch`.
+@derive(Eq, Show)
+pub enum PathTarget {
+    File { path: str }
+    Dir { path: str }
+    Auto { path: str }
+}
+
+/// Structured failure from bounded UTF-8 file or stdin reading.
+@derive(Eq, Show)
+pub enum FileReadError {
+    Io { message: str }
+    TooLarge { size: u64, limit: u64 }
+    InvalidUtf8
+}
+
+/// One path selected for batch evaluation, with the reason when the scan could not read it.
+@derive(Eq, Show)
+pub struct BatchInput {
+    pub path: str
+    pub failure: Option<str> = .None
+}
+
+/// Source files and directories that one batch command may select.
+priv const MAX_BATCH_ENTRIES: u64 = 50_000
+
+/// Total bytes of source text that one batch command may select.
+priv const MAX_BATCH_BYTES: u64 = 268_435_456
+
+/// Limits and running totals for the paths selected by one batch command.
+@derive(Copy)
+pub struct ScanBudget {
+    pub max_entries: u64 = MAX_BATCH_ENTRIES
+    pub max_bytes: u64 = MAX_BATCH_BYTES
+    pub entries: u64 = 0
+    pub bytes: u64 = 0
+}
+
+/// Charges one selected path and the bytes that a read can load from it.
+priv fn ScanBudget.charge(mut budget: ScanBudget, size: u64) -> Result<(), str> {
+    budget.entries += 1
+    if size <= bloodglot.ir.MAX_INPUT_BYTES { budget.bytes += size }
+    if budget.entries > budget.max_entries {
+        return .Err("batch paths hold more than ${budget.max_entries} files and directories; select smaller directories")
+    }
+    if budget.bytes > budget.max_bytes {
+        return .Err("batch files hold more than ${budget.max_bytes} bytes; select smaller directories")
+    }
+    .Ok(())
+}
+
+/// Extracts the lowercased file extension from a path, returning empty string when absent.
+pub fn file_extension_lower(path: view str) -> str {
+    if path.is_empty() || path == "-" { return "" }
+    let bytes: [u8] = path
+    let total = bytes.len()
+    let leaf_start = 0u64
+    for idx in 0..total {
+        let b = bytes[idx]
+        if b == '/' || b == '\\' {
+            leaf_start = idx + 1
+        }
+    }
+    if leaf_start >= total { return "" }
+    let dot_pos: Option<u64> = .None
+    for idx in leaf_start..total {
+        if bytes[idx] == '.' && idx > leaf_start {
+            dot_pos = .Some(idx)
+        }
+    }
+    let .Some(dot_idx) = dot_pos else { return "" }
+    if dot_idx + 1 >= total { return "" }
+    bloodglot.ir.ascii_lower(path[(dot_idx + 1)..total])
+}
+
+/// Reports whether a path has a recognized source extension for recursive directory scanning.
+pub fn is_recognized_source_file(path: view str) -> bool {
+    let ext = file_extension_lower(path)
+    ext == "sql" || ext == "pq" || ext == "m" || ext == "dax" || ext == "abap"
+}
+
+/// Reports whether a child directory name must be skipped during recursive directory scanning.
+pub fn should_skip_directory(name: view str) -> bool {
+    if name.is_empty() || name.starts_with(".") { return true }
+    name == "node_modules"
+        || name == "__pycache__"
+        || name == "build"
+        || name == "target"
+}
+
+/// Selects the default parse mode for an explicit source language and `--expr` override.
+pub fn default_mode_for_language(lang: view str, explicit_expr: bool) -> str {
+    if explicit_expr { return "expr" }
+    if bloodglot.pipeline.ExpressionFrontend.from_name(lang) is .Some(fe) {
+        if fe != .MQuery && fe != .Abap {
+            return "expr"
+        }
+    }
+    "stmt"
+}
+
+/// Infers `(source_lang, mode)` for single-file commands (`transpile`, `lineage`, `fingerprint`).
+pub fn infer_single_file_source(
+    path: view str,
+    explicit_from: Option<str>,
+    explicit_expr: bool,
+) -> (str, str) {
+    if explicit_from is .Some(lang) {
+        let mode = default_mode_for_language(lang, explicit_expr)
+        return (lang.clone(), mode)
+    }
+    let ext = file_extension_lower(path)
+    if ext == "pq" || ext == "m" {
+        return ("m_query", if explicit_expr { "expr" } else { "stmt" })
+    }
+    if ext == "dax" {
+        return ("dax", "expr")
+    }
+    if ext == "abap" {
+        return ("abap", if explicit_expr { "expr" } else { "stmt" })
+    }
+    ("duckdb", if explicit_expr { "expr" } else { "stmt" })
+}
+
+/// Infers `(source_lang, mode)` for a file in `batch` mode, allowing `--from <sql>` to override `.sql` defaults.
+pub fn infer_batch_file_source(
+    path: view str,
+    explicit_from: Option<str>,
+    explicit_expr: bool,
+) -> (str, str) {
+    let ext = file_extension_lower(path)
+    if explicit_from is .Some(lang) {
+        if bloodglot.dialect.Kind.from_name(lang).is_some() {
+            if ext == "pq" || ext == "m" {
+                return ("m_query", if explicit_expr { "expr" } else { "stmt" })
+            }
+            if ext == "dax" {
+                return ("dax", "expr")
+            }
+            if ext == "abap" {
+                return ("abap", if explicit_expr { "expr" } else { "stmt" })
+            }
+            return (lang.clone(), if explicit_expr { "expr" } else { "stmt" })
+        }
+        let mode = default_mode_for_language(lang, explicit_expr)
+        return (lang.clone(), mode)
+    }
+    infer_single_file_source(path, .None, explicit_expr)
+}
+
+/// Strips redundant trailing forward slashes from a directory or file path while preserving root `/`.
+priv fn trim_trailing_slashes(path: view str) -> str {
+    let bytes: [u8] = path
+    let end = bytes.len()
+    while end > 1 && bytes[end - 1] == '/' {
+        end -= 1
+    }
+    if end == 2 && bytes[0] == '.' && bytes[1] == '/' {
+        return "."
+    }
+    path[0..end]
+}
+
+/// Joins a scanned base directory and child entry name with forward-slash normalization.
+priv fn join_scan_path(base: view str, child: view str) -> str {
+    if base.is_empty() || base == "." {
+        return child.to_owned()
+    }
+    std.path.join(base.to_owned(), child.to_owned())
+}
+
+/// Formats an `IoError` encountered while opening or reading a file path.
+priv fn format_file_io_error(path: view str, err: std.sys.IoError) -> str {
+    match err.kind {
+        .NotFound => "file not found: $path",
+        .Denied | .NotPermitted => "permission denied reading file: $path",
+        .IsDir => "path is a directory, not a regular file: $path",
+        _ => "failed to read file '$path': ${err.kind.message()}",
+    }
+}
+
+/// Formats an `IoError` encountered while resolving a batch path argument.
+priv fn format_target_io_error(label: view str, path: view str, err: std.sys.IoError) -> str {
+    match err.kind {
+        .NotFound => "$label not found: $path",
+        .Denied | .NotPermitted => "permission denied accessing $label: $path",
+        _ => "cannot access $label '$path': ${err.kind.message()}",
+    }
+}
+
+/// Reads bounded UTF-8 text from stdin (`-`), stopping immediately if input exceeds `limit`.
+priv fn read_stdin_text_bounded(limit: u64) -> Result<str, FileReadError> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut chunk)
+        let .Ok(count) = read_res else {
+            let err = read_res.err() ?? std.sys.io(.Invalid, "-")
+            return .Err(.Io { message: "failed to read stdin: ${err.kind.message()}" })
+        }
+        if count == 0 { break }
+        buf.push_bytes(chunk.view_of())
+        if buf.len() > limit {
+            return .Err(.TooLarge { size: buf.len(), limit })
+        }
+    }
+    let .Ok(decoded) = try buf.to_str() else {
+        return .Err(.InvalidUtf8)
+    }
+    .Ok(decoded)
+}
+
+/// Opens a regular file descriptor, checks file kind and byte size against `limit`, and reads bounded bytes.
+priv fn read_regular_bytes_bounded(
+    path: str,
+    limit: u64,
+) -> Result<std.bytes.Bytes, FileReadError> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind == .Dir {
+            return .Err(.Io { message: "path is a directory, not a regular file: $path" })
+        }
+        if st.kind != .File {
+            return .Err(.Io { message: "path is not a regular file: $path" })
+        }
+        if st.len > limit {
+            return .Err(.TooLarge { size: st.len, limit })
+        }
+        match try std.sys.Fs.read_regular_bounded_fd(fd, limit) {
+            .Ok(raw_bytes) => .Ok(raw_bytes),
+            .Err(err) => {
+                if err.kind == .Invalid {
+                    .Err(.TooLarge { size: limit + 1, limit })
+                } else {
+                    .Err(.Io { message: format_file_io_error(path, err) })
+                }
+            },
+        }
+    } catch {
+        err => .Err(.Io { message: format_file_io_error(path, err) }),
+    }
+}
+
+/// Reads a regular UTF-8 file (or `-` for stdin) while enforcing `max_input_bytes`.
+pub fn read_file_text_bounded(
+    path: view str,
+    max_input_bytes: u64,
+) -> Result<str, FileReadError> needs { std.sys.Fs, std.sys.Stdio } {
+    let limit = bloodglot.ir.effective_max_input_bytes(max_input_bytes)
+    if path == "-" {
+        return read_stdin_text_bounded(limit)
+    }
+    let raw_bytes = read_regular_bytes_bounded(path.to_owned(), limit)?
+    let .Ok(decoded) = try raw_bytes.to_str() else {
+        return .Err(.InvalidUtf8)
+    }
+    .Ok(decoded)
+}
+
+/// Returns the byte size behind a path, or zero when its metadata cannot be read.
+priv fn file_size(path: view str) -> u64 needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.to_owned()))
+    if st_res is .Ok(st) { st.len } else { 0 }
+}
+
+/// Recursively scans `root_dir` and returns recognized source files and unreadable paths in lexicographic order.
+pub fn scan_directory_sorted(root_dir: view str, mut budget: ScanBudget) -> Result<Vec<BatchInput>, str> needs { std.sys.Fs } {
+    let clean_root = trim_trailing_slashes(root_dir)
+    if clean_root.is_empty() {
+        return .Err("directory path must not be empty")
+    }
+    let worklist: Vec<str> = [clean_root.clone()]
+    let discovered: Vec<BatchInput> = []
+    while !worklist.is_empty() {
+        let .Ok(cur_dir) = try worklist.pop() else { break }
+        let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(cur_dir)
+        let .Ok(entries) = entries_res else {
+            let err = entries_res.err() ?? std.sys.io(.Invalid, cur_dir)
+            let message = format_target_io_error("directory", cur_dir, err)
+            if cur_dir == clean_root { return .Err(message) }
+            discovered.push(BatchInput { path: cur_dir, failure: .Some(message) })
+            continue
+        }
+        for entry in entries {
+            let child_path = join_scan_path(cur_dir, entry.name)
+            if entry.kind == .Dir {
+                if !entry.hidden && !should_skip_directory(entry.name) {
+                    budget.charge(0)?
+                    worklist.push(child_path)
+                }
+            } else if entry.kind == .File {
+                if !entry.hidden && !entry.name.starts_with(".") && is_recognized_source_file(entry.name) {
+                    budget.charge(file_size(child_path))?
+                    discovered.push(BatchInput { path: child_path })
+                }
+            } else if entry.kind == .Symlink {
+                if !entry.hidden && !entry.name.starts_with(".") && is_recognized_source_file(entry.name) {
+                    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(
+                        std.path.OsPath.from_str(child_path),
+                    )
+                    match st_res {
+                        .Ok(st) => {
+                            if st.kind == .File {
+                                budget.charge(st.len)?
+                                discovered.push(BatchInput { path: child_path })
+                            }
+                        },
+                        .Err(err) => {
+                            budget.charge(0)?
+                            let message = format_file_io_error(child_path, err)
+                            discovered.push(BatchInput { path: child_path, failure: .Some(message) })
+                        },
+                    }
+                }
+            }
+        }
+    }
+    discovered.sort_by { a, b => a.path.cmp(b.path) }
+    .Ok(discovered)
+}
+
+/// Resolves `--file`, `--dir`, and positional path arguments into an ordered list of distinct batch inputs.
+pub fn collect_batch_files(targets: Vec<PathTarget>, mut budget: ScanBudget, key: std.crypto.SipKey) -> Result<Vec<BatchInput>, str> needs { std.sys.Fs } {
+    let collected: Vec<BatchInput> = []
+    for target in targets {
+        match target {
+            .File { path } => {
+                if path.is_empty() {
+                    return .Err("file path must not be empty")
+                }
+                if path == "-" {
+                    budget.charge(0)?
+                    collected.push(BatchInput { path: "-" })
+                    continue
+                }
+                let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(
+                    std.path.OsPath.from_str(path),
+                )
+                let .Ok(st) = st_res else {
+                    let err = st_res.err() ?? std.sys.io(.NotFound, path)
+                    return .Err(format_target_io_error("file", path, err))
+                }
+                if st.kind == .Dir {
+                    return .Err("--file path is a directory: $path")
+                }
+                if st.kind != .File {
+                    return .Err("--file path is not a regular file: $path")
+                }
+                budget.charge(st.len)?
+                collected.push(BatchInput { path: trim_trailing_slashes(path) })
+            },
+            .Dir { path } => {
+                if path.is_empty() {
+                    return .Err("directory path must not be empty")
+                }
+                let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(
+                    std.path.OsPath.from_str(path),
+                )
+                let .Ok(st) = st_res else {
+                    let err = st_res.err() ?? std.sys.io(.NotFound, path)
+                    return .Err(format_target_io_error("directory", path, err))
+                }
+                if st.kind != .Dir {
+                    return .Err("--dir path is not a directory: $path")
+                }
+                let dir_files = scan_directory_sorted(path, mut budget)?
+                for item in dir_files {
+                    collected.push(item.clone())
+                }
+            },
+            .Auto { path } => {
+                if path.is_empty() {
+                    return .Err("path must not be empty")
+                }
+                if path == "-" {
+                    budget.charge(0)?
+                    collected.push(BatchInput { path: "-" })
+                    continue
+                }
+                let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(
+                    std.path.OsPath.from_str(path),
+                )
+                let .Ok(st) = st_res else {
+                    let err = st_res.err() ?? std.sys.io(.NotFound, path)
+                    return .Err(format_target_io_error("path", path, err))
+                }
+                if st.kind == .Dir {
+                    let dir_files = scan_directory_sorted(path, mut budget)?
+                    for item in dir_files {
+                        collected.push(item.clone())
+                    }
+                } else if st.kind == .File {
+                    budget.charge(st.len)?
+                    collected.push(BatchInput { path: trim_trailing_slashes(path) })
+                } else {
+                    return .Err("path is neither a regular file nor a directory: $path")
+                }
+            },
+        }
+    }
+
+    let seen = bloodglot.ir.UniqueStrs.with_key(key)
+    let distinct = Vec.with_capacity<BatchInput>(collected.len())
+    for input in collected {
+        if seen.push(input.path) { distinct.push(input.clone()) }
+    }
+    .Ok(distinct)
+}

@@ -7,14 +7,18 @@ priv const VERSION: str = "0.1.0"
 /// Parsed options for single-input CLI commands (`transpile`, `lineage`, `fingerprint`).
 priv struct SingleOptions {
     pub source_lang: str
+    pub source_explicit: bool
     pub target_name: str
     pub target_explicit: bool
     pub allow_unverified_target: bool
     pub mode: str
+    pub expr_explicit: bool
     pub rtrim: bool
     pub strict_collation: bool
     pub max_input_bytes: u64
     pub input_text: str
+    pub has_inline_input: bool
+    pub file_path: Option<str>
     pub column_types: Vec<bloodglot.pipeline.ColumnType>
     pub schemas: Vec<bloodglot.pipeline.TableSchema>
     pub show_help: bool
@@ -92,10 +96,12 @@ pub fn format_help() -> str {
     out.push_str("  transpile            Compile SQL or expression input to a target SQL dialect\n")
     out.push_str("  lineage              Emit structured JSON compilation and column lineage report\n")
     out.push_str("  fingerprint          Print the canonical SHA-256 structural AST fingerprint\n")
-    out.push_str("  batch                Evaluate JSONL requests from stdin (default; alias: batch-eval)\n")
-    out.push_str("  batch --ipc          Evaluate Arrow IPC stream from stdin and write Arrow IPC\n")
+    out.push_str("  batch                Evaluate JSONL requests or scan source files/directories (alias: batch-eval)\n")
+    out.push_str("  batch --ipc          Evaluate Arrow IPC stream or scanned files and write Arrow IPC\n")
     out.push_str("  languages [--json]   List all 25 supported languages across the three tiers\n\n")
     out.push_str("Options:\n")
+    out.push_str("  -f, --file <path>          Read source file ('-' for stdin; repeatable on batch)\n")
+    out.push_str("  --dir <path>               Recursively scan directory for .sql, .pq, .m, .dax, .abap files (batch)\n")
     out.push_str("  --from <name>              Source SQL dialect or expression language (alias: --lang)\n")
     let verified_targets = bloodglot.dialect.Kind.all().filter { kind => kind.is_supported_target() }.map { kind => kind.as_str() }
     out.push_str("  --to <dialect>             Target SQL dialect (verified targets: ${std.text.join(verified_targets, ", ")})\n")
@@ -127,6 +133,9 @@ priv fn append_tier_section(
         let aliases_joined = std.text.join(info.aliases, ", ")
         if tier == .VerifiedSqlTarget {
             buf.push_str("\n  ${info.name}  aliases: $aliases_joined  [${info.verification}]")
+        } else if info.modes != tier.modes() {
+            let entry_modes = std.text.join(info.modes, ", ")
+            buf.push_str("\n  ${info.name}  aliases: $aliases_joined  [modes: $entry_modes]")
         } else {
             buf.push_str("\n  ${info.name}  aliases: $aliases_joined")
         }
@@ -187,28 +196,57 @@ pub fn eval_info_command(args: Vec<str>) -> Option<(u8, str)> {
 priv fn parse_single_args(cmd: view str, args: Vec<str>) -> Result<SingleOptions, str> {
     let opts = SingleOptions {
         source_lang: "duckdb"
+        source_explicit: false
         target_name: "duckdb"
         target_explicit: false
         allow_unverified_target: false
         mode: "stmt"
+        expr_explicit: false
         rtrim: false
         strict_collation: false
         max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES
         input_text: ""
+        has_inline_input: false
+        file_path: .None
         column_types: []
         schemas: []
         show_help: false
     }
     let idx: u64 = 1
+    let positional_only = false
     while idx < args.len() {
         let arg = args[idx].clone()
-        if arg == "--help" || arg == "-h" {
+        if positional_only {
+            if opts.file_path.is_some() {
+                return .Err("error: --file and positional inline input are mutually exclusive")
+            }
+            if opts.has_inline_input {
+                return .Err("error: unexpected extra positional argument: $arg")
+            }
+            opts.input_text = arg
+            opts.has_inline_input = true
+            idx += 1
+        } else if arg == "--" {
+            positional_only = true
+            idx += 1
+        } else if arg == "--help" || arg == "-h" {
             opts.show_help = true
             return .Ok(opts)
-        } else if (arg == "--from" || arg == "--lang") && idx + 1 < args.len() {
-            opts.source_lang = args[idx + 1].clone()
+        } else if arg == "-f" || arg == "--file" {
+            if idx + 1 >= args.len() { return .Err("error: missing path argument for $arg") }
+            if opts.file_path.is_some() { return .Err("error: --file can only be specified once") }
+            if opts.has_inline_input {
+                return .Err("error: --file and positional inline input are mutually exclusive")
+            }
+            opts.file_path = .Some(args[idx + 1].clone())
             idx += 2
-        } else if arg == "--to" && idx + 1 < args.len() {
+        } else if arg == "--from" || arg == "--lang" {
+            if idx + 1 >= args.len() { return .Err("error: missing language argument for $arg") }
+            opts.source_lang = args[idx + 1].clone()
+            opts.source_explicit = true
+            idx += 2
+        } else if arg == "--to" {
+            if idx + 1 >= args.len() { return .Err("error: missing dialect argument for --to") }
             opts.target_name = args[idx + 1].clone()
             opts.target_explicit = true
             idx += 2
@@ -228,6 +266,7 @@ priv fn parse_single_args(cmd: view str, args: Vec<str>) -> Result<SingleOptions
             idx += 1
         } else if arg == "--expr" {
             opts.mode = "expr"
+            opts.expr_explicit = true
             idx += 1
         } else if arg == "--rtrim" {
             opts.rtrim = true
@@ -251,9 +290,22 @@ priv fn parse_single_args(cmd: view str, args: Vec<str>) -> Result<SingleOptions
         } else if arg.starts_with("-") {
             return .Err("error: unknown CLI flag: $arg")
         } else {
+            if opts.file_path.is_some() {
+                return .Err("error: --file and positional inline input are mutually exclusive")
+            }
+            if opts.has_inline_input {
+                return .Err("error: unexpected extra positional argument: $arg")
+            }
             opts.input_text = arg
+            opts.has_inline_input = true
             idx += 1
         }
+    }
+    if opts.file_path is .Some(fpath) {
+        let explicit_from: Option<str> = if opts.source_explicit { .Some(opts.source_lang.clone()) } else { .None }
+        let (resolved_lang, resolved_mode) = infer_single_file_source(fpath, explicit_from, opts.expr_explicit)
+        opts.source_lang = resolved_lang
+        opts.mode = resolved_mode
     }
     .Ok(opts)
 }
@@ -273,7 +325,7 @@ priv fn resolve_target_dialect(cmd: view str, opts: SingleOptions) -> Result<blo
 }
 
 /// Executes `transpile`, `lineage`, or `fingerprint` and returns the process exit status.
-priv fn run_single_command(cmd: view str, args: Vec<str>, key: std.crypto.SipKey) -> u8 needs { std.sys.Stdio } {
+priv fn run_single_command(cmd: view str, args: Vec<str>, key: std.crypto.SipKey) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let parsed_opts = parse_single_args(cmd, args)
     let .Ok(opts) = parsed_opts else {
         let _ = write_line(parsed_opts.err() ?? "error: invalid CLI options")
@@ -288,7 +340,27 @@ priv fn run_single_command(cmd: view str, args: Vec<str>, key: std.crypto.SipKey
         let _ = write_line(target_res.err() ?? "error: unsupported target dialect")
         return 1
     }
-    let input_text = if opts.input_text.is_empty() { read_stdin_all() } else { opts.input_text.clone() }
+    let input_text = if opts.file_path is .Some(fpath) {
+        match read_file_text_bounded(fpath, opts.max_input_bytes) {
+            .Ok(text) => text,
+            .Err(.Io { message }) => {
+                let _ = write_line("error: $message")
+                return 1
+            },
+            .Err(.TooLarge { size, limit }) => {
+                let _ = write_line("error: limit_input: file '$fpath' size $size bytes exceeds maximum limit of $limit bytes")
+                return 1
+            },
+            .Err(.InvalidUtf8) => {
+                let _ = write_line("error: invalid_utf8: file '$fpath' is not valid UTF-8")
+                return 1
+            },
+        }
+    } else if opts.has_inline_input {
+        opts.input_text.clone()
+    } else {
+        read_stdin_all()
+    }
     let req = bloodglot.pipeline.Request {
         mode: opts.mode.clone()
         source_lang: opts.source_lang.clone()

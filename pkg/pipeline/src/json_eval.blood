@@ -326,12 +326,23 @@ pub fn encode_outcome_json(id: str, outcome: Outcome) -> str {
     std.json.encode(resp)
 }
 
+/// Batch-level fallback options applied when corresponding fields are omitted from a JSON request.
+@derive(Eq, Show)
+pub struct JsonDefaults {
+    pub source_lang: str = "duckdb"
+    pub mode: str = "stmt"
+    pub target_dialect: str = "duckdb"
+    pub allow_unverified_target: bool = false
+    pub rtrim_comparisons: bool = false
+    pub strict_collation: bool = false
+    pub max_input_bytes: u64 = bloodglot.ir.MAX_INPUT_BYTES
+}
+
 /// Evaluates a single UTF-8 JSON compilation request with a caller-supplied SipHash key and batch defaults.
-pub fn eval_json_request_with_options(
+pub fn eval_json_request_with_defaults(
     raw_json: view str,
     key: std.crypto.SipKey,
-    default_target_name: view str,
-    default_allow_unverified: bool,
+    defaults: JsonDefaults,
 ) -> str {
     let envelope_limit = bloodglot.ir.MAX_INPUT_BYTES * 16
     if raw_json.len() > envelope_limit {
@@ -357,16 +368,16 @@ pub fn eval_json_request_with_options(
     let cursor = std.json.Cursor.new(trimmed)
 
     let id = read_id_str(cursor)
-    let mode = read_opt_str(cursor, "mode", "stmt")
-    let source_lang = read_opt_str(cursor, "source_lang", "duckdb")
-    let target_name = read_opt_str(cursor, "target_dialect", default_target_name.to_owned())
+    let mode = read_opt_str(cursor, "mode", defaults.mode)
+    let source_lang = read_opt_str(cursor, "source_lang", defaults.source_lang)
+    let target_name = read_opt_str(cursor, "target_dialect", defaults.target_dialect)
     let text = read_opt_str(cursor, "text", "")
-    let rtrim = read_opt_bool(cursor, "rtrim_comparisons", false)
-    let strict_collation = read_opt_bool(cursor, "strict_collation", false)
+    let rtrim = read_opt_bool(cursor, "rtrim_comparisons", defaults.rtrim_comparisons)
+    let strict_collation = read_opt_bool(cursor, "strict_collation", defaults.strict_collation)
     let collapse_tabs = read_opt_bool(cursor, "collapse_tabs", true)
-    let allow_unverified_target = read_opt_bool(cursor, "allow_unverified_target", default_allow_unverified)
+    let allow_unverified_target = read_opt_bool(cursor, "allow_unverified_target", defaults.allow_unverified_target)
     let max_depth = read_opt_u32(cursor, "max_depth", 256)
-    let max_input_bytes = read_opt_u64(cursor, "max_input_bytes", bloodglot.ir.MAX_INPUT_BYTES)
+    let max_input_bytes = read_opt_u64(cursor, "max_input_bytes", defaults.max_input_bytes)
     let params = read_opt_str_list(cursor, "params")
     let secret_params = read_opt_str_list(cursor, "secret_params")
     let .Ok(column_types) = read_opt_column_types(cursor, "column_types") else {
@@ -399,6 +410,20 @@ pub fn eval_json_request_with_options(
 
     let outcome = compile_with_key(req, key)
     encode_outcome_json(id, outcome)
+}
+
+/// Evaluates a single UTF-8 JSON compilation request with a caller-supplied SipHash key and target defaults.
+pub fn eval_json_request_with_options(
+    raw_json: view str,
+    key: std.crypto.SipKey,
+    default_target_name: view str,
+    default_allow_unverified: bool,
+) -> str {
+    let defaults = JsonDefaults {
+        target_dialect: default_target_name.to_owned()
+        allow_unverified_target: default_allow_unverified
+    }
+    eval_json_request_with_defaults(raw_json, key, defaults)
 }
 
 /// Evaluates a single UTF-8 JSON compilation request with a caller-supplied SipHash key.
