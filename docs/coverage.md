@@ -15,7 +15,7 @@ A compiled input is one that bloodglot translated. Every other input failed clos
 | `sqlglot` sources to their own dialect | 4311 | 7623 | 56.5% |
 | `sqlglot` pairs to another dialect | 932 | 4302 | 21.6% |
 | TPC queries from DuckDB to seven targets | 846 | 847 | 99.8% |
-| Extracted expressions to seven targets | 29773 | 52115 | 57.1% |
+| Extracted expressions to seven targets | 29878 | 52115 | 57.3% |
 | Power Query files, partitions, and row expressions | 128 | 1686 | 7.5% |
 
 ## Analytic Queries and Modeled Statements vs Out-of-Scope DDL
@@ -39,7 +39,7 @@ Out-of-scope DDL and administrative commands (`CREATE TABLE (...)`, `ALTER`, `DR
 | `sqlglot` sources (own dialect) | 3312 | `unsupported_statement` (1145), `unsupported_construct` (625), `parse_unexpected_token` (607), `parse_incomplete` (432), `lex_invalid_character` (342), `type_unsupported` (144), other (17) |
 | `sqlglot` pairs (cross dialect) | 3370 | `function_unsupported` (1980), `unsupported_construct` (656), `parse_unexpected_token` (173), `parse_incomplete` (144), `type_unsupported` (104), `unsupported_statement` (97), other (216) |
 | TPC queries (to seven targets) | 1 | `operator_ambiguous` (1) |
-| Extracted expressions (to seven targets) | 16224 | `function_unsupported` (13251), `name_unresolved` (1225), `parse_unexpected_token` (924), `parse_incomplete` (364), `operator_ambiguous` (124), `arity_invalid` (112), other (224) |
+| Extracted expressions (to seven targets) | 16119 | `function_unsupported` (13268), `name_unresolved` (1225), `unsupported_construct` (1071), `parse_unexpected_token` (259), `operator_ambiguous` (124), `arity_invalid` (112), other (60) |
 | Power Query files (expr, to DuckDB) | 458 | `unsupported_construct` (300), `parse_unexpected_token` (79), `function_unsupported` (67), `lex_invalid_character` (10), `parse_incomplete` (2) |
 | Power Query files and partitions (stmt, to DuckDB) | 849 | `unsupported_construct` (398), `function_unsupported` (287), `parse_unexpected_token` (79), `parse_incomplete` (52), `lex_invalid_character` (33) |
 
@@ -184,13 +184,13 @@ These counts leave out unique sources in languages that the SQL parser does not 
 | informatica/snowflake | 742 | 745 | 99.5% | 0 |
 | informatica/spark | 742 | 745 | 99.5% | 0 |
 | informatica/trino | 742 | 745 | 99.5% | 0 |
-| sapopensql/bigquery | 162 | 324 | 50.0% | 0 |
-| sapopensql/databricks | 162 | 324 | 50.0% | 0 |
-| sapopensql/duckdb | 162 | 324 | 50.0% | 0 |
-| sapopensql/postgres | 162 | 324 | 50.0% | 0 |
-| sapopensql/snowflake | 162 | 324 | 50.0% | 0 |
-| sapopensql/spark | 162 | 324 | 50.0% | 0 |
-| sapopensql/trino | 162 | 324 | 50.0% | 0 |
+| sapopensql/bigquery | 177 | 324 | 54.6% | 0 |
+| sapopensql/databricks | 177 | 324 | 54.6% | 0 |
+| sapopensql/duckdb | 177 | 324 | 54.6% | 0 |
+| sapopensql/postgres | 177 | 324 | 54.6% | 0 |
+| sapopensql/snowflake | 177 | 324 | 54.6% | 0 |
+| sapopensql/spark | 177 | 324 | 54.6% | 0 |
+| sapopensql/trino | 177 | 324 | 54.6% | 0 |
 | ssis/bigquery | 658 | 662 | 99.3% | 0 |
 | ssis/databricks | 596 | 662 | 90.0% | 0 |
 | ssis/duckdb | 658 | 662 | 99.3% | 0 |

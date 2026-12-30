@@ -1,0 +1,215 @@
+/// Unit tests for native unstripped SAP ABAP OpenSQL 7.40+/7.50+ lexing and parsing.
+namespace bloodglot.syntax
+
+priv fn parse_sap_stmt(sql: view str) -> (bloodglot.ir.Store, ParseOutput) {
+    let store = bloodglot.ir.Store.new()
+    let out = parse(sql, bloodglot.dialect.spec_for(.SapOpenSql), ParseOptions.default(), mut store)
+    (store, out)
+}
+
+test "sap opensql parses unstripped select single, from-first fields, into, and trailing period" {
+    let (_, single_out) = parse_sap_stmt("SELECT SINGLE carrid, carrname FROM zdemo_abap_carr WHERE carrid = 'LH' INTO @DATA(struct).")
+    assert single_out.diagnostics.is_empty() && single_out.stmts.len() == 1
+
+    let (_, fields_out) = parse_sap_stmt("SELECT FROM zdemo_abap_flsch FIELDS carrid, connid WHERE carrid = 'LH' ORDER BY carrid DESCENDING INTO TABLE @DATA(itab) UP TO 3 ROWS.")
+    assert fields_out.diagnostics.is_empty() && fields_out.stmts.len() == 1
+
+    let (_, late_fields) = parse_sap_stmt("SELECT FROM zdemo_abap_flsch WHERE carrid = 'LH' FIELDS carrid, connid INTO CORRESPONDING FIELDS OF TABLE @itab BYPASSING BUFFER.")
+    assert late_fields.diagnostics.is_empty() && late_fields.stmts.len() == 1
+
+    let (_, into_variants) = parse_sap_stmt("SELECT * FROM zdemo_abap_carr INTO TABLE NEW @FINAL(dref) UP TO 0 ROWS. SELECT carrid FROM zdemo_abap_carr INTO (@DATA(a)) OFFSET 2.")
+    assert into_variants.diagnostics.is_empty() && into_variants.stmts.len() == 2
+
+    let (_, deref_ind) = parse_sap_stmt("SELECT * FROM zdemo_abap_carr INTO TABLE @dref->* INDICATORS NULL STRUCTURE nulls")
+    assert deref_ind.diagnostics.is_empty() && deref_ind.stmts.len() == 1
+}
+
+test "sap opensql normalizes host variable paths, +cte names, and /bi0/ tables" {
+    let (store, out) = parse_sap_stmt(
+        "SELECT SINGLE @abap_true FROM zdemo_abap_rapt1 WHERE a = @<buffer>-key_field AND b = @ls_row-field AND c = @lo_obj->mv_attr AND d = @zcl=>mc_const INTO @DATA(exists)"
+    )
+    assert out.diagnostics.is_empty() && out.stmts.len() == 1
+    let param_names: Vec<str> = []
+    for expr in store.exprs {
+        if expr is .Param { name, style: .At } {
+            if store.interner.resolve(name) is .Some(text) { param_names.push(text.to_owned()) }
+        }
+    }
+    assert param_names == ["abap_true", "buffer_key_field", "ls_row_field", "lo_obj_mv_attr", "zcl_mc_const"]
+
+    let (_, cte_out) = parse_sap_stmt(
+        "WITH +c(a, b) AS ( SELECT carrid, carrname FROM zdemo_abap_carr ) SELECT +c~a, +c~b FROM +c ORDER BY a ASCENDING INTO TABLE @DATA(res)"
+    )
+    assert cte_out.diagnostics.is_empty() && cte_out.stmts.len() == 1
+
+    let (_, ns_out) = parse_sap_stmt("SELECT SINGLE matl_group FROM /bi0/pmaterial INTO RESULT WHERE material = 'M1'")
+    assert ns_out.diagnostics.is_empty() && ns_out.stmts.len() == 1
+}
+
+test "sap opensql parses typed backtick literals, keyword aliases, and builtin calls" {
+    let (_, out) = parse_sap_stmt(
+        "SELECT SINGLE char`EST` AS left, int4`-2` AS right, int8`32984723948723` AS int8, decfloat34`1.333` AS dec, d34n`4.4` / d34n`2.2` AS div, datn`20240111` AS date, tims`231256` AS time, utclong`2024-01-01T10:01:02,2` AS utc, div( 4, 2 ) AS mod, mod( 3, 2 ) AS concat, division( 1, 3, 2 ) AS upper, concat_with_space( carrid, carrname, 1 ) AS replace, carrid && char`_` && carrname AS joined, extract_year( datn`20240111` ) AS yr, utcl_current( ) AS now_ts FROM zdemo_abap_carr WHERE carrid EQ char`LH` INTO @DATA(wa)"
+    )
+    assert out.diagnostics.is_empty() && out.stmts.len() == 1
+
+    let (_, avg_out) = parse_sap_stmt(
+        "SELECT carrid, AVG( fltime AS DEC( 14,4 ) ) AS avg, STRING_AGG( airpfrom, ', ' ORDER BY airpfrom ) AS agg FROM zdemo_abap_flsch GROUP BY carrid INTO TABLE @DATA(it)"
+    )
+    assert avg_out.diagnostics.is_empty() && avg_out.stmts.len() == 1
+}
+
+test "sap opensql parses modeled insert dml and rejects host work area dml" {
+    let (_, ins_vals) = parse_sap_stmt("INSERT INTO zdemo_abap_carr (carrid, carrname) VALUES ('LH', 'Lufthansa').")
+    assert ins_vals.diagnostics.is_empty() && ins_vals.stmts.len() == 1
+
+    let (_, ins_subq) = parse_sap_stmt("INSERT zdemo_abap_carr FROM ( SELECT carrid, carrname FROM zdemo_abap_src ).")
+    assert ins_subq.diagnostics.is_empty() && ins_subq.stmts.len() == 1
+
+    let (_, ins_wa) = parse_sap_stmt("INSERT zdemo_abap_carr FROM @ls_wa.")
+    assert !ins_wa.diagnostics.is_empty() && ins_wa.diagnostics[0].code == .UnsupportedConstruct
+
+    let (_, upd) = parse_sap_stmt("UPDATE zdemo_abap_carr SET carrname = 'X' WHERE carrid = 'LH'.")
+    assert !upd.diagnostics.is_empty() && upd.diagnostics[0].code == .UnsupportedStatement
+
+    let (_, del) = parse_sap_stmt("DELETE FROM zdemo_abap_carr WHERE carrid = 'LH'.")
+    assert !del.diagnostics.is_empty() && del.diagnostics[0].code == .UnsupportedStatement
+}
+
+test "sap opensql fails closed on unsafe host constructs while retaining parsed query ir" {
+    let cases: Vec<(str, bloodglot.ir.ReasonCode)> = [
+        ("SELECT carrid FROM zdemo_abap_flsch FOR ALL ENTRIES IN @lt_keys WHERE carrid = @lt_keys-carrid INTO TABLE @DATA(res)", .UnsupportedConstruct),
+        ("SELECT * FROM zdemo_abap_carr INTO TABLE @DATA(res) UP TO @lv_max ROWS", .UnsupportedConstruct),
+        ("SELECT db~key_field FROM zdemo_abap_tab1 AS db INNER JOIN @itab AS it ON it~key_field = db~key_field INTO TABLE @DATA(res)", .UnsupportedConstruct),
+        ("SELECT carrid FROM zdemo_abap_carr WHERE carrid IN @lt_range INTO TABLE @DATA(res)", .UnsupportedConstruct),
+        ("SELECT carrier, \\_carr3-carrname FROM zdemo_abap_cds_ve_assoc INTO TABLE @DATA(res)", .UnsupportedConstruct),
+        ("SELECT * FROM zdemo_abap_cds_ve_assoc\\_carr3 AS _exp INTO TABLE @DATA(res)", .UnsupportedConstruct),
+        ("SELECT * FROM zdemo_abap_carr CLIENT SPECIFIED INTO TABLE @DATA(res)", .UnsupportedConstruct),
+        ("SELECT * FROM zdemo_abap_carr USING CLIENT '100' INTO TABLE @DATA(res)", .UnsupportedConstruct),
+        ("SELECT * FROM zdemo_abap_carr USING ALL CLIENTS INTO TABLE @DATA(res)", .UnsupportedConstruct),
+        ("SELECT carrid FROM zdemo_abap_flsch INTO TABLE @DATA(res) PACKAGE SIZE 3", .UnsupportedConstruct),
+        ("SELECT * FROM zdemo_abap_flsch ORDER BY PRIMARY KEY INTO TABLE @DATA(res)", .UnsupportedConstruct),
+        ("SELECT id FROM zdemo_abap_tab1 WHERE id IS INITIAL INTO TABLE @DATA(res)", .OperatorAmbiguous),
+        ("SELECT id FROM zdemo_abap_tab1 WHERE id IS NOT INITIAL INTO TABLE @DATA(res)", .OperatorAmbiguous),
+    ]
+    for (sql, expected_code) in cases {
+        let (_, out) = parse_sap_stmt(sql)
+        assert !out.diagnostics.is_empty() && out.diagnostics[0].code == expected_code
+        assert out.stmts.len() == 1
+    }
+
+    let (_, unterm) = parse_sap_stmt("SELECT char`unterminated FROM t")
+    assert !unterm.diagnostics.is_empty() && unterm.diagnostics[0].code == .LexUnterminated
+}
+
+test "sap opensql reads a blank-separated column list as separate columns" {
+    let cases: Vec<(str, u32)> = [
+        ("SELECT SINGLE bukrs waers FROM t001 INTO (lv_bukrs, lv_waers) WHERE bukrs = '1000'.", 2),
+        ("SELECT SINGLE bukrs waers land1 INTO (lv_bukrs, lv_waers, lv_land1) FROM t001 WHERE bukrs = '1000'.", 3),
+        ("SELECT a~bukrs b~waers AS currency COUNT( * ) FROM t001 AS a INNER JOIN t002 AS b ON a~bukrs = b~bukrs INTO TABLE lt_rows GROUP BY a~bukrs", 3),
+    ]
+    for (sql, expected) in cases {
+        let (store, out) = parse_sap_stmt(sql)
+        assert out.diagnostics.is_empty() && out.stmts.len() == 1
+        assert store.project_items.len() == expected.to_u64()
+        for item in store.project_items {
+            let name = store.interner.resolve(item.alias) ?? ""
+            assert item.alias.is_none() || name == "currency"
+        }
+    }
+}
+
+test "sap opensql rejects mixed column separators, blank-separated expressions, and unequal into lists" {
+    let cases: Vec<(str, bloodglot.ir.ReasonCode)> = [
+        ("SELECT bukrs, waers land1 FROM t001 INTO TABLE lt_rows.", .ParseUnexpectedToken),
+        ("SELECT bukrs waers, land1 FROM t001 INTO TABLE lt_rows.", .ParseUnexpectedToken),
+        ("SELECT a + b c FROM t001 INTO TABLE lt_rows.", .ParseUnexpectedToken),
+        ("SELECT SINGLE bukrs waers FROM t001 INTO (lv_bukrs).", .ArityInvalid),
+        ("SELECT SINGLE bukrs, waers INTO (@lv_bukrs, @lv_waers, @lv_land1) FROM t001 WHERE bukrs = '1000'.", .ArityInvalid),
+    ]
+    for (sql, expected_code) in cases {
+        let (_, out) = parse_sap_stmt(sql)
+        assert !out.diagnostics.is_empty() && out.diagnostics[0].code == expected_code
+    }
+}
+
+test "sap opensql locate keeps the searched string first" {
+    let (store, out) = parse_sap_stmt("SELECT locate( carrname, 'a' ) AS pos FROM zdemo_abap_carr INTO TABLE @DATA(res).")
+    assert out.diagnostics.is_empty() && store.project_items.len() == 1
+    let .Some(.BuiltinCall { kind: .StrPosition, args, .. }) = store.expr_at(store.project_items[0].expr) else {
+        assert false
+        return
+    }
+    assert store.expr_at(store.expr_lists[args.start.to_u64()]) is .Some(.Ident { .. })
+    assert store.expr_at(store.expr_lists[args.start.to_u64() + 1]) is .Some(.StringLit { .. })
+}
+
+test "sap opensql division rounds literal quotients half away from zero" {
+    let cases: Vec<(str, str, bool)> = [
+        ("division( 1005, 1000, 2 )", "1.01", false),
+        ("division( -1005, 1000, 2 )", "1.01", true),
+        ("division( dec`-0.5`, dec`-0.25`, 1 )", "2.0", false),
+        ("division( -1, 1000, 2 )", "0.00", false),
+        ("division( 5, 2, 0 )", "3.0", false),
+        ("division( 12345678901234567890123456789, 1, 2 )", "12345678901234567890123456789.00", false),
+        ("division( 12345678901234567890123456789, 1, 20 )", "", false),
+        ("division( 1, 0, 2 )", "", false),
+        ("division( bukrs, 3, 2 )", "", false),
+        ("division( 1, 3, 39 )", "", false),
+    ]
+    for (call, expected, negative) in cases {
+        let (store, _) = parse_sap_stmt("SELECT $call AS quotient FROM t001 INTO TABLE @DATA(res).")
+        let root = if store.project_items.is_empty() { bloodglot.ir.EXPR_NONE } else { store.project_items[0].expr }
+        let value = if store.expr_at(root) is .Some(.Unary { op: .Neg, operand }) { operand } else { root }
+        assert (value != root) == negative
+        let text = if store.expr_at(value) is .Some(.DecimalLit { text: sym }) { (store.interner.resolve(sym) ?? "").to_owned() } else { "" }
+        assert text == expected
+    }
+}
+
+test "sap opensql fails closed when two host variables share one parameter name" {
+    let collisions: Vec<str> = [
+        "SELECT matnr FROM mara WHERE a = @ls_item-matnr AND b = @ls_item_matnr INTO TABLE @DATA(res).",
+        "SELECT matnr FROM mara WHERE a = @<fs>-x AND b = @fs-x INTO TABLE @DATA(res).",
+        "SELECT matnr FROM mara WHERE a = @lo_item->matnr AND b = @LO_ITEM-MATNR INTO TABLE @DATA(res).",
+    ]
+    for sql in collisions {
+        let (_, out) = parse_sap_stmt(sql)
+        assert out.stmts.len() == 1 && out.diagnostics.len() == 1
+        assert out.diagnostics[0].code == .UnsupportedConstruct
+    }
+
+    let (_, repeated) = parse_sap_stmt("SELECT matnr FROM mara WHERE a = @ls_item-matnr OR b = @LS_ITEM-matnr OR c = @ls_item-werks INTO TABLE @DATA(res).")
+    assert repeated.diagnostics.is_empty()
+}
+
+test "sap opensql reads one namespace table for every spelling" {
+    for name in ["/BI0/PMATERIAL", "/bi0/pmaterial"] {
+        let (store, out) = parse_sap_stmt("SELECT matl_group FROM $name INTO TABLE @DATA(res).")
+        assert out.diagnostics.is_empty() && store.table_scans.len() == 1
+        assert (store.interner.resolve(store.table_scans[0].table) ?? "") == "/BI0/PMATERIAL"
+    }
+}
+
+test "sap opensql separates static parentheses from dynamic clause tokens" {
+    let static_clauses: Vec<str> = [
+        "WHERE ( menge - wemng ) > 0",
+        "WHERE ( menge ) > 0",
+        "WHERE ( menge ) GT 0",
+        "WHERE ( menge ) IN ( 1, 2 )",
+    ]
+    for clause in static_clauses {
+        let (_, static_out) = parse_sap_stmt("SELECT ebeln FROM ekpo $clause INTO TABLE @DATA(res).")
+        assert static_out.diagnostics.is_empty() && static_out.stmts.len() == 1
+    }
+
+    for clause in ["WHERE (where_clause)", "WHERE (struc-clause)", "WHERE ( where_clause )", "ORDER BY ( sort_clause )"] {
+        let (_, dynamic_out) = parse_sap_stmt("SELECT ebeln FROM ekpo $clause INTO TABLE @DATA(res).")
+        assert dynamic_out.diagnostics.len() == 1 && dynamic_out.diagnostics[0].code == .UnsupportedConstruct
+    }
+}
+
+test "sap opensql leaves alias quoting to the target" {
+    let (store, out) = parse_sap_stmt("SELECT carrid AS count, connid AS hash, fldate AS left FROM sflight INTO TABLE @DATA(res).")
+    assert out.diagnostics.is_empty() && store.project_items.len() == 3
+    for item in store.project_items { assert !item.quoted }
+}

@@ -27,6 +27,7 @@ from record_snowflake import (
     _compile_forms,
     _parse_nested,
     _run_isolated,
+    _stub_query,
     collect_table_free_snowflake_pairs,
     prepend_seed_ctes,
 )
@@ -61,7 +62,7 @@ MINIMUM_DUCKDB_PROBES = 57
 MINIMUM_SNOWFLAKE_PROBES = 75
 MINIMUM_SQLGLOT_PAIRS = 104
 TPC_COMPILED_COUNTS = {"tpc-ds": 98, "tpc-h": 22}
-MINIMUM_EXTRACTED_RECORDS = 1138
+MINIMUM_EXTRACTED_RECORDS = 4288
 KNOWN_SNOWFLAKE_VECTOR_DEFECTS: dict[str, str] = {}
 KNOWN_SNOWFLAKE_DUCKDB_DEFECTS: dict[str, str] = {}
 REJECTED_SNOWFLAKE_FORMS: dict[str, str] = {}
@@ -327,6 +328,29 @@ def test_recorder_reads_undefined_array_elements_as_null() -> None:
     """Checks that only a bare undefined element becomes null."""
     text = '[\n  1,\n  undefined,\n  "undefined",\n  undefined\n]'
     assert _parse_nested(text) == [1, None, "undefined", None]
+
+
+def test_recorder_stub_query_merges_home_columns_and_groups_aggregates() -> None:
+    """Checks Snowflake stub table deduplication, aggregate grouping and type propagation."""
+    merged = _stub_query(
+        'CASE WHEN "Country Region"."Country/Region" = \'x\' THEN \'y\' ELSE TRIM("Country/Region", \' \') END',
+        False,
+    )
+    assert '"stub_source"' not in merged
+    assert 'FROM "Country Region"' in merged
+
+    grouped = _stub_query(
+        'COALESCE("Date Ref".Date <= MAX("G/L Entries"."Posting Date"), FALSE)',
+        False,
+    )
+    assert grouped.endswith('GROUP BY "Date Ref"."DATE"')
+
+    typed = _stub_query(
+        'CASE WHEN COUNT(Parameter."Order") = 1 THEN MIN(Parameter."Order") ELSE 0 END + YEAR(Calendar.Date)',
+        False,
+    )
+    assert 'CAST(NULL AS DECIMAL(18, 4)) AS "Order"' in typed
+    assert 'CAST(NULL AS TIMESTAMP) AS "DATE"' in typed
 
 
 @pytest.mark.parametrize(

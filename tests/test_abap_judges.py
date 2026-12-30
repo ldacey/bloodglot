@@ -940,33 +940,10 @@ def test_unsupported_input_fails_closed(
     assert response["reason_code"] == reason_code
 
 
-def strip_abap_result_clauses(statement: str) -> str:
-    """Removes the ABAP-only INTO clause, SINGLE, and host escapes from an OpenSQL query.
-
-    Args:
-        statement: OpenSQL statement read from ABAP source.
-    """
-    without_into = re.sub(
-        r"\b(?:INTO|APPENDING)\s+(?:CORRESPONDING\s+FIELDS\s+OF\s+)?(?:TABLE\s+)?"
-        r"(?:@DATA\([^)]*\)|\([^)]*\)|@?[\w<>-]+)",
-        " ",
-        statement,
-        flags=re.IGNORECASE,
-    )
-    without_single = re.sub(
-        r"^SELECT\s+SINGLE\b", "SELECT", without_into, flags=re.IGNORECASE
-    )
-    plain_tables = re.sub(
-        r"\b(FROM|JOIN)\s+@", r"\1 ", without_single, flags=re.IGNORECASE
-    )
-    named_fields = re.sub(r"@<?(\w+)>?-(\w+)", r"\1_\2", plain_tables)
-    return named_fields.replace("@", "").strip()
-
-
 def test_corpus_opensql_queries_keep_the_three_state_contract(
     abap_client: AbapBatchClient,
 ) -> None:
-    """Compiles every harvested OpenSQL query and checks compiled SQL with sqlglot.
+    """Compiles every harvested OpenSQL query unstripped and checks compiled SQL with sqlglot.
 
     No harvested query reads one plain column, so all of them fail closed as ABAP routines.
 
@@ -989,14 +966,15 @@ def test_corpus_opensql_queries_keep_the_three_state_contract(
     statuses: Counter[str] = Counter()
     for query in queries:
         response = abap_client.evaluate(
-            strip_abap_result_clauses(query), source_lang="sapopensql", mode="stmt"
+            query, source_lang="sapopensql", mode="stmt"
         )
         statuses[response["status"]] += 1
         if response["status"] == "compiled":
-            assert sqlglot.parse_one(response["sql"], read="duckdb") is not None
+            duckdb_sql = re.sub(r"(?<![:\w\[\])]):([A-Za-z_]\w*)", r"$\1", response["sql"])
+            assert sqlglot.parse_one(duckdb_sql, read="duckdb") is not None
         else:
             assert response["reason_code"]
-    assert statuses["compiled"] >= 144, statuses
+    assert statuses["compiled"] >= 175, statuses
 
     routine_statuses = Counter(
         abap_client.evaluate(f"{query}.")["status"] for query in queries

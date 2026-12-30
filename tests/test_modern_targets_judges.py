@@ -12,7 +12,6 @@ import duckdb
 import pytest
 import sqlglot
 from sqlglot import exp
-from test_abap_judges import strip_abap_result_clauses
 from test_external_judges import (
     CORPUS_DIR,
     EXTRACTED_LANGUAGE_FILES,
@@ -150,8 +149,7 @@ def _load_extracted_requests(
 
     requests: list[dict[str, object]] = []
     for index, row in enumerate(rows):
-        raw_text = str(row.get("expression") or row.get("sql") or row.get("text") or "")
-        text = strip_abap_result_clauses(raw_text) if language == "sapopensql" else raw_text
+        text = str(row.get("expression") or row.get("sql") or row.get("text") or "")
         payload: dict[str, object] = {
             "id": f"{language}_{index}",
             "mode": mode,

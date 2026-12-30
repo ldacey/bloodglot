@@ -115,7 +115,7 @@ pub fn has_colon_token(kind: Kind) -> bool {
 
 /// Reports whether a dialect reads a parenthesized list of expressions as a row value.
 pub fn has_row_values(kind: Kind) -> bool {
-    kind != .TSql && kind != .SapOpenSql
+    kind != .TSql
 }
 
 /// Reports whether a dialect accepts VALUES as a complete query.
@@ -138,7 +138,7 @@ pub fn has_bare_values_table(kind: Kind) -> bool {
 
 /// Reports whether a CTE name can carry a column list.
 pub fn has_cte_columns(kind: Kind) -> bool {
-    kind != .BigQuery && kind != .SapOpenSql && kind != .Hive
+    kind != .BigQuery && kind != .Hive
 }
 
 /// Reports whether the alias of a derived table can carry a column list.

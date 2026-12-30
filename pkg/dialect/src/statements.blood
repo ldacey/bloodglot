@@ -4,7 +4,8 @@ namespace bloodglot.dialect
 /// Reports whether a dialect has a statement that writes a query or manages a table/view in this form.
 pub fn supports_write_kind(kind: Kind, write: bloodglot.ir.WriteKind) -> bool {
     match write {
-        .CreateView | .InsertInto | .DropTable | .DropView => kind != .SapOpenSql,
+        .InsertInto => true,
+        .CreateView | .DropTable | .DropView => kind != .SapOpenSql,
         .CreateTable => match kind {
             .TSql | .Teradata | .SapOpenSql | .Db2 | .ClickHouse => false,
             _ => true,

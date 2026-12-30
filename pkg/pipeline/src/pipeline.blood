@@ -299,11 +299,55 @@ priv fn lower_and_emit_statement(
     }
 }
 
+/// Builds a StatementSummary for an Unsupported IR statement in O(1) when metadata is present.
+priv fn summarize_unsupported_statement(
+    store: bloodglot.ir.Store,
+    sid: bloodglot.ir.StmtId,
+    phase: ParsePhase,
+    meta: Option<StmtMeta>,
+    source_spec: bloodglot.dialect.Spec,
+    line_index: bloodglot.ir.LineIndex,
+    mut all_physical: bloodglot.ir.UniqueStrs,
+) -> StatementSummary {
+    let span = store.stmt_spans.get_cloned(sid.index()) ?? bloodglot.ir.Span.new(0, 0)
+    let loc = line_index.locate(span.start)
+    if meta is .Some(m) {
+        let stmt_physical: Vec<str> = []
+        if m.is_opensql && !m.target.is_empty() && !m.target.starts_with("+") {
+            let norm_table = bloodglot.resolve.normalize_ident(m.target, source_spec.ident_folding)
+            let _ = all_physical.push(norm_table)
+            stmt_physical.push(norm_table)
+        }
+        return StatementSummary {
+            kind: m.kind.clone()
+            target: m.target.clone()
+            status: "failed_closed"
+            reason_code: m.reason_code.clone()
+            span_start: span.start
+            span_end: span.end
+            line: loc.line
+            col: loc.col
+            physical_tables: stmt_physical
+        }
+    }
+    StatementSummary {
+        kind: "unsupported"
+        target: ""
+        status: "failed_closed"
+        reason_code: primary_reason_in_span(phase.diagnostics, span, .UnsupportedStatement)
+        span_start: span.start
+        span_end: span.end
+        line: loc.line
+        col: loc.col
+    }
+}
+
 /// Evaluates one parsed IR statement for lineage, fingerprint, lowering, and target SQL emission.
 priv fn evaluate_statement(
     mut store: bloodglot.ir.Store,
     sid: bloodglot.ir.StmtId,
     phase: ParsePhase,
+    meta: Option<StmtMeta>,
     source_spec: bloodglot.dialect.Spec,
     target_spec: bloodglot.dialect.Spec,
     catalog: bloodglot.lineage.Catalog,
@@ -322,22 +366,14 @@ priv fn evaluate_statement(
     mut all_errors: Vec<bloodglot.ir.Diagnostic>,
     mut all_warnings: Vec<bloodglot.ir.Diagnostic>,
 ) -> StatementSummary {
-    let (kind, target) = statement_kind_and_target(store, sid, source_spec)
+    let (default_kind, default_target) = statement_kind_and_target(store, sid, source_spec)
+    let (kind, target) = if meta is .Some(m) {
+        (m.kind.clone(), if !m.target.is_empty() { m.target.clone() } else { default_target })
+    } else {
+        (default_kind, default_target)
+    }
     let span = store.stmt_spans.get_cloned(sid.index()) ?? bloodglot.ir.Span.new(0, 0)
     let loc = line_index.locate(span.start)
-
-    if store.stmt_at(sid) is .Some(.Unsupported { .. }) {
-        return StatementSummary {
-            kind: "unsupported"
-            target: ""
-            status: "failed_closed"
-            reason_code: primary_reason_in_span(phase.diagnostics, span, .UnsupportedStatement)
-            span_start: span.start
-            span_end: span.end
-            line: loc.line
-            col: loc.col
-        }
-    }
 
     let report = bloodglot.lineage.extract_stmt_with_catalog(store, sid, source_spec, catalog)
     let stmt_tables = bloodglot.ir.UniqueStrs.with_key(store.sip_key())
@@ -464,8 +500,11 @@ priv fn build_final_outcome(
     }
 }
 
-/// Resolves the SQL dialect kind for a source language name, mapping Tier 3 frontends to DuckDb.
-priv fn resolve_source_kind(lang: view str, expr_frontend: Option<ExpressionFrontend>) -> Result<bloodglot.dialect.Kind, bloodglot.ir.Diagnostic> {
+/// Resolves the SQL dialect kind for a source language name, mapping ABAP stmt mode to SapOpenSql.
+priv fn resolve_source_kind(lang: view str, mode: view str, expr_frontend: Option<ExpressionFrontend>) -> Result<bloodglot.dialect.Kind, bloodglot.ir.Diagnostic> {
+    if expr_frontend is .Some(.Abap) && ascii_lower(mode) == "stmt" {
+        return .Ok(.SapOpenSql)
+    }
     if expr_frontend.is_some() { return .Ok(.DuckDb) }
     if bloodglot.dialect.Kind.from_name(lang) is .Some(kind) { return .Ok(kind) }
     .Err(bloodglot.ir.Diagnostic {
@@ -545,10 +584,19 @@ priv fn evaluate_parsed_phase(
     let stage_cols_vec = used_columns.items_view().to_vec()
     let stage_failed = !stage_errors.is_empty()
     let env = new_catalog_env(catalog, col_schema, key)
-    for sid in phase.stmt_ids {
+    for stmt_idx in 0..phase.stmt_ids.len() {
+        let sid = phase.stmt_ids[stmt_idx]
+        let meta: Option<StmtMeta> = if stmt_idx < phase.stmt_meta.len() { phase.stmt_meta[stmt_idx].clone() } else { .None }
+        if store.stmt_at(sid) is .Some(.Unsupported { .. }) {
+            let summary = summarize_unsupported_statement(
+                store, sid, phase, meta, source_spec, line_index, mut physical_tables
+            )
+            statements.push(summary)
+            continue
+        }
         let effective_schema = effective_col_schema(env, store, sid, source_spec)
         let summary = evaluate_statement(
-            mut store, sid, phase, source_spec, target_spec, env.catalog, rewrite_opts, effective_schema,
+            mut store, sid, phase, meta, source_spec, target_spec, env.catalog, rewrite_opts, effective_schema,
             line_index, stage_failed, target_blocked, stage_tables_vec, stage_cols_vec,
             mut physical_tables, mut used_columns, mut row_columns, mut row_tables,
             mut outputs, mut all_errors, mut all_warnings
@@ -585,7 +633,7 @@ pub fn compile_with_key(req: Request, key: std.crypto.SipKey) -> Outcome {
     let depth_limit = if req.max_depth == 0 || req.max_depth > 256 { 256u32 } else { req.max_depth }
     let target_spec = bloodglot.dialect.spec_for(req.target_dialect)
     let expr_frontend = ExpressionFrontend.from_name(lang)
-    let source_kind_res = resolve_source_kind(lang, expr_frontend)
+    let source_kind_res = resolve_source_kind(lang, req.mode, expr_frontend)
     let .Ok(source_kind) = source_kind_res else {
         let diag = source_kind_res.err() ?? bloodglot.ir.Diagnostic { code: .UnsupportedDialect, span: bloodglot.ir.Span.new(0, 0), message: "unsupported source dialect" }
         return failed_outcome([move diag], .UnsupportedDialect, move line_index)

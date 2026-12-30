@@ -42,6 +42,7 @@ priv fn names_lambda_parameters(store: bloodglot.ir.Store, id: bloodglot.ir.Expr
 priv fn infix_bp(source: [u8], tok: Token, spec: bloodglot.dialect.Spec) -> Option<(u8, u8, bloodglot.ir.BinaryOp)> {
     match tok.kind {
         .PipePipe => if spec.kind == .MySQL { .Some((10, 11, .Or)) } else if spec.kind == .SQLite { .Some((65, 66, .Concat)) } else { .Some((40, 41, .Concat)) },
+        .AmpAmp => if spec.kind == .SapOpenSql { .Some((40, 41, .Concat)) } else { .None },
         .Arrow => if has_json_arrows(spec.kind) { .Some(if spec.kind == .SQLite { (65, 66, .JsonGet) } else { (40, 41, .JsonGet) }) } else { .None },
         .LongArrow => if has_json_arrows(spec.kind) { .Some(if spec.kind == .SQLite { (65, 66, .JsonGetText) } else { (40, 41, .JsonGetText) }) } else { .None },
         .Plus => .Some((50, 51, .Add)),
@@ -64,6 +65,12 @@ priv fn infix_bp(source: [u8], tok: Token, spec: bloodglot.dialect.Spec) -> Opti
             } else {
                 .None
             },
+            "EQ" => if spec.kind == .SapOpenSql { .Some((30, 31, .Eq)) } else { .None },
+            "NE" => if spec.kind == .SapOpenSql { .Some((30, 31, .Neq)) } else { .None },
+            "LT" => if spec.kind == .SapOpenSql { .Some((30, 31, .Lt)) } else { .None },
+            "LE" => if spec.kind == .SapOpenSql { .Some((30, 31, .Lte)) } else { .None },
+            "GT" => if spec.kind == .SapOpenSql { .Some((30, 31, .Gt)) } else { .None },
+            "GE" => if spec.kind == .SapOpenSql { .Some((30, 31, .Gte)) } else { .None },
             _ => .None,
         },
         _ => .None,
@@ -142,6 +149,15 @@ priv fn parse_is_predicate(
         let right_span = store.expr_span_at(rhs) ?? left_span
         return .Some(store.push_expr(.IsDistinctFrom { left: acc, right: rhs, negated }, bloodglot.ir.Span.new(left_span.start, right_span.end)))
     }
+    if state.spec.kind == .SapOpenSql && token_is_keyword(source, next_tok, "INITIAL") {
+        state.cursor += 1
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .OperatorAmbiguous
+            span: next_span
+            message: "ABAP OpenSQL IS [NOT] INITIAL depends on column DDIC type"
+        })
+        return .Some(store.push_expr(.IsNull { expr: acc, negated }, next_span))
+    }
     if state.spec.kind == .SQLite {
         let .Some(rhs) = parse_expr_bp(mut state, mut store, source, tokens, 31, depth + 1) else { return .None }
         let right_span = store.expr_span_at(rhs) ?? left_span
@@ -163,6 +179,18 @@ priv fn parse_in_predicate(
     depth: u32,
 ) -> Option<bloodglot.ir.ExprId> {
     state.cursor += 1
+    if state.spec.kind == .SapOpenSql && peek(state, tokens).kind == .ParamAt {
+        let rtok = peek(state, tokens)
+        let rspan = bloodglot.ir.Span.new(rtok.start, rtok.start + rtok.len)
+        let .Some(param_expr) = parse_sap_param_expr(mut state, mut store, source, tokens, rtok, rspan) else { return .None }
+        let full_span = bloodglot.ir.Span.new(left_span.start, rtok.start + rtok.len)
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span: full_span
+            message: "ABAP internal table or range table host binding has no standalone SQL equivalent"
+        })
+        return .Some(store.push_expr(.InList { items: store.push_expr_list([acc, param_expr]), negated }, full_span))
+    }
     if peek(state, tokens).kind != .LParen && state.spec.kind == .DuckDb {
         return parse_membership(mut state, mut store, source, tokens, acc, negated, depth)
     }
@@ -358,6 +386,18 @@ priv fn parse_expr_infix(
         let .Some((lbp, rbp, op)) = infix_bp(source, look, state.spec) else { break .Some(acc) }
         if lbp < min_bp { break .Some(acc) }
         state.cursor += 1
+        let is_cmp = op == .Eq || op == .Neq || op == .Lt || op == .Lte || op == .Gt || op == .Gte
+        if state.spec.kind == .SapOpenSql && is_cmp && peek_offset(state, tokens, 1).kind == .LParen {
+            let qtok = peek(state, tokens)
+            if token_is_keyword(source, qtok, "ALL") || token_is_keyword(source, qtok, "ANY") || token_is_keyword(source, qtok, "SOME") {
+                state.cursor += 1
+                state.diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .UnsupportedConstruct
+                    span: bloodglot.ir.Span.new(qtok.start, qtok.start + qtok.len)
+                    message: "quantified subquery comparison (ALL/ANY/SOME) is not yet modeled"
+                })
+            }
+        }
         let .Some(rhs) = parse_expr_bp(mut state, mut store, source, tokens, rbp, depth + 1) else { break .None }
         let right_span = store.expr_span_at(rhs) ?? left_span
         if op == .JsonGet && state.spec.kind == .DuckDb && names_lambda_parameters(store, acc) && !is_json_key(store, rhs) {

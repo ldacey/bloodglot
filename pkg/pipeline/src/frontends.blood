@@ -1,6 +1,14 @@
 /// Frontend dispatch, shared binding construction, column schema parsing, and fallback column extraction.
 namespace bloodglot.pipeline
 
+/// Per-statement classification metadata aligned 1-to-1 with ParsePhase.stmt_ids for O(1) lookup.
+priv struct StmtMeta {
+    pub kind: str
+    pub target: str
+    pub reason_code: str
+    pub is_opensql: bool
+}
+
 /// Parsed result returned by SQL or Tier 3 expression frontend dispatch.
 priv struct ParsePhase {
     pub stmt_ids: Vec<bloodglot.ir.StmtId>
@@ -12,6 +20,7 @@ priv struct ParsePhase {
     pub is_sql: bool
     pub is_atl: bool
     pub all_parsed_cleanly: bool
+    pub stmt_meta: Vec<Option<StmtMeta>> = []
 }
 
 /// Reports whether a column type name uses SSIS variable syntax.
@@ -206,6 +215,177 @@ priv fn parse_m_query_stmt(
     }
 }
 
+/// Rebases a statement-local byte span onto its enclosing ABAP source span, clamped within bounds.
+priv fn rebase_abap_span(local: bloodglot.ir.Span, outer: bloodglot.ir.Span) -> bloodglot.ir.Span {
+    let start_u64 = outer.start.to_u64() + local.start.to_u64()
+    let end_u64 = outer.start.to_u64() + local.end.to_u64()
+    let limit = outer.end.to_u64()
+    let start = if start_u64 > limit { outer.end } else { start_u64.to_u32() }
+    let end = if end_u64 > limit {
+        outer.end
+    } else if end_u64 < start.to_u64() {
+        start
+    } else {
+        end_u64.to_u32()
+    }
+    bloodglot.ir.Span.new(start, end)
+}
+
+/// Dispatches whole-unit ABAP analysis and embedded SAP OpenSQL parsing in statement mode.
+priv fn parse_abap_stmt(
+    mut store: bloodglot.ir.Store,
+    req: Request,
+    depth_limit: u32,
+    input_limit: u64,
+) -> ParsePhase {
+    let opts = bloodglot.frontend.abap.Options {
+        max_depth: depth_limit
+        bindings: []
+        max_input_bytes: input_limit
+    }
+    let unit = bloodglot.frontend.abap.analyze_unit(req.text, opts, mut store)
+    if !unit.diagnostics.is_empty() {
+        return ParsePhase {
+            stmt_ids: []
+            source_kind: .SapOpenSql
+            frontend_status: .FailedClosed
+            extra_reason: .None
+            raw_stages: []
+            diagnostics: unit.diagnostics
+            is_sql: true
+            is_atl: false
+            all_parsed_cleanly: false
+        }
+    }
+
+    let stmt_ids = Vec.with_capacity<bloodglot.ir.StmtId>(unit.stmts.len())
+    let stmt_meta = Vec.with_capacity<Option<StmtMeta>>(unit.stmts.len())
+    let diagnostics = Vec.with_capacity<bloodglot.ir.Diagnostic>(0)
+    let sap_spec = bloodglot.dialect.spec_for(.SapOpenSql)
+    let parse_opts = bloodglot.syntax.ParseOptions {
+        target: .Stmt
+        max_depth: depth_limit
+        max_input_bytes: input_limit
+    }
+    let recorded_non_opensql_diag = false
+    let all_clean = true
+
+    for ustmt in unit.stmts {
+        if ustmt.class == .Empty { continue }
+        let kind_name = ustmt.class.as_str()
+        if ustmt.class.is_opensql() {
+            if ustmt.fail_reason == .None && !ustmt.sql_text.is_empty() {
+                let parsed = bloodglot.syntax.parse(ustmt.sql_text, sap_spec, parse_opts, mut store)
+                let parsed_ok = parsed.diagnostics.is_empty()
+                    && parsed.stmts.len() == 1
+                    && !(store.stmt_at(parsed.stmts[0]) is .Some(.Unsupported { .. }))
+                if parsed_ok {
+                    let sid = parsed.stmts[0]
+                    store.stmt_spans[sid.index()] = ustmt.span
+                    stmt_ids.push(sid)
+                    stmt_meta.push(.Some(StmtMeta {
+                        kind: kind_name
+                        target: ustmt.target.clone()
+                        reason_code: ""
+                        is_opensql: true
+                    }))
+                } else {
+                    all_clean = false
+                    let first_diag = if !parsed.diagnostics.is_empty() {
+                        parsed.diagnostics[0].clone()
+                    } else {
+                        bloodglot.ir.Diagnostic {
+                            code: .ParseUnexpectedToken
+                            span: bloodglot.ir.Span.new(0, ustmt.sql_text.len().to_u32())
+                            message: "ABAP OpenSQL '$kind_name' statement failed to parse"
+                        }
+                    }
+                    let code = first_diag.code
+                    diagnostics.push(bloodglot.ir.Diagnostic {
+                        code
+                        span: rebase_abap_span(first_diag.span, ustmt.span)
+                        message: first_diag.message
+                    })
+                    stmt_ids.push(store.push_stmt(.Unsupported { keyword: bloodglot.ir.SYM_NONE, span: ustmt.span }, ustmt.span))
+                    stmt_meta.push(.Some(StmtMeta {
+                        kind: kind_name
+                        target: ustmt.target.clone()
+                        reason_code: code.as_str()
+                        is_opensql: true
+                    }))
+                }
+            } else {
+                all_clean = false
+                let reason = if ustmt.fail_reason != .None {
+                    ustmt.fail_reason
+                } else {
+                    bloodglot.ir.ReasonCode.UnsupportedConstruct
+                }
+                diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: reason
+                    span: ustmt.span
+                    message: "ABAP OpenSQL '$kind_name' construct cannot compile to standalone SQL"
+                })
+                stmt_ids.push(store.push_stmt(.Unsupported { keyword: bloodglot.ir.SYM_NONE, span: ustmt.span }, ustmt.span))
+                stmt_meta.push(.Some(StmtMeta {
+                    kind: kind_name
+                    target: ustmt.target.clone()
+                    reason_code: reason.as_str()
+                    is_opensql: true
+                }))
+            }
+        } else {
+            all_clean = false
+            if !recorded_non_opensql_diag {
+                recorded_non_opensql_diag = true
+                diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .UnsupportedStatement
+                    span: ustmt.span
+                    message: "ABAP statement '$kind_name' has no standalone SQL equivalent"
+                })
+            }
+            stmt_ids.push(store.push_stmt(.Unsupported { keyword: bloodglot.ir.SYM_NONE, span: ustmt.span }, ustmt.span))
+            stmt_meta.push(.Some(StmtMeta {
+                kind: kind_name
+                target: ustmt.target.clone()
+                reason_code: "unsupported_statement"
+                is_opensql: false
+            }))
+        }
+    }
+
+    if stmt_ids.is_empty() {
+        return ParsePhase {
+            stmt_ids: []
+            source_kind: .SapOpenSql
+            frontend_status: .FailedClosed
+            extra_reason: .None
+            raw_stages: []
+            diagnostics: [bloodglot.ir.Diagnostic {
+                code: .ParseIncomplete
+                span: bloodglot.ir.Span.new(0, req.text.len().to_u32())
+                message: "empty ABAP statement input"
+            }]
+            is_sql: true
+            is_atl: false
+            all_parsed_cleanly: false
+        }
+    }
+
+    ParsePhase {
+        stmt_ids
+        source_kind: .SapOpenSql
+        frontend_status: if all_clean { .Compiled } else { .FailedClosed }
+        extra_reason: .None
+        raw_stages: []
+        diagnostics
+        is_sql: true
+        is_atl: false
+        all_parsed_cleanly: all_clean
+        stmt_meta
+    }
+}
+
 /// Dispatches parsing for one Tier 3 expression frontend.
 priv fn parse_expression_frontend(
     mut store: bloodglot.ir.Store,
@@ -256,6 +436,9 @@ priv fn parse_expression_frontend(
             wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
         },
         .Abap => {
+            if ascii_lower(req.mode) == "stmt" {
+                return parse_abap_stmt(mut store, req, depth_limit, input_limit)
+            }
             let bindings = build_frontend_bindings(mut store, req, col_schema, true, false)
             let opts = bloodglot.frontend.abap.Options { max_depth: depth_limit, bindings, max_input_bytes: input_limit }
             let out = bloodglot.frontend.abap.compile(req.text, opts, mut store)

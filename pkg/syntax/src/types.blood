@@ -221,6 +221,12 @@ priv fn parse_scalar_type(
         return parse_type_timezone(mut state, mut store, source, tokens, tok, upper, arg1, arg2, is_max, unwrap_nullable)
     }
 
+    if state.spec.kind == .SapOpenSql {
+        if resolve_sap_type_alias(upper, arg1, arg2, is_max) is .Some(sap_dtype) {
+            return .Some(store.push_type(sap_dtype))
+        }
+    }
+
     let .Some(dtype) = bloodglot.dialect.resolve_type_alias(state.spec.kind, upper, arg1, arg2, is_max) else {
         state.diagnostics.push(bloodglot.ir.Diagnostic {
             code: .TypeUnsupported

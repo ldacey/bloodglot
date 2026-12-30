@@ -14,10 +14,10 @@ priv fn parse_sort_key_list(
         let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
         let descending = false
         let null_order: bloodglot.ir.NullOrder = .Default
-        if token_is_keyword(source, peek(state, tokens), "DESC") {
+        if token_is_keyword(source, peek(state, tokens), "DESC") || (state.spec.kind == .SapOpenSql && token_is_keyword(source, peek(state, tokens), "DESCENDING")) {
             state.cursor += 1
             descending = true
-        } else if token_is_keyword(source, peek(state, tokens), "ASC") {
+        } else if token_is_keyword(source, peek(state, tokens), "ASC") || (state.spec.kind == .SapOpenSql && token_is_keyword(source, peek(state, tokens), "ASCENDING")) {
             state.cursor += 1
         }
         if token_is_keyword(source, peek(state, tokens), "NULLS") {

@@ -70,7 +70,7 @@ pub fn string_agg_style(kind: Kind) -> StringAggStyle {
     match kind {
         .Databricks | .Spark | .Snowflake | .Oracle | .Redshift | .Teradata | .Db2 | .Trino => .WithinGroup,
         .TSql => .TSqlWithinGroup,
-        .DuckDb | .Postgres | .BigQuery => .InlineOrder,
+        .DuckDb | .Postgres | .BigQuery | .SapOpenSql => .InlineOrder,
         _ => .Unsupported,
     }
 }

@@ -35,6 +35,8 @@ pub enum TokenKind {
     SlashSlash
     Percent
     PipePipe
+    AmpAmp
+    Backslash
     Arrow
     LongArrow
     Eq

@@ -255,12 +255,12 @@ Every traversal in `bloodglot.ir`, `bloodglot.resolve`, `bloodglot.lineage`, `bl
 | Tier 2 | `sqlite` | `sqlite`, `sqlite3` | Source Only | `stmt`, `expr` |
 | Tier 2 | `netezza` | `netezza`, `nzsql` | Source Only | `stmt`, `expr` |
 | Tier 3 | `datastage` | `datastage`, `ds` | Source Only | `expr` |
-| Tier 3 | `m_query` | `m_query`, `m`, `powerquery` | Source Only | `expr` |
+| Tier 3 | `m_query` | `m_query`, `m`, `powerquery`, `power_query_m` | Source Only | `expr`, `stmt` |
 | Tier 3 | `atl` | `atl`, `bods` | Source Only | `expr` |
 | Tier 3 | `informatica` | `informatica`, `infa`, `powercenter` | Source Only | `expr` |
 | Tier 3 | `ssis` | `ssis`, `dtsx` | Source Only | `expr` |
 | Tier 3 | `dax` | `dax`, `powerbi_dax` | Source Only | `expr` |
-| Tier 3 | `abap` | `abap`, `bw_abap`, `abap_routine` | Source Only | `expr` |
+| Tier 3 | `abap` | `abap`, `bw_abap`, `abap_routine` | Source Only | `expr`, `stmt` |
 
 ### Cross-Dialect SQL Rules
 

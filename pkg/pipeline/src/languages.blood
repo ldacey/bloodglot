@@ -173,7 +173,7 @@ pub fn language_catalog() -> Vec<LanguageInfo> {
 
     for frontend in ExpressionFrontend.all() {
         let tier: LanguageTier = .SourceOnlyExpression
-        let modes: Vec<str> = if frontend == .MQuery { ["expr", "stmt"] } else { tier.modes() }
+        let modes: Vec<str> = if frontend == .MQuery || frontend == .Abap { ["expr", "stmt"] } else { tier.modes() }
         entries.push(LanguageInfo {
             name: frontend.as_str()
             tier

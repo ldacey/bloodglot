@@ -32,7 +32,7 @@ SQL dialects and legacy ETL/BI expression languages differ on integer division, 
 |---|---|---|---|---|
 | Tier 1 | SQL Targets and Sources | `stmt`, `expr` | 7 | `databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, `bigquery` |
 | Tier 2 | Source-Only SQL Dialects | `stmt`, `expr` | 11 | `tsql`, `oracle`, `teradata`, `sapopensql`, `redshift`, `db2`, `mysql`, `hive`, `clickhouse`, `sqlite`, `netezza` |
-| Tier 3 | Source-Only Expression Frontends | `expr` | 7 | `datastage`, `m_query`, `atl`, `informatica`, `ssis`, `dax`, `abap` |
+| Tier 3 | Source-Only Expression Frontends | `expr` (`stmt` for `m_query`, `abap`) | 7 | `datastage`, `m_query`, `atl`, `informatica`, `ssis`, `dax`, `abap` |
 
 Each Tier 1 target is tested against its engine or recorded warehouse snapshots alongside `sqlglot[c]`:
 
@@ -46,7 +46,7 @@ Each Tier 1 target is tested against its engine or recorded warehouse snapshots 
 
 By default, SQL emission across `transpile`, `lineage`, `batch`, and the C / WebAssembly entrypoints is restricted to the seven Tier 1 targets. Targeting one of the 11 Tier 2 SQL dialects returns `failed_closed` with `unsupported_dialect` while still preserving parsed source lineage and AST fingerprints. Callers that want best-effort SQL emission to a Tier 2 dialect can pass `--allow-unverified-target` on the CLI or `"allow_unverified_target": true` in JSON requests.
 
-The seven Tier 3 expression frontends run in `expr` mode only and cannot be used as target dialects. Each Tier 3 frontend is tested against a Python reference evaluator in `tests/`.
+The seven Tier 3 expression frontends run in `expr` mode (`m_query` and `abap` also accept `stmt` mode for relational queries and whole-unit OpenSQL extraction) and cannot be used as target dialects. Each Tier 3 frontend is tested against a Python reference evaluator in `tests/`.
 
 Inspect the catalog and accepted aliases from the CLI:
 

@@ -44,7 +44,7 @@ test "three-tier language catalog covers all 25 languages and every alias resolv
             .SourceOnlyExpression => {
                 expr_count += 1
                 assert info.direction == "source_only"
-                if info.name == "m_query" {
+                if info.name == "m_query" || info.name == "abap" {
                     assert info.modes.len() == 2 && info.modes[0] == "expr" && info.modes[1] == "stmt"
                 } else {
                     assert info.modes.len() == 1 && info.modes[0] == "expr"

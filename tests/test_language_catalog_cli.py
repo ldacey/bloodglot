@@ -130,7 +130,9 @@ def test_languages_json_matches_source_languages_and_three_tiers() -> None:
         expected_tier = tier_by_id[entry["tier"]]
         assert entry["direction"] == expected_tier["direction"]
         expected_modes = (
-            ["expr", "stmt"] if entry["name"] == "m_query" else expected_tier["modes"]
+            ["expr", "stmt"]
+            if entry["name"] in {"m_query", "abap"}
+            else expected_tier["modes"]
         )
         assert entry["modes"] == expected_modes
 

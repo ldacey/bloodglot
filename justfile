@@ -2,6 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 blood := `if [ -x "$HOME/.blood/bin/blood" ]; then printf "%s" "$HOME/.blood/bin/blood"; elif [ -x "$HOME/.local/blood/blood" ]; then printf "%s" "$HOME/.local/blood/blood"; else command -v blood; fi`
 prefix := env("PREFIX", env("HOME") + "/.local")
+abaplint_version := "2.120.156"
 dylib_ext := if os() == "macos" { "dylib" } else { "so" }
 
 default:
@@ -98,9 +99,10 @@ bench: release
         python3 benchmarks/bench_sqlglot.py
     fi
 
-pytest: cli cabi
+pytest: cli cabi abaplint-oracle
     #!/usr/bin/env bash
     set -euo pipefail
+    export ABAPLINT_ORACLE_REQUIRED="{{abaplint_version}}"
     if command -v uv >/dev/null 2>&1; then
         uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" pytest -v tests/
     else
@@ -109,6 +111,18 @@ pytest: cli cabi
 
 pytest-spark: cli
     uv run --with pytest --with duckdb --with "sqlglot[c]" --with pyspark==4.3.0 pytest -v tests/test_spark_parity.py
+
+abaplint-oracle:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    manifest=.cache/abaplint/node_modules/@abaplint/core/package.json
+    if [ ! -f "$manifest" ] || [ "$(node -p 'JSON.parse(fs.readFileSync(process.argv[1])).version' "$manifest")" != "{{abaplint_version}}" ]; then
+        mkdir -p .cache/abaplint
+        npm --prefix .cache/abaplint install --no-save --no-audit --no-fund "@abaplint/core@{{abaplint_version}}"
+    fi
+
+pytest-abaplint: cli abaplint-oracle
+    ABAPLINT_ORACLE_REQUIRED="{{abaplint_version}}" uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" pytest -v tests/test_abaplint_judges.py
 
 record-databricks: cli
     uv run --with pytest --with duckdb --with "sqlglot[c]" python tests/record_databricks_e4.py

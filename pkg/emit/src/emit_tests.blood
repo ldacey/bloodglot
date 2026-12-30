@@ -112,6 +112,12 @@ test "emitter preserves offset with fetch on fetch targets and quotes only table
     assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Db2)) == .Ok("SELECT * FROM \"ONLY\" ORDER BY i OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY")
     assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.TSql)) == .Ok("SELECT * FROM [only] ORDER BY i OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY")
     assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("SELECT * FROM \"only\" ORDER BY i LIMIT 5 OFFSET 10")
+    assert emit_stmt(store, stmt, bloodglot.dialect.spec_for(.Snowflake)) == .Ok("SELECT * FROM \"ONLY\" ORDER BY i LIMIT 5 OFFSET 10")
+
+    let offset_only_rel: bloodglot.ir.RelId = store.push_rel(.Sort { input: proj, keys, limit: bloodglot.ir.EXPR_NONE, offset: off }, span)
+    let offset_only_stmt: bloodglot.ir.StmtId = store.push_stmt(.Query { rel: offset_only_rel }, span)
+    assert emit_stmt(store, offset_only_stmt, bloodglot.dialect.spec_for(.Snowflake)) == .Ok("SELECT * FROM \"ONLY\" ORDER BY i LIMIT NULL OFFSET 10")
+    assert emit_stmt(store, offset_only_stmt, bloodglot.dialect.spec_for(.DuckDb)) == .Ok("SELECT * FROM \"only\" ORDER BY i OFFSET 10")
 }
 
 test "emitter wraps a sorted set operation for clickhouse and a sorted set arm elsewhere" {

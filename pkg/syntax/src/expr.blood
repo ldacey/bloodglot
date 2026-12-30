@@ -412,6 +412,9 @@ priv fn parse_ident_prefix(
         state.cursor += 1
         return .Some(store.push_expr(.Subquery { rel, kind: .Exists }, bloodglot.ir.Span.new(tok.start, close.start + close.len)))
     }
+    if starts_sap_typed_literal(state, source, tokens, tok) {
+        return parse_sap_typed_literal(mut state, mut store, source, tokens, tok, upper)
+    }
     let diag_before = state.diagnostics.len()
     if parse_temporal_prefix(mut state, mut store, source, tokens, tok, upper) is .Some(expr) { return .Some(expr) }
     if state.diagnostics.len() > diag_before { return .None }
@@ -483,7 +486,11 @@ priv fn parse_prefix(
             let sym = store.interner.intern(decode_string_literal(source, tok, state.spec))
             .Some(store.push_expr(.StringLit { text: sym, national: true }, span))
         },
-        .ParamAt => .Some(parse_param_token(mut state, mut store, source, tok, .At, 0, span)),
+        .ParamAt => if state.spec.kind == .SapOpenSql {
+            parse_sap_param_expr(mut state, mut store, source, tokens, tok, span)
+        } else {
+            .Some(parse_param_token(mut state, mut store, source, tok, .At, 0, span))
+        },
         .ParamColon => .Some(parse_param_token(mut state, mut store, source, tok, .Colon, 0, span)),
         .ParamHash => .Some(parse_param_token(mut state, mut store, source, tok, .Hash, 1, span)),
         .Question => {
@@ -494,7 +501,17 @@ priv fn parse_prefix(
             state.cursor += 1
             .Some(store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, span))
         },
+        .Backslash => if state.spec.kind == .SapOpenSql {
+            parse_sap_cds_assoc_expr(mut state, mut store, tokens, tok)
+        } else {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ParseUnexpectedToken, span, message: "unexpected token in expression" })
+            .None
+        },
         .Minus | .Plus => {
+            if tok.kind == .Plus && starts_sap_cte_name(state, tokens) && peek_offset(state, tokens, 2).kind == .Tilde {
+                let (cte_sym, cte_quoted, cte_span) = parse_sap_cte_name(mut state, mut store, source, tokens)
+                return parse_qualified_ident_tail(mut state, mut store, source, tokens, cte_sym, cte_quoted, cte_span.start, cte_span.end, depth)
+            }
             let op: bloodglot.ir.UnaryOp = if tok.kind == .Minus { .Neg } else { .Pos }
             state.cursor += 1
             let .Some(operand) = parse_expr_bp(mut state, mut store, source, tokens, 70, depth + 1) else { return .None }

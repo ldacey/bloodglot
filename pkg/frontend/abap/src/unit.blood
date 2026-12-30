@@ -1,0 +1,1831 @@
+/// Whole-unit ABAP lexer, colon-chain splitter, Native SQL isolator, and abaplint-aligned statement classifier.
+namespace bloodglot.frontend.abap
+
+/// Statement classification aligned with upstream abaplint statement classes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StmtClass {
+    Select
+    SelectLoop
+    EndSelect
+    OpenCursor
+    With
+    WithLoop
+    EndWith
+    InsertDatabase
+    InsertInternal
+    InsertReport
+    InsertTextpool
+    UpdateDatabase
+    ModifyDatabase
+    ModifyInternal
+    ModifyEntities
+    ModifyScreen
+    DeleteDatabase
+    DeleteInternal
+    DeleteReport
+    DeleteTextpool
+    Move
+    Data
+    DataBegin
+    DataEnd
+    Type
+    TypeBegin
+    TypeEnd
+    Constant
+    ConstantBegin
+    ConstantEnd
+    Static
+    FieldSymbol
+    Tables
+    Parameter
+    SelectOption
+    ClassDefinition
+    ClassImplementation
+    EndClass
+    Interface
+    InterfaceDef
+    EndInterface
+    MethodImplementation
+    EndMethod
+    MethodDef
+    Form
+    EndForm
+    FunctionModule
+    EndFunction
+    Report
+    Program
+    Include
+    Define
+    EndOfDefinition
+    Public
+    Protected
+    Private
+    If
+    ElseIf
+    Else
+    EndIf
+    Case
+    When
+    EndCase
+    Loop
+    EndLoop
+    Do
+    EndDo
+    While
+    EndWhile
+    Try
+    Catch
+    Cleanup
+    EndTry
+    Return
+    Check
+    Exit
+    Continue
+    Clear
+    Free
+    Refresh
+    Append
+    ReadTable
+    Sort
+    Collect
+    Assign
+    Unassign
+    Condense
+    Shift
+    Translate
+    Replace
+    Concatenate
+    Split
+    Find
+    CreateObject
+    CreateData
+    Call
+    CallFunction
+    Perform
+    Raise
+    Message
+    Assert
+    Write
+    Commit
+    CommitEntities
+    Rollback
+    ExecSQL
+    NativeSQL
+    EndExec
+    Empty
+    Unknown
+}
+
+/// Returns the abaplint-aligned PascalCase name for a statement class.
+pub fn StmtClass.as_str(cls: StmtClass) -> str {
+    match cls {
+        .Select => "Select",
+        .SelectLoop => "SelectLoop",
+        .EndSelect => "EndSelect",
+        .OpenCursor => "OpenCursor",
+        .With => "With",
+        .WithLoop => "WithLoop",
+        .EndWith => "EndWith",
+        .InsertDatabase => "InsertDatabase",
+        .InsertInternal => "InsertInternal",
+        .InsertReport => "InsertReport",
+        .InsertTextpool => "InsertTextpool",
+        .UpdateDatabase => "UpdateDatabase",
+        .ModifyDatabase => "ModifyDatabase",
+        .ModifyInternal => "ModifyInternal",
+        .ModifyEntities => "ModifyEntities",
+        .ModifyScreen => "ModifyScreen",
+        .DeleteDatabase => "DeleteDatabase",
+        .DeleteInternal => "DeleteInternal",
+        .DeleteReport => "DeleteReport",
+        .DeleteTextpool => "DeleteTextpool",
+        .Move => "Move",
+        .Data => "Data",
+        .DataBegin => "DataBegin",
+        .DataEnd => "DataEnd",
+        .Type => "Type",
+        .TypeBegin => "TypeBegin",
+        .TypeEnd => "TypeEnd",
+        .Constant => "Constant",
+        .ConstantBegin => "ConstantBegin",
+        .ConstantEnd => "ConstantEnd",
+        .Static => "Static",
+        .FieldSymbol => "FieldSymbol",
+        .Tables => "Tables",
+        .Parameter => "Parameter",
+        .SelectOption => "SelectOption",
+        .ClassDefinition => "ClassDefinition",
+        .ClassImplementation => "ClassImplementation",
+        .EndClass => "EndClass",
+        .Interface => "Interface",
+        .InterfaceDef => "InterfaceDef",
+        .EndInterface => "EndInterface",
+        .MethodImplementation => "MethodImplementation",
+        .EndMethod => "EndMethod",
+        .MethodDef => "MethodDef",
+        .Form => "Form",
+        .EndForm => "EndForm",
+        .FunctionModule => "FunctionModule",
+        .EndFunction => "EndFunction",
+        .Report => "Report",
+        .Program => "Program",
+        .Include => "Include",
+        .Define => "Define",
+        .EndOfDefinition => "EndOfDefinition",
+        .Public => "Public",
+        .Protected => "Protected",
+        .Private => "Private",
+        .If => "If",
+        .ElseIf => "ElseIf",
+        .Else => "Else",
+        .EndIf => "EndIf",
+        .Case => "Case",
+        .When => "When",
+        .EndCase => "EndCase",
+        .Loop => "Loop",
+        .EndLoop => "EndLoop",
+        .Do => "Do",
+        .EndDo => "EndDo",
+        .While => "While",
+        .EndWhile => "EndWhile",
+        .Try => "Try",
+        .Catch => "Catch",
+        .Cleanup => "Cleanup",
+        .EndTry => "EndTry",
+        .Return => "Return",
+        .Check => "Check",
+        .Exit => "Exit",
+        .Continue => "Continue",
+        .Clear => "Clear",
+        .Free => "Free",
+        .Refresh => "Refresh",
+        .Append => "Append",
+        .ReadTable => "ReadTable",
+        .Sort => "Sort",
+        .Collect => "Collect",
+        .Assign => "Assign",
+        .Unassign => "Unassign",
+        .Condense => "Condense",
+        .Shift => "Shift",
+        .Translate => "Translate",
+        .Replace => "Replace",
+        .Concatenate => "Concatenate",
+        .Split => "Split",
+        .Find => "Find",
+        .CreateObject => "CreateObject",
+        .CreateData => "CreateData",
+        .Call => "Call",
+        .CallFunction => "CallFunction",
+        .Perform => "Perform",
+        .Raise => "Raise",
+        .Message => "Message",
+        .Assert => "Assert",
+        .Write => "Write",
+        .Commit => "Commit",
+        .CommitEntities => "CommitEntities",
+        .Rollback => "Rollback",
+        .ExecSQL => "ExecSQL",
+        .NativeSQL => "NativeSQL",
+        .EndExec => "EndExec",
+        .Empty => "Empty",
+        .Unknown => "Unknown",
+    }
+}
+
+/// Reports whether a statement class is an ABAP OpenSQL query or database DML statement.
+pub fn StmtClass.is_opensql(cls: StmtClass) -> bool {
+    match cls {
+        .Select | .SelectLoop | .OpenCursor | .With | .WithLoop | .InsertDatabase | .UpdateDatabase | .ModifyDatabase | .DeleteDatabase => true,
+        _ => false,
+    }
+}
+
+/// Classified statement record produced by whole-unit ABAP analysis.
+@derive(Eq, Show)
+pub struct UnitStmt {
+    pub class: StmtClass
+    pub target: str
+    pub sql_text: str
+    pub fail_reason: bloodglot.ir.ReasonCode
+    pub span: bloodglot.ir.Span
+}
+
+/// Result of whole-unit ABAP lexing, colon-chain splitting, and statement classification.
+@derive(Eq, Show)
+pub struct UnitResult {
+    pub stmts: Vec<UnitStmt>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub lex_steps: u64
+    pub parse_steps: u64
+}
+
+/// Token kind produced by the whole-unit ABAP lexer.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum UnitTokKind {
+    Word
+    FieldSymbol
+    Number
+    SingleQuote
+    Backtick
+    TemplateOpen
+    TemplateText
+    TemplateClose
+    SlotOpen
+    SlotClose
+    Period
+    Comma
+    Colon
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Plus
+    Minus
+    Star
+    Slash
+    Power
+    Amp
+    Concat
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    AssignCast
+    AssignOp
+    InstanceArrow
+    StaticArrow
+    DerefArrow
+    Tilde
+    At
+    Hash
+    Question
+    Semicolon
+    MacroParam
+    AssocPath
+    Pragma
+    Eof
+}
+
+/// Token record carrying byte offsets, whitespace gluing flags, and folded lowercase text.
+@derive(Copy, Eq, Show)
+priv struct UnitTok {
+    pub kind: UnitTokKind
+    pub start: u32
+    pub end: u32
+    pub glued_left: bool
+    pub glued_right: bool
+    pub lower: bloodglot.ir.SymId
+}
+
+/// Reports whether a byte acts as whitespace before an ABAP token.
+priv fn is_white_before(b: u8) -> bool {
+    bloodglot.ir.is_ascii_space(b) || b == ':' || b == ','
+}
+
+/// Reports whether a byte acts as whitespace after an ABAP token.
+priv fn is_white_after(b: u8) -> bool {
+    bloodglot.ir.is_ascii_space(b) || b == ':' || b == ',' || b == '.' || b == '"'
+}
+
+/// Builds a UnitTok computing left and right whitespace gluing from source offsets.
+priv fn make_unit_tok(
+    source: [u8],
+    kind: UnitTokKind,
+    start: u64,
+    end: u64,
+    lower: bloodglot.ir.SymId,
+) -> UnitTok {
+    let glued_left = start > 0 && !is_white_before(source[start - 1])
+    let glued_right = end < source.len() && !is_white_after(source[end])
+    UnitTok {
+        kind
+        start: start.to_u32()
+        end: end.to_u32()
+        glued_left
+        glued_right
+        lower
+    }
+}
+
+/// Scans a field symbol token `<name>` starting at pos, supporting `/NS/` and `%` inside.
+priv fn scan_unit_field_symbol(source: [u8], pos: u64) -> Option<u64> {
+    let total = source.len()
+    if pos + 2 >= total || source[pos] != '<' { return .None }
+    let first = source[pos + 1]
+    if !bloodglot.ir.is_ascii_ident_start(first) && first != '/' && first != '%' { return .None }
+    let cursor = pos + 2
+    while cursor < total {
+        let ch = source[cursor]
+        if ch == '>' { return .Some(cursor + 1) }
+        if !bloodglot.ir.is_ascii_ident_continue(ch) && ch != '/' && ch != '%' { return .None }
+        cursor += 1
+    }
+    .None
+}
+
+/// Scans a pragma token `##...` starting at pos until whitespace or punctuation.
+priv fn scan_unit_pragma(source: [u8], pos: u64) -> u64 {
+    let total = source.len()
+    let cursor = pos + 2
+    while cursor < total {
+        let ch = source[cursor]
+        if bloodglot.ir.is_ascii_space(ch) || ch == '.' || ch == ',' || ch == ':' { break }
+        cursor += 1
+    }
+    cursor
+}
+
+/// Scans a prefixed identifier starting with `%`, `$`, or `!`, including optional `/NS/`.
+priv fn scan_prefixed_word(source: [u8], pos: u64) -> u64 {
+    let total = source.len()
+    if pos + 1 >= total { return pos + 1 }
+    if source[pos + 1] == '/' {
+        let ns_end = scan_name(source, pos + 1)
+        if ns_end > pos + 1 { return ns_end }
+    }
+    if bloodglot.ir.is_ascii_ident_continue(source[pos + 1]) {
+        return scan_name_part(source, pos + 1)
+    }
+    pos + 1
+}
+
+/// Scans literal text inside an ABAP string template up to unescaped `|` or `{`.
+priv fn scan_unit_template_text(source: [u8], start: u64) -> u64 {
+    let total = source.len()
+    loop (cursor: u64 = start) {
+        if cursor >= total { break total }
+        let ch = source[cursor]
+        if ch == '|' || ch == '{' { break cursor }
+        if ch == '\\' && cursor + 1 < total { continue(cursor + 2) }
+        continue(cursor + 1)
+    }
+}
+
+/// Matches a punctuation or operator token starting at pos in whole-unit ABAP mode.
+priv fn match_unit_operator(source: [u8], pos: u64) -> Option<(UnitTokKind, u64)> {
+    let total = source.len()
+    let b = source[pos]
+    let next: u8 = if pos + 1 < total { source[pos + 1] } else { 0 }
+    let next2: u8 = if pos + 2 < total { source[pos + 2] } else { 0 }
+
+    match b {
+        '.' => .Some((.Period, 1)),
+        ',' => .Some((.Comma, 1)),
+        ':' => .Some((.Colon, 1)),
+        '(' => .Some((.LParen, 1)),
+        ')' => .Some((.RParen, 1)),
+        '[' => .Some((.LBracket, 1)),
+        ']' => .Some((.RBracket, 1)),
+        '~' => .Some((.Tilde, 1)),
+        '@' => .Some((.At, 1)),
+        '#' => .Some((.Hash, 1)),
+        ';' => .Some((.Semicolon, 1)),
+        '+' => .Some(if next == '=' { (.AssignOp, 2) } else { (.Plus, 1) }),
+        '-' => {
+            if next == '>' && next2 == '*' {
+                .Some((.DerefArrow, 3))
+            } else if next == '>' {
+                .Some((.InstanceArrow, 2))
+            } else if next == '=' {
+                .Some((.AssignOp, 2))
+            } else {
+                .Some((.Minus, 1))
+            }
+        },
+        '*' => {
+            if next == '*' {
+                .Some((.Power, 2))
+            } else if next == '=' {
+                .Some((.AssignOp, 2))
+            } else {
+                .Some((.Star, 1))
+            }
+        },
+        '/' => .Some(if next == '=' { (.AssignOp, 2) } else { (.Slash, 1) }),
+        '=' => .Some(if next == '>' { (.StaticArrow, 2) } else { (.Eq, 1) }),
+        '?' => .Some(if next == '=' { (.AssignCast, 2) } else { (.Question, 1) }),
+        '<' => .Some(if next == '>' { (.Neq, 2) } else if next == '=' { (.Lte, 2) } else { (.Lt, 1) }),
+        '>' => .Some(if next == '=' { (.Gte, 2) } else { (.Gt, 1) }),
+        '&' => {
+            if next == '&' && next2 == '=' {
+                .Some((.AssignOp, 3))
+            } else if next == '&' {
+                .Some((.Concat, 2))
+            } else {
+                .Some((.Amp, 1))
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Scans a `/* */` comment starting at start, returning the offset after its closing delimiter.
+priv fn scan_block_comment_end(source: [u8], start: u64) -> Option<u64> {
+    loop (cursor: u64 = start + 2) {
+        if cursor + 1 >= source.len() { break .None }
+        if source[cursor] == '*' && source[cursor + 1] == '/' { break .Some(cursor + 2) }
+        continue(cursor + 1)
+    }
+}
+
+/// Scans raw source bytes for a closing `ENDEXEC.` or `ENDMETHOD.` Native SQL terminator.
+priv fn scan_native_sql_end(source: [u8], start: u64, closing_word: view str) -> Option<(u64, u64)> {
+    let total = source.len()
+    let needle: [u8] = closing_word
+    let nlen = needle.len()
+    let cursor = start
+
+    while cursor < total {
+        let ch = source[cursor]
+        if ch == '\'' || ch == '"' {
+            let .Some(end) = scan_literal_end(source, cursor, ch) else { return .None }
+            cursor = end
+            continue
+        }
+
+        if ch == '/' && cursor + 1 < total && source[cursor + 1] == '*' {
+            let .Some(end) = scan_block_comment_end(source, cursor) else { return .None }
+            cursor = end
+            continue
+        }
+
+        let at_line_start = cursor == 0 || source[cursor - 1] == '\n' || source[cursor - 1] == '\r'
+        if ch == '*' && at_line_start {
+            cursor = scan_line_end(source, cursor)
+            continue
+        }
+
+        if ch == '-' && cursor + 1 < total && source[cursor + 1] == '-' {
+            cursor = scan_line_end(source, cursor)
+            continue
+        }
+
+        if cursor + nlen <= total {
+            let prev_ok = cursor == 0 || !bloodglot.ir.is_ascii_ident_continue(source[cursor - 1])
+            let after = cursor + nlen
+            let next_ok = after >= total || !bloodglot.ir.is_ascii_ident_continue(source[after])
+            if prev_ok && next_ok && bloodglot.ir.eq_ignore_ascii_case(bloodglot.ir.slice_utf8(source, cursor, after), closing_word) {
+                let probe = after
+                while probe < total && bloodglot.ir.is_ascii_space(source[probe]) { probe += 1 }
+                while probe + 1 < total && source[probe] == '#' && source[probe + 1] == '#' {
+                    probe = scan_unit_pragma(source, probe)
+                    while probe < total && bloodglot.ir.is_ascii_space(source[probe]) { probe += 1 }
+                }
+                if probe < total && source[probe] == '.' {
+                    return .Some((cursor, probe + 1))
+                }
+            }
+        }
+        cursor += 1
+    }
+    .None
+}
+
+/// Scans one ABAP statement from source starting at pos, stopping after a period or EOF.
+priv fn lex_unit_statement(
+    source: [u8],
+    start_pos: u64,
+    max_depth: u32,
+    mut store: bloodglot.ir.Store,
+    mut tokens: Vec<UnitTok>,
+    mut steps: u64,
+) -> std.Result<u64, bloodglot.ir.Diagnostic> {
+    let total = source.len()
+    let open_templates: Vec<u64> = []
+    let in_template_text = false
+    let pos = start_pos
+
+    while pos < total {
+        let b = source[pos]
+        if in_template_text {
+            let end = scan_unit_template_text(source, pos)
+            if end > pos {
+                steps += end - pos
+                tokens.push(make_unit_tok(source, .TemplateText, pos, end, bloodglot.ir.SYM_NONE))
+                pos = end
+                continue
+            }
+            steps += 1
+            if b == '{' {
+                in_template_text = false
+                tokens.push(make_unit_tok(source, .SlotOpen, pos, pos + 1, bloodglot.ir.SYM_NONE))
+            } else {
+                in_template_text = false
+                tokens.push(make_unit_tok(source, .TemplateClose, pos, pos + 1, bloodglot.ir.SYM_NONE))
+                let _ = (try open_templates.pop()).ok()
+            }
+            pos += 1
+            continue
+        }
+
+        if bloodglot.ir.is_ascii_space(b) {
+            steps += 1
+            pos += 1
+            continue
+        }
+
+        let at_line_start = pos == 0 || source[pos - 1] == '\n' || source[pos - 1] == '\r'
+        if b == '"' || (b == '*' && at_line_start) {
+            let end = scan_line_end(source, pos)
+            steps += end - pos
+            pos = end
+            continue
+        }
+
+        if b == '#' && pos + 1 < total && source[pos + 1] == '#' {
+            let end = scan_unit_pragma(source, pos)
+            steps += end - pos
+            tokens.push(make_unit_tok(source, .Pragma, pos, end, bloodglot.ir.SYM_NONE))
+            pos = end
+            continue
+        }
+
+        if b == '|' {
+            if open_templates.len() >= max_depth.to_u64() {
+                return .Err(fault(.LimitDepth, bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32()), "ABAP string template nesting exceeded depth limit"))
+            }
+            steps += 1
+            open_templates.push(pos)
+            in_template_text = true
+            tokens.push(make_unit_tok(source, .TemplateOpen, pos, pos + 1, bloodglot.ir.SYM_NONE))
+            pos += 1
+            continue
+        }
+
+        if b == '}' && !open_templates.is_empty() {
+            steps += 1
+            in_template_text = true
+            tokens.push(make_unit_tok(source, .SlotClose, pos, pos + 1, bloodglot.ir.SYM_NONE))
+            pos += 1
+            continue
+        }
+
+        if b == '\'' || b == '`' {
+            let .Some(end) = scan_literal_end(source, pos, b) else {
+                steps += total - pos
+                return .Err(fault(.LexUnterminated, bloodglot.ir.Span.new(pos.to_u32(), total.to_u32()), "unterminated ABAP character literal"))
+            }
+            steps += end - pos
+            let kind: UnitTokKind = if b == '\'' { .SingleQuote } else { .Backtick }
+            tokens.push(make_unit_tok(source, kind, pos, end, bloodglot.ir.SYM_NONE))
+            pos = end
+            continue
+        }
+
+        if b == '&' && pos + 1 < total && bloodglot.ir.is_ascii_digit(source[pos + 1]) {
+            let end = pos + 1
+            while end < total && bloodglot.ir.is_ascii_digit(source[end]) { end += 1 }
+            steps += end - pos
+            let sym = store.interner.intern(bloodglot.ir.slice_utf8(source, pos, end))
+            tokens.push(make_unit_tok(source, .MacroParam, pos, end, sym))
+            pos = end
+            continue
+        }
+
+        if b == '\\' && pos + 1 < total && (bloodglot.ir.is_ascii_ident_start(source[pos + 1]) || source[pos + 1] == '/') {
+            let end = if source[pos + 1] == '/' { scan_name(source, pos + 1) } else { scan_name_part(source, pos + 1) }
+            if end > pos + 1 {
+                steps += end - pos
+                let sym = store.interner.intern(bloodglot.ir.ascii_lower(bloodglot.ir.slice_utf8(source, pos, end)))
+                tokens.push(make_unit_tok(source, .AssocPath, pos, end, sym))
+                pos = end
+                continue
+            }
+        }
+
+        if b == '%' || b == '$' || b == '!' {
+            let end = scan_prefixed_word(source, pos)
+            steps += end - pos
+            let sym = store.interner.intern(bloodglot.ir.ascii_lower(bloodglot.ir.slice_utf8(source, pos, end)))
+            tokens.push(make_unit_tok(source, .Word, pos, end, sym))
+            pos = end
+            continue
+        }
+
+        if b == '<' {
+            if scan_unit_field_symbol(source, pos) is .Some(end) {
+                steps += end - pos
+                let sym = store.interner.intern(bloodglot.ir.ascii_lower(bloodglot.ir.slice_utf8(source, pos, end)))
+                tokens.push(make_unit_tok(source, .FieldSymbol, pos, end, sym))
+                pos = end
+                continue
+            }
+        }
+
+        if bloodglot.ir.is_ascii_digit(b) {
+            let end = scan_name_part(source, pos)
+            steps += end - pos
+            let all_digits = for idx in pos..end {
+                if !bloodglot.ir.is_ascii_digit(source[idx]) { break false }
+            } else {
+                true
+            }
+            let kind: UnitTokKind = if all_digits { .Number } else { .Word }
+            let sym = store.interner.intern(bloodglot.ir.ascii_lower(bloodglot.ir.slice_utf8(source, pos, end)))
+            tokens.push(make_unit_tok(source, kind, pos, end, sym))
+            pos = end
+            continue
+        }
+
+        let name_end = scan_name(source, pos)
+        if name_end > pos {
+            steps += name_end - pos
+            let sym = store.interner.intern(bloodglot.ir.ascii_lower(bloodglot.ir.slice_utf8(source, pos, name_end)))
+            tokens.push(make_unit_tok(source, .Word, pos, name_end, sym))
+            pos = name_end
+            continue
+        }
+
+        if match_unit_operator(source, pos) is .Some((kind, length)) {
+            steps += length
+            tokens.push(make_unit_tok(source, kind, pos, pos + length, bloodglot.ir.SYM_NONE))
+            pos += length
+            if kind == .Period && open_templates.is_empty() {
+                return .Ok(pos)
+            }
+            continue
+        }
+
+        steps += 1
+        return .Err(fault(.LexInvalidChar, bloodglot.ir.Span.new(pos.to_u32(), (pos + 1).to_u32()), "unexpected character in ABAP unit source"))
+    }
+
+    if !open_templates.is_empty() {
+        return .Err(fault(.LexUnterminated, bloodglot.ir.Span.new(open_templates[0].to_u32(), total.to_u32()), "unterminated ABAP string template"))
+    }
+    .Ok(pos)
+}
+
+/// Resolves the lowercase text of a UnitTok from the interner, or empty string.
+priv fn unit_tok_lower(store: bloodglot.ir.Store, tok: UnitTok) -> str {
+    if tok.lower == bloodglot.ir.SYM_NONE { return "" }
+    (store.interner.resolve(tok.lower) ?? "").to_owned()
+}
+
+/// Reports whether token at idx is a Word matching the lowercase literal expected.
+priv fn is_word(tokens: [UnitTok], store: bloodglot.ir.Store, idx: u64, expected: view str) -> bool {
+    if idx >= tokens.len() || tokens[idx].kind != .Word { return false }
+    if tokens[idx].lower == bloodglot.ir.SYM_NONE { return false }
+    (store.interner.resolve(tokens[idx].lower) ?? "") == expected
+}
+
+/// Reports whether tokens starting at idx form a glued two-part hyphenated keyword `a-b`.
+priv fn is_hyphen2(tokens: [UnitTok], store: bloodglot.ir.Store, idx: u64, first: view str, second: view str) -> bool {
+    if idx + 2 >= tokens.len() { return false }
+    is_word(tokens, store, idx, first)
+        && tokens[idx + 1].kind == .Minus
+        && tokens[idx + 1].glued_left
+        && tokens[idx + 1].glued_right
+        && is_word(tokens, store, idx + 2, second)
+}
+
+/// Reports whether tokens starting at idx form a glued three-part hyphenated keyword `a-b-c`.
+priv fn is_hyphen3(tokens: [UnitTok], store: bloodglot.ir.Store, idx: u64, first: view str, second: view str, third: view str) -> bool {
+    if idx + 4 >= tokens.len() { return false }
+    is_hyphen2(tokens, store, idx, first, second)
+        && tokens[idx + 3].kind == .Minus
+        && tokens[idx + 3].glued_left
+        && tokens[idx + 3].glued_right
+        && is_word(tokens, store, idx + 4, third)
+}
+
+/// Reports whether a raw statement token slice opens an EXEC SQL block.
+priv fn is_exec_sql_header(tokens: [UnitTok], store: bloodglot.ir.Store) -> bool {
+    let words: Vec<UnitTok> = []
+    for tok in tokens {
+        if tok.kind == .Pragma || tok.kind == .Period { continue }
+        if tok.kind == .Colon { return false }
+        words.push(tok)
+        if words.len() >= 2 { break }
+    }
+    words.len() >= 2 && is_word(words.view_of(), store, 0, "exec") && is_word(words.view_of(), store, 1, "sql")
+}
+
+/// Reports whether a classified METHOD statement opens an AMDP native SQL body.
+priv fn is_amdp_method_header(tokens: [UnitTok], store: bloodglot.ir.Store) -> bool {
+    if !is_word(tokens, store, 0, "method") { return false }
+    let has_by = false
+    let has_database = false
+    let has_language = false
+    for idx in 1..tokens.len() {
+        if is_word(tokens, store, idx, "by") { has_by = true }
+        if is_word(tokens, store, idx, "database") { has_database = true }
+        if is_word(tokens, store, idx, "language") { has_language = true }
+    }
+    has_by && has_database && has_language
+}
+
+/// Finds the next top-level token of kind wanted inside tokens[start..stop].
+priv fn find_top_level_unit(tokens: [UnitTok], start: u64, stop: u64, wanted: UnitTokKind) -> u64 {
+    let depth: u64 = 0
+    for idx in start..stop {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            _ => { if depth == 0 && tokens[idx].kind == wanted { return idx } },
+        }
+    }
+    stop
+}
+
+/// Reports whether a top-level word matching expected appears in tokens[start..].
+priv fn has_top_word(tokens: [UnitTok], store: bloodglot.ir.Store, start: u64, expected: view str) -> bool {
+    let depth: u64 = 0
+    for idx in start..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => { if depth == 0 && is_word(tokens, store, idx, expected) { return true } },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Reports whether two consecutive top-level words appear in tokens[start..].
+priv fn has_top_word2(tokens: [UnitTok], store: bloodglot.ir.Store, start: u64, first: view str, second: view str) -> bool {
+    let depth: u64 = 0
+    for idx in start..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => {
+                if depth == 0 && is_word(tokens, store, idx, first) && is_word(tokens, store, idx + 1, second) {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Reports whether three consecutive top-level words appear in tokens[start..].
+priv fn has_top_word3(tokens: [UnitTok], store: bloodglot.ir.Store, start: u64, first: view str, second: view str, third: view str) -> bool {
+    let depth: u64 = 0
+    for idx in start..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => {
+                if depth == 0
+                    && is_word(tokens, store, idx, first)
+                    && is_word(tokens, store, idx + 1, second)
+                    && is_word(tokens, store, idx + 2, third) {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Reports whether tokens[start..] contains top-level INTO [CORRESPONDING FIELDS OF] TABLE or APPENDING ... TABLE.
+priv fn has_sql_into_table(tokens: [UnitTok], store: bloodglot.ir.Store, start: u64) -> bool {
+    let depth: u64 = 0
+    for idx in start..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => {
+                if depth == 0 && (is_word(tokens, store, idx, "into") || is_word(tokens, store, idx, "appending")) {
+                    let probe = idx + 1
+                    if is_word(tokens, store, probe, "corresponding")
+                        && is_word(tokens, store, probe + 1, "fields")
+                        && is_word(tokens, store, probe + 2, "of") {
+                        probe += 3
+                    }
+                    if is_word(tokens, store, probe, "table") {
+                        return true
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Finds the matching closing parenthesis index for an LParen at open_idx, or tokens.len().
+priv fn find_matching_rparen(tokens: [UnitTok], open_idx: u64) -> u64 {
+    let depth: u64 = 0
+    for idx in open_idx..tokens.len() {
+        if tokens[idx].kind == .LParen {
+            depth += 1
+        } else if tokens[idx].kind == .RParen {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 { return idx }
+        }
+    }
+    tokens.len()
+}
+
+/// Reports whether a SELECT token slice contains an unwindowed aggregate function in its select list.
+priv fn select_has_unwindowed_agg(tokens: [UnitTok], store: bloodglot.ir.Store, start: u64) -> bool {
+    let depth: u64 = 0
+    let in_fields = true
+    if is_word(tokens, store, start + 1, "from") {
+        in_fields = false
+    }
+
+    let idx = start + 1
+    while idx < tokens.len() {
+        let kind = tokens[idx].kind
+        if kind == .LParen || kind == .LBracket || kind == .SlotOpen {
+            depth += 1
+            idx += 1
+            continue
+        }
+        if kind == .RParen || kind == .RBracket || kind == .SlotClose {
+            if depth > 0 { depth -= 1 }
+            idx += 1
+            continue
+        }
+        if depth == 0 && kind == .Word {
+            if is_word(tokens, store, idx, "fields") {
+                in_fields = true
+                idx += 1
+                continue
+            }
+            if in_fields && (is_word(tokens, store, idx, "from") || is_word(tokens, store, idx, "into") || is_word(tokens, store, idx, "appending") || is_word(tokens, store, idx, "where") || is_word(tokens, store, idx, "group") || is_word(tokens, store, idx, "order") || is_word(tokens, store, idx, "union") || is_word(tokens, store, idx, "intersect") || is_word(tokens, store, idx, "except")) {
+                in_fields = false
+                idx += 1
+                continue
+            }
+            if in_fields && idx + 1 < tokens.len() && tokens[idx + 1].kind == .LParen {
+                let w = unit_tok_lower(store, tokens[idx])
+                if w == "count" || w == "max" || w == "min" || w == "sum" || w == "avg" {
+                    let close_idx = find_matching_rparen(tokens, idx + 1)
+                    if !(close_idx + 1 < tokens.len() && is_word(tokens, store, close_idx + 1, "over")) {
+                        return true
+                    }
+                }
+            }
+        }
+        idx += 1
+    }
+    false
+}
+
+/// Classifies a SELECT statement as Select or SelectLoop following abaplint reclassification rules.
+priv fn classify_select(tokens: [UnitTok], store: bloodglot.ir.Store, start: u64) -> StmtClass {
+    if has_top_word(tokens, store, start + 1, "single") {
+        return .Select
+    }
+    if has_top_word2(tokens, store, start + 1, "package", "size") {
+        return .SelectLoop
+    }
+    if has_sql_into_table(tokens, store, start + 1) {
+        return .Select
+    }
+    if has_top_word(tokens, store, start + 1, "union")
+        || has_top_word(tokens, store, start + 1, "intersect")
+        || has_top_word(tokens, store, start + 1, "except") {
+        return .SelectLoop
+    }
+    if !has_top_word2(tokens, store, start + 1, "group", "by") && select_has_unwindowed_agg(tokens, store, start) {
+        return .Select
+    }
+    .SelectLoop
+}
+
+/// Finds the top-level SELECT keyword index after WITH CTE definitions.
+priv fn find_with_main_select(tokens: [UnitTok], store: bloodglot.ir.Store) -> Option<u64> {
+    let depth: u64 = 0
+    for idx in 1..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => { if depth == 0 && is_word(tokens, store, idx, "select") { return .Some(idx) } },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Classifies a WITH OpenSQL CTE statement as With or WithLoop.
+priv fn classify_with(tokens: [UnitTok], store: bloodglot.ir.Store) -> StmtClass {
+    let .Some(sel_idx) = find_with_main_select(tokens, store) else { return .With }
+    if has_top_word2(tokens, store, sel_idx + 1, "package", "size") {
+        return .WithLoop
+    }
+    if has_top_word(tokens, store, sel_idx + 1, "single") || has_sql_into_table(tokens, store, sel_idx + 1) {
+        return .With
+    }
+    .WithLoop
+}
+
+/// Classifies an INSERT statement into InsertDatabase, InsertInternal, InsertReport, or InsertTextpool.
+priv fn classify_insert(tokens: [UnitTok], store: bloodglot.ir.Store) -> StmtClass {
+    if is_word(tokens, store, 1, "report") { return .InsertReport }
+    if is_word(tokens, store, 1, "textpool") { return .InsertTextpool }
+    if is_word(tokens, store, 1, "table") { return .InsertInternal }
+    if is_word(tokens, store, 1, "initial") && is_word(tokens, store, 2, "line") { return .InsertInternal }
+    if is_word(tokens, store, 1, "lines") && is_word(tokens, store, 2, "of") { return .InsertInternal }
+    if is_word(tokens, store, 1, "into") { return .InsertDatabase }
+
+    if has_top_word(tokens, store, 1, "into")
+        || has_top_word(tokens, store, 1, "index")
+        || has_top_word(tokens, store, 1, "assigning")
+        || has_top_word2(tokens, store, 1, "reference", "into") {
+        return .InsertInternal
+    }
+    .InsertDatabase
+}
+
+/// Reports whether the target expression immediately after a DML keyword uses component chains or a field symbol.
+priv fn target_is_internal_expr(tokens: [UnitTok], start: u64) -> bool {
+    if start >= tokens.len() { return false }
+    if tokens[start].kind == .FieldSymbol { return true }
+    if tokens[start].kind == .LParen { return false }
+    let idx = start + 1
+    while idx < tokens.len() {
+        let kind = tokens[idx].kind
+        if (kind == .Minus || kind == .InstanceArrow || kind == .StaticArrow) && tokens[idx].glued_left {
+            return true
+        }
+        if kind == .LBracket && tokens[idx].glued_left {
+            return true
+        }
+        break
+    }
+    false
+}
+
+/// Classifies a MODIFY statement into ModifyDatabase, ModifyInternal, ModifyEntities, or ModifyScreen.
+priv fn classify_modify(tokens: [UnitTok], store: bloodglot.ir.Store) -> StmtClass {
+    if is_word(tokens, store, 1, "screen") { return .ModifyScreen }
+    if is_word(tokens, store, 1, "entity") || is_word(tokens, store, 1, "entities") { return .ModifyEntities }
+    if is_word(tokens, store, 1, "table") { return .ModifyInternal }
+    if is_word(tokens, store, 1, "line") || (is_word(tokens, store, 1, "current") && is_word(tokens, store, 2, "line")) {
+        return .Unknown
+    }
+
+    if has_top_word(tokens, store, 1, "index")
+        || has_top_word(tokens, store, 1, "transporting")
+        || has_top_word(tokens, store, 1, "where")
+        || has_top_word2(tokens, store, 1, "using", "key")
+        || has_top_word(tokens, store, 1, "assigning")
+        || has_top_word2(tokens, store, 1, "reference", "into") {
+        return .ModifyInternal
+    }
+    if target_is_internal_expr(tokens, 1) {
+        return .ModifyInternal
+    }
+    if has_top_word(tokens, store, 1, "from") {
+        return .ModifyDatabase
+    }
+    .ModifyInternal
+}
+
+/// Classifies a DELETE statement into DeleteDatabase, DeleteInternal, DeleteReport, or DeleteTextpool.
+priv fn classify_delete(tokens: [UnitTok], store: bloodglot.ir.Store) -> StmtClass {
+    if is_word(tokens, store, 1, "report") { return .DeleteReport }
+    if is_word(tokens, store, 1, "textpool") { return .DeleteTextpool }
+    if is_word(tokens, store, 1, "table") { return .DeleteInternal }
+    if is_word(tokens, store, 1, "adjacent") || is_word(tokens, store, 1, "duplicates") { return .DeleteInternal }
+    if is_word(tokens, store, 1, "dataset") || is_word(tokens, store, 1, "dynpro") || is_word(tokens, store, 1, "memory") || is_word(tokens, store, 1, "shared") {
+        return .Unknown
+    }
+    if is_word(tokens, store, 1, "from") {
+        if is_word(tokens, store, 2, "database") || is_word(tokens, store, 2, "shared") || is_word(tokens, store, 2, "memory") {
+            return .Unknown
+        }
+        return .DeleteDatabase
+    }
+
+    if has_top_word(tokens, store, 1, "index")
+        || has_top_word(tokens, store, 1, "where")
+        || has_top_word(tokens, store, 1, "to")
+        || has_top_word(tokens, store, 1, "step")
+        || has_top_word2(tokens, store, 1, "using", "key")
+        || has_top_word3(tokens, store, 1, "with", "table", "key") {
+        return .DeleteInternal
+    }
+
+    let depth: u64 = 0
+    let from_idx: Option<u64> = .None
+    for idx in 1..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => {
+                if depth == 0 && is_word(tokens, store, idx, "from") {
+                    from_idx = .Some(idx)
+                    break
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if from_idx is .Some(fidx) {
+        if is_word(tokens, store, fidx + 1, "table") {
+            return .DeleteDatabase
+        }
+        if fidx + 1 < tokens.len() && tokens[fidx + 1].kind == .At {
+            return .DeleteDatabase
+        }
+        if tokens[1].kind == .LParen {
+            return .DeleteDatabase
+        }
+        return .DeleteInternal
+    }
+
+    .DeleteInternal
+}
+
+/// Reports whether a token kind is an assignment operator (`=`, `?=`, `+=`, `-=`, `*=`, `/=`, `&&=`).
+priv fn is_assignment_kind(kind: UnitTokKind) -> bool {
+    kind == .Eq || kind == .AssignCast || kind == .AssignOp
+}
+
+/// Returns the index after the glued target or call chain that starts a statement, such as `a->b( )-c`.
+priv fn leading_chain_end(tokens: [UnitTok], store: bloodglot.ir.Store) -> u64 {
+    let constructor = is_word(tokens, store, 0, "new") || is_word(tokens, store, 0, "cast")
+    let start: u64 = if constructor && tokens.len() > 1 && tokens[1].kind == .Word { 1 } else { 0 }
+    let depth: u64 = 0
+    for idx in start..tokens.len() {
+        let tok = tokens[idx]
+        if depth == 0 && idx > start && (!tok.glued_left || is_assignment_kind(tok.kind)) { return idx }
+        match tok.kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            _ => {},
+        }
+    }
+    tokens.len()
+}
+
+/// Classifies a statement whose leading chain is an assignment target or a complete call, or returns None.
+priv fn classify_leading_chain(tokens: [UnitTok], store: bloodglot.ir.Store) -> Option<StmtClass> {
+    let chain_end = leading_chain_end(tokens, store)
+    if chain_end < tokens.len() {
+        return if is_assignment_kind(tokens[chain_end].kind) { .Some(.Move) } else { .None }
+    }
+    if tokens.len() > 1 && tokens[tokens.len() - 1].kind == .RParen { .Some(.Call) } else { .None }
+}
+
+/// Classifies a non-empty pragma-free ABAP statement token slice.
+priv fn classify_stmt(tokens: [UnitTok], store: bloodglot.ir.Store) -> StmtClass {
+    if tokens.is_empty() { return .Empty }
+
+    if is_hyphen2(tokens, store, 0, "select", "options") { return .SelectOption }
+    if is_hyphen2(tokens, store, 0, "field", "symbols") { return .FieldSymbol }
+    if is_hyphen2(tokens, store, 0, "move", "corresponding") { return .Move }
+    if is_hyphen3(tokens, store, 0, "end", "of", "definition") { return .EndOfDefinition }
+    if is_hyphen2(tokens, store, 0, "class", "methods") { return .MethodDef }
+    if is_hyphen2(tokens, store, 0, "class", "data") {
+        if is_word(tokens, store, 3, "begin") && is_word(tokens, store, 4, "of") { return .DataBegin }
+        if is_word(tokens, store, 3, "end") && is_word(tokens, store, 4, "of") { return .DataEnd }
+        return .Data
+    }
+    if is_hyphen2(tokens, store, 0, "function", "pool") { return .Unknown }
+    if is_hyphen2(tokens, store, 0, "type", "pools") || is_hyphen2(tokens, store, 0, "type", "pool") { return .Unknown }
+
+    if classify_leading_chain(tokens, store) is .Some(cls) { return cls }
+    if tokens[0].kind != .Word { return .Unknown }
+
+    let first = unit_tok_lower(store, tokens[0])
+
+    if first == "select" { return classify_select(tokens, store, 0) }
+    if first == "endselect" { return .EndSelect }
+    if first == "with" { return classify_with(tokens, store) }
+    if first == "endwith" { return .EndWith }
+    if first == "open" && is_word(tokens, store, 1, "cursor") { return .OpenCursor }
+    if first == "insert" { return classify_insert(tokens, store) }
+    if first == "update" { return .UpdateDatabase }
+    if first == "modify" { return classify_modify(tokens, store) }
+    if first == "delete" { return classify_delete(tokens, store) }
+
+    match first {
+        "move" | "compute" => .Move,
+        "data" => {
+            if is_word(tokens, store, 1, "begin") && is_word(tokens, store, 2, "of") {
+                .DataBegin
+            } else if is_word(tokens, store, 1, "end") && is_word(tokens, store, 2, "of") {
+                .DataEnd
+            } else {
+                .Data
+            }
+        },
+        "types" => {
+            if is_word(tokens, store, 1, "begin") && is_word(tokens, store, 2, "of") {
+                .TypeBegin
+            } else if is_word(tokens, store, 1, "end") && is_word(tokens, store, 2, "of") {
+                .TypeEnd
+            } else {
+                .Type
+            }
+        },
+        "constants" => {
+            if is_word(tokens, store, 1, "begin") && is_word(tokens, store, 2, "of") {
+                .ConstantBegin
+            } else if is_word(tokens, store, 1, "end") && is_word(tokens, store, 2, "of") {
+                .ConstantEnd
+            } else {
+                .Constant
+            }
+        },
+        "statics" => .Static,
+        "tables" => .Tables,
+        "parameters" | "parameter" => .Parameter,
+        "class" => {
+            if is_word(tokens, store, 2, "definition") {
+                .ClassDefinition
+            } else if is_word(tokens, store, 2, "implementation") {
+                .ClassImplementation
+            } else {
+                .Unknown
+            }
+        },
+        "endclass" => .EndClass,
+        "interface" => .Interface,
+        "interfaces" => .InterfaceDef,
+        "endinterface" => .EndInterface,
+        "method" => .MethodImplementation,
+        "endmethod" => .EndMethod,
+        "methods" => .MethodDef,
+        "form" => .Form,
+        "endform" => .EndForm,
+        "function" => .FunctionModule,
+        "endfunction" => .EndFunction,
+        "report" => .Report,
+        "program" => .Program,
+        "include" => if is_word(tokens, store, 1, "type") || is_word(tokens, store, 1, "structure") { .Unknown } else { .Include },
+        "define" => .Define,
+        "public" => if is_word(tokens, store, 1, "section") { .Public } else { .Unknown },
+        "protected" => if is_word(tokens, store, 1, "section") { .Protected } else { .Unknown },
+        "private" => if is_word(tokens, store, 1, "section") { .Private } else { .Unknown },
+        "if" => .If,
+        "elseif" => .ElseIf,
+        "else" => .Else,
+        "endif" => .EndIf,
+        "case" => .Case,
+        "when" => .When,
+        "endcase" => .EndCase,
+        "loop" => .Loop,
+        "endloop" => .EndLoop,
+        "do" => .Do,
+        "enddo" => .EndDo,
+        "while" => .While,
+        "endwhile" => .EndWhile,
+        "try" => .Try,
+        "catch" => .Catch,
+        "cleanup" => .Cleanup,
+        "endtry" => .EndTry,
+        "return" => .Return,
+        "check" => .Check,
+        "exit" => .Exit,
+        "continue" => .Continue,
+        "clear" => .Clear,
+        "free" => .Free,
+        "refresh" => .Refresh,
+        "append" => .Append,
+        "read" => if is_word(tokens, store, 1, "table") { .ReadTable } else { .Unknown },
+        "sort" => .Sort,
+        "collect" => .Collect,
+        "assign" => .Assign,
+        "unassign" => .Unassign,
+        "condense" => .Condense,
+        "shift" => .Shift,
+        "translate" => .Translate,
+        "replace" => .Replace,
+        "concatenate" => .Concatenate,
+        "split" => .Split,
+        "find" => .Find,
+        "create" => {
+            if is_word(tokens, store, 1, "object") {
+                .CreateObject
+            } else if is_word(tokens, store, 1, "data") {
+                .CreateData
+            } else {
+                .Unknown
+            }
+        },
+        "call" => {
+            if is_word(tokens, store, 1, "function") {
+                .CallFunction
+            } else if is_word(tokens, store, 1, "method") {
+                .Call
+            } else {
+                .Unknown
+            }
+        },
+        "perform" => .Perform,
+        "raise" => .Raise,
+        "message" => .Message,
+        "assert" => .Assert,
+        "write" => .Write,
+        "commit" => {
+            if is_word(tokens, store, 1, "entities") {
+                .CommitEntities
+            } else {
+                .Commit
+            }
+        },
+        "rollback" => .Rollback,
+        _ => .Unknown,
+    }
+}
+
+/// Extracts a raw slice of source for one token.
+priv fn raw_tok_text(source: [u8], tok: UnitTok) -> str {
+    bloodglot.ir.slice_utf8(source, tok.start.to_u64(), tok.end.to_u64())
+}
+
+/// Extracts a static database table name starting at idx, returning empty for dynamic or host table sources.
+priv fn extract_static_db_table(source: [u8], tokens: [UnitTok], idx: u64) -> str {
+    if idx >= tokens.len() { return "" }
+    let tok = tokens[idx]
+    if tok.kind == .LParen || tok.kind == .At { return "" }
+    if tok.kind == .Plus && idx + 1 < tokens.len() && tokens[idx + 1].kind == .Word {
+        let next = tokens[idx + 1]
+        return bloodglot.ir.slice_utf8(source, tok.start.to_u64(), next.end.to_u64())
+    }
+    if tok.kind == .Word {
+        return raw_tok_text(source, tok)
+    }
+    ""
+}
+
+/// Finds the static FROM table name in a SELECT or WITH query starting at query_start.
+priv fn extract_select_from_target(source: [u8], tokens: [UnitTok], store: bloodglot.ir.Store, query_start: u64) -> str {
+    let depth: u64 = 0
+    for idx in query_start..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => {
+                if depth == 0 && is_word(tokens, store, idx, "from") {
+                    return extract_static_db_table(source, tokens, idx + 1)
+                }
+            },
+            _ => {},
+        }
+    }
+    ""
+}
+
+/// Finds the token index of the SELECT query inside an OPEN CURSOR ... FOR SELECT statement.
+priv fn find_open_cursor_query_start(tokens: [UnitTok], store: bloodglot.ir.Store) -> Option<u64> {
+    let depth: u64 = 0
+    for idx in 2..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => {
+                if depth == 0 && is_word(tokens, store, idx, "for") && idx + 1 < tokens.len() {
+                    return .Some(idx + 1)
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Extracts the primary database table or declared symbol name for a classified statement.
+priv fn extract_target(source: [u8], tokens: [UnitTok], store: bloodglot.ir.Store, cls: StmtClass) -> str {
+    match cls {
+        .Select | .SelectLoop => extract_select_from_target(source, tokens, store, 1),
+        .With | .WithLoop => {
+            match find_with_main_select(tokens, store) {
+                .Some(sel_idx) => extract_select_from_target(source, tokens, store, sel_idx + 1),
+                .None => "",
+            }
+        },
+        .OpenCursor => {
+            match find_open_cursor_query_start(tokens, store) {
+                .Some(qstart) => extract_select_from_target(source, tokens, store, qstart),
+                .None => "",
+            }
+        },
+        .InsertDatabase => {
+            if is_word(tokens, store, 1, "into") {
+                extract_static_db_table(source, tokens, 2)
+            } else {
+                extract_static_db_table(source, tokens, 1)
+            }
+        },
+        .UpdateDatabase | .ModifyDatabase => extract_static_db_table(source, tokens, 1),
+        .DeleteDatabase => {
+            if is_word(tokens, store, 1, "from") {
+                extract_static_db_table(source, tokens, 2)
+            } else {
+                extract_static_db_table(source, tokens, 1)
+            }
+        },
+        .Data | .Type | .Constant | .Static | .Tables | .Parameter => {
+            let name_idx: u64 = if is_hyphen2(tokens, store, 0, "class", "data") { 3 } else { 1 }
+            if name_idx < tokens.len() && tokens[name_idx].kind == .Word { raw_tok_text(source, tokens[name_idx]) } else { "" }
+        },
+        .DataBegin | .DataEnd | .TypeBegin | .TypeEnd | .ConstantBegin | .ConstantEnd => {
+            let name_idx: u64 = if is_hyphen2(tokens, store, 0, "class", "data") { 5 } else { 3 }
+            if name_idx < tokens.len() && tokens[name_idx].kind == .Word { raw_tok_text(source, tokens[name_idx]) } else { "" }
+        },
+        .SelectOption => {
+            if tokens.len() > 3 && tokens[3].kind == .Word { raw_tok_text(source, tokens[3]) } else { "" }
+        },
+        .FieldSymbol => {
+            if tokens.len() > 3 && tokens[3].kind == .FieldSymbol { raw_tok_text(source, tokens[3]) } else { "" }
+        },
+        .ClassDefinition | .ClassImplementation | .Interface | .InterfaceDef | .MethodImplementation | .Form | .FunctionModule | .Report | .Program | .Include | .Define | .Perform => {
+            if tokens.len() > 1 && tokens[1].kind == .Word { raw_tok_text(source, tokens[1]) } else { "" }
+        },
+        .MethodDef => {
+            let name_idx: u64 = if is_hyphen2(tokens, store, 0, "class", "methods") { 3 } else { 1 }
+            if name_idx < tokens.len() && tokens[name_idx].kind == .Word { raw_tok_text(source, tokens[name_idx]) } else { "" }
+        },
+        .CallFunction => {
+            if tokens.len() > 2 {
+                if tokens[2].kind == .SingleQuote {
+                    decode_literal(source, tokens[2].start.to_u64(), tokens[2].end.to_u64(), '\'')
+                } else if tokens[2].kind == .Word {
+                    raw_tok_text(source, tokens[2])
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+        },
+        _ => "",
+    }
+}
+
+/// Reconstructs expanded OpenSQL text from a token range while preserving token gluing and literals.
+priv fn reconstruct_sql_text(source: [u8], tokens: [UnitTok], start: u64) -> str {
+    if start >= tokens.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    let prev_end: u32 = 0
+    for idx in start..tokens.len() {
+        let tok = tokens[idx]
+        if tok.kind == .Pragma || tok.kind == .Period { continue }
+        if !first && tok.start != prev_end {
+            out.push_byte(' ')
+        }
+        out.push_bytes(source[tok.start.to_u64()..tok.end.to_u64()])
+        prev_end = tok.end
+        first = false
+    }
+    out.to_str() ?? ""
+}
+
+/// Reports whether a parenthesized group at open_idx contains a SQL predicate operator.
+priv fn paren_group_is_predicate(tokens: [UnitTok], store: bloodglot.ir.Store, open_idx: u64, close_idx: u64) -> bool {
+    for idx in (open_idx + 1)..close_idx {
+        match tokens[idx].kind {
+            .Eq | .Neq | .Lt | .Lte | .Gt | .Gte => { return true },
+            .Word => {
+                let w = unit_tok_lower(store, tokens[idx])
+                if w == "eq" || w == "ne" || w == "lt" || w == "le" || w == "gt" || w == "ge"
+                    || w == "in" || w == "like" || w == "between" || w == "is"
+                    || w == "and" || w == "or" || w == "not" || w == "exists" {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Reports whether a parenthesized group at open_idx contains a subquery or joined table expression.
+priv fn paren_group_is_sql_source(tokens: [UnitTok], store: bloodglot.ir.Store, open_idx: u64, close_idx: u64) -> bool {
+    for idx in (open_idx + 1)..close_idx {
+        if tokens[idx].kind == .Word {
+            let w = unit_tok_lower(store, tokens[idx])
+            if w == "select" || w == "with" || w == "join" { return true }
+        }
+    }
+    false
+}
+
+/// Reports whether an OpenSQL token slice contains top-level `FOR ALL ENTRIES IN`.
+priv fn has_for_all_entries(tokens: [UnitTok], store: bloodglot.ir.Store, start: u64) -> bool {
+    let depth: u64 = 0
+    for idx in start..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => {
+                if depth == 0
+                    && is_word(tokens, store, idx, "for")
+                    && is_word(tokens, store, idx + 1, "all")
+                    && is_word(tokens, store, idx + 2, "entries")
+                    && is_word(tokens, store, idx + 3, "in") {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Reports whether an OpenSQL statement uses dynamic parenthesized clauses like `FROM (lv_tab)` or `WHERE (lt_cond)`.
+priv fn has_dynamic_sql_clause(tokens: [UnitTok], store: bloodglot.ir.Store, cls: StmtClass, start: u64) -> bool {
+    if (cls == .InsertDatabase || cls == .UpdateDatabase || cls == .ModifyDatabase || cls == .DeleteDatabase) {
+        let tbl_idx: u64 = if (cls == .InsertDatabase && is_word(tokens, store, 1, "into")) || (cls == .DeleteDatabase && is_word(tokens, store, 1, "from")) {
+            2
+        } else {
+            1
+        }
+        if tbl_idx < tokens.len() && tokens[tbl_idx].kind == .LParen {
+            return true
+        }
+    }
+
+    let depth: u64 = 0
+    for idx in start..tokens.len() {
+        let kind = tokens[idx].kind
+        if kind == .LParen || kind == .LBracket || kind == .SlotOpen {
+            depth += 1
+            continue
+        }
+        if kind == .RParen || kind == .RBracket || kind == .SlotClose {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if depth != 0 || kind != .Word { continue }
+
+        let next = idx + 1
+        if next >= tokens.len() { continue }
+
+        if is_word(tokens, store, idx, "from") || is_word(tokens, store, idx, "join") {
+            if tokens[next].kind == .LParen {
+                let close_idx = find_matching_rparen(tokens, next)
+                if !paren_group_is_sql_source(tokens, store, next, close_idx) {
+                    return true
+                }
+            }
+        } else if is_word(tokens, store, idx, "where") || is_word(tokens, store, idx, "having") {
+            if tokens[next].kind == .LParen {
+                let close_idx = find_matching_rparen(tokens, next)
+                let tuple_rhs = close_idx + 1 < tokens.len() && match tokens[close_idx + 1].kind {
+                    .Eq | .Neq | .Lt | .Lte | .Gt | .Gte => true,
+                    .Word => {
+                        let nw = unit_tok_lower(store, tokens[close_idx + 1])
+                        nw == "in" || nw == "is" || nw == "between" || nw == "like" || nw == "not"
+                            || nw == "eq" || nw == "ne" || nw == "lt" || nw == "le" || nw == "gt" || nw == "ge"
+                    },
+                    _ => false,
+                }
+                if !tuple_rhs && !paren_group_is_predicate(tokens, store, next, close_idx) {
+                    return true
+                }
+            }
+        } else if is_word(tokens, store, idx, "set") {
+            if tokens[next].kind == .LParen {
+                return true
+            }
+        } else if is_word(tokens, store, idx, "by") && idx > start && (is_word(tokens, store, idx - 1, "group") || is_word(tokens, store, idx - 1, "order")) {
+            if tokens[next].kind == .LParen {
+                return true
+            }
+        } else if is_word(tokens, store, idx, "select") || is_word(tokens, store, idx, "fields") {
+            let probe = if is_word(tokens, store, next, "single") || is_word(tokens, store, next, "distinct") { next + 1 } else { next }
+            if probe < tokens.len() && tokens[probe].kind == .LParen {
+                let close_idx = find_matching_rparen(tokens, probe)
+                if !paren_group_is_sql_source(tokens, store, probe, close_idx) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reports whether a DML statement has a parenthesized `FROM ( SELECT ... )` subquery.
+priv fn dml_has_from_subquery(tokens: [UnitTok], store: bloodglot.ir.Store) -> bool {
+    let depth: u64 = 0
+    for idx in 1..tokens.len() {
+        match tokens[idx].kind {
+            .LParen | .LBracket | .SlotOpen => { depth += 1 },
+            .RParen | .RBracket | .SlotClose => { if depth > 0 { depth -= 1 } },
+            .Word => {
+                if depth == 0 && is_word(tokens, store, idx, "from") && idx + 1 < tokens.len() && tokens[idx + 1].kind == .LParen {
+                    let close_idx = find_matching_rparen(tokens, idx + 1)
+                    if paren_group_is_sql_source(tokens, store, idx + 1, close_idx) {
+                        return true
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Determines the OpenSQL translatability ReasonCode for a classified statement.
+priv fn compute_fail_reason(tokens: [UnitTok], store: bloodglot.ir.Store, cls: StmtClass) -> bloodglot.ir.ReasonCode {
+    if !StmtClass.is_opensql(cls) { return .None }
+
+    let query_start: u64 = match cls {
+        .OpenCursor => find_open_cursor_query_start(tokens, store) ?? 0,
+        _ => 0,
+    }
+
+    if has_for_all_entries(tokens, store, query_start) {
+        return .NeedsLookup
+    }
+
+    if has_dynamic_sql_clause(tokens, store, cls, query_start) {
+        return .UnsupportedConstruct
+    }
+
+    match cls {
+        .InsertDatabase => {
+            if !has_top_word(tokens, store, 1, "values") && !dml_has_from_subquery(tokens, store) {
+                return .UnsupportedConstruct
+            }
+        },
+        .UpdateDatabase => {
+            if !has_top_word(tokens, store, 1, "set") {
+                return .UnsupportedConstruct
+            }
+        },
+        .ModifyDatabase => {
+            if !has_top_word(tokens, store, 1, "values") && !has_top_word(tokens, store, 1, "set") && !dml_has_from_subquery(tokens, store) {
+                return .UnsupportedConstruct
+            }
+        },
+        .DeleteDatabase => {
+            if !is_word(tokens, store, 1, "from") {
+                return .UnsupportedConstruct
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// Builds a classified UnitStmt from expanded pragma-filtered tokens and a byte span.
+priv fn build_unit_stmt(
+    source: [u8],
+    tokens: [UnitTok],
+    store: bloodglot.ir.Store,
+    span: bloodglot.ir.Span,
+) -> UnitStmt {
+    let cls = classify_stmt(tokens, store)
+    let target = extract_target(source, tokens, store, cls)
+    let sql_text = if StmtClass.is_opensql(cls) {
+        let start_idx: u64 = match cls {
+            .OpenCursor => find_open_cursor_query_start(tokens, store) ?? tokens.len(),
+            _ => 0,
+        }
+        reconstruct_sql_text(source, tokens, start_idx)
+    } else {
+        ""
+    }
+    let fail_reason = compute_fail_reason(tokens, store, cls)
+    UnitStmt {
+        class: cls
+        target
+        sql_text
+        fail_reason
+        span
+    }
+}
+
+/// Strips pragma and trailing terminator tokens from a statement token slice.
+priv fn strip_pragmas_and_term(tokens: [UnitTok]) -> Vec<UnitTok> {
+    let out = Vec.with_capacity<UnitTok>(tokens.len())
+    for tok in tokens {
+        if tok.kind == .Pragma || tok.kind == .Period { continue }
+        out.push(tok)
+    }
+    out
+}
+
+/// Sums the source bytes covered by non-pragma tokens in a token slice.
+priv fn token_bytes(tokens: [UnitTok]) -> u64 {
+    let total: u64 = 0
+    for tok in tokens {
+        if tok.kind != .Pragma { total += (tok.end - tok.start).to_u64() }
+    }
+    total
+}
+
+/// Expands a single raw statement's colon chains into one or more classified UnitStmt records.
+priv fn expand_and_classify_raw_stmt(
+    source: [u8],
+    raw: [UnitTok],
+    store: bloodglot.ir.Store,
+    step_limit: u64,
+    mut stmts: Vec<UnitStmt>,
+    mut parse_steps: u64,
+    mut chain_bytes: u64,
+) -> std.Result<(), bloodglot.ir.Diagnostic> {
+    if raw.is_empty() { return .Ok(()) }
+    let stop = raw.len()
+    let has_period = raw[stop - 1].kind == .Period
+    let body_end: u64 = if has_period { stop - 1 } else { stop }
+    let colon = find_top_level_unit(raw, 0, body_end, .Colon)
+
+    if colon == body_end {
+        parse_steps += raw.len()
+        if parse_steps > step_limit {
+            return .Err(fault(.LimitSteps, bloodglot.ir.Span.new(raw[0].start, raw[stop - 1].end), "ABAP unit statement analysis exceeded the step budget"))
+        }
+        let clean = strip_pragmas_and_term(raw)
+        let span = bloodglot.ir.Span.new(raw[0].start, raw[stop - 1].end)
+        stmts.push(build_unit_stmt(source, clean.view_of(), store, span))
+        return .Ok(())
+    }
+
+    let prefix = Vec.with_capacity<UnitTok>(colon)
+    for idx in 0..colon {
+        if raw[idx].kind != .Pragma { prefix.push(raw[idx]) }
+    }
+    let prefix_bytes = token_bytes(prefix.view_of())
+    let byte_limit = bloodglot.ir.frontend_step_budget(source.len())
+
+    let part = colon + 1
+    let is_first = true
+    while part <= body_end {
+        let part_end = find_top_level_unit(raw, part, body_end, .Comma)
+        let item_len = prefix.len() + (part_end - part) + 1
+        parse_steps += item_len
+        chain_bytes += prefix_bytes + token_bytes(raw[part..part_end])
+        if parse_steps > step_limit || chain_bytes > byte_limit {
+            return .Err(fault(.LimitSteps, bloodglot.ir.Span.new(raw[0].start, raw[stop - 1].end), "ABAP colon-chain expansion exceeded the step budget"))
+        }
+
+        let combined = Vec.with_capacity<UnitTok>(item_len)
+        for tok in prefix { combined.push(tok) }
+        for idx in part..part_end {
+            if raw[idx].kind == .Pragma || raw[idx].kind == .Colon { continue }
+            combined.push(raw[idx])
+        }
+
+        let span_start: u32 = if is_first {
+            raw[0].start
+        } else if part < part_end {
+            raw[part].start
+        } else {
+            raw[0].start
+        }
+        let span_end: u32 = if part_end < stop {
+            raw[part_end].end
+        } else {
+            raw[stop - 1].end
+        }
+
+        let span = bloodglot.ir.Span.new(span_start, span_end)
+        stmts.push(build_unit_stmt(source, combined.view_of(), store, span))
+        is_first = false
+        if part_end >= body_end { break }
+        part = part_end + 1
+    }
+    .Ok(())
+}
+
+/// Builds a UnitStmt with no target or SQL text for a Native SQL block part.
+priv fn native_unit_stmt(class: StmtClass, start: u64, end: u64) -> UnitStmt {
+    UnitStmt {
+        class
+        target: ""
+        sql_text: ""
+        fail_reason: .None
+        span: bloodglot.ir.Span.new(start.to_u32(), end.to_u32())
+    }
+}
+
+/// Appends a Native SQL body and its closing statement, returning the offset after the terminator.
+priv fn push_native_sql_block(
+    source: [u8],
+    start: u64,
+    closing_word: view str,
+    closing_class: StmtClass,
+    mut stmts: Vec<UnitStmt>,
+) -> Option<u64> {
+    let .Some((body_end, block_end)) = scan_native_sql_end(source, start, closing_word) else { return .None }
+    let has_body = for idx in start..body_end {
+        if !bloodglot.ir.is_ascii_space(source[idx]) { break true }
+    } else {
+        false
+    }
+    if has_body { stmts.push(native_unit_stmt(.NativeSQL, start, body_end)) }
+    stmts.push(native_unit_stmt(closing_class, body_end, block_end))
+    .Some(block_end)
+}
+
+/// Builds the fail-closed result for a Native SQL block that has no terminator.
+priv fn unterminated_native_sql(start: u32, total: u64, lex_steps: u64, parse_steps: u64) -> UnitResult {
+    let diag = fault(.LexUnterminated, bloodglot.ir.Span.new(start, total.to_u32()), "unterminated ABAP Native SQL block")
+    UnitResult { stmts: [], diagnostics: [diag], lex_steps, parse_steps }
+}
+
+/// Lexes, colon-expands, isolates Native SQL blocks, and classifies every statement in an ABAP compilation unit.
+pub fn analyze_unit(source: [u8], options: Options, mut store: bloodglot.ir.Store) -> UnitResult {
+    if bloodglot.ir.check_frontend_input_limit(source.len(), options.max_input_bytes) is .Some(diag) {
+        return UnitResult { stmts: [], diagnostics: [diag], lex_steps: 0, parse_steps: 0 }
+    }
+
+    let max_depth = bloodglot.ir.clamp_frontend_depth(options.max_depth)
+    let stmts: Vec<UnitStmt> = []
+    let lex_steps: u64 = 0
+    let parse_steps: u64 = 0
+    let chain_bytes: u64 = 0
+    let step_limit = bloodglot.ir.frontend_step_budget(source.len() / 2 + 1)
+    let raw_tokens: Vec<UnitTok> = []
+    let pos: u64 = 0
+    let total = source.len()
+
+    while pos < total {
+        raw_tokens.clear()
+        let next_pos = match lex_unit_statement(source, pos, max_depth, mut store, mut raw_tokens, mut lex_steps) {
+            .Ok(end_pos) => end_pos,
+            .Err(diag) => {
+                return UnitResult { stmts: [], diagnostics: [diag], lex_steps, parse_steps }
+            },
+        }
+        pos = next_pos
+        if raw_tokens.is_empty() { break }
+
+        if is_exec_sql_header(raw_tokens.view_of(), store) {
+            let header_start = raw_tokens[0].start
+            stmts.push(native_unit_stmt(.ExecSQL, header_start.to_u64(), pos))
+            let .Some(block_end) = push_native_sql_block(source, pos, "endexec", .EndExec, mut stmts) else {
+                return unterminated_native_sql(header_start, total, lex_steps + total - pos, parse_steps)
+            }
+            lex_steps += block_end - pos
+            parse_steps += 3
+            pos = block_end
+            continue
+        }
+
+        let before_count = stmts.len()
+        match expand_and_classify_raw_stmt(source, raw_tokens.view_of(), store, step_limit, mut stmts, mut parse_steps, mut chain_bytes) {
+            .Ok(()) => {},
+            .Err(diag) => {
+                return UnitResult { stmts: [], diagnostics: [diag], lex_steps, parse_steps }
+            },
+        }
+
+        if stmts.len() == before_count + 1 && stmts[before_count].class == .MethodImplementation {
+            let clean = strip_pragmas_and_term(raw_tokens.view_of())
+            if is_amdp_method_header(clean.view_of(), store) {
+                let .Some(block_end) = push_native_sql_block(source, pos, "endmethod", .EndMethod, mut stmts) else {
+                    return unterminated_native_sql(raw_tokens[0].start, total, lex_steps + total - pos, parse_steps)
+                }
+                lex_steps += block_end - pos
+                parse_steps += 2
+                pos = block_end
+            }
+        }
+    }
+
+    UnitResult {
+        stmts
+        diagnostics: []
+        lex_steps
+        parse_steps
+    }
+}

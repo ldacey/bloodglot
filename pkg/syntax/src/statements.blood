@@ -500,7 +500,7 @@ priv fn parse_write_option(
 /// Reports whether the cursor is at EOF, `;`, or a T-SQL `GO` separator.
 priv fn ends_statement(state: State, source: [u8], tokens: Token.SoA) -> bool {
     let tok = peek(state, tokens)
-    tok.kind == .Eof || tok.kind == .Semicolon || is_batch_separator(source, tok, state.spec)
+    tok.kind == .Eof || tok.kind == .Semicolon || (state.spec.kind == .SapOpenSql && tok.kind == .Dot) || is_batch_separator(source, tok, state.spec)
 }
 
 /// Parses all DDL options up to `AS` or the end of a statement without a query.

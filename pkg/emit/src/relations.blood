@@ -37,6 +37,8 @@ priv fn push_limit_offset_clause(
             },
             .Top => {},
         }
+    } else if !offset.is_none() && spec.kind == .Snowflake {
+        work.push(.Text { text: " LIMIT NULL" })
     }
 }
 

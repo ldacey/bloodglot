@@ -242,6 +242,13 @@ priv fn scan_trivia_or_comment(
         }
         return .Some(finish_token(mut lexer, .Trivia, start, end))
     }
+    if spec.kind == .SapOpenSql && first == '#' && start + 1 < total && source[start + 1] == '#' {
+        let end = loop (cursor: u64 = start + 2) {
+            if cursor >= total || !is_ident_continue(source[cursor]) { break cursor }
+            continue(cursor + 1)
+        }
+        return .Some(finish_token(mut lexer, .Trivia, start, end))
+    }
     if first == '/' && start + 1 < total && source[start + 1] == '*' {
         let is_hint = start + 2 < total && source[start + 2] == '+'
         let end = loop (cursor: u64 = start + 2, depth: u32 = 1) {
@@ -301,7 +308,12 @@ priv fn scan_string_or_delimited(
         }
         return .Some(scan_delimited_ident(mut lexer, source, start, '"'))
     }
-    if first == '`' { return .Some(scan_delimited_ident(mut lexer, source, start, '`')) }
+    if first == '`' {
+        if spec.kind == .SapOpenSql {
+            return .Some(scan_quoted_string(mut lexer, source, start, start, '`', .String, false, true))
+        }
+        return .Some(scan_delimited_ident(mut lexer, source, start, '`'))
+    }
     if first == '[' {
         if spec.bracket_idents { return .Some(scan_delimited_ident(mut lexer, source, start, ']')) }
         return .Some(finish_token(mut lexer, .LBracket, start, start + 1))
@@ -352,6 +364,77 @@ priv fn scan_number(mut lexer: Lexer, source: [u8], start: u64, first: u8, spec:
     finish_token(mut lexer, if is_float { .Number } else { .Int }, start, end)
 }
 
+/// Scans optional ABAP host variable path continuations (`-comp`, `->attr`, `=>const`, `->*`).
+priv fn scan_sap_host_path_tail(source: [u8], start_pos: u64) -> u64 {
+    let total = source.len()
+    loop (cursor: u64 = start_pos) {
+        if cursor >= total { break cursor }
+        let b = source[cursor]
+        if b == '-' && cursor + 1 < total && source[cursor + 1] == '>' {
+            if cursor + 2 < total && source[cursor + 2] == '*' { break cursor + 3 }
+            if cursor + 2 < total && is_ident_start(source[cursor + 2]) {
+                let next_end = loop (pos: u64 = cursor + 3) {
+                    if pos >= total || !is_ident_continue(source[pos]) { break pos }
+                    continue(pos + 1)
+                }
+                continue(next_end)
+            }
+            break cursor
+        }
+        if b == '=' && cursor + 2 < total && source[cursor + 1] == '>' && is_ident_start(source[cursor + 2]) {
+            let next_end = loop (pos: u64 = cursor + 3) {
+                if pos >= total || !is_ident_continue(source[pos]) { break pos }
+                continue(pos + 1)
+            }
+            continue(next_end)
+        }
+        if b == '-' && cursor + 1 < total && is_ident_start(source[cursor + 1]) {
+            let next_end = loop (pos: u64 = cursor + 2) {
+                if pos >= total || !is_ident_continue(source[pos]) { break pos }
+                continue(pos + 1)
+            }
+            continue(next_end)
+        }
+        break cursor
+    }
+}
+
+/// Scans an ABAP OpenSQL `@` host variable, field symbol (`@<fs>-comp`), path, or `@(` host expression prefix.
+priv fn scan_sap_at_param(mut lexer: Lexer, source: [u8], start: u64) -> Token {
+    let total = source.len()
+    if start + 1 >= total { return finish_token(mut lexer, .Invalid, start, start + 1) }
+    let second = source[start + 1]
+    if second == '(' {
+        return finish_token(mut lexer, .ParamAt, start, start + 1)
+    }
+    if second == '<' {
+        if start + 2 >= total || !is_ident_start(source[start + 2]) {
+            return finish_token(mut lexer, .Invalid, start, start + 1)
+        }
+        let name_end = loop (cursor: u64 = start + 3) {
+            if cursor >= total || !is_ident_continue(source[cursor]) { break cursor }
+            continue(cursor + 1)
+        }
+        if name_end >= total || source[name_end] != '>' {
+            return finish_token(mut lexer, .Invalid, start, start + 1)
+        }
+        let full_end = scan_sap_host_path_tail(source, name_end + 1)
+        return finish_token(mut lexer, .ParamAt, start, full_end)
+    }
+    if is_ident_start(second) {
+        let base_end = loop (cursor: u64 = start + 2) {
+            if cursor >= total || !is_ident_continue(source[cursor]) { break cursor }
+            continue(cursor + 1)
+        }
+        if base_end < total && source[base_end] == '(' {
+            return finish_token(mut lexer, .ParamAt, start, base_end)
+        }
+        let full_end = scan_sap_host_path_tail(source, base_end)
+        return finish_token(mut lexer, .ParamAt, start, full_end)
+    }
+    finish_token(mut lexer, .Invalid, start, start + 1)
+}
+
 /// Scans bare identifiers, `@`/`:`/`#` parameters, and colon operators.
 priv fn scan_ident_or_param(
     mut lexer: Lexer,
@@ -367,6 +450,9 @@ priv fn scan_ident_or_param(
             continue(cursor + 1)
         }
         return .Some(finish_token(mut lexer, .Ident, start, end))
+    }
+    if first == '@' && spec.kind == .SapOpenSql {
+        return .Some(scan_sap_at_param(mut lexer, source, start))
     }
     if first == '@' && start + 1 < total && is_ident_start(source[start + 1]) {
         if !spec.supports_at_params { return .Some(finish_token(mut lexer, .Invalid, start, start + 1)) }
@@ -429,6 +515,9 @@ priv fn scan_operator_or_punct(
         return finish_token(mut lexer, .SlashSlash, start, start + 2)
     }
     if first == '|' && start + 1 < total && source[start + 1] == '|' { return finish_token(mut lexer, .PipePipe, start, start + 2) }
+    if spec.kind == .SapOpenSql && first == '&' && start + 1 < total && source[start + 1] == '&' {
+        return finish_token(mut lexer, .AmpAmp, start, start + 2)
+    }
 
     let kind: TokenKind = match first {
         '(' => .LParen,
@@ -446,6 +535,7 @@ priv fn scan_operator_or_punct(
         '<' => .Lt,
         '>' => .Gt,
         '?' => .Question,
+        '\\' => if spec.kind == .SapOpenSql { .Backslash } else { .Invalid },
         '{' => if bloodglot.dialect.has_brace_literals(spec.kind) { .LBrace } else { .Invalid },
         '}' => if bloodglot.dialect.has_brace_literals(spec.kind) { .RBrace } else { .Invalid },
         _ => .Invalid,

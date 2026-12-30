@@ -127,7 +127,7 @@ See [docs/polars-and-duckdb.md](docs/polars-and-duckdb.md) for schema-bound colu
 |---|---|---|---:|---|
 | SQL Targets and Sources | Source + Target | `stmt`, `expr` | 7 | `databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, `bigquery` |
 | Source-Only SQL Dialects | Source Only | `stmt`, `expr` | 11 | `tsql`, `oracle`, `teradata`, `sapopensql`, `redshift`, `db2`, `mysql`, `hive`, `clickhouse`, `sqlite`, `netezza` |
-| Source-Only Expression Frontends | Source Only | `expr` | 7 | `datastage`, `m_query`, `atl`, `informatica`, `ssis`, `dax`, `abap` |
+| Source-Only Expression Frontends | Source Only | `expr` (`stmt` for `m_query`, `abap`) | 7 | `datastage`, `m_query`, `atl`, `informatica`, `ssis`, `dax`, `abap` |
 
 ## Benchmarks vs `sqlglot`
 

@@ -338,6 +338,9 @@ priv fn parse_select_core(
         return .None
     }
     state.cursor += 1
+    if state.spec.kind == .SapOpenSql {
+        return parse_sap_open_sql_select(mut state, mut store, source, tokens, start_tok, depth)
+    }
     let first_window_use = state.window_uses.len()
 
     let .Some((distinct, top_limit)) = parse_select_header(mut state, mut store, source, tokens, depth) else { return .None }
@@ -423,6 +426,9 @@ priv fn parse_trailing_sort_limit(
     input: bloodglot.ir.RelId,
     depth: u32,
 ) -> Option<bloodglot.ir.RelId> {
+    if state.spec.kind == .SapOpenSql {
+        return parse_sap_trailing_clauses(mut state, mut store, source, tokens, start_pos, input, depth)
+    }
     let first_window_use = state.window_uses.len()
     let sort_keys: Vec<bloodglot.ir.SortKey> = []
     if token_is_keyword(source, peek(state, tokens), "ORDER") {
@@ -452,6 +458,9 @@ priv fn parse_trailing_sort_limit(
         let .Some(off) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
         offset_expr = off
         if token_is_keyword(source, peek(state, tokens), "ROWS") || token_is_keyword(source, peek(state, tokens), "ROW") { state.cursor += 1 }
+    }
+    if state.spec.kind == .Snowflake && !offset_expr.is_none() && store.expr_at(limit_expr) is .Some(.NullLit) {
+        limit_expr = bloodglot.ir.EXPR_NONE
     }
     if token_is_keyword(source, peek(state, tokens), "FETCH") {
         let .Some(lim) = parse_fetch_clause(mut state, mut store, source, tokens, depth) else { return .None }
@@ -624,7 +633,12 @@ priv fn parse_with_cte_query(
     let ctes: Vec<bloodglot.ir.CteDef> = []
     loop {
         if !charge_step(mut state, tokens) { return .None }
-        let .Some((cte_name, cte_quoted, _)) = parse_name(mut state, mut store, source, tokens, .Relation) else {
+        let cte_parsed: Option<(bloodglot.ir.SymId, bool, bloodglot.ir.Span)> = if starts_sap_cte_name(state, tokens) {
+            .Some(parse_sap_cte_name(mut state, mut store, source, tokens))
+        } else {
+            parse_name(mut state, mut store, source, tokens, .Relation)
+        }
+        let .Some((cte_name, cte_quoted, _)) = cte_parsed else {
             fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected CTE name")
             return .None
         }

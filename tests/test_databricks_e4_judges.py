@@ -19,6 +19,7 @@ from record_databricks_e4 import (
     _digest,
     _find_failed_query,
     _split_struct_types,
+    _stub_query,
 )
 from test_corpus_truth_vectors import (
     VECTORS,
@@ -45,15 +46,15 @@ VECTORS_BY_ID = {vector["id"]: vector for vector in VECTORS}
 ENGINE_VERSION = "2026.49"
 MAXIMUM_RECORDED_STATEMENTS = 60
 MINIMUM_CURRENT_SHARE = 0.75
+MINIMUM_RUN_VECTORS = 269
 MINIMUM_DUCKDB_PROBES = 80
 MINIMUM_DATABRICKS_PROBES = 81
+MINIMUM_EXTRACTED_RECORDS = 4226
 PRIVATE_TEXT_PATTERN = re.compile(
     r"dapi[0-9a-f]|azuredatabricks|cloud\.databricks|warehouse_id|statement_id|Bearer|@\w+\.com"
 )
 KNOWN_VECTOR_DEFECTS: dict[str, str] = {}
 KNOWN_DUCKDB_DEFECTS: dict[str, str] = {}
-RECORDED_REPLACED_VECTORS = frozenset({"snowflake_varchar_cast_truncates"})
-UNRECORDED_NEW_VECTORS = frozenset({"snowflake_listagg_only_null_is_empty"})
 REJECTED_COMPILED_FORMS = {
     "dotted_text_to_timestamp": ("atl", "cast('2024.01.01', 'datetime')"),
     "integer_case_condition": ("mysql", "CASE WHEN 1 THEN 1 ELSE 0 END"),
@@ -286,6 +287,29 @@ def test_recorder_finds_the_query_of_an_error_line() -> None:
     assert lines == {1: None, 2: 0, 3: 1, 4: 1, 5: None}
 
 
+def test_recorder_stub_query_merges_home_columns_and_groups_aggregates() -> None:
+    """Checks stub table deduplication, aggregate grouping and type propagation."""
+    merged = _stub_query(
+        "CASE WHEN `Country Region`.`Country/Region` = 'x' THEN 'y' ELSE TRIM(`Country/Region`) END",
+        False,
+    )
+    assert "`stub_source`" not in merged
+    assert "FROM `Country Region`" in merged
+
+    grouped = _stub_query(
+        "COALESCE(`Date Ref`.Date <= MAX(`G/L Entries`.`Posting Date`), FALSE)",
+        False,
+    )
+    assert grouped.endswith("GROUP BY `Date Ref`.`Date`")
+
+    typed = _stub_query(
+        "CASE WHEN COUNT(Parameter.`Order`) = 1 THEN MIN(Parameter.`Order`) ELSE 0 END + YEAR(Calendar.Date)",
+        False,
+    )
+    assert "CAST(NULL AS DECIMAL(18, 4)) AS `Order`" in typed
+    assert "CAST(NULL AS TIMESTAMP) AS `Date`" in typed
+
+
 def test_snapshot_describes_the_engine_and_holds_no_private_text() -> None:
     """Checks the engine version, the call budget, the control and the privacy."""
     engine = SNAPSHOT["engine"]
@@ -299,10 +323,9 @@ def test_snapshot_describes_the_engine_and_holds_no_private_text() -> None:
 def test_snapshot_covers_every_runnable_vector() -> None:
     """Checks that each vector was run or skipped and that defects are named."""
     skipped = SNAPSHOT["vectors"]["skipped"]
-    assert ({*VECTOR_RESULTS, *skipped} - RECORDED_REPLACED_VECTORS) == (
-        set(VECTORS_BY_ID) - UNRECORDED_NEW_VECTORS
-    )
+    assert {*VECTOR_RESULTS, *skipped} == set(VECTORS_BY_ID)
     assert not VECTOR_RESULTS.keys() & skipped.keys()
+    assert len(VECTOR_RESULTS) >= MINIMUM_RUN_VECTORS
 
     failed = {
         key
@@ -314,11 +337,7 @@ def test_snapshot_covers_every_runnable_vector() -> None:
 
 @pytest.mark.parametrize(
     "key",
-    [
-        key
-        for key in VECTOR_RESULTS
-        if key not in KNOWN_VECTOR_DEFECTS and key not in RECORDED_REPLACED_VECTORS
-    ],
+    [key for key in VECTOR_RESULTS if key not in KNOWN_VECTOR_DEFECTS],
 )
 def test_live_rows_match_vendor_rows(
     key: str, compiled_vectors: dict[str, CompiledVector]
@@ -359,17 +378,12 @@ def test_most_vector_evidence_is_current(
     Args:
         compiled_vectors: Databricks batch-eval responses keyed by vector id.
     """
-    active_results = {
-        key: result
-        for key, result in VECTOR_RESULTS.items()
-        if key not in RECORDED_REPLACED_VECTORS
-    }
     current = [
         key
-        for key, result in active_results.items()
+        for key, result in VECTOR_RESULTS.items()
         if compiled_vectors[key]["sql"] == result["sql"]
     ]
-    assert len(current) >= MINIMUM_CURRENT_SHARE * len(active_results)
+    assert len(current) >= MINIMUM_CURRENT_SHARE * len(VECTOR_RESULTS)
 
 
 @pytest.mark.parametrize(
@@ -482,3 +496,9 @@ def test_extracted_records_passed_live_analysis(language: str) -> None:
     }
     current = emitted & set(plans["unique"])
     assert len(current) >= MINIMUM_CURRENT_SHARE * len(plans["unique"])
+
+
+def test_extracted_record_count_does_not_drop() -> None:
+    """Checks that the recorded run covered every compiled extracted record."""
+    plans = SNAPSHOT["extracted_plans"].values()
+    assert sum(plan["compiled"] for plan in plans) >= MINIMUM_EXTRACTED_RECORDS

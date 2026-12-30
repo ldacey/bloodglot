@@ -58,6 +58,7 @@ priv struct State {
     pub window_uses: Vec<WindowUse>
     pub window_costs: Map<u32, u64>
     pub lambda_names: std.SecureMap<str, u64>
+    pub sap_host_names: std.SecureMap<str, str>
 }
 
 /// Deferred named-window reference resolved once the enclosing SELECT's WINDOW clause is parsed.
@@ -165,6 +166,13 @@ priv fn can_be_implicit_alias(source: [u8], tok: Token, spec: bloodglot.dialect.
     if tok.kind == .QuotedIdent { return true }
     if tok.kind != .Ident || is_batch_separator(source, tok, spec) { return false }
     let upper = token_upper(source, tok)
+    if spec.kind == .SapOpenSql {
+        match upper {
+            "FIELDS" | "APPENDING" | "UP" | "BYPASSING" | "CLIENT" | "PACKAGE"
+            | "INDICATORS" | "EXTENDED" | "ASCENDING" | "DESCENDING" => { return false },
+            _ => {},
+        }
+    }
     !is_reserved_keyword(upper) || bloodglot.dialect.accepts_keyword_alias(spec.kind, upper)
 }
 
@@ -333,7 +341,7 @@ priv fn sync_to_stmt_boundary(mut state: State, source: [u8], tokens: Token.SoA)
     loop {
         let tok = peek(state, tokens)
         if tok.kind == .Eof { return tok.start }
-        if paren_depth == 0 && (tok.kind == .Semicolon || is_batch_separator(source, tok, state.spec)) {
+        if paren_depth == 0 && (tok.kind == .Semicolon || (state.spec.kind == .SapOpenSql && tok.kind == .Dot) || is_batch_separator(source, tok, state.spec)) {
             return tok.start
         }
         if tok.kind == .LParen {
@@ -397,6 +405,8 @@ priv fn parse_single_stmt(
     if drop_or_truncate_header_at(state, source, tokens) is .Some(header) {
         return parse_drop_or_truncate(mut state, mut store, source, tokens, header)
     }
+    let .Some(sap_ins) = parse_sap_insert_stmt(mut state, mut store, source, tokens) else { return .None }
+    if sap_ins is .Some(stmt_id) { return .Some(stmt_id) }
     if insert_header_at(state, source, tokens) is .Some(header) {
         return parse_insert_query(mut state, mut store, source, tokens, header)
     }
@@ -499,7 +509,7 @@ priv fn parse_stmt_sequence(
     mut stmts: Vec<bloodglot.ir.StmtId>,
 ) {
     loop {
-        while peek(state, tokens).kind == .Semicolon || is_batch_separator(source, peek(state, tokens), spec) {
+        while peek(state, tokens).kind == .Semicolon || (spec.kind == .SapOpenSql && peek(state, tokens).kind == .Dot) || is_batch_separator(source, peek(state, tokens), spec) {
             state.cursor += 1
         }
         let start_tok = peek(state, tokens)
@@ -512,7 +522,7 @@ priv fn parse_stmt_sequence(
 
         if parse_single_stmt(mut state, mut store, source, tokens) is .Some(stmt_id) {
             let sep = peek(state, tokens)
-            if sep.kind == .Semicolon || is_batch_separator(source, sep, spec) {
+            if sep.kind == .Semicolon || (spec.kind == .SapOpenSql && sep.kind == .Dot) || is_batch_separator(source, sep, spec) {
                 stmts.push(stmt_id)
                 state.cursor += 1
                 continue
@@ -543,7 +553,7 @@ priv fn parse_stmt_sequence(
 
         if hit_budget_limit(state.diagnostics, diag_before) { break }
         let sep = peek(state, tokens)
-        if sep.kind == .Semicolon || is_batch_separator(source, sep, spec) {
+        if sep.kind == .Semicolon || (spec.kind == .SapOpenSql && sep.kind == .Dot) || is_batch_separator(source, sep, spec) {
             state.cursor += 1
         }
     }
@@ -587,6 +597,7 @@ pub fn parse(
         window_uses: []
         window_costs: Map.new()
         lambda_names: std.SecureMap.with_key(store.sip_key())
+        sap_host_names: std.SecureMap.with_key(store.sip_key())
     }
 
     let stmts: Vec<bloodglot.ir.StmtId> = []

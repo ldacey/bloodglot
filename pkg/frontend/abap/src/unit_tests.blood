@@ -1,0 +1,325 @@
+namespace bloodglot.frontend.abap
+
+priv fn analyze_text(text: str) -> UnitResult {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    analyze_unit(text, Options.default(), mut store)
+}
+
+priv fn classes_of(text: str) -> Vec<StmtClass> {
+    let res: UnitResult = analyze_text(text)
+    assert res.diagnostics.is_empty()
+    let out: Vec<StmtClass> = []
+    for stmt in res.stmts { out.push(stmt.class) }
+    out
+}
+
+priv fn class_names_of(text: str) -> Vec<str> {
+    let res: UnitResult = analyze_text(text)
+    assert res.diagnostics.is_empty()
+    let out: Vec<str> = []
+    for stmt in res.stmts { out.push(StmtClass.as_str(stmt.class)) }
+    out
+}
+
+test "unit lexer handles real world ABAP tokens, comments, pragmas, and gluing" {
+    let source: str = "* full line comment\nDATA: /ns/val TYPE string ##NEEDED,\n  %cid TYPE string, $$self TYPE i, !formal TYPE i.\n\" inline \"#EC NEEDED\nFIELD-SYMBOLS <ls_row> TYPE any.\n<ls_row>->* ?= lo_obj->run( a = itab[ 1 ]-col && `bk``t` && 'it''s' && |t{ a }| ).\nlo_obj->call_it( x = &1 + a ** 2 ).\nSELECT a~col FROM /ns/tab AS a WHERE a~col <> ? INTO TABLE @DATA(lt_out) ##CI_NOWHERE.\n.\n##NO_TEXT.\n"
+    let res: UnitResult = analyze_text(source)
+    assert res.diagnostics.is_empty()
+    assert res.lex_steps > 0 && res.parse_steps > 0
+
+    let classes: Vec<StmtClass> = []
+    for stmt in res.stmts { classes.push(stmt.class) }
+    assert classes == [
+        .Data, .Data, .Data, .Data,
+        .FieldSymbol,
+        .Move,
+        .Call,
+        .Select,
+        .Empty,
+        .Empty,
+    ]
+    assert res.stmts[0].target == "/ns/val"
+    assert res.stmts[1].target == "%cid"
+    assert res.stmts[2].target == "$$self"
+    assert res.stmts[3].target == "!formal"
+    assert res.stmts[4].target == "<ls_row>"
+    assert res.stmts[7].target == "/ns/tab"
+    assert res.stmts[7].sql_text == "SELECT a~col FROM /ns/tab AS a WHERE a~col <> ? INTO TABLE @DATA(lt_out)"
+
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let toks: Vec<UnitTok> = []
+    let steps: u64 = 0
+    let glue_src: str = "f( x ) ( y ) it[ 1 ] [ 2 ] a-b a - b o->m o -> m @v @ v."
+    let r = lex_unit_statement(glue_src, 0, 256, mut store, mut toks, mut steps)
+    assert r.is_ok()
+    assert toks[1].kind == .LParen && toks[1].glued_left && !toks[1].glued_right
+    assert toks[4].kind == .LParen && !toks[4].glued_left && !toks[4].glued_right
+    assert toks[8].kind == .LBracket && toks[8].glued_left && !toks[8].glued_right
+    assert toks[11].kind == .LBracket && !toks[11].glued_left && !toks[11].glued_right
+    assert toks[15].kind == .Minus && toks[15].glued_left && toks[15].glued_right
+    assert toks[18].kind == .Minus && !toks[18].glued_left && !toks[18].glued_right
+    assert toks[21].kind == .InstanceArrow && toks[21].glued_left && toks[21].glued_right
+    assert toks[24].kind == .InstanceArrow && !toks[24].glued_left && !toks[24].glued_right
+    assert toks[26].kind == .At && !toks[26].glued_left && toks[26].glued_right
+    assert toks[28].kind == .At && !toks[28].glued_left && !toks[28].glued_right
+}
+
+test "unit colon chain splitter preserves spans and respects nested delimiters and templates" {
+    let source: str = "DATA: lv_a TYPE i, lv_b TYPE string.\nCLEAR: lv_a, lv_b.\nTYPES: BEGIN OF ty_s, f1 TYPE i, f2 TYPE c, END OF ty_s.\nCONSTANTS: BEGIN OF c_s, k TYPE c VALUE 'a:b,c.', END OF c_s.\nWRITE: |a.b:c,{ foo( x = 1, y = 2 ) }|, `x.y,z`.\n"
+    let res: UnitResult = analyze_text(source)
+    assert res.diagnostics.is_empty()
+    assert classes_of(source) == [
+        .Data, .Data,
+        .Clear, .Clear,
+        .TypeBegin, .Type, .Type, .TypeEnd,
+        .ConstantBegin, .Constant, .ConstantEnd,
+        .Write, .Write,
+    ]
+    assert res.stmts[0].target == "lv_a" && res.stmts[1].target == "lv_b"
+    assert res.stmts[4].target == "ty_s" && res.stmts[7].target == "ty_s"
+    assert res.stmts[8].target == "c_s" && res.stmts[10].target == "c_s"
+
+    for stmt in res.stmts {
+        assert stmt.span.start <= stmt.span.end && stmt.span.end.to_u64() <= source.len()
+    }
+    assert bloodglot.ir.slice_utf8(source, res.stmts[0].span.start.to_u64(), res.stmts[0].span.end.to_u64()) == "DATA: lv_a TYPE i,"
+    assert bloodglot.ir.slice_utf8(source, res.stmts[1].span.start.to_u64(), res.stmts[1].span.end.to_u64()) == "lv_b TYPE string."
+
+    let sql_chain: str = "SELECT SINGLE: name1 FROM kna1 INTO @lv_1 WHERE kunnr = '1', land1 FROM kna1 INTO @lv_2 WHERE kunnr = '2'."
+    let sql_res: UnitResult = analyze_text(sql_chain)
+    assert sql_res.diagnostics.is_empty() && sql_res.stmts.len() == 2
+    assert sql_res.stmts[0].class == .Select && sql_res.stmts[0].target == "kna1"
+    assert sql_res.stmts[0].sql_text == "SELECT SINGLE name1 FROM kna1 INTO @lv_1 WHERE kunnr = '1'"
+    assert sql_res.stmts[1].class == .Select && sql_res.stmts[1].target == "kna1"
+    assert sql_res.stmts[1].sql_text == "SELECT SINGLE land1 FROM kna1 INTO @lv_2 WHERE kunnr = '2'"
+}
+
+test "unit isolates EXEC SQL and AMDP bodies as NativeSQL without breaking splitting" {
+    let exec_src: str = "DATA lv_x TYPE i.\nEXEC SQL.\n  SELECT a.col1, b.col2 INTO :lv_x FROM \"RAW_SCHEMA\".raw_tab WHERE c = 'ENDEXEC.';\nENDEXEC.\nEXEC SQL PERFORMING cb_row.\n  SELECT col INTO :lv_x FROM vendor_tbl;\nENDEXEC.\nCLEAR lv_x.\n"
+    let exec_res: UnitResult = analyze_text(exec_src)
+    assert exec_res.diagnostics.is_empty()
+    assert classes_of(exec_src) == [.Data, .ExecSQL, .NativeSQL, .EndExec, .ExecSQL, .NativeSQL, .EndExec, .Clear]
+    let texts: Vec<str> = []
+    for stmt in exec_res.stmts {
+        texts.push(bloodglot.ir.slice_utf8(exec_src, stmt.span.start.to_u64(), stmt.span.end.to_u64()))
+    }
+    assert texts[1] == "EXEC SQL." && texts[3] == "ENDEXEC."
+    assert texts[2].trim().starts_with("SELECT a.col1") && texts[2].trim().ends_with("'ENDEXEC.';")
+    assert texts[4] == "EXEC SQL PERFORMING cb_row."
+    assert classes_of("EXEC SQL.\nENDEXEC.") == [.ExecSQL, .EndExec]
+
+    let amdp_src: str = "METHOD run_hdb BY DATABASE PROCEDURE FOR HDB LANGUAGE SQLSCRIPT OPTIONS READ-ONLY USING mara.\n  et_out = SELECT a.matnr FROM \"MARA\" AS a WHERE a.mandt = :iv_client;\nENDMETHOD.\nDATA lv_after TYPE i.\n"
+    let amdp_res: UnitResult = analyze_text(amdp_src)
+    assert amdp_res.diagnostics.is_empty()
+    assert classes_of(amdp_src) == [.MethodImplementation, .NativeSQL, .EndMethod, .Data]
+    assert amdp_res.stmts[0].target == "run_hdb"
+}
+
+test "unit disambiguates Select, SelectLoop, OpenCursor, With, and OpenSQL fail reasons" {
+    let src: str = "SELECT SINGLE name1 FROM kna1 INTO @lv_n WHERE kunnr = @lv_k.\nSELECT * FROM mara INTO TABLE @lt_m WHERE matnr = @lv_m.\nSELECT COUNT( * ) FROM reposrc WHERE progname = @lv_p.\nSELECT MAX( ver ) FROM dokhl INTO @lv_v.\nSELECT carrid, connid FROM sflight INTO @ls_f.\nENDSELECT.\nSELECT FROM ztab FIELDS * INTO TABLE @DATA(lt_p) PACKAGE SIZE 50.\nENDSELECT.\nSELECT carrid FROM sflight INTO @lv_c UNION SELECT carrid FROM scarr INTO @lv_c.\nENDSELECT.\nOPEN CURSOR WITH HOLD lv_cur FOR SELECT carrid, connid FROM sflight WHERE carrid = @lv_c.\nWITH +cte AS ( SELECT carrid FROM scarr ) SELECT * FROM +cte INTO TABLE @DATA(lt_w).\nWITH +cte AS ( SELECT carrid FROM scarr ) SELECT * FROM +cte INTO @DATA(ls_w).\nENDWITH.\n"
+    let res: UnitResult = analyze_text(src)
+    assert res.diagnostics.is_empty()
+    assert class_names_of(src) == [
+        "Select", "Select", "Select", "Select",
+        "SelectLoop", "EndSelect",
+        "SelectLoop", "EndSelect",
+        "SelectLoop", "EndSelect",
+        "OpenCursor",
+        "With",
+        "WithLoop", "EndWith",
+    ]
+    assert res.stmts[0].target == "kna1" && res.stmts[0].fail_reason == .None
+    assert res.stmts[4].target == "sflight" && res.stmts[4].fail_reason == .None
+    assert res.stmts[10].target == "sflight" && res.stmts[10].fail_reason == .None
+    assert res.stmts[10].sql_text == "SELECT carrid, connid FROM sflight WHERE carrid = @lv_c"
+    assert res.stmts[11].target == "+cte" && res.stmts[11].fail_reason == .None
+    assert StmtClass.is_opensql(.Select) && StmtClass.is_opensql(.SelectLoop) && StmtClass.is_opensql(.OpenCursor)
+    assert StmtClass.is_opensql(.With) && StmtClass.is_opensql(.WithLoop)
+    assert !StmtClass.is_opensql(.EndSelect) && !StmtClass.is_opensql(.EndWith)
+
+    let fae: UnitResult = analyze_text("SELECT matnr FROM mara INTO TABLE @lt_m FOR ALL ENTRIES IN @lt_k WHERE matnr = @lt_k-matnr.")
+    assert fae.stmts.len() == 1 && fae.stmts[0].class == .Select && fae.stmts[0].fail_reason == .NeedsLookup
+
+    let dyn_from: UnitResult = analyze_text("SELECT * FROM (lv_tab) INTO TABLE @lt_m.")
+    assert dyn_from.stmts.len() == 1 && dyn_from.stmts[0].target == "" && dyn_from.stmts[0].fail_reason == .UnsupportedConstruct
+
+    let dyn_where: UnitResult = analyze_text("SELECT * FROM mara INTO TABLE @lt_m WHERE (lt_where).")
+    assert dyn_where.stmts.len() == 1 && dyn_where.stmts[0].target == "mara" && dyn_where.stmts[0].fail_reason == .UnsupportedConstruct
+
+    let static_paren_where: UnitResult = analyze_text("SELECT * FROM mara INTO TABLE @lt_m WHERE ( matnr = '1' OR matnr = '2' ).")
+    assert static_paren_where.stmts.len() == 1 && static_paren_where.stmts[0].fail_reason == .None
+
+    let tuple_where: UnitResult = analyze_text("SELECT id FROM ztab INTO TABLE @lt_m WHERE ( id, name ) IN ( ( 1, 'a' ), ( 2, 'b' ) ).")
+    assert tuple_where.stmts.len() == 1 && tuple_where.stmts[0].class == .Select && tuple_where.stmts[0].fail_reason == .None
+
+    let kw_calls: UnitResult = analyze_text("update( ).\ndelete( iv_package = 'Z' ).\nDELETE rt_tadir.\nreturn = 1.\ncheck( iv_ok = abap_true ).\n")
+    assert kw_calls.diagnostics.is_empty()
+    assert classes_of("update( ).\ndelete( iv_package = 'Z' ).\nDELETE rt_tadir.\nreturn = 1.\ncheck( iv_ok = abap_true ).\n") == [
+        .Call, .Call, .DeleteInternal, .Move, .Call,
+    ]
+}
+
+test "unit disambiguates Insert, Update, Modify, and Delete database versus internal forms" {
+    let src: str = "INSERT INTO ztab VALUES @ls_wa.\nINSERT ztab FROM @ls_wa.\nINSERT ztab FROM ( SELECT * FROM zsrc ).\nINSERT ls_wa INTO TABLE lt_tab.\nINSERT INITIAL LINE INTO lt_tab ASSIGNING <ls>.\nINSERT LINES OF lt_a INTO TABLE lt_b.\nINSERT TABLE lt_tab.\nINSERT REPORT lv_prog FROM lt_src.\nINSERT TEXTPOOL lv_prog FROM lt_tp LANGUAGE 'E'.\nUPDATE ztab SET col1 = 'X' WHERE key1 = @lv_k.\nUPDATE ztab FROM TABLE @lt_rows.\nUPDATE (lv_tab) SET col1 = 'X'.\nMODIFY ztab FROM TABLE @lt_rows.\nMODIFY ztab FROM ( SELECT * FROM zsrc ).\nMODIFY TABLE lt_tab FROM ls_wa.\nMODIFY lt_tab FROM ls_wa INDEX 1.\nMODIFY lt_tab FROM ls_wa TRANSPORTING col1 WHERE col2 = 'A'.\nMODIFY ls_wrap-tab FROM ls_wa.\nMODIFY ENTITIES OF z_bo IN LOCAL MODE ENTITY root UPDATE FIELDS ( f1 ) WITH lt_upd.\nMODIFY SCREEN.\nDELETE FROM ztab WHERE key1 = @lv_k.\nDELETE ztab FROM TABLE @lt_rows.\nDELETE ztab FROM @( VALUE #( k = 1 ) ).\nDELETE TABLE lt_tab FROM ls_wa.\nDELETE lt_tab INDEX 1.\nDELETE lt_tab WHERE col1 = 'X'.\nDELETE lt_tab FROM lv_idx + 1.\nDELETE lt_tab FROM 2 TO 5.\nDELETE ADJACENT DUPLICATES FROM lt_tab COMPARING key1.\nDELETE REPORT lv_prog.\nDELETE TEXTPOOL lv_prog LANGUAGE 'E'.\n"
+    let res: UnitResult = analyze_text(src)
+    assert res.diagnostics.is_empty()
+    assert class_names_of(src) == [
+        "InsertDatabase", "InsertDatabase", "InsertDatabase",
+        "InsertInternal", "InsertInternal", "InsertInternal", "InsertInternal",
+        "InsertReport", "InsertTextpool",
+        "UpdateDatabase", "UpdateDatabase", "UpdateDatabase",
+        "ModifyDatabase", "ModifyDatabase",
+        "ModifyInternal", "ModifyInternal", "ModifyInternal", "ModifyInternal",
+        "ModifyEntities", "ModifyScreen",
+        "DeleteDatabase", "DeleteDatabase", "DeleteDatabase",
+        "DeleteInternal", "DeleteInternal", "DeleteInternal", "DeleteInternal", "DeleteInternal", "DeleteInternal",
+        "DeleteReport", "DeleteTextpool",
+    ]
+
+    assert res.stmts[0].target == "ztab" && res.stmts[0].fail_reason == .None
+    assert res.stmts[1].target == "ztab" && res.stmts[1].fail_reason == .UnsupportedConstruct
+    assert res.stmts[2].target == "ztab" && res.stmts[2].fail_reason == .None
+    assert res.stmts[9].target == "ztab" && res.stmts[9].fail_reason == .None
+    assert res.stmts[10].target == "ztab" && res.stmts[10].fail_reason == .UnsupportedConstruct
+    assert res.stmts[11].target == "" && res.stmts[11].fail_reason == .UnsupportedConstruct
+    assert res.stmts[12].target == "ztab" && res.stmts[12].fail_reason == .UnsupportedConstruct
+    assert res.stmts[13].target == "ztab" && res.stmts[13].fail_reason == .None
+    assert res.stmts[20].target == "ztab" && res.stmts[20].fail_reason == .None
+    assert res.stmts[21].target == "ztab" && res.stmts[21].fail_reason == .UnsupportedConstruct
+    assert res.stmts[22].target == "ztab" && res.stmts[22].fail_reason == .UnsupportedConstruct
+
+    assert StmtClass.is_opensql(.InsertDatabase) && StmtClass.is_opensql(.UpdateDatabase)
+    assert StmtClass.is_opensql(.ModifyDatabase) && StmtClass.is_opensql(.DeleteDatabase)
+    assert !StmtClass.is_opensql(.InsertInternal) && !StmtClass.is_opensql(.ModifyInternal) && !StmtClass.is_opensql(.DeleteInternal)
+}
+
+test "unit classifies core structural, declaration, control-flow, and mutation statements" {
+    let src: str = "REPORT z_demo.\nPROGRAM z_prog.\nINCLUDE z_inc.\nTABLES mara.\nPARAMETERS p_bukrs TYPE bukrs.\nSELECT-OPTIONS s_matnr FOR mara-matnr.\nDEFINE mac_one.\nEND-OF-DEFINITION.\nINTERFACE zif_one PUBLIC.\n  METHODS do_it.\nENDINTERFACE.\nCLASS zcl_one DEFINITION PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES zif_one.\n    CLASS-METHODS factory.\n    DATA mv_a TYPE i.\n    DATA BEGIN OF ms_b.\n    DATA END OF ms_b.\n    TYPES ty_x TYPE i.\n    CONSTANTS c_one TYPE i VALUE 1.\n    STATICS sv_cnt TYPE i.\n  PROTECTED SECTION.\n  PRIVATE SECTION.\nENDCLASS.\nCLASS zcl_one IMPLEMENTATION.\n  METHOD do_it.\n    DATA(lv_x) = 1.\n    MOVE lv_x TO mv_a.\n    IF lv_x = 1.\n      CHECK lv_x > 0.\n    ELSEIF lv_x = 2.\n      EXIT.\n    ELSE.\n      CONTINUE.\n    ENDIF.\n    CASE lv_x.\n      WHEN 1.\n        RETURN.\n    ENDCASE.\n    LOOP AT lt_t INTO ls_w.\n    ENDLOOP.\n    DO 2 TIMES.\n    ENDDO.\n    WHILE lv_x < 5.\n    ENDWHILE.\n    TRY.\n      RAISE EXCEPTION TYPE cx_root.\n    CATCH cx_root.\n    CLEANUP.\n    ENDTRY.\n    CLEAR lv_x.\n    FREE lt_t.\n    REFRESH lt_t.\n    APPEND ls_w TO lt_t.\n    READ TABLE lt_t INTO ls_w INDEX 1.\n    SORT lt_t BY f1.\n    COLLECT ls_w INTO lt_t.\n    ASSIGN lv_x TO <fs>.\n    UNASSIGN <fs>.\n    CONDENSE lv_s.\n    SHIFT lv_s LEFT.\n    TRANSLATE lv_s TO UPPER CASE.\n    REPLACE 'a' IN lv_s WITH 'b'.\n    CONCATENATE 'a' 'b' INTO lv_s.\n    SPLIT lv_s AT ',' INTO lv_a lv_b.\n    FIND 'a' IN lv_s.\n    CREATE OBJECT lo_x.\n    CREATE DATA lr_x TYPE i.\n    CALL METHOD lo_x->run.\n    lo_x->run( ).\n    CALL FUNCTION 'Z_FUNC'.\n    PERFORM sub_one.\n    MESSAGE 'ok' TYPE 'I'.\n    ASSERT lv_x = 1.\n    WRITE lv_x.\n    COMMIT WORK.\n    COMMIT ENTITIES.\n    ROLLBACK WORK.\n    UNKNOWN_KW foo bar.\n  ENDMETHOD.\nENDCLASS.\nFORM sub_one.\nENDFORM.\nFUNCTION z_fm.\nENDFUNCTION.\n"
+    let expected: Vec<str> = [
+        "Report", "Program", "Include", "Tables", "Parameter", "SelectOption",
+        "Define", "EndOfDefinition",
+        "Interface", "MethodDef", "EndInterface",
+        "ClassDefinition", "Public", "InterfaceDef", "MethodDef",
+        "Data", "DataBegin", "DataEnd", "Type", "Constant", "Static",
+        "Protected", "Private", "EndClass",
+        "ClassImplementation", "MethodImplementation",
+        "Move", "Move",
+        "If", "Check", "ElseIf", "Exit", "Else", "Continue", "EndIf",
+        "Case", "When", "Return", "EndCase",
+        "Loop", "EndLoop", "Do", "EndDo", "While", "EndWhile",
+        "Try", "Raise", "Catch", "Cleanup", "EndTry",
+        "Clear", "Free", "Refresh", "Append", "ReadTable", "Sort", "Collect",
+        "Assign", "Unassign", "Condense", "Shift", "Translate", "Replace",
+        "Concatenate", "Split", "Find", "CreateObject", "CreateData",
+        "Call", "Call", "CallFunction", "Perform", "Message", "Assert",
+        "Write", "Commit", "CommitEntities", "Rollback", "Unknown",
+        "EndMethod", "EndClass",
+        "Form", "EndForm", "FunctionModule", "EndFunction",
+    ]
+    assert class_names_of(src) == expected
+
+    let res: UnitResult = analyze_text(src)
+    assert res.stmts[0].target == "z_demo"
+    assert res.stmts[4].target == "p_bukrs"
+    assert res.stmts[5].target == "s_matnr"
+    assert res.stmts[8].target == "zif_one"
+    assert res.stmts[11].target == "zcl_one"
+    assert res.stmts[70].target == "Z_FUNC"
+    assert res.stmts[71].target == "sub_one"
+}
+
+test "unit reports Move and Call only when the leading target chain is an assignment or a call" {
+    let keyword_src: str = "SUBMIT zrep WITH p_bukrs = '1000' AND RETURN.\nSUBMIT (lv_prog) WITH a = b-c AND RETURN.\nSUBMIT (sy-cprog).\nEXPORT lt = lt TO MEMORY ID 'Z'.\nIMPORT lt = lt FROM MEMORY ID 'Z'.\nWAIT UNTIL gv_done = abap_true.\nFORMAT COLOR = 5.\nRECEIVE RESULTS FROM FUNCTION 'F' IMPORTING a = b.\nGET TIME STAMP FIELD DATA(ts).\nSET ASSOCIATION x = y.\nINCLUDE TYPE ty_x.\nINCLUDE STRUCTURE ty_x.\n"
+    let unknown: Vec<StmtClass> = Vec.filled<StmtClass>(12, .Unknown)
+    assert classes_of(keyword_src) == unknown
+
+    let move_src: str = "a = b.\na-b = c.\na->b( )->c = d.\ncl=>a = d.\n<fs>-a = d.\n<fs>+1(2) = d.\na+1(2) = d.\na[ 1 ][ x = 2 ]-b = d.\nDATA(x) = d.\nFIELD-SYMBOL(<fs>) = d.\na ?= d.\na &&= 'x'.\na->* = d.\nNEW cl( )->a = d.\nCAST cl( x )->a = d.\nCOMPUTE a = b + 1.\nsubmit = 1.\nwait-time = 1.\n"
+    assert classes_of(move_src) == Vec.filled<StmtClass>(18, .Move)
+
+    let call_src: str = "a( ).\na->run( x = 1 ).\na( x = 1 )->b( y = 2 ).\ncl=>run( ).\n<fs>->run( ).\nNEW cl( )->run( ).\nCAST cl( x )->run( ).\nNEW cl( a = b ).\nwait( ).\n"
+    assert classes_of(call_src) == Vec.filled<StmtClass>(9, .Call)
+}
+
+test "unit fails closed on input limit, template depth, unterminated literals, and colon explosion" {
+    let over_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let over_opts: Options = Options { max_depth: 256, bindings: [], max_input_bytes: 4 }
+    let over: UnitResult = analyze_unit("DATA lv_x TYPE i.", over_opts, mut over_store)
+    assert over.stmts.is_empty() && over.diagnostics.len() == 1 && over.diagnostics[0].code == .LimitInput
+
+    let deep: str = ""
+    for _ in 0..20 { deep.push("|{ ") }
+    deep.push("x")
+    for _ in 0..20 { deep.push(" }|") }
+    let deep_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let deep_res: UnitResult = analyze_unit("DATA lv_s = $deep.", Options { max_depth: 8, bindings: [], max_input_bytes: bloodglot.ir.MAX_INPUT_BYTES }, mut deep_store)
+    assert deep_res.stmts.is_empty() && deep_res.diagnostics.len() == 1 && deep_res.diagnostics[0].code == .LimitDepth
+
+    for bad in ["DATA a = 'open", "DATA a = `open", "DATA a = |open", "DATA a = |{ a"] {
+        let res: UnitResult = analyze_text(bad)
+        assert res.stmts.is_empty() && res.diagnostics.len() == 1 && res.diagnostics[0].code == .LexUnterminated
+    }
+
+    let prefix: str = ""
+    let commas: str = ""
+    for _ in 0..300 {
+        prefix.push("a ")
+        commas.push("b, ")
+    }
+    let blown: UnitResult = analyze_text("$prefix: $commas c.")
+    assert blown.stmts.is_empty() && blown.diagnostics.len() == 1 && blown.diagnostics[0].code == .LimitSteps
+}
+
+test "unit scans Native SQL comments and reports one diagnostic for a missing terminator" {
+    let commented: str = "EXEC SQL.\n /* don't \"lock ENDEXEC. */ UPDATE t SET x = 1 -- it's fine\nENDEXEC.\nSELECT * FROM mara INTO TABLE @lt."
+    let commented_res: UnitResult = analyze_text(commented)
+    assert commented_res.diagnostics.is_empty()
+    let last: UnitStmt = commented_res.stmts[commented_res.stmts.len() - 1].clone()
+    assert last.class == .Select && last.target == "mara"
+
+    let amdp: str = "METHOD m BY DATABASE PROCEDURE FOR HDB LANGUAGE SQLSCRIPT.\n /* don't */ a = 1;\nENDMETHOD.\nCLEAR b."
+    assert classes_of(amdp) == [.MethodImplementation, .NativeSQL, .EndMethod, .Clear]
+
+    for bad in [
+        "CLEAR a.\nEXEC SQL.\n UPDATE t SET x = 1\nCLEAR b.",
+        "CLEAR a.\nEXEC SQL.\n /* open\nENDEXEC.\nCLEAR b.",
+        "CLEAR a.\nEXEC SQL.\n SELECT 'open\nENDEXEC.\nCLEAR b.",
+        "CLEAR a.\nMETHOD m BY DATABASE PROCEDURE FOR HDB LANGUAGE SQLSCRIPT.\n a = 1;\nCLEAR b.",
+    ] {
+        let res: UnitResult = analyze_text(bad)
+        assert res.stmts.is_empty() && res.diagnostics.len() == 1 && res.diagnostics[0].code == .LexUnterminated
+        assert res.diagnostics[0].span == bloodglot.ir.Span.new(9, bad.len().to_u32())
+    }
+}
+
+test "unit bounds the bytes that colon chain expansion copies" {
+    let wide: str = ""
+    let elements: str = ""
+    for _ in 0..4_096 { wide.push("xyzw") }
+    for _ in 0..2_000 { elements.push("a,") }
+
+    for source in ["SELECT '$wide' : $elements a.", "DATA $wide : $elements a.", "SELECT a FROM t WHERE b = '$wide' : $elements a."] {
+        let res: UnitResult = analyze_text(source)
+        assert res.stmts.is_empty() && res.diagnostics.len() == 1 && res.diagnostics[0].code == .LimitSteps
+    }
+
+    let short_chain: UnitResult = analyze_text("SELECT SINGLE a FROM t WHERE b = '$wide' AND c = : 1, 2, 3.")
+    assert short_chain.diagnostics.is_empty() && short_chain.stmts.len() == 3
+    assert short_chain.stmts[2].sql_text == "SELECT SINGLE a FROM t WHERE b = '$wide' AND c = 3"
+}
+
+test "verify property unit arbitrary bytes terminate within linear budget" {
+    verify.property(seed: 901, trials: 200, name: "abap_unit_arbitrary_bytes") { mut tape =>
+        let raw: Vec<u8> = tape.bytes(96)
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let out: UnitResult = analyze_unit(raw, Options.default(), mut store)
+        out.lex_steps <= raw.len() + 4 && out.parse_steps <= bloodglot.ir.frontend_step_budget(raw.len() / 2 + 1) + 4
+    }
+}
+
+test "fuzz abap unit analyzer terminates within linear budget" (_seed: u64, mut tape: std.Tape) {
+    let raw: Vec<u8> = tape.bytes(96)
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: UnitResult = analyze_unit(raw, Options.default(), mut store)
+    assert out.lex_steps <= raw.len() + 4
+    assert out.parse_steps <= bloodglot.ir.frontend_step_budget(raw.len() / 2 + 1) + 4
+}

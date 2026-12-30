@@ -43,7 +43,7 @@ CACHE_DIRECTORY = REPO_ROOT / ".cache" / "databricks_e4"
 STATEMENT_ENDPOINT = "/api/2.0/sql/statements"
 MAXIMUM_STATEMENTS = 60
 VECTORS_PER_STATEMENT = 90
-EXPRESSIONS_PER_STATEMENT = 150
+EXPRESSIONS_PER_STATEMENT = 250
 TPC_QUERIES_PER_STATEMENT = 22
 FINAL_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELED", "CLOSED"})
 PLAN_ERROR_MARKER = "Error occurred during query planning"
@@ -100,12 +100,46 @@ NUMBER_OPERATIONS = (
     exp.Sum,
 )
 TIMESTAMP_OPERATIONS = (
+    exp.Date,
     exp.DateAdd,
     exp.DateDiff,
+    exp.Day,
+    exp.DayOfMonth,
+    exp.DayOfWeek,
+    exp.DayOfYear,
     exp.Extract,
+    exp.Hour,
     exp.LastDay,
+    exp.Minute,
+    exp.Month,
+    exp.Quarter,
+    exp.Second,
     exp.TimeToStr,
     exp.TimestampTrunc,
+    exp.TsOrDsAdd,
+    exp.TsOrDsDiff,
+    exp.TsOrDsToDate,
+    exp.Week,
+    exp.WeekOfYear,
+    exp.Year,
+)
+NUMERIC_RESULT_EXPRESSIONS = (
+    *NUMBER_OPERATIONS,
+    exp.Count,
+    exp.Day,
+    exp.DayOfMonth,
+    exp.DayOfWeek,
+    exp.DayOfYear,
+    exp.Extract,
+    exp.Hour,
+    exp.Length,
+    exp.Minute,
+    exp.Month,
+    exp.Quarter,
+    exp.Second,
+    exp.Week,
+    exp.WeekOfYear,
+    exp.Year,
 )
 
 ENGINE_PROBES = {
@@ -799,19 +833,79 @@ def _quote_name(name: str) -> str:
     return "`" + name.replace("`", "``") + "`"
 
 
-def _infer_column_type(column: exp.Column) -> str:
+def _is_numeric_expression(
+    expression: exp.Expr | None, stubs: StubColumns | None
+) -> bool:
+    """Reports whether an expression node implies a numeric result type.
+
+    Args:
+        expression: Parsed SQL expression node.
+        stubs: Collected stub tables and typed columns, when available.
+    """
+    node = expression
+    while isinstance(node, exp.Paren | exp.Distinct | exp.Min | exp.Max):
+        node = node.this
+
+    if node is None:
+        return False
+    if node.is_number or isinstance(node, NUMERIC_RESULT_EXPRESSIONS):
+        return True
+    if stubs is None or not isinstance(node, exp.Column):
+        return False
+
+    column_key = node.name.lower()
+    if node.table and node.table in stubs.tables:
+        return stubs.tables[node.table].get(column_key, ("", "STRING"))[1] == NUMBER_TYPE
+    return any(
+        columns.get(column_key, ("", "STRING"))[1] == NUMBER_TYPE
+        for columns in stubs.tables.values()
+    )
+
+
+def _infer_column_type(
+    column: exp.Column, stubs: StubColumns | None = None
+) -> str:
     """Infers a column type from the closest operation that uses the column.
 
     Args:
-        column: Column node of a parsed Databricks expression.
+        column: Column node of a parsed expression.
+        stubs: Collected stub tables and typed columns, when available.
     """
     node: exp.Expr = column
     parent = node.parent
-    while isinstance(parent, exp.Paren | exp.Coalesce | exp.Distinct):
-        siblings = [child for child in parent.iter_expressions() if child is not node]
-        if any(sibling.is_number for sibling in siblings):
-            return NUMBER_TYPE
-        node, parent = parent, parent.parent
+    while True:
+        if isinstance(
+            parent, exp.Paren | exp.Coalesce | exp.Distinct | exp.Min | exp.Max
+        ):
+            siblings = [
+                child for child in parent.iter_expressions() if child is not node
+            ]
+            if any(_is_numeric_expression(sibling, stubs) for sibling in siblings):
+                return NUMBER_TYPE
+            node, parent = parent, parent.parent
+            continue
+        if isinstance(parent, exp.If) and parent.this is not node:
+            false_branch = parent.args.get("false")
+            if (
+                isinstance(false_branch, exp.Expr)
+                and false_branch is not node
+                and _is_numeric_expression(false_branch, stubs)
+            ):
+                return NUMBER_TYPE
+            node, parent = parent, parent.parent
+            continue
+        if isinstance(parent, exp.Case) and parent.this is not node:
+            branches = [
+                if_clause.args.get("true") for if_clause in parent.args.get("ifs", [])
+            ] + [parent.args.get("default")]
+            if any(
+                isinstance(branch, exp.Expr) and _is_numeric_expression(branch, stubs)
+                for branch in branches
+            ):
+                return NUMBER_TYPE
+            node, parent = parent, parent.parent
+            continue
+        break
 
     if isinstance(parent, NUMBER_OPERATIONS):
         return NUMBER_TYPE
@@ -822,7 +916,7 @@ def _infer_column_type(column: exp.Column) -> str:
     if isinstance(parent, exp.If) and parent.this is node:
         return "BOOLEAN"
     if isinstance(parent, exp.Predicate) and any(
-        sibling is not node and sibling.is_number
+        sibling is not node and _is_numeric_expression(sibling, stubs)
         for sibling in parent.iter_expressions()
     ):
         return NUMBER_TYPE
@@ -833,7 +927,7 @@ def _collect_stub_columns(tree: exp.Expr, is_statement: bool) -> StubColumns:
     """Collects the tables and columns that a compiled text reads.
 
     Args:
-        tree: Parsed Databricks text.
+        tree: Parsed SQL text.
         is_statement: True when the text names its own tables.
     """
     stubs = StubColumns()
@@ -842,34 +936,84 @@ def _collect_stub_columns(tree: exp.Expr, is_statement: bool) -> StubColumns:
         if table.name.lower() not in common_names:
             stubs.tables.setdefault(table.name, {})
 
-    for column in tree.find_all(exp.Column):
-        type_name = _infer_column_type(column)
-        if not is_statement:
-            stubs.add(column.table or "stub_source", column.name, type_name)
-            continue
+    columns = list(tree.find_all(exp.Column))
+    if not is_statement:
+        for _ in range(2):
+            for column in columns:
+                if column.table:
+                    stubs.add(
+                        column.table, column.name, _infer_column_type(column, stubs)
+                    )
+            for column in columns:
+                if not column.table:
+                    matching_tables = [
+                        table_name
+                        for table_name, table_columns in stubs.tables.items()
+                        if table_name != "stub_source"
+                        and column.name.lower() in table_columns
+                    ]
+                    target_table = (
+                        matching_tables[0]
+                        if len(matching_tables) == 1
+                        else "stub_source"
+                    )
+                    stubs.add(
+                        target_table, column.name, _infer_column_type(column, stubs)
+                    )
+        return stubs
 
-        select = column.find_ancestor(exp.Select)
-        while select is not None:
-            tables = {
-                table.alias_or_name.lower(): table.name
-                for table in select.find_all(exp.Table)
-                if table.find_ancestor(exp.Select) is select
-                and table.name.lower() not in common_names
-            }
-            if not column.table and tables:
-                stubs.add(next(iter(tables.values())), column.name, type_name)
-                break
-            if column.table.lower() in tables:
-                stubs.add(tables[column.table.lower()], column.name, type_name)
-                break
-            select = select.find_ancestor(exp.Select)
+    for _ in range(2):
+        for column in columns:
+            type_name = _infer_column_type(column, stubs)
+            select = column.find_ancestor(exp.Select)
+            while select is not None:
+                tables = {
+                    table.alias_or_name.lower(): table.name
+                    for table in select.find_all(exp.Table)
+                    if table.find_ancestor(exp.Select) is select
+                    and table.name.lower() not in common_names
+                }
+                if not column.table and tables:
+                    stubs.add(next(iter(tables.values())), column.name, type_name)
+                    break
+                if column.table.lower() in tables:
+                    stubs.add(tables[column.table.lower()], column.name, type_name)
+                    break
+                select = select.find_ancestor(exp.Select)
     return stubs
+
+
+def _unaggregated_group_columns(
+    tree: exp.Expr, quote_name: Callable[[str], str]
+) -> list[str]:
+    """Lists outer unaggregated column references when an expression aggregates.
+
+    Args:
+        tree: Parsed SQL expression tree.
+        quote_name: Dialect identifier quoting function.
+    """
+    has_outer_aggregate = any(
+        aggregate.find_ancestor(exp.Window) is None
+        and aggregate.find_ancestor(exp.Select) is None
+        for aggregate in tree.find_all(exp.AggFunc)
+    )
+    if not has_outer_aggregate:
+        return []
+
+    return list(
+        dict.fromkeys(
+            f"{quote_name(column.table)}.{quote_name(column.name)}"
+            if column.table
+            else quote_name(column.name)
+            for column in tree.find_all(exp.Column)
+            if column.find_ancestor(exp.AggFunc) is None
+            and column.find_ancestor(exp.Select) is None
+        )
+    )
 
 
 def _stub_query(compiled_sql: str, is_statement: bool) -> str:
     """Builds a query that type checks a compiled text over empty typed tables.
-
-    A column without a table next to an aggregate is a measure, so it is grouped.
 
     Args:
         compiled_sql: Databricks SQL that bloodglot emitted.
@@ -885,11 +1029,11 @@ def _stub_query(compiled_sql: str, is_statement: bool) -> str:
     sources = ", ".join(_quote_name(table) for table in stubs.tables)
     if not sources:
         return f"SELECT {sql} AS result_value"
+
     query = f"WITH {tables} SELECT {sql} AS result_value FROM {sources}"
-    measures = stubs.tables.get("stub_source", {})
-    if measures and tree.find(exp.AggFunc):
-        groups = ", ".join(_quote_name(name) for name, _ in measures.values())
-        return f"{query} GROUP BY {groups}"
+    group_columns = _unaggregated_group_columns(tree, _quote_name)
+    if group_columns:
+        return f"{query} GROUP BY {', '.join(group_columns)}"
     return query
 
 

@@ -1,0 +1,1347 @@
+/// Native ABAP OpenSQL 7.40+/7.50+ parsing helpers for host clauses, typed literals, and calls.
+namespace bloodglot.syntax
+
+/// Normalizes an ABAP host variable path (`<fs>-comp`, `obj->attr`, `cls=>const`) to a SQL parameter name.
+priv fn normalize_sap_param_name(raw: view str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    loop (idx: u64 = 0) {
+        if idx >= bytes.len() { break }
+        let b = bytes[idx]
+        if b == '<' || b == '>' {
+            continue(idx + 1)
+        }
+        if (b == '-' || b == '=') && idx + 1 < bytes.len() && bytes[idx + 1] == '>' {
+            out.push_byte('_')
+            continue(idx + 2)
+        }
+        if b == '-' {
+            out.push_byte('_')
+            continue(idx + 1)
+        }
+        out.push_byte(b)
+        continue(idx + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Advances past a balanced parenthesized group starting at `(` while charging parser steps.
+priv fn skip_sap_balanced_parens(mut state: State, tokens: Token.SoA) -> Option<u32> {
+    if peek(state, tokens).kind != .LParen { return .None }
+    state.cursor += 1
+    let paren_depth: u32 = 1
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let tok = peek(state, tokens)
+        if tok.kind == .Eof {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "unterminated '(' in ABAP host clause")
+            return .None
+        }
+        state.cursor += 1
+        if tok.kind == .LParen {
+            paren_depth += 1
+        } else if tok.kind == .RParen {
+            paren_depth -= 1
+            if paren_depth == 0 { return .Some(tok.start + tok.len) }
+        }
+    }
+}
+
+/// Advances past a balanced bracketed group starting at `[` while charging parser steps.
+priv fn skip_sap_balanced_brackets(mut state: State, tokens: Token.SoA) -> Option<u32> {
+    if peek(state, tokens).kind != .LBracket { return .None }
+    state.cursor += 1
+    let bracket_depth: u32 = 1
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let tok = peek(state, tokens)
+        if tok.kind == .Eof {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "unterminated '[' in ABAP CDS association path")
+            return .None
+        }
+        state.cursor += 1
+        if tok.kind == .LBracket {
+            bracket_depth += 1
+        } else if tok.kind == .RBracket {
+            bracket_depth -= 1
+            if bracket_depth == 0 { return .Some(tok.start + tok.len) }
+        }
+    }
+}
+
+/// Consumes an ABAP CDS association chain (`\_assoc[...]-field`) starting at `\`.
+priv fn skip_sap_cds_assoc_tail(mut state: State, tokens: Token.SoA) -> Option<u32> {
+    let end_pos = peek(state, tokens).start
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let tok = peek(state, tokens)
+        if tok.kind == .Backslash {
+            state.cursor += 1
+            let name = peek(state, tokens)
+            if name.kind == .Ident {
+                state.cursor += 1
+                end_pos = name.start + name.len
+            }
+            if peek(state, tokens).kind == .LBracket {
+                let .Some(br_end) = skip_sap_balanced_brackets(mut state, tokens) else { return .None }
+                end_pos = br_end
+            }
+            continue
+        }
+        if (tok.kind == .Minus || tok.kind == .Tilde) && peek_offset(state, tokens, 1).kind == .Ident {
+            let field = peek_offset(state, tokens, 1)
+            state.cursor += 2
+            end_pos = field.start + field.len
+            continue
+        }
+        break
+    }
+    .Some(end_pos)
+}
+
+/// Parses an ABAP CDS association expression, failing closed while preserving query lineage.
+priv fn parse_sap_cds_assoc_expr(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    tokens: Token.SoA,
+    start_tok: Token,
+) -> Option<bloodglot.ir.ExprId> {
+    let .Some(end_pos) = skip_sap_cds_assoc_tail(mut state, tokens) else { return .None }
+    let span = bloodglot.ir.Span.new(start_tok.start, end_pos)
+    state.diagnostics.push(bloodglot.ir.Diagnostic {
+        code: .UnsupportedConstruct
+        span
+        message: "ABAP CDS association path requires CDS view definition metadata"
+    })
+    .Some(store.push_expr(.NullLit, span))
+}
+
+/// Fails closed when a different host variable already uses the same SQL parameter name.
+priv fn check_sap_host_name(mut state: State, raw: view str, normalized: view str, span: bloodglot.ir.Span) {
+    let host_name = bloodglot.ir.ascii_upper(raw)
+    let parameter_name = bloodglot.ir.ascii_upper(normalized)
+    let known = state.sap_host_names.get_cloned_str(parameter_name) ?? host_name.clone()
+    if known != host_name {
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span
+            message: "ABAP host variables @$known and @$host_name share the SQL parameter name $normalized"
+        })
+        return
+    }
+    state.sap_host_names.insert(move parameter_name, move host_name)
+}
+
+/// Parses an ABAP `@` host variable or fails closed on `@(...)` host expressions while preserving lineage.
+priv fn parse_sap_param_expr(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    tok: Token,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if tok.len == 1 && peek_offset(state, tokens, 1).kind == .LParen {
+        state.cursor += 1
+        let .Some(end_pos) = skip_sap_balanced_parens(mut state, tokens) else { return .None }
+        let full_span = bloodglot.ir.Span.new(tok.start, end_pos)
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span: full_span
+            message: "ABAP host expression @(...) has no standalone SQL equivalent"
+        })
+        return .Some(store.push_expr(.NullLit, full_span))
+    }
+    state.cursor += 1
+    let s = tok.start.to_u64()
+    let e = s + tok.len.to_u64()
+    let raw = if tok.len > 1 && e <= source.len() {
+        std.text.from_utf8_slice(source[(s + 1)..e]) ?? ""
+    } else {
+        ""
+    }
+    if raw.ends_with("->*") {
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span
+            message: "ABAP pointer dereference host expression has no standalone SQL equivalent"
+        })
+        return .Some(store.push_expr(.NullLit, span))
+    }
+    let normalized = normalize_sap_param_name(raw)
+    check_sap_host_name(mut state, raw, normalized, span)
+    .Some(store.push_expr(.Param { name: store.interner.intern(normalized), style: .At }, span))
+}
+
+/// Reports whether the cursor begins an ABAP `+cte` identifier with no whitespace after `+`.
+priv fn starts_sap_cte_name(state: State, tokens: Token.SoA) -> bool {
+    if state.spec.kind != .SapOpenSql { return false }
+    let plus = peek(state, tokens)
+    let name = peek_offset(state, tokens, 1)
+    plus.kind == .Plus && name.kind == .Ident && name.start == plus.start + 1
+}
+
+/// Parses an ABAP `+cte` name and normalizes it to `_cte` for portable SQL emission.
+priv fn parse_sap_cte_name(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> (bloodglot.ir.SymId, bool, bloodglot.ir.Span) {
+    let plus = peek(state, tokens)
+    let ident = peek_offset(state, tokens, 1)
+    state.cursor += 2
+    let normalized = "_${token_text(source, ident)}"
+    let sym = store.interner.intern(normalized)
+    (sym, false, bloodglot.ir.Span.new(plus.start, ident.start + ident.len))
+}
+
+/// Reports whether the cursor begins an ABAP `/namespace/table` identifier such as `/bi0/pmaterial`.
+priv fn starts_sap_namespace_table(state: State, tokens: Token.SoA) -> bool {
+    if state.spec.kind != .SapOpenSql { return false }
+    let s1 = peek(state, tokens)
+    let ns = peek_offset(state, tokens, 1)
+    let s2 = peek_offset(state, tokens, 2)
+    let nm = peek_offset(state, tokens, 3)
+    s1.kind == .Slash
+        && ns.kind == .Ident
+        && ns.start == s1.start + 1
+        && s2.kind == .Slash
+        && s2.start == ns.start + ns.len
+        && nm.kind == .Ident
+        && nm.start == s2.start + 1
+}
+
+/// Parses an ABAP `/namespace/table` identifier as a quoted uppercase table symbol.
+priv fn parse_sap_namespace_table(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> (bloodglot.ir.SymId, bool, bloodglot.ir.Span) {
+    let s1 = peek(state, tokens)
+    let nm = peek_offset(state, tokens, 3)
+    state.cursor += 4
+    let start = s1.start.to_u64()
+    let end = (nm.start + nm.len).to_u64()
+    let text = if end <= source.len() { std.text.from_utf8_slice(source[start..end]) ?? "" } else { "" }
+    let sym = store.interner.intern(bloodglot.ir.ascii_upper(text))
+    (sym, true, bloodglot.ir.Span.new(s1.start, nm.start + nm.len))
+}
+
+/// Reports whether tok is immediately glued to a backtick literal in SAP OpenSQL.
+priv fn starts_sap_typed_literal(state: State, source: [u8], tokens: Token.SoA, tok: Token) -> bool {
+    if state.spec.kind != .SapOpenSql { return false }
+    let next = peek_offset(state, tokens, 1)
+    if next.kind != .String || next.start != tok.start + tok.len { return false }
+    let idx = next.start.to_u64()
+    idx < source.len() && source[idx] == '`'
+}
+
+/// Reports whether bytes has exact length expected_len and consists solely of ASCII decimal digits.
+priv fn is_exact_ascii_digits(bytes: [u8], expected_len: u64) -> bool {
+    if bytes.len() != expected_len { return false }
+    for b in bytes {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parses a signed integer literal value inside an ABAP `int1..int8` typed backtick literal.
+priv fn parse_sap_signed_int_lit(
+    mut store: bloodglot.ir.Store,
+    raw: view str,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    if bytes.is_empty() { return .None }
+    let neg = bytes[0] == '-'
+    let digit_start: u64 = if neg || bytes[0] == '+' { 1 } else { 0 }
+    if digit_start >= bytes.len() { return .None }
+    let .Some(value) = parse_int_bytes(bytes[digit_start..bytes.len()]) else { return .None }
+    let lit = store.push_expr(.IntLit { value }, span)
+    if neg {
+        return .Some(store.push_expr(.Unary { op: .Neg, operand: lit }, span))
+    }
+    .Some(lit)
+}
+
+/// Parses a signed decimal or floating-point value inside an ABAP numeric typed backtick literal.
+priv fn parse_sap_decimal_lit(
+    mut store: bloodglot.ir.Store,
+    raw: view str,
+    as_float: bool,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    if bytes.is_empty() { return .None }
+    let neg = bytes[0] == '-'
+    let start: u64 = if neg || bytes[0] == '+' { 1 } else { 0 }
+    if start >= bytes.len() { return .None }
+
+    let has_digit = false
+    let has_dot = false
+    let idx = start
+    while idx < bytes.len() {
+        let b = bytes[idx]
+        if b >= '0' && b <= '9' {
+            has_digit = true
+            idx += 1
+        } else if b == '.' && !has_dot {
+            has_dot = true
+            idx += 1
+        } else if b == 'e' || b == 'E' {
+            if !has_digit { return .None }
+            idx += 1
+            if idx < bytes.len() && (bytes[idx] == '+' || bytes[idx] == '-') { idx += 1 }
+            let exp_digits = false
+            while idx < bytes.len() && bytes[idx] >= '0' && bytes[idx] <= '9' {
+                exp_digits = true
+                idx += 1
+            }
+            if !exp_digits || idx != bytes.len() { return .None }
+            break
+        } else {
+            return .None
+        }
+    }
+    if !has_digit { return .None }
+
+    let digits = std.text.from_utf8_slice(bytes[start..bytes.len()]) ?? ""
+    let unsigned = if has_dot || digits.contains("e") || digits.contains("E") { digits } else { "$digits.0" }
+    let lit = store.push_expr(.DecimalLit { text: store.interner.intern(unsigned) }, span)
+    let signed = if neg { store.push_expr(.Unary { op: .Neg, operand: lit }, span) } else { lit }
+    if as_float {
+        let f64_tid = store.push_type(.Float64)
+        return .Some(store.push_expr(.Cast { expr: signed, target_type: f64_tid, try_cast: false }, span))
+    }
+    .Some(signed)
+}
+
+/// Normalizes an ABAP `utclong` timestamp string (`T` separator and `,` fractional separator) to ISO SQL form.
+priv fn format_sap_utclong(raw: view str) -> str {
+    let bytes: [u8] = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for idx in 0..bytes.len() {
+        let b = bytes[idx]
+        if idx == 10 && (b == 'T' || b == 't') {
+            out.push_byte(' ')
+        } else if b == ',' {
+            out.push_byte('.')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses an ABAP OpenSQL typed backtick literal such as `char\`EST\``, `int4\`-2\``, or `datn\`20240111\``.
+priv fn parse_sap_typed_literal(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    tok: Token,
+    upper: view str,
+) -> Option<bloodglot.ir.ExprId> {
+    let str_tok = peek_offset(state, tokens, 1)
+    state.cursor += 2
+    let raw_val = decode_string_literal(source, str_tok, state.spec)
+    let span = bloodglot.ir.Span.new(tok.start, str_tok.start + str_tok.len)
+
+    match upper {
+        "CHAR" | "NUMC" | "STRING" | "SSTRING" | "CLNT" | "LANG" | "UNIT" | "CUKY" | "DATS" | "TIMS" => {
+            let sym = store.interner.intern(raw_val)
+            .Some(store.push_expr(.StringLit { text: sym, national: false }, span))
+        },
+        "DATN" => {
+            let bytes: [u8] = raw_val.trim()
+            if !is_exact_ascii_digits(bytes, 8) {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .TypeUnsupported, span, message: "invalid ABAP datn typed literal" })
+                return .None
+            }
+            let out = std.bytes.Bytes.with_capacity(10)
+            out.push_bytes(bytes[0..4])
+            out.push_byte('-')
+            out.push_bytes(bytes[4..6])
+            out.push_byte('-')
+            out.push_bytes(bytes[6..8])
+            let sym = store.interner.intern(out.to_str() ?? "")
+            let lit = store.push_expr(.StringLit { text: sym, national: false }, span)
+            .Some(store.push_expr(.Cast { expr: lit, target_type: store.push_type(.Date), try_cast: false }, span))
+        },
+        "TIMN" => {
+            let bytes: [u8] = raw_val.trim()
+            if !is_exact_ascii_digits(bytes, 6) {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .TypeUnsupported, span, message: "invalid ABAP timn typed literal" })
+                return .None
+            }
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_bytes(bytes[0..2])
+            out.push_byte(':')
+            out.push_bytes(bytes[2..4])
+            out.push_byte(':')
+            out.push_bytes(bytes[4..6])
+            let sym = store.interner.intern(out.to_str() ?? "")
+            let lit = store.push_expr(.StringLit { text: sym, national: false }, span)
+            .Some(store.push_expr(.Cast { expr: lit, target_type: store.push_type(.Time), try_cast: false }, span))
+        },
+        "UTCLONG" => {
+            let normalized = format_sap_utclong(raw_val)
+            let sym = store.interner.intern(normalized)
+            let lit = store.push_expr(.StringLit { text: sym, national: false }, span)
+            .Some(store.push_expr(.Cast { expr: lit, target_type: store.push_type(.Timestamp), try_cast: false }, span))
+        },
+        "INT1" | "INT2" | "INT4" | "INT8" => {
+            let .Some(expr) = parse_sap_signed_int_lit(mut store, raw_val, span) else {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .TypeUnsupported, span, message: "invalid ABAP integer typed literal" })
+                return .None
+            }
+            .Some(expr)
+        },
+        "DEC" | "CURR" | "QUAN" | "DECFLOAT16" | "DECFLOAT34" | "D16N" | "D34N" => {
+            let .Some(expr) = parse_sap_decimal_lit(mut store, raw_val, false, span) else {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .TypeUnsupported, span, message: "invalid ABAP decimal typed literal" })
+                return .None
+            }
+            .Some(expr)
+        },
+        "FLTP" => {
+            let .Some(expr) = parse_sap_decimal_lit(mut store, raw_val, true, span) else {
+                state.diagnostics.push(bloodglot.ir.Diagnostic { code: .TypeUnsupported, span, message: "invalid ABAP fltp typed literal" })
+                return .None
+            }
+            .Some(expr)
+        },
+        "RAW" => {
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span
+                message: "ABAP raw binary typed literal has no portable SQL literal equivalent"
+            })
+            .Some(store.push_expr(.NullLit, span))
+        },
+        _ => {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .TypeUnsupported, span, message: "unsupported ABAP typed literal prefix: $upper" })
+            .None
+        },
+    }
+}
+
+/// Resolves SAP OpenSQL DDIC data type names used inside CAST(... AS type).
+priv fn resolve_sap_type_alias(
+    upper: view str,
+    arg1: Option<i64>,
+    arg2: Option<i64>,
+    is_max: bool,
+) -> Option<bloodglot.ir.DataType> {
+    if is_max { return .None }
+    match upper {
+        "FLTP" => if arg1 is .None && arg2 is .None { .Some(.Float64) } else { .None },
+        "DATS" => if arg1 is .None && arg2 is .None { .Some(.Char { len: 8 }) } else { .None },
+        "TIMS" => if arg1 is .None && arg2 is .None { .Some(.Char { len: 6 }) } else { .None },
+        "DATN" => if arg1 is .None && arg2 is .None { .Some(.Date) } else { .None },
+        "TIMN" => if arg1 is .None && arg2 is .None { .Some(.Time) } else { .None },
+        "UTCLONG" => if arg1 is .None && arg2 is .None { .Some(.Timestamp) } else { .None },
+        "CHAR" => if arg1 is .None && arg2 is .None { .Some(.Varchar { max_len: 0 }) } else { .None },
+        "SSTRING" | "CLNT" | "LANG" | "UNIT" | "CUKY" => {
+            if arg2 is .Some(_) { return .None }
+            if arg1 is .Some(n) {
+                if n < 1 || n > 1_000_000_000 { return .None }
+                return .Some(.Varchar { max_len: n.to_u32() })
+            }
+            .Some(.Varchar { max_len: 0 })
+        },
+        "CURR" | "QUAN" => {
+            let .Some(p) = arg1 else { return .None }
+            let s = arg2 ?? 0
+            if p < 1 || p > 38 || s < 0 || s > p { return .None }
+            .Some(.Decimal { precision: p.to_u8(), scale: s.to_u8() })
+        },
+        _ => .None,
+    }
+}
+
+/// Parses an ABAP OpenSQL `AVG(expr [AS dtype])` call with optional OVER postfix.
+priv fn parse_sap_avg_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let distinct = false
+    if token_is_keyword(source, peek(state, tokens), "DISTINCT") {
+        state.cursor += 1
+        distinct = true
+    }
+    let .Some(arg) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    let cast_type: Option<bloodglot.ir.TypeId> = .None
+    if token_is_keyword(source, peek(state, tokens), "AS") {
+        state.cursor += 1
+        let .Some(tid) = parse_data_type(mut state, mut store, source, tokens, depth) else { return .None }
+        cast_type = .Some(tid)
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing AVG")
+        return .None
+    }
+    state.cursor += 1
+    let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+    let avg_call = store.push_expr(.BuiltinCall { kind: .Avg, distinct, args: store.push_expr_list([arg]) }, span)
+    let .Some(post) = parse_call_postfixes(mut state, mut store, source, tokens, avg_call, .None, name_tok.start, depth) else { return .None }
+    if cast_type is .Some(target_type) {
+        let full_span = bloodglot.ir.Span.new(name_tok.start, peek(state, tokens).start)
+        return .Some(store.push_expr(.Cast { expr: post, target_type, try_cast: false }, full_span))
+    }
+    .Some(post)
+}
+
+/// Parses a comma-separated argument list for an ABAP OpenSQL builtin function.
+priv fn parse_sap_simple_args(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<(Vec<bloodglot.ir.ExprId>, Token)> {
+    let args: Vec<bloodglot.ir.ExprId> = []
+    if peek(state, tokens).kind != .RParen {
+        loop {
+            let .Some(arg) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            args.push(arg)
+            if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }
+        }
+    }
+    let close = peek(state, tokens)
+    if close.kind != .RParen {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing function call")
+        return .None
+    }
+    state.cursor += 1
+    .Some((args, close))
+}
+
+/// Returns the DatePart for an ABAP `extract_*` temporal function name.
+priv fn sap_extract_part(upper_name: view str) -> Option<bloodglot.ir.DatePart> {
+    match upper_name {
+        "EXTRACT_YEAR" => .Some(.Year),
+        "EXTRACT_MONTH" => .Some(.Month),
+        "EXTRACT_DAY" => .Some(.Day),
+        "EXTRACT_HOUR" => .Some(.Hour),
+        "EXTRACT_MINUTE" => .Some(.Minute),
+        "EXTRACT_SECOND" => .Some(.Second),
+        _ => .None,
+    }
+}
+
+/// Returns the unscaled integer and decimal scale of a signed literal with at most 38 digits.
+priv fn sap_literal_decimal(store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId) -> Option<(std.bigint.BigInt, u32)> {
+    let negated = store.expr_at(expr) is .Some(.Unary { op: .Neg, .. })
+    let literal = if store.expr_at(expr) is .Some(.Unary { op: .Neg, operand }) { operand } else { expr }
+    let text = match store.expr_at(literal) {
+        .Some(.IntLit { value }) => "$value",
+        .Some(.DecimalLit { text: sym }) => (store.interner.resolve(sym) ?? "").to_owned(),
+        _ => "",
+    }
+
+    let digits = text.replace(".", "")
+    if digits.is_empty() || digits.len() > 38 { return .None }
+    let scale = if text.contains(".") { digits.len() - (text.find(".") ?? 0) } else { 0 }
+    let unscaled = std.bigint.BigInt.parse(digits) catch { std.Malformed { .. } => { return .None } }
+    .Some((if negated { unscaled.neg() } else { unscaled }, scale.to_u32()))
+}
+
+/// Evaluates DIVISION on literal operands exactly, rounding half away from zero.
+priv fn fold_sap_division(mut store: bloodglot.ir.Store, args: Vec<bloodglot.ir.ExprId>, span: bloodglot.ir.Span) -> Option<bloodglot.ir.ExprId> {
+    let .Some((dividend, dividend_scale)) = sap_literal_decimal(store, args[0]) else { return .None }
+    let .Some((divisor, divisor_scale)) = sap_literal_decimal(store, args[1]) else { return .None }
+    let .Some(.IntLit { value: decimals }) = store.expr_at(args[2]) else { return .None }
+    if divisor.is_zero() || decimals < 0 || decimals > 38 { return .None }
+
+    let ten = std.bigint.BigInt.from_u64(10)
+    let numerator = dividend.abs().mul(ten.pow(divisor_scale + decimals.to_u32()))
+    let denominator = divisor.abs().mul(ten.pow(dividend_scale))
+    let half_up = numerator.add(numerator).add(denominator)
+    let rounded = half_up.div(denominator.add(denominator)) catch { std.DivByZero { .. } => { return .None } }
+    let digits = rounded.to_str()
+    if digits.len() > 38 { return .None }
+
+    let text = std.bytes.Bytes.new()
+    if !rounded.is_zero() && dividend.is_neg() != divisor.is_neg() { text.push_byte('-') }
+    let places = decimals.to_u64()
+    let padding = if digits.len() > places { 0 } else { places + 1 - digits.len() }
+    let padded = "${"0".repeat(padding)}$digits"
+    let whole_len = padded.len() - places
+    text.push_str(padded[0..whole_len])
+    if places > 0 {
+        text.push_byte('.')
+        text.push_str(padded[whole_len..padded.len()])
+    }
+    parse_sap_decimal_lit(mut store, text.to_str() ?? "", false, span)
+}
+
+/// Keeps an ABAP builtin without a portable equivalent as an unmapped call.
+priv fn push_sap_unmapped_call(
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    name_tok: Token,
+    args: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.ExprId {
+    let callee = store.interner.intern(token_text(source, name_tok))
+    store.push_dynamic_call(
+        bloodglot.ir.DynamicCallSpec {
+            catalog: bloodglot.ir.SYM_NONE, catalog_quoted: false
+            schema: bloodglot.ir.SYM_NONE, schema_quoted: false
+            callee, callee_quoted: false, distinct: false, args: store.push_expr_list(args)
+        },
+        span
+    )
+}
+
+/// Parses SAP OpenSQL-specific function forms (div, mod, concat_with_space, extract_*, AVG AS, STRING_AGG).
+priv fn parse_sap_open_sql_call(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    name_tok: Token,
+    upper_name: view str,
+    depth: u32,
+) -> Option<Option<bloodglot.ir.ExprId>> {
+    if upper_name == "AVG" {
+        return match parse_sap_avg_call(mut state, mut store, source, tokens, name_tok, depth) {
+            .Some(expr) => .Some(.Some(expr)),
+            .None => .None,
+        }
+    }
+    if upper_name == "STRING_AGG" {
+        let .Some(agg) = parse_string_agg_call(mut state, mut store, source, tokens, name_tok, false, depth) else { return .None }
+        if store.expr_at(agg) is .Some(.StringAgg { spec_idx }) {
+            if store.string_agg_at(spec_idx) is .Some(agg_spec) && agg_spec.order_by.len == 0 {
+                state.diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .UnsupportedConstruct
+                    span: store.expr_span_at(agg) ?? bloodglot.ir.Span.new(name_tok.start, name_tok.start + name_tok.len)
+                    message: "unordered STRING_AGG has implementation-defined row order across target dialects"
+                })
+            }
+        }
+        let .Some(post) = parse_call_postfixes(mut state, mut store, source, tokens, agg, .None, name_tok.start, depth) else { return .None }
+        return .Some(.Some(post))
+    }
+    if upper_name == "DIV" || upper_name == "MOD" {
+        let .Some((args, close)) = parse_sap_simple_args(mut state, mut store, source, tokens, depth) else { return .None }
+        let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+        if args.len() != 2 {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "$upper_name requires exactly two arguments" })
+            return .None
+        }
+        let op: bloodglot.ir.BinaryOp = if upper_name == "DIV" { .IntDiv } else { .Mod }
+        return .Some(.Some(store.push_expr(.Binary { op, left: args[0], right: args[1] }, span)))
+    }
+    if upper_name == "DIVISION" {
+        let .Some((args, close)) = parse_sap_simple_args(mut state, mut store, source, tokens, depth) else { return .None }
+        let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+        if args.len() != 3 {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "DIVISION requires exactly 3 arguments (dividend, divisor, decimals)" })
+            return .None
+        }
+        if fold_sap_division(mut store, args, span) is .Some(quotient) { return .Some(.Some(quotient)) }
+        return .Some(.Some(push_sap_unmapped_call(mut store, source, name_tok, args, span)))
+    }
+    if upper_name == "LOCATE" {
+        let .Some((args, close)) = parse_sap_simple_args(mut state, mut store, source, tokens, depth) else { return .None }
+        let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+        if args.len() == 2 {
+            return .Some(.Some(store.push_expr(.BuiltinCall { kind: .StrPosition, distinct: false, args: store.push_expr_list([args[0], args[1]]) }, span)))
+        }
+        return .Some(.Some(push_sap_unmapped_call(mut store, source, name_tok, args, span)))
+    }
+    if upper_name == "CONCAT_WITH_SPACE" {
+        let .Some((args, close)) = parse_sap_simple_args(mut state, mut store, source, tokens, depth) else { return .None }
+        let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+        if args.len() != 3 {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "CONCAT_WITH_SPACE requires 3 arguments" })
+            return .None
+        }
+        let .Some(.IntLit { value: space_count }) = store.expr_at(args[2]) else {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "CONCAT_WITH_SPACE requires a positive literal space count" })
+            return .None
+        }
+        if space_count < 1 || space_count > 64 {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "CONCAT_WITH_SPACE space count must be between 1 and 64" })
+            return .None
+        }
+        let spaces = std.bytes.Bytes.with_capacity(space_count.to_u64())
+        for _ in 0..space_count.to_u64() { spaces.push_byte(' ') }
+        let sep_lit = store.push_expr(.StringLit { text: store.interner.intern(spaces.to_str() ?? " "), national: false }, span)
+        return .Some(.Some(store.push_expr(.BuiltinCall { kind: .Concat, distinct: false, args: store.push_expr_list([args[0], sep_lit, args[1]]) }, span)))
+    }
+    if upper_name == "UTCL_CURRENT" {
+        let .Some((args, close)) = parse_sap_simple_args(mut state, mut store, source, tokens, depth) else { return .None }
+        let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+        if !args.is_empty() {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "$upper_name takes no arguments" })
+            return .None
+        }
+        return .Some(.Some(store.push_expr(.BuiltinCall { kind: .CurrentTimestamp, distinct: false, args: bloodglot.ir.LIST_EMPTY }, span)))
+    }
+    if sap_extract_part(upper_name) is .Some(part) {
+        let .Some((args, close)) = parse_sap_simple_args(mut state, mut store, source, tokens, depth) else { return .None }
+        let span = bloodglot.ir.Span.new(name_tok.start, close.start + close.len)
+        if args.len() != 1 {
+            state.diagnostics.push(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "$upper_name requires exactly one argument" })
+            return .None
+        }
+        let dp_id = store.push_expr(.DatePartLit { part }, span)
+        return .Some(.Some(store.push_expr(.BuiltinCall { kind: .Extract, distinct: false, args: store.push_expr_list([dp_id, args[0]]) }, span)))
+    }
+    .Some(.None)
+}
+
+/// Parses an explicit SAP OpenSQL `AS <alias>` name, allowing SQL keywords.
+priv fn parse_sap_projection_alias(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<(bloodglot.ir.SymId, bool)> {
+    let tok = peek(state, tokens)
+    match tok.kind {
+        .Ident => {
+            state.cursor += 1
+            .Some((store.interner.intern(token_text(source, tok)), false))
+        },
+        .QuotedIdent => {
+            state.cursor += 1
+            let sym = store.interner.intern(decode_quoted_ident(source, tok))
+            .Some((sym, true))
+        },
+        _ => {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected column alias after AS")
+            .None
+        },
+    }
+}
+
+/// Consumes one ABAP host destination variable (`@DATA(x)`, `@FINAL(x)`, `@var`, `@dref->*`, or bare ident).
+priv fn consume_sap_host_target(mut state: State, source: [u8], tokens: Token.SoA) -> bool {
+    let tok = peek(state, tokens)
+    if tok.kind == .ParamAt {
+        let upper = token_upper(source, tok)
+        state.cursor += 1
+        if (upper == "@DATA" || upper == "@FINAL") && peek(state, tokens).kind == .LParen {
+            return skip_sap_balanced_parens(mut state, tokens).is_some()
+        }
+        return true
+    }
+    if tok.kind == .Ident {
+        state.cursor += 1
+        loop {
+            let next = peek(state, tokens)
+            if next.kind == .Minus && peek_offset(state, tokens, 1).kind == .Ident {
+                state.cursor += 2
+                continue
+            }
+            if next.kind == .Arrow {
+                let after = peek_offset(state, tokens, 1)
+                if after.kind == .Star || after.kind == .Ident {
+                    state.cursor += 2
+                    continue
+                }
+            }
+            break
+        }
+        return true
+    }
+    fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ABAP host target after INTO/APPENDING")
+    false
+}
+
+/// Consumed ABAP INTO clause with its target count, which is 0 without a parenthesized list.
+@derive(Copy)
+priv struct SapIntoClause {
+    pub listed_targets: u64
+    pub span: bloodglot.ir.Span
+}
+
+/// Consumes an ABAP OpenSQL `INTO` or `APPENDING` host destination clause and optional INDICATORS.
+priv fn consume_sap_into_clause(mut state: State, source: [u8], tokens: Token.SoA) -> Option<SapIntoClause> {
+    let start = peek(state, tokens).start
+    let listed_targets: u64 = 0
+    state.cursor += 1
+    if token_is_keyword(source, peek(state, tokens), "CORRESPONDING")
+        && token_is_keyword(source, peek_offset(state, tokens, 1), "FIELDS")
+        && token_is_keyword(source, peek_offset(state, tokens, 2), "OF") {
+        state.cursor += 3
+    }
+    if token_is_keyword(source, peek(state, tokens), "TABLE") { state.cursor += 1 }
+    if token_is_keyword(source, peek(state, tokens), "NEW") { state.cursor += 1 }
+
+    if peek(state, tokens).kind == .LParen {
+        state.cursor += 1
+        loop {
+            if !charge_step(mut state, tokens) { return .None }
+            if !consume_sap_host_target(mut state, source, tokens) { return .None }
+            listed_targets += 1
+            if peek(state, tokens).kind == .Comma {
+                state.cursor += 1
+            } else {
+                break
+            }
+        }
+        if peek(state, tokens).kind != .RParen {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing INTO target list")
+            return .None
+        }
+        state.cursor += 1
+    } else if !consume_sap_host_target(mut state, source, tokens) {
+        return .None
+    }
+    let span = bloodglot.ir.Span.new(start, peek(state, tokens).start)
+
+    if token_is_keyword(source, peek(state, tokens), "INDICATORS") {
+        state.cursor += 1
+        if token_is_keyword(source, peek(state, tokens), "NOT") { state.cursor += 1 }
+        if token_is_keyword(source, peek(state, tokens), "NULL") { state.cursor += 1 }
+        if token_is_keyword(source, peek(state, tokens), "STRUCTURE") { state.cursor += 1 }
+        if peek(state, tokens).kind == .Ident { state.cursor += 1 }
+    }
+    if token_is_keyword(source, peek(state, tokens), "EXTENDED") && token_is_keyword(source, peek_offset(state, tokens, 1), "RESULT") {
+        state.cursor += 2
+        if !consume_sap_host_target(mut state, source, tokens) { return .None }
+    }
+    .Some(SapIntoClause { listed_targets, span })
+}
+
+/// Consumes an ABAP `UP TO <expr> ROWS` clause, lowering positive integer literals to LIMIT and failing closed on dynamic limits.
+priv fn parse_sap_up_to_rows(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bloodglot.ir.ExprId> {
+    let start_tok = peek(state, tokens)
+    state.cursor += 2
+    let .Some(count_expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+    if !token_is_keyword(source, peek(state, tokens), "ROWS") && !token_is_keyword(source, peek(state, tokens), "ROW") {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ROWS after UP TO expression")
+        return .None
+    }
+    let rows_tok = peek(state, tokens)
+    state.cursor += 1
+    match store.expr_at(count_expr) {
+        .Some(.IntLit { value }) => {
+            if value == 0 {
+                return .Some(bloodglot.ir.EXPR_NONE)
+            }
+            if value > 0 {
+                return .Some(count_expr)
+            }
+        },
+        _ => {},
+    }
+    state.diagnostics.push(bloodglot.ir.Diagnostic {
+        code: .UnsupportedConstruct
+        span: bloodglot.ir.Span.new(start_tok.start, rows_tok.start + rows_tok.len)
+        message: "ABAP dynamic UP TO ROWS cannot lower safely to SQL LIMIT because 0 means unlimited in ABAP"
+    })
+    .Some(bloodglot.ir.EXPR_NONE)
+}
+
+/// Consumes ABAP client-handling, BYPASSING BUFFER, FOR ALL ENTRIES, or PACKAGE SIZE modifiers if present.
+priv fn try_consume_sap_modifier(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<bool> {
+    let tok = peek(state, tokens)
+    if token_is_keyword(source, tok, "BYPASSING") && token_is_keyword(source, peek_offset(state, tokens, 1), "BUFFER") {
+        state.cursor += 2
+        return .Some(true)
+    }
+    if token_is_keyword(source, tok, "CLIENT") && token_is_keyword(source, peek_offset(state, tokens, 1), "SPECIFIED") {
+        let end_tok = peek_offset(state, tokens, 1)
+        state.cursor += 2
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span: bloodglot.ir.Span.new(tok.start, end_tok.start + end_tok.len)
+            message: "ABAP CLIENT SPECIFIED is not modeled as standalone SQL"
+        })
+        return .Some(true)
+    }
+    if token_is_keyword(source, tok, "USING") {
+        let next = peek_offset(state, tokens, 1)
+        if token_is_keyword(source, next, "CLIENT") {
+            state.cursor += 2
+            let .Some(_) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span: bloodglot.ir.Span.new(tok.start, peek(state, tokens).start)
+                message: "ABAP USING CLIENT is not modeled as standalone SQL"
+            })
+            return .Some(true)
+        }
+        if token_is_keyword(source, next, "ALL") && token_is_keyword(source, peek_offset(state, tokens, 2), "CLIENTS") {
+            let end_tok = peek_offset(state, tokens, 2)
+            state.cursor += 3
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span: bloodglot.ir.Span.new(tok.start, end_tok.start + end_tok.len)
+                message: "ABAP USING ALL CLIENTS is not modeled as standalone SQL"
+            })
+            return .Some(true)
+        }
+        if token_is_keyword(source, next, "CLIENTS") && token_is_keyword(source, peek_offset(state, tokens, 2), "IN") {
+            state.cursor += 3
+            let .Some(_) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span: bloodglot.ir.Span.new(tok.start, peek(state, tokens).start)
+                message: "ABAP USING CLIENTS IN is not modeled as standalone SQL"
+            })
+            return .Some(true)
+        }
+    }
+    if token_is_keyword(source, tok, "FOR")
+        && token_is_keyword(source, peek_offset(state, tokens, 1), "ALL")
+        && token_is_keyword(source, peek_offset(state, tokens, 2), "ENTRIES")
+        && token_is_keyword(source, peek_offset(state, tokens, 3), "IN") {
+        state.cursor += 4
+        if !consume_sap_host_target(mut state, source, tokens) { return .None }
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span: bloodglot.ir.Span.new(tok.start, peek(state, tokens).start)
+            message: "ABAP FOR ALL ENTRIES IN has empty-table all-rows semantics with no standalone SQL equivalent"
+        })
+        return .Some(true)
+    }
+    if token_is_keyword(source, tok, "PACKAGE") && token_is_keyword(source, peek_offset(state, tokens, 1), "SIZE") {
+        state.cursor += 2
+        let .Some(_) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span: bloodglot.ir.Span.new(tok.start, peek(state, tokens).start)
+            message: "ABAP PACKAGE SIZE cursor batching is not a standalone SQL query"
+        })
+        return .Some(true)
+    }
+    .Some(false)
+}
+
+/// Reports whether a token range has no blanks between its tokens.
+priv fn is_glued_sap_range(tokens: Token.SoA, first: u64, last: u64) -> bool {
+    for index in first..last {
+        let token = token_at(tokens, index)
+        if token.start + token.len != token_at(tokens, index + 1).start { return false }
+    }
+    true
+}
+
+/// Reports whether a token after a parenthesized operand continues a static ABAP expression.
+priv fn continues_sap_expression(source: [u8], tok: Token) -> bool {
+    match tok.kind {
+        .Eof | .Dot | .Semicolon | .RParen => false,
+        .Ident => match token_upper(source, tok) {
+            "AS" | "IN" | "IS" | "NOT" | "BETWEEN" | "LIKE" | "EQ" | "NE" | "LT" | "LE" | "GT" | "GE" => true,
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+/// Reports whether the cursor sits on an ABAP dynamic clause token like `(var)` or `(struc-comp)`.
+priv fn starts_sap_dynamic_token(source: [u8], tokens: Token.SoA, cursor: u64) -> bool {
+    let name = token_at(tokens, cursor + 1)
+    let after = token_at(tokens, cursor + 2)
+    if token_at(tokens, cursor).kind != .LParen || (name.kind != .Ident && name.kind != .String) { return false }
+
+    if after.kind == .RParen {
+        return is_glued_sap_range(tokens, cursor, cursor + 2) || !continues_sap_expression(source, token_at(tokens, cursor + 3))
+    }
+    name.kind == .Ident
+        && after.kind == .Minus
+        && token_at(tokens, cursor + 3).kind == .Ident
+        && token_at(tokens, cursor + 4).kind == .RParen
+        && is_glued_sap_range(tokens, cursor, cursor + 4)
+}
+
+/// Reports whether an expression can stand in a classic blank-separated ABAP column list.
+priv fn is_classic_sap_column(store: bloodglot.ir.Store, expr: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(expr) {
+        .Some(.Ident { .. }) | .Some(.ColumnRef { .. }) => true,
+        .Some(.BuiltinCall { kind, .. }) => kind.is_aggregate(),
+        _ => false,
+    }
+}
+
+/// Parses an ABAP OpenSQL column list separated by commas or, in classic form, by blanks.
+priv fn parse_sap_projection(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    depth: u32,
+) -> Option<Vec<bloodglot.ir.ProjectItem>> {
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    let has_commas = false
+    let has_blanks = false
+    let all_classic = true
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let item_tok = peek(state, tokens)
+        if item_tok.kind == .Eof || token_is_keyword(source, item_tok, "FROM") {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected projection expression in SELECT list")
+            return .None
+        }
+        let .Some(expr) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+        all_classic = all_classic && is_classic_sap_column(store, expr)
+        let alias = bloodglot.ir.SYM_NONE
+        let quoted = false
+        if token_is_keyword(source, peek(state, tokens), "AS") {
+            state.cursor += 1
+            let .Some((name, name_quoted)) = parse_sap_projection_alias(mut state, mut store, source, tokens) else { return .None }
+            alias = name
+            quoted = name_quoted
+        }
+        items.push(bloodglot.ir.ProjectItem { expr, alias, quoted })
+
+        if peek(state, tokens).kind == .Comma {
+            has_commas = true
+            state.cursor += 1
+        } else if can_be_implicit_alias(source, peek(state, tokens), state.spec) {
+            has_blanks = true
+        } else {
+            break
+        }
+    }
+    if has_blanks && (has_commas || !all_classic) {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "ABAP column list separated by blanks allows only columns and aggregates and no commas")
+        return .None
+    }
+    .Some(items)
+}
+
+/// Returns the output column count of a parsed ABAP query, or None when a star hides it.
+priv fn sap_projection_width(store: bloodglot.ir.Store, root: bloodglot.ir.RelId) -> Option<u64> {
+    loop (rel: bloodglot.ir.RelId = root) {
+        match store.rel_at(rel) {
+            .Some(.Sort { input, .. }) => { continue(input) },
+            .Some(.SetOp { left, .. }) => { continue(left) },
+            .Some(.Project { items, .. }) => {
+                let start = items.start.to_u64()
+                for offset in 0..items.len.to_u64() {
+                    if store.expr_at(store.project_items[start + offset].expr) is .Some(.Star { .. }) { return .None }
+                }
+                break .Some(items.len.to_u64())
+            },
+            _ => { break .None },
+        }
+    }
+}
+
+/// Fails closed when a parenthesized INTO list and the query differ in column count.
+priv fn check_sap_into_width(mut state: State, store: bloodglot.ir.Store, rel: bloodglot.ir.RelId, into: SapIntoClause) {
+    if into.listed_targets == 0 { return }
+    let .Some(width) = sap_projection_width(store, rel) else { return }
+    if width == into.listed_targets { return }
+    state.diagnostics.push(bloodglot.ir.Diagnostic {
+        code: .ArityInvalid
+        span: into.span
+        message: "ABAP INTO list has ${into.listed_targets} targets for $width columns"
+    })
+}
+
+/// Parses an unstripped ABAP OpenSQL SELECT block supporting SINGLE, FROM...FIELDS, and interleaved INTO/modifiers.
+priv fn parse_sap_open_sql_select(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start_tok: Token,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    let first_window_use = state.window_uses.len()
+    let is_single = false
+    if token_is_keyword(source, peek(state, tokens), "SINGLE") {
+        state.cursor += 1
+        is_single = true
+        if token_is_keyword(source, peek(state, tokens), "FOR") && token_is_keyword(source, peek_offset(state, tokens, 1), "UPDATE") {
+            state.cursor += 2
+        }
+    }
+    let distinct = false
+    if token_is_keyword(source, peek(state, tokens), "DISTINCT") {
+        state.cursor += 1
+        distinct = true
+        if token_is_keyword(source, peek(state, tokens), "ON") {
+            fail_at_cursor(mut state, tokens, .UnsupportedConstruct, "SELECT DISTINCT ON is not yet modeled")
+            return .None
+        }
+    }
+
+    let proj_items: Vec<bloodglot.ir.ProjectItem> = []
+    let has_proj = false
+    let plan = store.push_rel(.EmptyScan, bloodglot.ir.Span.new(start_tok.start, start_tok.start + start_tok.len))
+
+    if !token_is_keyword(source, peek(state, tokens), "FROM") {
+        if starts_sap_dynamic_token(source, tokens, state.cursor) {
+            let dyn_start = peek(state, tokens).start
+            let .Some(dyn_end) = skip_sap_balanced_parens(mut state, tokens) else { return .None }
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span: bloodglot.ir.Span.new(dyn_start, dyn_end)
+                message: "ABAP dynamic SELECT column list requires runtime evaluation"
+            })
+            let star = store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, bloodglot.ir.Span.new(dyn_start, dyn_end))
+            proj_items.push(bloodglot.ir.ProjectItem { expr: star, alias: bloodglot.ir.SYM_NONE, quoted: false })
+            has_proj = true
+        } else {
+            let .Some(items) = parse_sap_projection(mut state, mut store, source, tokens, depth) else { return .None }
+            proj_items = move items
+            has_proj = true
+        }
+    }
+
+    let early_limit = bloodglot.ir.EXPR_NONE
+    let into = SapIntoClause { listed_targets: 0, span: bloodglot.ir.Span.new(start_tok.start, start_tok.start) }
+    let has_from = false
+    let has_where = false
+    let has_group = false
+    let has_having = false
+
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let tok = peek(state, tokens)
+        if !has_from && token_is_keyword(source, tok, "FROM") {
+            let .Some(from_plan) = parse_from_clause(mut state, mut store, source, tokens, start_tok.start, depth) else { return .None }
+            plan = from_plan
+            has_from = true
+            continue
+        }
+        if !has_proj && token_is_keyword(source, tok, "FIELDS") {
+            state.cursor += 1
+            let .Some(items) = parse_sap_projection(mut state, mut store, source, tokens, depth) else { return .None }
+            proj_items = move items
+            has_proj = true
+            continue
+        }
+        let .Some(consumed_mod) = try_consume_sap_modifier(mut state, mut store, source, tokens, depth) else { return .None }
+        if consumed_mod { continue }
+        if (token_is_keyword(source, tok, "INTO") || token_is_keyword(source, tok, "APPENDING"))
+            && !(token_is_keyword(source, peek_offset(state, tokens, 1), "UNION") || token_is_keyword(source, peek_offset(state, tokens, 1), "INTERSECT") || token_is_keyword(source, peek_offset(state, tokens, 1), "EXCEPT")) {
+            let before_where_or_order = !has_where || token_is_keyword(source, tok, "INTO") || token_is_keyword(source, tok, "APPENDING")
+            if before_where_or_order {
+                let .Some(clause) = consume_sap_into_clause(mut state, source, tokens) else { return .None }
+                into = clause
+                continue
+            }
+        }
+        if !has_where && token_is_keyword(source, tok, "WHERE") {
+            state.cursor += 1
+            if starts_sap_dynamic_token(source, tokens, state.cursor) {
+                let dyn_start = peek(state, tokens).start
+                let .Some(dyn_end) = skip_sap_balanced_parens(mut state, tokens) else { return .None }
+                state.diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .UnsupportedConstruct
+                    span: bloodglot.ir.Span.new(dyn_start, dyn_end)
+                    message: "ABAP dynamic WHERE clause requires runtime evaluation"
+                })
+                has_where = true
+                continue
+            }
+            let .Some(pred) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            plan = store.push_rel(.Filter { input: plan, predicate: pred }, bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start))
+            has_where = true
+            continue
+        }
+        if !has_group && token_is_keyword(source, tok, "GROUP") {
+            let .Some(agg_plan) = parse_group_by_having(mut state, mut store, source, tokens, start_tok.start, plan, depth) else { return .None }
+            plan = agg_plan
+            has_group = true
+            has_having = true
+            continue
+        }
+        if !has_having && token_is_keyword(source, tok, "HAVING") {
+            state.cursor += 1
+            let .Some(h) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            plan = store.push_rel(
+                .Aggregate { input: plan, group_by: bloodglot.ir.LIST_EMPTY, having: h, by_all: false },
+                bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start)
+            )
+            has_having = true
+            continue
+        }
+        if token_is_keyword(source, tok, "UP") && token_is_keyword(source, peek_offset(state, tokens, 1), "TO") && !has_where {
+            let .Some(lim) = parse_sap_up_to_rows(mut state, mut store, source, tokens, depth) else { return .None }
+            if !lim.is_none() { early_limit = lim }
+            continue
+        }
+        break
+    }
+
+    if !has_proj {
+        fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected projection list or FIELDS clause in SAP OpenSQL SELECT")
+        return .None
+    }
+
+    let select_end = peek(state, tokens).start
+    let empty_defs: Vec<bloodglot.ir.WindowDef> = []
+    if !resolve_window_uses(mut state, mut store, tokens, empty_defs, first_window_use, false) { return .None }
+    plan = store.push_rel(.Project { input: plan, items: store.push_project_items(proj_items), distinct }, bloodglot.ir.Span.new(start_tok.start, select_end))
+    check_sap_into_width(mut state, store, plan, into)
+    let core_limit = if !early_limit.is_none() {
+        early_limit
+    } else if is_single {
+        store.push_expr(.IntLit { value: 1 }, bloodglot.ir.Span.new(start_tok.start, start_tok.start + start_tok.len))
+    } else {
+        bloodglot.ir.EXPR_NONE
+    }
+    if !core_limit.is_none() {
+        plan = store.push_rel(
+            .Sort { input: plan, keys: bloodglot.ir.LIST_EMPTY, limit: core_limit, offset: bloodglot.ir.EXPR_NONE },
+            bloodglot.ir.Span.new(start_tok.start, select_end)
+        )
+    }
+    .Some(plan)
+}
+
+/// Parses trailing SAP OpenSQL clauses (ORDER BY, INTO/APPENDING, UP TO ROWS, OFFSET, modifiers) in any valid order.
+priv fn parse_sap_trailing_clauses(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+    start_pos: u32,
+    input: bloodglot.ir.RelId,
+    depth: u32,
+) -> Option<bloodglot.ir.RelId> {
+    let sort_keys: Vec<bloodglot.ir.SortKey> = []
+    let limit_expr = bloodglot.ir.EXPR_NONE
+    let offset_expr = bloodglot.ir.EXPR_NONE
+
+    loop {
+        if !charge_step(mut state, tokens) { return .None }
+        let tok = peek(state, tokens)
+        if token_is_keyword(source, tok, "ORDER") {
+            state.cursor += 1
+            if !token_is_keyword(source, peek(state, tokens), "BY") {
+                fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected BY after ORDER")
+                return .None
+            }
+            state.cursor += 1
+            if token_is_keyword(source, peek(state, tokens), "PRIMARY") && token_is_keyword(source, peek_offset(state, tokens, 1), "KEY") {
+                let end_tok = peek_offset(state, tokens, 1)
+                state.cursor += 2
+                state.diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .UnsupportedConstruct
+                    span: bloodglot.ir.Span.new(tok.start, end_tok.start + end_tok.len)
+                    message: "ABAP ORDER BY PRIMARY KEY requires DDIC table key metadata"
+                })
+                continue
+            }
+            if starts_sap_dynamic_token(source, tokens, state.cursor) {
+                let dyn_start = peek(state, tokens).start
+                let .Some(dyn_end) = skip_sap_balanced_parens(mut state, tokens) else { return .None }
+                state.diagnostics.push(bloodglot.ir.Diagnostic {
+                    code: .UnsupportedConstruct
+                    span: bloodglot.ir.Span.new(dyn_start, dyn_end)
+                    message: "ABAP dynamic ORDER BY clause requires runtime evaluation"
+                })
+                continue
+            }
+            let .Some(parsed_keys) = parse_sort_key_list(mut state, mut store, source, tokens, depth + 1) else { return .None }
+            for k in parsed_keys { sort_keys.push(k) }
+            continue
+        }
+        if token_is_keyword(source, tok, "INTO") || token_is_keyword(source, tok, "APPENDING") {
+            let .Some(into) = consume_sap_into_clause(mut state, source, tokens) else { return .None }
+            check_sap_into_width(mut state, store, input, into)
+            continue
+        }
+        if token_is_keyword(source, tok, "UP") && token_is_keyword(source, peek_offset(state, tokens, 1), "TO") {
+            let .Some(lim) = parse_sap_up_to_rows(mut state, mut store, source, tokens, depth) else { return .None }
+            if !lim.is_none() { limit_expr = lim }
+            continue
+        }
+        if token_is_keyword(source, tok, "OFFSET") {
+            state.cursor += 1
+            let .Some(off) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            offset_expr = off
+            if token_is_keyword(source, peek(state, tokens), "ROWS") || token_is_keyword(source, peek(state, tokens), "ROW") { state.cursor += 1 }
+            continue
+        }
+        if token_is_keyword(source, tok, "LIMIT") {
+            state.cursor += 1
+            let .Some(lim) = parse_expr_bp(mut state, mut store, source, tokens, 0, depth + 1) else { return .None }
+            limit_expr = lim
+            continue
+        }
+        let .Some(consumed_mod) = try_consume_sap_modifier(mut state, mut store, source, tokens, depth) else { return .None }
+        if consumed_mod { continue }
+        break
+    }
+
+    if sort_keys.is_empty() && limit_expr.is_none() && offset_expr.is_none() { return .Some(input) }
+
+    if store.rel_at(input) is .Some(.Sort { input: inner, keys: existing_keys, limit: existing_limit, offset: existing_offset }) {
+        if existing_keys.len == 0 && existing_offset.is_none() {
+            let merged_limit = if !limit_expr.is_none() { limit_expr } else { existing_limit }
+            return .Some(store.push_rel(
+                .Sort { input: inner, keys: store.push_sort_keys(sort_keys), limit: merged_limit, offset: offset_expr },
+                bloodglot.ir.Span.new(start_pos, peek(state, tokens).start)
+            ))
+        }
+    }
+    .Some(store.push_rel(
+        .Sort { input, keys: store.push_sort_keys(sort_keys), limit: limit_expr, offset: offset_expr },
+        bloodglot.ir.Span.new(start_pos, peek(state, tokens).start)
+    ))
+}
+
+/// Parses an ABAP OpenSQL `INSERT dbtab FROM ( SELECT ... )` statement or fails closed on host work-area inserts.
+priv fn parse_sap_insert_stmt(
+    mut state: State,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Token.SoA,
+) -> Option<Option<bloodglot.ir.StmtId>> {
+    if state.spec.kind != .SapOpenSql || !token_is_keyword(source, peek(state, tokens), "INSERT") { return .Some(.None) }
+    if token_is_keyword(source, peek_offset(state, tokens, 1), "INTO") { return .Some(.None) }
+
+    let start_tok = peek(state, tokens)
+    state.cursor += 1
+    let .Some(target) = parse_target_name(mut state, mut store, source, tokens) else { return .None }
+    if !token_is_keyword(source, peek(state, tokens), "FROM") {
+        fail_at_cursor(mut state, tokens, .UnsupportedStatement, "unsupported ABAP INSERT statement form")
+        return .None
+    }
+    state.cursor += 1
+    if peek(state, tokens).kind == .LParen && starts_query(source, tokens, state.cursor + 1) {
+        state.cursor += 1
+        let .Some(query) = parse_query(mut state, mut store, source, tokens, 1) else { return .None }
+        if peek(state, tokens).kind != .RParen {
+            fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected ')' closing INSERT subquery")
+            return .None
+        }
+        state.cursor += 1
+        let spec = bloodglot.ir.WriteSpec.for_target(.InsertInto, .Plain, target)
+        return .Some(.Some(store.push_write(spec, query, bloodglot.ir.Span.new(start_tok.start, peek(state, tokens).start))))
+    }
+
+    let end_pos = sync_to_stmt_boundary(mut state, source, tokens)
+    state.diagnostics.push(bloodglot.ir.Diagnostic {
+        code: .UnsupportedConstruct
+        span: bloodglot.ir.Span.new(start_tok.start, if end_pos >= start_tok.start { end_pos } else { start_tok.start + start_tok.len })
+        message: "ABAP host work-area or internal-table INSERT has no standalone SQL equivalent"
+    })
+    .None
+}

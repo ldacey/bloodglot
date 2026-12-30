@@ -30,7 +30,6 @@ from reference_evaluators import (
 from sqlglot import exp
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.scope import build_scope
-from test_abap_judges import strip_abap_result_clauses
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
@@ -332,7 +331,7 @@ MIN_EXTRACTED_COMPILED_BY_LANGUAGE = {
     "datastage": 153,
     "dax": 2511,
     "informatica": 742,
-    "sapopensql": 162,
+    "sapopensql": 177,
     "ssis": 596,
 }
 MIN_EXTRACTED_STAGED_BY_LANGUAGE = {"abap": 1, "atl": 2, "dax": 871}
@@ -4783,8 +4782,7 @@ def _extracted_payload(
         target_dialect: Target dialect name.
     """
     if language == "sapopensql":
-        query = strip_abap_result_clauses(record["expression"])
-        return _statement_payload(query, language, target_dialect)
+        return _statement_payload(record["expression"], language, target_dialect)
     if language != "abap":
         return _expression_payload(record["expression"], language, target_dialect)
 

@@ -162,7 +162,31 @@ priv fn parse_table_ref(
             return .None
         }
     }
+    if state.spec.kind == .SapOpenSql && start_tok.kind == .ParamAt {
+        state.cursor += 1
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span: bloodglot.ir.Span.new(start_tok.start, start_tok.start + start_tok.len)
+            message: "ABAP internal table or range table host binding has no standalone SQL equivalent"
+        })
+        let .Some((alias, alias_quoted, alias_end)) = parse_relation_alias(mut state, mut store, source, tokens, "expected table alias after AS") else { return .None }
+        let span = bloodglot.ir.Span.new(start_tok.start, alias_end ?? (start_tok.start + start_tok.len))
+        let empty = store.push_rel(.EmptyScan, span)
+        return .Some(store.push_rel(.SubqueryScan { rel: empty, alias, alias_quoted, lateral: false }, span))
+    }
     if lateral || start_tok.kind == .LParen {
+        if !lateral && state.spec.kind == .SapOpenSql && starts_sap_dynamic_token(source, tokens, state.cursor) {
+            let .Some(dyn_end) = skip_sap_balanced_parens(mut state, tokens) else { return .None }
+            state.diagnostics.push(bloodglot.ir.Diagnostic {
+                code: .UnsupportedConstruct
+                span: bloodglot.ir.Span.new(start_tok.start, dyn_end)
+                message: "ABAP dynamic FROM (table) specification requires runtime evaluation"
+            })
+            let .Some((alias, alias_quoted, alias_end)) = parse_relation_alias(mut state, mut store, source, tokens, "expected table alias after AS") else { return .None }
+            let span = bloodglot.ir.Span.new(start_tok.start, alias_end ?? dyn_end)
+            let empty = store.push_rel(.EmptyScan, span)
+            return .Some(store.push_rel(.SubqueryScan { rel: empty, alias, alias_quoted, lateral: false }, span))
+        }
         return parse_derived_table(mut state, mut store, source, tokens, start_tok.start, lateral, depth)
     }
     if bloodglot.dialect.has_bare_values_table(state.spec.kind) && starts_values(state, source, tokens) {
@@ -180,7 +204,14 @@ priv fn parse_table_scan(
     start_tok: Token,
     depth: u32,
 ) -> Option<bloodglot.ir.RelId> {
-    let .Some((p1, q1, s1)) = parse_name(mut state, mut store, source, tokens, .Relation) else {
+    let parsed_first: Option<(bloodglot.ir.SymId, bool, bloodglot.ir.Span)> = if starts_sap_cte_name(state, tokens) {
+        .Some(parse_sap_cte_name(mut state, mut store, source, tokens))
+    } else if starts_sap_namespace_table(state, tokens) {
+        .Some(parse_sap_namespace_table(mut state, mut store, source, tokens))
+    } else {
+        parse_name(mut state, mut store, source, tokens, .Relation)
+    }
+    let .Some((p1, q1, s1)) = parsed_first else {
         fail_at_cursor(mut state, tokens, .ParseUnexpectedToken, "expected table name")
         return .None
     }
@@ -235,6 +266,17 @@ priv fn parse_table_scan(
                 table_quoted = part_needs_quoting(parts[offset + 1])
             }
         }
+    }
+
+    if state.spec.kind == .SapOpenSql && peek(state, tokens).kind == .Backslash {
+        let assoc_start = peek(state, tokens).start
+        let .Some(assoc_end) = skip_sap_cds_assoc_tail(mut state, tokens) else { return .None }
+        end_pos = assoc_end
+        state.diagnostics.push(bloodglot.ir.Diagnostic {
+            code: .UnsupportedConstruct
+            span: bloodglot.ir.Span.new(assoc_start, assoc_end)
+            message: "ABAP CDS association path requires CDS view definition metadata"
+        })
     }
 
     if peek(state, tokens).kind == .LParen {

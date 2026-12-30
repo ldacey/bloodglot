@@ -628,6 +628,10 @@ priv fn parse_function_call(
     if is_functional_like(state.spec.kind, upper_name) {
         return parse_like_call(mut state, mut store, source, tokens, name_tok, upper_name == "ILIKE", depth)
     }
+    if state.spec.kind == .SapOpenSql {
+        let .Some(sap_call) = parse_sap_open_sql_call(mut state, mut store, source, tokens, name_tok, upper_name, depth) else { return .None }
+        if sap_call is .Some(expr) { return .Some(expr) }
+    }
 
     let alias = bloodglot.dialect.resolve_function_alias(state.spec.kind, upper_name)
     if alias is .StringAgg { is_listagg } {
@@ -660,6 +664,9 @@ priv fn parse_function_call(
             state.cursor += 1
         }
         loop {
+            if state.spec.kind == .SapOpenSql && alias == .Dynamic && peek(state, tokens).kind == .Ident && peek_offset(state, tokens, 1).kind == .Eq {
+                state.cursor += 2
+            }
             let .Some(arg) = parse_call_argument(mut state, mut store, source, tokens, upper_name, depth + 1) else { return .None }
             args.push(arg)
             if peek(state, tokens).kind == .Comma { state.cursor += 1 } else { break }

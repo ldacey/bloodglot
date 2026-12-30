@@ -25,6 +25,7 @@ from record_databricks_e4 import (
     _digest,
     _find_failed_query,
     _seed_table_expressions,
+    _unaggregated_group_columns,
 )
 from sqlglot import exp
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
@@ -55,7 +56,7 @@ SNAPSHOT_PATH = Path(__file__).parent / "snowflake_10_44.json"
 CACHE_DIRECTORY = REPO_ROOT / ".cache" / "snowflake_live"
 MAXIMUM_STATEMENTS = 90
 VECTORS_PER_STATEMENT = 90
-EXPRESSIONS_PER_STATEMENT = 150
+EXPRESSIONS_PER_STATEMENT = 250
 SQLGLOT_PAIRS_PER_STATEMENT = 60
 TPC_QUERIES_PER_STATEMENT = 25
 ALREADY_SUSPENDED_ERROR = 90064
@@ -1476,17 +1477,15 @@ def _render_stubs(stubs: StubColumns) -> str:
 def _stub_query(compiled_sql: str, is_statement: bool) -> str:
     """Builds a query that type checks a compiled text over empty typed tables.
 
-    A column without a table next to an aggregate is a measure, so it is grouped.
-
     Args:
         compiled_sql: Snowflake SQL that bloodglot emitted.
         is_statement: True when the text is a statement.
     """
     sql = _bind_parameters(compiled_sql, {})
-    tree = sqlglot.parse_one(sql, read="snowflake")
-    stubs = _collect_stub_columns(
-        normalize_identifiers(tree, dialect="snowflake"), is_statement
+    tree = normalize_identifiers(
+        sqlglot.parse_one(sql, read="snowflake"), dialect="snowflake"
     )
+    stubs = _collect_stub_columns(tree, is_statement)
     tables = _render_stubs(stubs)
     if is_statement:
         return f"WITH {tables} SELECT * FROM ({sql})" if tables else sql
@@ -1494,11 +1493,11 @@ def _stub_query(compiled_sql: str, is_statement: bool) -> str:
     sources = ", ".join(_quote_name(table) for table in stubs.tables)
     if not sources:
         return f"SELECT {sql} AS result_value"
+
     query = f"WITH {tables} SELECT {sql} AS result_value FROM {sources}"
-    measures = stubs.tables.get("stub_source", {})
-    if measures and tree.find(exp.AggFunc):
-        groups = ", ".join(_quote_name(name) for name, _ in measures.values())
-        return f"{query} GROUP BY {groups}"
+    group_columns = _unaggregated_group_columns(tree, _quote_name)
+    if group_columns:
+        return f"{query} GROUP BY {', '.join(group_columns)}"
     return query
 
 
