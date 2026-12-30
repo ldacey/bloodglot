@@ -245,7 +245,7 @@ priv fn sorted_unique(move items: bloodglot.ir.UniqueStrs) -> Vec<str> {
 
 /// Builds the fail-closed diagnostic emitted when a source-only SQL dialect is targeted without opt-in.
 pub fn unverified_target_message(target: bloodglot.dialect.Kind) -> str {
-    "target dialect '${target.as_str()}' is source-only and not verified against a live engine; verified targets are databricks, duckdb, spark, and snowflake (pass --allow-unverified-target or allow_unverified_target to emit unverified SQL)"
+    "target dialect '${target.as_str()}' is source-only and not verified against a live engine; verified targets are databricks, duckdb, spark, snowflake, postgres, trino, and bigquery (pass --allow-unverified-target or allow_unverified_target to emit unverified SQL)"
 }
 
 /// Runs target lowering and emission for one parsed statement, returning (status, reason_code, sql).

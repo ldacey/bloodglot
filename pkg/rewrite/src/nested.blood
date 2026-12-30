@@ -203,6 +203,97 @@ priv fn relation_width(store: bloodglot.ir.Store, rel: bloodglot.ir.RelId) -> Op
     }
 }
 
+/// Rewrites a derived-table or CTE column alias list into inner SELECT projection aliases for BigQuery.
+priv fn rewrite_column_list_for_bigquery(
+    mut store: bloodglot.ir.Store,
+    input: bloodglot.ir.RelId,
+    columns: bloodglot.ir.ListRange,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.RelId>, bloodglot.ir.Diagnostic> {
+    let (inner_rel, wrap_subquery): (bloodglot.ir.RelId, Option<(bloodglot.ir.SymId, bool, bool)>) = match store.rel_at(input) {
+        .Some(.SubqueryScan { rel, alias, alias_quoted, lateral }) => (rel, .Some((alias, alias_quoted, lateral))),
+        .Some(.TableScan { .. }) => { return .Ok(.None) },
+        _ => (input, .None),
+    }
+    let path: Vec<bloodglot.ir.RelNode> = []
+    let has_sort_or_qualify = false
+    let current = inner_rel
+    let target_proj: Option<(bloodglot.ir.RelId, bloodglot.ir.ListRange, bool)> = .None
+    let steps: u64 = 0
+    while steps < 256 {
+        steps += 1
+        match store.rel_at(current) {
+            .Some(.Project { input: proj_in, items, distinct }) => {
+                target_proj = .Some((proj_in, items, distinct))
+                break
+            },
+            .Some(.Sort { input: next, keys, limit, offset }) => {
+                has_sort_or_qualify = true
+                path.push(.Sort { input: next, keys, limit, offset })
+                current = next
+            },
+            .Some(.Qualify { input: next, predicate }) => {
+                has_sort_or_qualify = true
+                path.push(.Qualify { input: next, predicate })
+                current = next
+            },
+            .Some(.WithCte { ctes, body, recursive }) => {
+                path.push(.WithCte { ctes, body, recursive })
+                current = body
+            },
+            .Some(.SetOp { op, left, right, all }) => {
+                path.push(.SetOp { op, left, right, all })
+                current = left
+            },
+            _ => { return .Ok(.None) },
+        }
+    }
+    let .Some((proj_in, items, distinct)) = target_proj else { return .Ok(.None) }
+    if items.len != columns.len { return .Ok(.None) }
+
+    let new_items: Vec<bloodglot.ir.ProjectItem> = []
+    let item_start = items.start.to_u64()
+    let col_start = columns.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        let orig = store.project_items[item_start + offset]
+        if store.expr_at(orig.expr) is .Some(.Star { .. }) { return .Ok(.None) }
+        let .Some(.Ident { name, quoted }) = store.expr_at(store.expr_lists[col_start + offset]) else { return .Ok(.None) }
+        if has_sort_or_qualify {
+            let orig_sym = if !orig.alias.is_none() {
+                orig.alias
+            } else {
+                match store.expr_at(peel_groups(store, orig.expr)) {
+                    .Some(.Ident { name: col_name, .. }) => col_name,
+                    .Some(.ColumnRef { ref_idx }) => if store.col_ref_at(ref_idx) is .Some(cr) { cr.column } else { bloodglot.ir.SYM_NONE },
+                    _ => bloodglot.ir.SYM_NONE,
+                }
+            }
+            if orig_sym.is_none() { return .Ok(.None) }
+            let orig_text = if store.interner.resolve(orig_sym) is .Some(s) { ascii_upper_str(s) } else { "" }
+            let new_text = if store.interner.resolve(name) is .Some(s) { ascii_upper_str(s) } else { "" }
+            if orig_text != new_text { return .Ok(.None) }
+        }
+        new_items.push(bloodglot.ir.ProjectItem { expr: orig.expr, alias: name, quoted })
+    }
+
+    let rebuilt = store.push_rel_budgeted(.Project { input: proj_in, items: store.push_project_items(new_items), distinct }, span)?
+    while (try path.pop()).ok() is .Some(wrapper) {
+        let next_node: bloodglot.ir.RelNode = match wrapper {
+            .Sort { keys, limit, offset, .. } => .Sort { input: rebuilt, keys, limit, offset },
+            .Qualify { predicate, .. } => .Qualify { input: rebuilt, predicate },
+            .WithCte { ctes, recursive, .. } => .WithCte { ctes, body: rebuilt, recursive },
+            .SetOp { op, right, all, .. } => .SetOp { op, left: rebuilt, right, all },
+            _ => wrapper,
+        }
+        rebuilt = store.push_rel_budgeted(next_node, span)?
+    }
+    if wrap_subquery is .Some((alias, alias_quoted, lateral)) {
+        let scan = store.push_rel_budgeted(.SubqueryScan { rel: rebuilt, alias, alias_quoted, lateral }, span)?
+        return .Ok(.Some(scan))
+    }
+    .Ok(.Some(rebuilt))
+}
+
 /// Validates and lowers CTE, table, or derived-table column rename lists across dialects.
 priv fn lower_column_list(
     mut store: bloodglot.ir.Store,
@@ -213,6 +304,11 @@ priv fn lower_column_list(
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.RelId, bloodglot.ir.Diagnostic> {
     if opts.source_dialect != opts.target_dialect {
+        if opts.target_dialect == .BigQuery {
+            if rewrite_column_list_for_bigquery(mut store, input, columns, span)? is .Some(rewritten) {
+                return .Ok(rewritten)
+            }
+        }
         let accepts = match store.rel_at(input) {
             .Some(.TableScan { .. }) => bloodglot.dialect.has_table_columns(opts.target_dialect),
             .Some(.SubqueryScan { .. }) => bloodglot.dialect.has_derived_columns(opts.target_dialect),

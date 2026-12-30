@@ -15,7 +15,7 @@ priv fn lower_vendor_trim(
     } else {
         subject
     }
-    let chars = if char_set == " " && mode != .Both {
+    let chars = if char_set == " " && mode != .Both && ctx.opts.target_dialect != .BigQuery && ctx.opts.target_dialect != .Trino {
         bloodglot.ir.EXPR_NONE
     } else {
         push_text_literal(mut store, char_set, span)?
@@ -91,39 +91,26 @@ priv fn lower_ds_slice_op(
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
     if mapped.len() != 3 { return .Ok(orig_id) }
-    let parts: Vec<bloodglot.ir.ExprId> = if is_field {
+    if is_field {
         let occurrence = clamp_lower_bound(mut store, mapped[2], 1, span, mut ctx.weights)?
-        if ctx.is_duckdb {
-            [
-                ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?,
-                ensure_cast(mut store, mapped[1], .Varchar { max_len: 0 }, span, mut ctx.weights)?,
-                ensure_cast(mut store, occurrence, .Int64, span, mut ctx.weights)?,
-            ]
-        } else {
-            [mapped[0], mapped[1], occurrence]
-        }
+        return lower_split_part_for_target(mut store, mut ctx, mapped[0], mapped[1], occurrence, span)
+    }
+    let start_raw = clamp_lower_bound(mut store, mapped[1], 1, span, mut ctx.weights)?
+    let length_raw = clamp_lower_bound(mut store, mapped[2], 0, span, mut ctx.weights)?
+    let parts: Vec<bloodglot.ir.ExprId> = if ctx.is_duckdb {
+        [
+            ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?,
+            ensure_cast(mut store, start_raw, .Int64, span, mut ctx.weights)?,
+            ensure_cast(mut store, length_raw, .Int64, span, mut ctx.weights)?,
+        ]
     } else {
-        let start_raw = clamp_lower_bound(mut store, mapped[1], 1, span, mut ctx.weights)?
-        let length_raw = clamp_lower_bound(mut store, mapped[2], 0, span, mut ctx.weights)?
-        if ctx.is_duckdb {
-            [
-                ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?,
-                ensure_cast(mut store, start_raw, .Int64, span, mut ctx.weights)?,
-                ensure_cast(mut store, length_raw, .Int64, span, mut ctx.weights)?,
-            ]
-        } else {
-            [mapped[0], start_raw, length_raw]
-        }
+        [mapped[0], start_raw, length_raw]
     }
     let w: u64 = 1
     for part in parts { w += get_weight(ctx.weights, part) }
     charge_tree_weight(mut store, w, span)?
     let range = store.push_expr_list(parts)
-    let id = if is_field {
-        store.push_expr_budgeted(.BuiltinCall { kind: .SplitPart, distinct: false, args: range }, span)?
-    } else {
-        store.push_expr_budgeted(.Substring { args: range }, span)?
-    }
+    let id = store.push_expr_budgeted(.Substring { args: range }, span)?
     set_weight(mut ctx.weights, id, w)
     set_kind(mut ctx.kinds, id, .String)
     .Ok(id)
@@ -152,7 +139,12 @@ priv fn lower_tsql_len(
     } else {
         mapped[0]
     }
-    let rtrimmed = store.push_expr_budgeted(.Trim { expr: target_e, chars: bloodglot.ir.EXPR_NONE, mode: .Trailing }, span)?
+    let rtrim_chars = if ctx.opts.target_dialect == .BigQuery || ctx.opts.target_dialect == .Trino {
+        push_text_literal(mut store, " ", span)?
+    } else {
+        bloodglot.ir.EXPR_NONE
+    }
+    let rtrimmed = store.push_expr_budgeted(.Trim { expr: target_e, chars: rtrim_chars, mode: .Trailing }, span)?
     let range = store.push_expr_list([rtrimmed])
     let w = 2 + get_weight(ctx.weights, target_e)
     charge_tree_weight(mut store, w, span)?

@@ -118,7 +118,7 @@ def test_bigquery_temporal_lowering_executes_identically_in_duckdb(
             [(1,)],
         ),
         (
-            "SELECT CAST(DATE_ADD(DATE '2020-05-06', INTERVAL 5 DAY) AS DATE)",
+            "SELECT DATE_ADD(DATE '2020-05-06', INTERVAL 5 DAY)",
             "SELECT CAST('2020-05-11' AS DATE)",
         ),
         (

@@ -226,6 +226,9 @@ priv fn avg_target_decimal_scale(
         if (opts.source_dialect == .Redshift || opts.source_dialect == .Trino) && opts.target_dialect != .Redshift && opts.target_dialect != .Trino {
             return .Some(DecimalScale { precision: 38, scale: dec.scale })
         }
+        if opts.source_dialect == .BigQuery && opts.target_dialect != .BigQuery {
+            return .Some(DecimalScale { precision: 38, scale: 9 })
+        }
         if opts.source_dialect == .Snowflake && opts.target_dialect != .Snowflake { return .Some(snowflake_div_scale(dec)) }
         if is_spark_family(opts.source_dialect) && !is_spark_family(opts.target_dialect) { return .Some(catalyst_avg_scale(dec)) }
     }
@@ -252,6 +255,14 @@ priv fn div_target_decimal_scale(
         }
         if lk == .Int && (rk == .Decimal || rk == .Money) { return .Some(DecimalScale { precision: 38, scale: 6 }) }
     }
+    if opts.source_dialect == .BigQuery && opts.target_dialect != .BigQuery {
+        if (lk == .Decimal || lk == .Money) && (rk == .Decimal || rk == .Money || rk == .Int) {
+            return .Some(DecimalScale { precision: 38, scale: 9 })
+        }
+        if lk == .Int && (rk == .Decimal || rk == .Money) {
+            return .Some(DecimalScale { precision: 38, scale: 9 })
+        }
+    }
     if is_spark_family(opts.source_dialect) && !is_spark_family(opts.target_dialect) {
         if (lk == .Decimal || lk == .Money) && (rk == .Decimal || rk == .Money) {
             if ls is .Some(a) && rs is .Some(b) { return .Some(catalyst_div_scale(a, b)) }
@@ -265,14 +276,25 @@ priv fn wrap_decimal_scale(
     mut store: bloodglot.ir.Store,
     expr: bloodglot.ir.ExprId,
     target: DecimalScale,
+    target_dialect: bloodglot.dialect.Kind,
     span: bloodglot.ir.Span,
     mut weights: Vec<u64>,
     mut kinds: Vec<ValueKind>,
     mut scales: Vec<Option<DecimalScale>>,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let round_subject = if target_dialect == .Postgres {
+        ensure_cast(mut store, expr, .DecimalBare, span, mut weights)?
+    } else {
+        expr
+    }
     let scale_lit = push_int(mut store, target.scale.to_i64(), span)?
-    let rounded = push_builtin(mut store, .Round, [expr, scale_lit], .Decimal, span, mut weights, mut kinds)?
-    let dec_tid = store.push_type(.Decimal { precision: target.precision, scale: target.scale })
+    let rounded = push_builtin(mut store, .Round, [round_subject, scale_lit], .Decimal, span, mut weights, mut kinds)?
+    let dec_dt: bloodglot.ir.DataType = if target_dialect == .BigQuery && (target.scale > 9 || target.precision.to_u64() > 29 + target.scale.to_u64()) {
+        .Native { name: store.interner.intern("BIGNUMERIC(${target.precision}, ${target.scale})") }
+    } else {
+        .Decimal { precision: target.precision, scale: target.scale }
+    }
+    let dec_tid = store.push_type(dec_dt)
     let weight = 2 + get_weight(weights, rounded)
     charge_tree_weight(mut store, weight, span)?
     let casted = store.push_expr_budgeted(.Cast { expr: rounded, target_type: dec_tid, try_cast: false }, span)?
@@ -297,7 +319,7 @@ priv fn restore_decimal_average(
     if args.len != 1 { return .Ok(id) }
     let arg_id = store.expr_lists[args.start.to_u64()]
     let .Some(target) = avg_target_decimal_scale(get_kind(kinds, arg_id), get_scale(scales, arg_id), opts) else { return .Ok(id) }
-    wrap_decimal_scale(mut store, id, target, span, mut weights, mut kinds, mut scales)
+    wrap_decimal_scale(mut store, id, target, opts.target_dialect, span, mut weights, mut kinds, mut scales)
 }
 
 /// Computes the lowercase inferred column name of one projection item for CTE type propagation.

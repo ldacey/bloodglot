@@ -262,10 +262,10 @@ test "supported target classification and alias tables stay in sync with from_na
         let is_target: bool = kind.is_supported_target()
         if is_target {
             target_count += 1
-            assert kind == .Databricks || kind == .DuckDb || kind == .Spark || kind == .Snowflake
+            assert kind == .Databricks || kind == .DuckDb || kind == .Spark || kind == .Snowflake || kind == .Postgres || kind == .Trino || kind == .BigQuery
         } else {
             source_only_count += 1
-            assert kind != .Databricks && kind != .DuckDb && kind != .Spark && kind != .Snowflake
+            assert kind != .Databricks && kind != .DuckDb && kind != .Spark && kind != .Snowflake && kind != .Postgres && kind != .Trino && kind != .BigQuery
         }
 
         let aliases: Vec<str> = kind.aliases()
@@ -277,12 +277,15 @@ test "supported target classification and alias tables stay in sync with from_na
         }
     }
 
-    assert target_count == 4
-    assert source_only_count == 14
+    assert target_count == 7
+    assert source_only_count == 11
     assert Kind.is_supported_target(.Databricks)
     assert Kind.is_supported_target(.DuckDb)
     assert Kind.is_supported_target(.Spark)
     assert Kind.is_supported_target(.Snowflake)
+    assert Kind.is_supported_target(.Postgres)
+    assert Kind.is_supported_target(.Trino)
+    assert Kind.is_supported_target(.BigQuery)
     assert !Kind.is_supported_target(.TSql)
     assert !Kind.is_supported_target(.Oracle)
     assert !Kind.is_supported_target(.Netezza)

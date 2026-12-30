@@ -98,7 +98,7 @@ priv fn resolve_special_function_alias(kind: Kind, upper_name: view str) -> Func
             _ => .Dynamic,
         },
         "LISTAGG" => match kind {
-            .Databricks | .Spark | .Snowflake | .Redshift | .Oracle | .Teradata | .Db2 | .DuckDb => .StringAgg { is_listagg: true },
+            .Databricks | .Spark | .Snowflake | .Redshift | .Oracle | .Teradata | .Db2 | .DuckDb | .Trino => .StringAgg { is_listagg: true },
             _ => .Dynamic,
         },
         "ARRAY_AGG" => match kind {
@@ -176,6 +176,7 @@ priv fn resolve_gated_builtin_alias(kind: Kind, upper_name: view str) -> Functio
             .Databricks | .Spark | .Snowflake => .Builtin { func: .ArrayCompact },
             _ => .Dynamic,
         },
+        "REPEAT" => if kind == .Trino { .Dynamic } else { .Builtin { func: .Repeat } },
         "LENGTH" => if kind == .MySQL || kind == .ClickHouse { .Dynamic } else { .Builtin { func: .Length } },
         "LENGTHUTF8" => if kind == .ClickHouse { .Builtin { func: .Length } } else { .Dynamic },
         "POSITION" => if kind == .ClickHouse { .Builtin { func: .StrPosition } } else { .Dynamic },
@@ -187,7 +188,6 @@ priv fn resolve_gated_builtin_alias(kind: Kind, upper_name: view str) -> Functio
 /// Resolves portable builtin SQL function names shared across dialects.
 priv fn resolve_common_builtin_alias(upper_name: view str) -> FunctionAlias {
     match upper_name {
-        "REPEAT" => .Builtin { func: .Repeat },
         "LAST_DAY" => .Builtin { func: .LastDay },
         "UPPER" | "UCASE" => .Builtin { func: .Upper },
         "LOWER" | "LCASE" => .Builtin { func: .Lower },

@@ -227,7 +227,7 @@ def test_cabi_eval_ipc_into_error_codes() -> None:
 
         t_ok, t_ok_len = _buf("duckdb")
         t_bad, t_bad_len = _buf("no_such_dialect")
-        t_unverified, t_unverified_len = _buf("bigquery")
+        t_unverified, t_unverified_len = _buf("oracle")
         tbl_ok, tbl_ok_len = _buf("outcomes")
         tbl_bad, tbl_bad_len = _buf("no_such_table")
 

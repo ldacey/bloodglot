@@ -191,6 +191,15 @@ priv fn lower_rounding_int_cast(
     .Ok(.Some(id))
 }
 
+/// Reports whether an original expression node is an explicit CAST to a fixed-width CHAR type.
+priv fn is_char_cast(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let .Some(.Cast { target_type, .. }) = store.expr_at(peel_groups(store, id)) else { return false }
+    match store.type_at(target_type) {
+        .Some(.Char { .. }) | .Some(.NationalChar { .. }) => true,
+        _ => false,
+    }
+}
+
 /// Lowers truncating bounded VARCHAR(n) or CHAR(n) casts onto targets that do not truncate on CAST.
 priv fn lower_truncating_char_cast(
     mut store: bloodglot.ir.Store,
@@ -219,7 +228,7 @@ priv fn lower_truncating_char_cast(
         set_kind(mut ctx.kinds, truncated, .String)
         return .Ok(.Some(truncated))
     }
-    let final_id = if ctx.source_spec.char_cast_pads && !ctx.target_spec.char_cast_pads {
+    let final_id = if ctx.source_spec.char_cast_pads && (!ctx.target_spec.char_cast_pads || ctx.opts.target_dialect == .Postgres || ctx.opts.target_dialect == .Trino) {
         let pad_len_lit = store.push_expr_budgeted(.IntLit { value: limit.to_i64() }, span)?
         let pad_len_arg = if ctx.target_spec.narrow_int_fn_args_i32 {
             ensure_cast(mut store, pad_len_lit, .Int32, span, mut ctx.weights)?
@@ -325,7 +334,8 @@ priv fn lower_cast_expr(
             return .Ok(id)
         }
     }
-    if ctx.opts.source_dialect != ctx.opts.target_dialect && ctx.source_spec.varchar_cast_truncates && !ctx.target_spec.varchar_cast_truncates {
+    let needs_char_pad_rewrite = ctx.source_spec.char_cast_pads && (orig_dt is .Char { .. }) && (ctx.opts.target_dialect == .Postgres || ctx.opts.target_dialect == .Trino)
+    if ctx.opts.source_dialect != ctx.opts.target_dialect && ((ctx.source_spec.varchar_cast_truncates && !ctx.target_spec.varchar_cast_truncates) || needs_char_pad_rewrite) {
         if lower_truncating_char_cast(mut store, mut ctx, e_new, orig_dt, try_cast, span)? is .Some(id) {
             return .Ok(id)
         }
@@ -335,6 +345,11 @@ priv fn lower_cast_expr(
         e_new = normalize_duckdb_tz_offset_lit(mut store, e_new, span, mut ctx.weights, mut ctx.kinds)?
     }
 
+    if ctx.opts.source_dialect != .BigQuery && ctx.opts.target_dialect == .BigQuery {
+        if new_dt is .Decimal { precision, scale } && (scale > 9 || precision.to_u64() > 29 + scale.to_u64()) {
+            new_dt = .Native { name: store.interner.intern("BIGNUMERIC($precision, $scale)") }
+        }
+    }
     let new_tid = store.push_type(new_dt)
     let w = 1 + get_weight(ctx.weights, e_new)
     charge_tree_weight(mut store, w, span)?
@@ -492,16 +507,20 @@ priv fn lower_in_list_expr(
     negated: bool,
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
-    let mapped: Vec<bloodglot.ir.ExprId> = []
-    let w: u64 = 1
+    let raw_items: Vec<bloodglot.ir.ExprId> = []
     let start = items.start.to_u64()
     let count = items.len.to_u64()
+    for offset in 0..count { raw_items.push(map_expr(ctx.expr_map, store.expr_lists[start + offset])) }
+    let aligned = align_trino_literals(mut store, mut ctx, raw_items, span)?
+
+    let mapped: Vec<bloodglot.ir.ExprId> = []
+    let w: u64 = 1
     let apply_rtrim = ctx.opts.rtrim_comparisons && count >= 2
-        && !is_non_string_literal(store, map_expr(ctx.expr_map, store.expr_lists[start]))
-        && !is_non_string_literal(store, map_expr(ctx.expr_map, store.expr_lists[start + 1]))
-    for offset in 0..count {
-        let item_raw = map_expr(ctx.expr_map, store.expr_lists[start + offset])
-        let item = if apply_rtrim { ensure_rtrim(mut store, item_raw, span, mut ctx.weights)? } else { item_raw }
+        && !has_trino_temporal(ctx, aligned)
+        && !is_non_string_literal(store, aligned[0])
+        && !is_non_string_literal(store, aligned[1])
+    for item_raw in aligned {
+        let item = if apply_rtrim { ensure_rtrim(mut store, item_raw, ctx.opts.target_dialect, span, mut ctx.weights)? } else { item_raw }
         w += get_weight(ctx.weights, item)
         mapped.push(item)
     }
@@ -523,14 +542,17 @@ priv fn lower_between_expr(
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
     let start = items.start.to_u64()
-    let subj_raw = map_expr(ctx.expr_map, store.expr_lists[start])
-    let b0_raw = map_expr(ctx.expr_map, store.expr_lists[start + 1])
-    let b1_raw = map_expr(ctx.expr_map, store.expr_lists[start + 2])
+    let raw_items: Vec<bloodglot.ir.ExprId> = []
+    for offset in 0..3 { raw_items.push(map_expr(ctx.expr_map, store.expr_lists[start + offset])) }
+    let aligned = align_trino_literals(mut store, mut ctx, raw_items, span)?
+    let subj_raw = aligned[0]
+    let b0_raw = aligned[1]
+    let b1_raw = aligned[2]
     check_text_collation_drift([subj_raw, b0_raw, b1_raw], ctx.opts, ctx.kinds, span, mut ctx.warnings)?
-    let apply_rtrim = ctx.opts.rtrim_comparisons && !is_non_string_literal(store, subj_raw) && !is_non_string_literal(store, b0_raw) && !is_non_string_literal(store, b1_raw)
-    let subj = if apply_rtrim { ensure_rtrim(mut store, subj_raw, span, mut ctx.weights)? } else { subj_raw }
-    let b0 = if apply_rtrim { ensure_rtrim(mut store, b0_raw, span, mut ctx.weights)? } else { b0_raw }
-    let b1 = if apply_rtrim { ensure_rtrim(mut store, b1_raw, span, mut ctx.weights)? } else { b1_raw }
+    let apply_rtrim = ctx.opts.rtrim_comparisons && !has_trino_temporal(ctx, aligned) && !is_non_string_literal(store, subj_raw) && !is_non_string_literal(store, b0_raw) && !is_non_string_literal(store, b1_raw)
+    let subj = if apply_rtrim { ensure_rtrim(mut store, subj_raw, ctx.opts.target_dialect, span, mut ctx.weights)? } else { subj_raw }
+    let b0 = if apply_rtrim { ensure_rtrim(mut store, b0_raw, ctx.opts.target_dialect, span, mut ctx.weights)? } else { b0_raw }
+    let b1 = if apply_rtrim { ensure_rtrim(mut store, b1_raw, ctx.opts.target_dialect, span, mut ctx.weights)? } else { b1_raw }
     let w = 1 + get_weight(ctx.weights, subj) + get_weight(ctx.weights, b0) + get_weight(ctx.weights, b1)
     charge_tree_weight(mut store, w, span)?
     let range = store.push_expr_list([subj, b0, b1])
@@ -550,23 +572,30 @@ priv fn lower_case_expr(
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
     let .Some(spec) = store.case_spec_at(spec_idx) else { return .Ok(orig_id) }
     let op_raw = map_expr(ctx.expr_map, spec.operand)
-    let is_simple_rtrim = ctx.opts.rtrim_comparisons && !op_raw.is_none() && !is_non_string_literal(store, op_raw)
-    let op_new = if is_simple_rtrim { ensure_rtrim(mut store, op_raw, span, mut ctx.weights)? } else { op_raw }
+    let start = spec.branches.start.to_u64()
+    let compared: Vec<bloodglot.ir.ExprId> = []
+    if !op_raw.is_none() {
+        compared.push(op_raw)
+        for offset in 0..spec.branches.len.to_u64() { compared.push(map_expr(ctx.expr_map, store.case_branches[start + offset].when_expr)) }
+        compared = align_trino_literals(mut store, mut ctx, compared, span)?
+        op_raw = compared[0]
+    }
+    let is_simple_rtrim = ctx.opts.rtrim_comparisons && !has_trino_temporal(ctx, compared) && !op_raw.is_none() && !is_non_string_literal(store, op_raw)
+    let op_new = if is_simple_rtrim { ensure_rtrim(mut store, op_raw, ctx.opts.target_dialect, span, mut ctx.weights)? } else { op_raw }
     let else_new = map_expr(ctx.expr_map, spec.else_expr)
     let branches: Vec<bloodglot.ir.CaseBranch> = []
     let branch_kinds: Vec<ValueKind> = []
     let branch_scales: Vec<Option<DecimalScale>> = []
     let simple_cmp: Vec<bloodglot.ir.ExprId> = if !op_raw.is_none() { [op_raw] } else { [] }
     let w = 1 + get_weight(ctx.weights, op_new) + get_weight(ctx.weights, else_new)
-    let start = spec.branches.start.to_u64()
     for offset in 0..spec.branches.len.to_u64() {
         let b = store.case_branches[start + offset]
-        let wn_raw = map_expr(ctx.expr_map, b.when_expr)
+        let wn_raw = if op_raw.is_none() { map_expr(ctx.expr_map, b.when_expr) } else { compared[offset + 1] }
         let wn = if op_raw.is_none() {
             coerce_numeric_condition(mut store, wn_raw, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?
         } else {
             simple_cmp.push(wn_raw)
-            if is_simple_rtrim { ensure_rtrim(mut store, wn_raw, span, mut ctx.weights)? } else { wn_raw }
+            if is_simple_rtrim { ensure_rtrim(mut store, wn_raw, ctx.opts.target_dialect, span, mut ctx.weights)? } else { wn_raw }
         }
         let tn = map_expr(ctx.expr_map, b.then_expr)
         branch_kinds.push(get_kind(ctx.kinds, tn))
@@ -688,7 +717,13 @@ priv fn lower_pad_expr(
         return .Err(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "LPAD/RPAD requires 2 or 3 arguments" })
     }
     for offset in 0..count {
-        let item = map_expr(ctx.expr_map, store.expr_lists[start + offset])
+        let orig_item = store.expr_lists[start + offset]
+        let item_raw = map_expr(ctx.expr_map, orig_item)
+        let item = if offset == 0 && ctx.opts.source_dialect == .Postgres && ctx.opts.target_dialect != .Postgres && is_char_cast(store, orig_item) {
+            ensure_rtrim(mut store, item_raw, ctx.opts.target_dialect, span, mut ctx.weights)?
+        } else {
+            item_raw
+        }
         let coerced = if ctx.target_spec.narrow_int_fn_args_i32 && offset == 1 {
             ensure_cast(mut store, item, .Int32, span, mut ctx.weights)?
         } else if ctx.is_duckdb && (offset == 0 || offset == 2) {

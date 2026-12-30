@@ -134,7 +134,7 @@ The four raw SQL functions (`bloodglot_transpile_into`, `bloodglot_fingerprint_i
 | `4` | `tsql` | `10` | `bigquery` | `16` | `sqlite` |
 | `5` | `oracle` | `11` | `redshift` | `17` | `netezza` |
 
-Any tag outside `0..17` returns `-2`. For `bloodglot_transpile_into` and `bloodglot_transpile_sql`, `target_dialect_tag` must be one of the four target dialects (`0..3`: `duckdb`, `databricks`, `spark`, `snowflake`), and passing a source-only target tag (`4..17`) returns `-2`. All source tags `0..17` are accepted by `bloodglot_fingerprint_into`, `bloodglot_fingerprint_len`, and as `source_dialect_tag` in transpilation calls. To emit SQL to a source-only target, call `bloodglot_eval_json_into` with `"allow_unverified_target": true`.
+Any tag outside `0..17` returns `-2`. For `bloodglot_transpile_into` and `bloodglot_transpile_sql`, `target_dialect_tag` must be one of the seven verified target dialects (`0..3` and `8..10`: `duckdb`, `databricks`, `spark`, `snowflake`, `postgres`, `trino`, `bigquery`), and passing a source-only target tag (`4..7` or `11..17`) returns `-2`. All source tags `0..17` are accepted by `bloodglot_fingerprint_into`, `bloodglot_fingerprint_len`, and as `source_dialect_tag` in transpilation calls. To emit SQL to a source-only target, call `bloodglot_eval_json_into` with `"allow_unverified_target": true`.
 
 ### Return Codes
 

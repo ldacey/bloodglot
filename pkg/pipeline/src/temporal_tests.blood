@@ -39,7 +39,12 @@ test "pipeline fails closed on intervals without a proven lowering" {
     assert typed_sql("duckdb", .Spark, "SELECT COALESCE((INTERVAL 1 DAY), x) FROM t") == "failed: unsupported_construct"
     assert typed_sql("duckdb", .Spark, "SELECT 1 FROM t WHERE (INTERVAL 1 DAY)") == "failed: unsupported_construct"
     assert typed_sql("duckdb", .Spark, "SELECT d + (INTERVAL 1 DAY + INTERVAL 1 HOUR) FROM t") == "failed: unsupported_construct"
-    assert typed_sql("duckdb", .Postgres, "SELECT d + INTERVAL 5 DAY FROM t") == "failed: unsupported_construct"
+    assert typed_sql("duckdb", .Postgres, "SELECT d + INTERVAL 5 DAY FROM t") == "SELECT d + INTERVAL '5 DAY' FROM t"
+    assert typed_sql("duckdb", .Trino, "SELECT d + INTERVAL 5 DAY FROM t") == "SELECT CAST(d AS TIMESTAMP) + INTERVAL '5' DAY FROM t"
+    assert typed_sql("duckdb", .BigQuery, "SELECT d + INTERVAL 5 DAY FROM t") == "SELECT d + INTERVAL 5 DAY FROM t"
+    assert typed_sql("databricks", .BigQuery, "SELECT d + INTERVAL 5 DAY FROM t") == "SELECT DATE_ADD(d, INTERVAL 5 DAY) FROM t"
+    assert typed_sql("databricks", .Postgres, "SELECT d + INTERVAL 5 DAY FROM t") == "SELECT CAST(d + INTERVAL '5 DAY' AS DATE) FROM t"
+    assert typed_sql("duckdb", .Oracle, "SELECT d + INTERVAL 5 DAY FROM t") == "failed: unsupported_construct"
     assert typed_sql("duckdb", .Spark, "SELECT ts AT TIME ZONE 'UTC' FROM t") == "failed: unsupported_construct"
 }
 
@@ -66,4 +71,53 @@ test "pipeline keeps interval window frames native and rejects them across diale
 
 test "lineage follows interval amounts and time zones" {
     assert lineage_text("duckdb", "WITH x AS (SELECT a + INTERVAL (b) DAY AS p, c AT TIME ZONE e AS q FROM t) SELECT p, q FROM x") == "p=derived t.a,t.b; q=derived t.c,t.e"
+}
+
+test "pipeline preserves DATE return type for BigQuery and MySQL whole-day DateAdd on DuckDB and Postgres" {
+    assert sql_text("bigquery", .DuckDb, "SELECT DATEADD(day, 10, DATE '2020-05-01')") == "SELECT CAST((CAST('2020-05-01' AS DATE) + CAST(10 AS BIGINT) * INTERVAL 1 DAY) AS DATE)"
+    assert sql_text("mysql", .DuckDb, "SELECT DATEADD(month, 2, DATE '2020-05-01')") == "SELECT CAST((CAST('2020-05-01' AS DATE) + CAST(2 AS BIGINT) * INTERVAL 1 MONTH) AS DATE)"
+    assert sql_text("bigquery", .Postgres, "SELECT DATEADD(day, 10, DATE '2020-05-01')") == "SELECT CAST((CAST('2020-05-01' AS DATE) + 10 * INTERVAL '1 DAY') AS DATE)"
+    assert sql_text("mysql", .Postgres, "SELECT DATEADD(year, 1, DATE '2020-05-01')") == "SELECT CAST((CAST('2020-05-01' AS DATE) + 1 * INTERVAL '1 YEAR') AS DATE)"
+    assert sql_text("bigquery", .DuckDb, "SELECT DATEADD(hour, 2, DATE '2020-05-01')") == "SELECT (CAST('2020-05-01' AS DATE) + CAST(2 AS BIGINT) * INTERVAL 1 HOUR)"
+}
+
+test "Trino comparisons cast ISO literals to the proven temporal type or fail closed" {
+    let cases: Vec<(str, str)> = [
+        ("d < '1995-03-15'", "d < CAST('1995-03-15' AS DATE)"),
+        ("'1995-03-15' < d", "CAST('1995-03-15' AS DATE) < d"),
+        ("d BETWEEN '1995-03-15' AND '1995-04-15'", "d BETWEEN CAST('1995-03-15' AS DATE) AND CAST('1995-04-15' AS DATE)"),
+        ("d IN ('1995-03-15', '1995-04-15')", "d IN (CAST('1995-03-15' AS DATE), CAST('1995-04-15' AS DATE))"),
+        ("d IS DISTINCT FROM '1995-03-15'", "d IS DISTINCT FROM CAST('1995-03-15' AS DATE)"),
+        ("ts >= '1995-03-15'", "ts >= CAST('1995-03-15' AS TIMESTAMP(6))"),
+        ("ts >= '1995-03-15 10:30:00.25'", "ts >= CAST('1995-03-15 10:30:00.25' AS TIMESTAMP(6))"),
+        ("NULLIF(d, '1995-03-15') IS NULL", "NULLIF(d, CAST('1995-03-15' AS DATE)) IS NULL"),
+        ("s = '1995-03-15'", "s = '1995-03-15'"),
+        ("untyped = 'abc'", "untyped = 'abc'"),
+        ("untyped < '1995-03-15'", "failed: operator_ambiguous"),
+        ("untyped < '1995-03-15 10:30:00'", "failed: operator_ambiguous"),
+        ("untyped BETWEEN '1995-03-15' AND '1995-04-15'", "failed: operator_ambiguous"),
+        ("untyped IN ('1995-03-15')", "failed: operator_ambiguous"),
+        ("CASE untyped WHEN '1995-03-15' THEN 1 END = 1", "failed: operator_ambiguous"),
+        ("d < '1995-03-15 10:30:00'", "failed: operator_ambiguous"),
+        ("ts < '1995-03-15T10:30:00'", "failed: operator_ambiguous"),
+    ]
+    for (source_text, expected) in cases {
+        let request = Request.sql("duckdb", .Trino, "SELECT 1 FROM t WHERE $source_text")
+        request.column_types = [
+            ColumnType { name: "d", type_sql: "DATE" },
+            ColumnType { name: "ts", type_sql: "TIMESTAMP" },
+            ColumnType { name: "s", type_sql: "VARCHAR" },
+        ]
+        let out: Outcome = compile(request)
+        let actual: str = if out.status == .Compiled { out.sql } else { "failed: ${out.reason_code.as_str()}" }
+        assert actual == (if expected.starts_with("failed") { expected } else { "SELECT 1 FROM t WHERE $expected" })
+    }
+
+    let trimmed = Request.sql("duckdb", .Trino, "SELECT 1 FROM t WHERE d < '1995-03-15'")
+    trimmed.rtrim_comparisons = true
+    trimmed.column_types = [ColumnType { name: "d", type_sql: "DATE" }]
+    assert compile(trimmed).sql == "SELECT 1 FROM t WHERE d < CAST('1995-03-15' AS DATE)"
+
+    let untouched: Outcome = compile(Request.sql("duckdb", .Postgres, "SELECT 1 FROM t WHERE untyped < '1995-03-15'"))
+    assert untouched.sql == "SELECT 1 FROM t WHERE untyped < '1995-03-15'"
 }

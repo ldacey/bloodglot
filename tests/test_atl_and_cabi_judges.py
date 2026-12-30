@@ -1050,7 +1050,7 @@ def test_cabi_eval_json_into_ffi_across_all_frontends_and_buffer_resize(
             "id": "ffi_unverified_default",
             "mode": "stmt",
             "source_lang": "tsql",
-            "target_dialect": "bigquery",
+            "target_dialect": "oracle",
             "text": "SELECT TOP 5 a FROM dbo.orders",
         }
     ).encode("utf-8")

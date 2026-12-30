@@ -244,6 +244,7 @@ priv fn push_standalone_sort(
     let wrap_inner = match store.rel_at(input) {
         .Some(.Sort { .. }) | .Some(.WithCte { .. }) => true,
         .Some(.SetOp { .. }) => spec.sort_limit_binds_to_set_arm,
+        .Some(.Project { .. }) => spec.kind == .BigQuery,
         _ => false,
     }
     let use_offset_fetch = (spec.limit_style == .Fetch || spec.kind == .TSql) && !offset.is_none()
@@ -319,8 +320,13 @@ priv fn push_rel_item(
                 .Some(.Qualify { input: q_in, predicate }) => {
                     push_select_chain(store, mut work, q_in, predicate, keys, limit, offset, spec)
                 },
-                .Some(.Project { .. }) => {
-                    push_select_chain(store, mut work, input, bloodglot.ir.EXPR_NONE, keys, limit, offset, spec)
+                .Some(.Project { input: proj_in, .. }) => {
+                    let bq_tableless_sort = spec.kind == .BigQuery && keys.len > 0 && (proj_in.is_none() || store.rel_at(proj_in) is .Some(.EmptyScan))
+                    if bq_tableless_sort {
+                        push_standalone_sort(store, mut work, input, keys, limit, offset, spec)
+                    } else {
+                        push_select_chain(store, mut work, input, bloodglot.ir.EXPR_NONE, keys, limit, offset, spec)
+                    }
                 },
                 _ => { push_standalone_sort(store, mut work, input, keys, limit, offset, spec) },
             }

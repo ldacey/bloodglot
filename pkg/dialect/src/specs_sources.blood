@@ -80,68 +80,6 @@ priv fn spec_sap_open_sql() -> Spec {
     }
 }
 
-/// Returns the declarative specification for PostgreSQL.
-priv fn spec_postgres() -> Spec {
-    Spec {
-        kind: .Postgres
-        default_like_escape_backslash: true
-        regexp_replace_global_by_default: false
-        nested_block_comments: true
-        nulls_last_in_desc: false
-        cast_to_int_rounds: true
-        char_cast_pads: true
-        concat_null_yields_null: false
-        bare_decimal_fixed: false
-        aggregate_filter: .Full
-        named_windows: .Extensible
-        window_frames: .RowsRangeGroups
-        supports_ilike: true
-    }
-}
-
-/// Returns the declarative specification for Trino.
-priv fn spec_trino() -> Spec {
-    Spec {
-        kind: .Trino
-        cast_to_int_rounds: true
-        regexp_dollar_backrefs: true
-        greatest_least_null_propagates: true
-        bare_decimal_fixed: false
-        aggregate_filter: .Grouped
-        named_windows: .Extensible
-        window_frames: .RowsRangeGroups
-    }
-}
-
-/// Returns the declarative specification for BigQuery SQL.
-priv fn spec_bigquery() -> Spec {
-    Spec {
-        kind: .BigQuery
-        ident_open: '`'
-        ident_close: '`'
-        alt_ident_open: '`'
-        alt_ident_close: '`'
-        double_quote_strings: true
-        backslash_escapes: true
-        doubled_quote_escapes: false
-        default_like_escape_backslash: true
-        hash_line_comments: true
-        quoted_ident_case_sensitive: false
-        nulls_low_by_default: true
-        cast_to_int_rounds: true
-        varchar_cast_truncates: false
-        greatest_least_null_propagates: true
-        substr_zero_is_one: true
-        week_start_iso_monday: false
-        default_decimal_precision: 38
-        default_decimal_scale: 9
-        int_div_mode: .PromoteToFloat
-        supports_qualify: true
-        named_windows: .Extensible
-        supports_safe_div: true
-    }
-}
-
 /// Returns the declarative specification for Amazon Redshift.
 priv fn spec_redshift() -> Spec {
     Spec {

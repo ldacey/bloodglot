@@ -97,7 +97,8 @@ pub fn format_help() -> str {
     out.push_str("  languages [--json]   List all 25 supported languages across the three tiers\n\n")
     out.push_str("Options:\n")
     out.push_str("  --from <name>              Source SQL dialect or expression language (alias: --lang)\n")
-    out.push_str("  --to <dialect>             Target SQL dialect (verified targets: databricks, duckdb, spark, snowflake)\n")
+    let verified_targets = bloodglot.dialect.Kind.all().filter { kind => kind.is_supported_target() }.map { kind => kind.as_str() }
+    out.push_str("  --to <dialect>             Target SQL dialect (verified targets: ${std.text.join(verified_targets, ", ")})\n")
     out.push_str("  --allow-unverified-target  Permit SQL emission to source-only SQL dialects\n")
     out.push_str("  --expr                     Parse input as an expression fragment instead of a statement\n")
     out.push_str("  --rtrim                    Normalize trailing-space string comparisons\n")

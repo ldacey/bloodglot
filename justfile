@@ -116,6 +116,15 @@ record-databricks: cli
 record-snowflake: cli
     uv run --with pytest --with duckdb --with "sqlglot[c]" --with snowflake-connector-python python tests/record_snowflake.py
 
+record-postgres: cli
+    uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" --with "psycopg[binary]" python tests/record_postgres.py
+
+record-trino: cli
+    uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" python tests/record_trino.py
+
+record-bigquery: cli
+    uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" python tests/record_bigquery.py
+
 coverage: cli
     #!/usr/bin/env bash
     set -euo pipefail

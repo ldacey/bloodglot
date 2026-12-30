@@ -131,6 +131,9 @@ priv fn sql_verification_summary(kind: bloodglot.dialect.Kind) -> str {
         .DuckDb => "live DuckDB in gate",
         .Spark => "on-demand PySpark 4.3 + sqlglot",
         .Snowflake => "recorded Snowflake 10.44 + sqlglot",
+        .Postgres => "recorded PostgreSQL 17 + sqlglot",
+        .Trino => "recorded Trino + sqlglot",
+        .BigQuery => "recorded ZetaSQL BigQuery + sqlglot",
         _ => "source reader + sqlglot + DuckDB truth vectors",
     }
 }

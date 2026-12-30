@@ -86,7 +86,7 @@ pub fn Kind.as_str(kind: Kind) -> str {
 /// Reports whether a SQL dialect is a verified target deliverable.
 pub fn Kind.is_supported_target(kind: Kind) -> bool {
     match kind {
-        .Databricks | .DuckDb | .Spark | .Snowflake => true,
+        .Databricks | .DuckDb | .Spark | .Snowflake | .Postgres | .Trino | .BigQuery => true,
         _ => false,
     }
 }
@@ -122,13 +122,13 @@ pub fn Kind.all() -> Vec<Kind> {
         .DuckDb,
         .Spark,
         .Snowflake,
+        .Postgres,
+        .Trino,
+        .BigQuery,
         .TSql,
         .Oracle,
         .Teradata,
         .SapOpenSql,
-        .Postgres,
-        .Trino,
-        .BigQuery,
         .Redshift,
         .Db2,
         .MySQL,

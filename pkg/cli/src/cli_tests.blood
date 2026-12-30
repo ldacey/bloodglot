@@ -29,16 +29,16 @@ test "batch jsonl evaluator handles valid queries, numeric ids, invalid utf8, ma
     assert expr_target_batch.contains("\"status\":\"failed_closed\"")
     assert expr_target_batch.contains("\"reason_code\":\"unsupported_dialect\"")
 
-    let unverified_default: str = eval_batch_line("{\"id\":\"u1\",\"source_lang\":\"tsql\",\"target_dialect\":\"bigquery\",\"text\":\"SELECT TOP 5 a FROM dbo.t\"}", key)
+    let unverified_default: str = eval_batch_line("{\"id\":\"u1\",\"source_lang\":\"tsql\",\"target_dialect\":\"oracle\",\"text\":\"SELECT TOP 5 a FROM dbo.t\"}", key)
     assert unverified_default.contains("\"status\":\"failed_closed\"")
     assert unverified_default.contains("\"reason_code\":\"unsupported_dialect\"")
     assert unverified_default.contains("\"sql\":\"\"")
     assert unverified_default.contains("\"physical_tables\":[\"dbo.t\"]")
     assert unverified_default.contains("--allow-unverified-target")
 
-    let unverified_opt_in: str = eval_batch_line("{\"id\":\"u2\",\"source_lang\":\"tsql\",\"target_dialect\":\"bigquery\",\"allow_unverified_target\":true,\"text\":\"SELECT TOP 5 a FROM dbo.t\"}", key)
+    let unverified_opt_in: str = eval_batch_line("{\"id\":\"u2\",\"source_lang\":\"tsql\",\"target_dialect\":\"oracle\",\"allow_unverified_target\":true,\"text\":\"SELECT TOP 5 a FROM dbo.t\"}", key)
     assert unverified_opt_in.contains("\"status\":\"compiled\"")
-    assert unverified_opt_in.contains("SELECT a FROM dbo.t LIMIT 5")
+    assert unverified_opt_in.contains("SELECT a FROM dbo.t FETCH FIRST 5 ROWS ONLY")
 }
 
 test "cli help, languages, and source-only expression target error formatting" {
@@ -52,6 +52,10 @@ test "cli help, languages, and source-only expression target error formatting" {
     assert help_text.contains("languages [--json]")
     assert help_text.contains("--from")
     assert help_text.contains("--to")
+    for kind in bloodglot.dialect.Kind.all() {
+        let listed_help = help_text.replace(")", ",")
+        if kind.is_supported_target() { assert listed_help.contains(" ${kind.as_str()},") }
+    }
     assert help_text.contains("--allow-unverified-target")
     assert help_text.contains("--expr")
     assert help_text.contains("--rtrim")

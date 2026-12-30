@@ -126,8 +126,8 @@ priv fn check_cross_dialect_builtin(
             if distinct || arg_count < 1 || arg_count > 2 {
                 return .Err(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "unexpected argument count for ties-to-even rounding" })
             }
-            if target_spec.kind == .Snowflake {
-                return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "ties-to-even rounding is not natively supported on Snowflake" })
+            if !supports_round_even(target_spec.kind) {
+                return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "ties-to-even rounding is not natively supported on target dialect" })
             }
         },
         .Left | .Right | .Repeat | .StrPosition | .DateTrunc | .Extract | .DateAddDays | .DateSubDays | .AddMonths | .StartsWith | .EndsWith | .Contains | .GetJsonObject | .DateFormat => {
@@ -145,7 +145,7 @@ priv fn check_cross_dialect_builtin(
             if distinct || arg_count != 3 {
                 return .Err(bloodglot.ir.Diagnostic { code: .ArityInvalid, span, message: "unexpected argument count for 3-argument cross-dialect builtin" })
             }
-            if kind == .SplitPart && !supports_split_part(target_spec.kind) {
+            if kind == .SplitPart && target_spec.kind != .BigQuery && !supports_split_part(target_spec.kind) {
                 return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "target dialect has no SPLIT_PART equivalent" })
             }
         },
@@ -330,7 +330,7 @@ priv fn lower_regexp_replace_call(
     let s_arg = if ctx.is_duckdb { ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[0] }
     let p_arg = if ctx.is_duckdb { ensure_cast(mut store, pattern_final, .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { pattern_final }
     let r_arg = if ctx.is_duckdb { ensure_cast(mut store, rep_final, .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { rep_final }
-    let rr_args: Vec<bloodglot.ir.ExprId> = if ctx.source_spec.regexp_replace_global_by_default && ctx.is_duckdb {
+    let rr_args: Vec<bloodglot.ir.ExprId> = if ctx.source_spec.regexp_replace_global_by_default && (ctx.is_duckdb || ctx.opts.target_dialect == .Postgres) {
         [s_arg, p_arg, r_arg, push_text_literal(mut store, "g", span)?]
     } else {
         [s_arg, p_arg, r_arg]
@@ -364,6 +364,9 @@ priv fn lower_date_trunc_call(
     if part == .Week && (!ctx.source_spec.week_start_iso_monday || !ctx.target_spec.week_start_iso_monday) {
         return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "WEEK truncation differs across dialect week-start rules" })
     }
+    if ctx.opts.target_dialect == .BigQuery && (get_kind(ctx.kinds, mapped[1]) != .Date || !moves_whole_days(part)) {
+        return lower_bigquery_datetime_trunc(mut store, mapped[1], part, span, mut ctx.weights, mut ctx.kinds)
+    }
     let canon_sym = store.interner.intern(canon_unit)
     let unit_lit = store.push_expr_budgeted(.StringLit { text: canon_sym, national }, span)?
     let dt_arg = if ctx.is_duckdb && get_kind(ctx.kinds, mapped[1]) == .String {
@@ -380,35 +383,74 @@ priv fn lower_date_trunc_call(
     .Ok(id)
 }
 
-/// Lowers Snowflake SPLIT_PART by mapping part index 0 to 1 for non-Snowflake targets.
-priv fn lower_snowflake_split_part(
+/// Lowers CONCAT_WS onto BigQuery ARRAY_TO_STRING([CAST(... AS STRING)], sep).
+priv fn lower_bigquery_concat_ws(
     mut store: bloodglot.ir.Store,
     mut ctx: LowerCtx,
     mapped: Vec<bloodglot.ir.ExprId>,
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
-    let part_raw = mapped[2]
-    let part_adj = match store.expr_at(part_raw) {
-        .Some(.IntLit { value: 0 }) => store.push_expr_budgeted(.IntLit { value: 1 }, span)?,
-        .Some(.IntLit { .. }) => part_raw,
+    let sep = ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    let elems: Vec<bloodglot.ir.ExprId> = []
+    let w = 3 + get_weight(ctx.weights, sep)
+    for idx in 1..mapped.len() {
+        let elem = ensure_cast(mut store, mapped[idx], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+        w += get_weight(ctx.weights, elem)
+        elems.push(elem)
+    }
+    let arr = store.push_expr_budgeted(.ListLit { items: store.push_expr_list(elems) }, span)?
+    let call = push_target_call(mut store, "ARRAY_TO_STRING", [arr, sep], span)?
+    if ctx.source_spec.concat_ws_null_yields_null {
+        let (any_null_cond, w_sum) = build_any_null_condition(mut store, mapped, ctx.weights, span)?
+        charge_tree_weight(mut store, w + w_sum, span)?
+        let null_lit = store.push_expr_budgeted(.NullLit, span)?
+        let br = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: any_null_cond, then_expr: null_lit }])
+        let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: br, else_expr: call }, span)
+        set_weight(mut ctx.weights, id, w + w_sum)
+        set_kind(mut ctx.kinds, id, .String)
+        return .Ok(id)
+    }
+    charge_tree_weight(mut store, w, span)?
+    set_weight(mut ctx.weights, call, w)
+    set_kind(mut ctx.kinds, call, .String)
+    .Ok(call)
+}
+
+/// Lowers REPEAT(s, n) onto Trino ARRAY_JOIN(REPEAT(CAST(s AS VARCHAR), GREATEST(n, 0)), '') preserving NULL propagation.
+priv fn lower_trino_repeat(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    mapped: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let s_arg = ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+    let n_arg = mapped[1]
+    let w = 8 + get_weight(ctx.weights, s_arg) * 2 + get_weight(ctx.weights, n_arg) * 2
+    charge_tree_weight(mut store, w, span)?
+    let count_arg = match signed_int_literal(store, n_arg) {
+        .Some(v) if v >= 0 => n_arg,
         _ => {
-            let zero_lit = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
-            let one_lit = store.push_expr_budgeted(.IntLit { value: 1 }, span)?
-            let cond_eq = store.push_expr_budgeted(.Binary { op: .Eq, left: part_raw, right: zero_lit }, span)?
-            let br = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_eq, then_expr: one_lit }])
-            store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: br, else_expr: part_raw }, span)
+            let zero = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
+            store.push_expr_budgeted(.BuiltinCall { kind: .Greatest, distinct: false, args: store.push_expr_list([n_arg, zero]) }, span)?
         },
     }
-    let s_arg = if ctx.is_duckdb { ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[0] }
-    let d_arg = if ctx.is_duckdb { ensure_cast(mut store, mapped[1], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[1] }
-    let p_arg = if ctx.is_duckdb { ensure_cast(mut store, part_adj, .Int64, span, mut ctx.weights)? } else { part_adj }
-    let w = 3 + get_weight(ctx.weights, s_arg) + get_weight(ctx.weights, d_arg) + get_weight(ctx.weights, p_arg)
-    charge_tree_weight(mut store, w, span)?
-    let range = store.push_expr_list([s_arg, d_arg, p_arg])
-    let id = store.push_expr_budgeted(.BuiltinCall { kind: .SplitPart, distinct: false, args: range }, span)?
-    set_weight(mut ctx.weights, id, w)
-    set_kind(mut ctx.kinds, id, .String)
-    .Ok(id)
+    let rep_call = push_target_call(mut store, "REPEAT", [s_arg, count_arg], span)?
+    let empty_lit = push_text_literal(mut store, "", span)?
+    let joined = push_target_call(mut store, "ARRAY_JOIN", [rep_call, empty_lit], span)?
+    let nullable_inputs: Vec<bloodglot.ir.ExprId> = []
+    if !is_never_null(store, mapped[0]) { nullable_inputs.push(mapped[0]) }
+    if !is_never_null(store, n_arg) && signed_int_literal(store, n_arg).is_none() { nullable_inputs.push(n_arg) }
+    let result = if nullable_inputs.is_empty() {
+        joined
+    } else {
+        let (any_null, _) = build_any_null_condition(mut store, nullable_inputs, ctx.weights, span)?
+        let null_lit = store.push_expr_budgeted(.NullLit, span)?
+        let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: any_null, then_expr: null_lit }])
+        store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: joined }, span)
+    }
+    set_weight(mut ctx.weights, result, w)
+    set_kind(mut ctx.kinds, result, .String)
+    .Ok(result)
 }
 
 /// Handles special cross-dialect builtin rules before generic argument coercion.
@@ -442,6 +484,12 @@ priv fn lower_special_builtin(
     }
     if kind == .Concat && crosses {
         if lower_concat_null_mismatch(mut store, mut ctx, mapped, span)? is .Some(id) { return .Ok(.Some(id)) }
+    }
+    if kind == .ConcatWs && crosses && ctx.opts.target_dialect == .BigQuery {
+        return .Ok(.Some(lower_bigquery_concat_ws(mut store, mut ctx, mapped, span)?))
+    }
+    if kind == .Repeat && crosses && ctx.opts.target_dialect == .Trino && mapped.len() == 2 {
+        return .Ok(.Some(lower_trino_repeat(mut store, mut ctx, mapped, span)?))
     }
     if kind == .ConcatWs && crosses && ctx.source_spec.concat_ws_null_yields_null && !ctx.target_spec.concat_ws_null_yields_null {
         let (any_null_cond, w_sum) = build_any_null_condition(mut store, mapped, ctx.weights, span)?
@@ -483,15 +531,15 @@ priv fn lower_special_builtin(
             set_weight(mut ctx.weights, avg_call, 1 + get_weight(ctx.weights, mapped[0]))
             set_kind(mut ctx.kinds, avg_call, .Decimal)
             set_scale(mut ctx.scales, avg_call, .Some(target_scale))
-            return .Ok(.Some(if in_window_fn { avg_call } else { wrap_decimal_scale(mut store, avg_call, target_scale, span, mut ctx.weights, mut ctx.kinds, mut ctx.scales)? }))
+            return .Ok(.Some(if in_window_fn { avg_call } else { wrap_decimal_scale(mut store, avg_call, target_scale, ctx.opts.target_dialect, span, mut ctx.weights, mut ctx.kinds, mut ctx.scales)? }))
         }
     }
     if kind == .RegexpReplace && crosses { return .Ok(.Some(lower_regexp_replace_call(mut store, mut ctx, mapped, span)?)) }
     if kind == .DateTrunc && crosses && mapped.len() == 2 { return .Ok(.Some(lower_date_trunc_call(mut store, mut ctx, mapped, span)?)) }
     if kind == .Extract && crosses { return .Ok(.Some(lower_extract(mut store, mapped, ctx.opts, ctx.source_spec, span, mut ctx.weights, mut ctx.kinds)?)) }
     if kind == .DateAddDays || kind == .DateSubDays { return .Ok(.Some(lower_date_add_sub_days(mut store, kind, mapped, ctx.opts, span, mut ctx.weights, mut ctx.kinds)?)) }
-    if kind == .SplitPart && ctx.opts.source_dialect == .Snowflake && ctx.opts.target_dialect != .Snowflake && mapped.len() == 3 {
-        return .Ok(.Some(lower_snowflake_split_part(mut store, mut ctx, mapped, span)?))
+    if kind == .SplitPart && (crosses || ctx.opts.target_dialect == .BigQuery) && mapped.len() == 3 {
+        return .Ok(.Some(lower_split_part_for_target(mut store, mut ctx, mapped[0], mapped[1], mapped[2], span)?))
     }
     .Ok(.None)
 }
@@ -512,6 +560,10 @@ priv fn emit_coerced_builtin(
         let item_k = get_kind(ctx.kinds, item)
         let coerced = if ctx.target_spec.narrow_int_fn_args_i32 && kind == .Chr && idx == 0 {
             ensure_cast(mut store, item, .Int32, span, mut ctx.weights)?
+        } else if ctx.opts.target_dialect == .Postgres && (kind == .Round || kind == .Trunc) && mapped.len() == 2 && idx == 0 && item_k != .Decimal && item_k != .Int && (ctx.opts.source_dialect != .Postgres || !ctx.opts.reads_sql || item_k == .Float) {
+            ensure_cast(mut store, item, .DecimalBare, span, mut ctx.weights)?
+        } else if ctx.opts.target_dialect == .Trino && kind == .Concat && store.expr_at(peel_groups(store, item)) is .Some(.NullLit) {
+            ensure_cast(mut store, item, .Varchar { max_len: 0 }, span, mut ctx.weights)?
         } else if ctx.is_duckdb && idx == 0 && (kind == .Upper || kind == .Lower || kind == .Length || kind == .Replace || kind == .RegexpReplace || kind == .Repeat || kind == .SplitPart || kind == .StrPosition) {
             ensure_cast(mut store, item, .Varchar { max_len: 0 }, span, mut ctx.weights)?
         } else if ctx.is_duckdb && kind == .Repeat && idx == 1 {
@@ -538,7 +590,9 @@ priv fn emit_coerced_builtin(
     set_weight(mut ctx.weights, id, w)
     let arg0_k = if !mapped.is_empty() { get_kind(ctx.kinds, mapped[0]) } else { ValueKind.Unknown }
     let arg0_s: Option<DecimalScale> = if !mapped.is_empty() { get_scale(ctx.scales, mapped[0]) } else { .None }
-    let snowflake_date_add_keeps_date = kind == .DateAdd && ctx.opts.source_dialect == .Snowflake && mapped.len() == 3
+    let source_date_add_keeps_date = kind == .DateAdd
+        && (ctx.opts.source_dialect == .Snowflake || ctx.opts.source_dialect == .BigQuery || ctx.opts.source_dialect == .MySQL)
+        && mapped.len() == 3
         && get_kind(ctx.kinds, mapped[2]) == .Date
         && (store.expr_at(mapped[0]) is .Some(.DatePartLit { part }) && moves_whole_days(part))
     let call_k: ValueKind = match kind {
@@ -549,12 +603,12 @@ priv fn emit_coerced_builtin(
         .Avg => if arg0_k == .Decimal || arg0_k == .Money { .Decimal } else { .Float },
         .CurrentDate | .LastDay | .DateAddDays | .DateSubDays => .Date,
         .CurrentTimestamp => if ctx.opts.source_dialect == .TSql { .LegacyTimestamp } else { .Timestamp },
-        .DateAdd => if snowflake_date_add_keeps_date { .Date } else if has_legacy_kind(mapped, ctx.kinds) { .LegacyTimestamp } else { .Timestamp },
+        .DateAdd => if source_date_add_keeps_date { .Date } else if has_legacy_kind(mapped, ctx.kinds) { .LegacyTimestamp } else { .Timestamp },
         .DateTrunc => if has_legacy_kind(mapped, ctx.kinds) { .LegacyTimestamp } else { .Timestamp },
         _ => .Unknown,
     }
     set_kind(mut ctx.kinds, id, call_k)
-    if snowflake_date_add_keeps_date && (ctx.opts.target_dialect == .DuckDb || ctx.opts.target_dialect == .Postgres || ctx.opts.target_dialect == .Redshift || ctx.opts.target_dialect == .BigQuery) {
+    if source_date_add_keeps_date && ctx.opts.source_dialect != ctx.opts.target_dialect && (ctx.opts.target_dialect == .DuckDb || ctx.opts.target_dialect == .Postgres || ctx.opts.target_dialect == .Redshift || ctx.opts.target_dialect == .BigQuery) {
         let date_cast = ensure_cast(mut store, id, .Date, span, mut ctx.weights)?
         set_kind(mut ctx.kinds, date_cast, .Date)
         return .Ok(date_cast)
@@ -595,19 +649,35 @@ priv fn lower_builtin_call(
     if lower_special_builtin(mut store, mut ctx, kind, distinct, mut mapped, in_window_fn, span)? is .Some(lowered) {
         return .Ok(lowered)
     }
+    if kind == .Length && mapped.len() == 1 && ctx.opts.source_dialect == .Postgres && ctx.opts.target_dialect != .Postgres && is_char_cast(store, store.expr_lists[args.start.to_u64()]) {
+        mapped[0] = ensure_rtrim(mut store, mapped[0], ctx.opts.target_dialect, span, mut ctx.weights)?
+    }
     if kind == .Floor && mapped.len() == 1 { mapped[0] = peel_whole_second(store, mapped[0]) }
-    if (kind == .DateAdd || kind == .DateDiff) && ctx.opts.source_dialect != ctx.opts.target_dialect && !mapped.is_empty() {
-        use_day_unit(mut store, mut mapped, span)?
+    if (kind == .DateAdd || kind == .DateDiff) && !mapped.is_empty() {
+        let crosses_or_etl = ctx.opts.source_dialect != ctx.opts.target_dialect || !ctx.opts.reads_sql
+        if ctx.opts.source_dialect != ctx.opts.target_dialect {
+            use_day_unit(mut store, mut mapped, span)?
+        }
         if store.expr_at(mapped[0]) is .Some(.DatePartLit { part }) {
-            if !supports_date_arithmetic(ctx.opts.target_dialect, kind, part) {
-                let fn_label = if kind == .DateAdd { "DATEADD" } else { "DATEDIFF" }
-                return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "$fn_label with unit ${part.as_upper()} has no equivalent on target dialect" })
+            if ctx.opts.source_dialect != ctx.opts.target_dialect {
+                if !supports_date_arithmetic(ctx.opts.target_dialect, kind, part) {
+                    let fn_label = if kind == .DateAdd { "DATEADD" } else { "DATEDIFF" }
+                    return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "$fn_label with unit ${part.as_upper()} has no equivalent on target dialect" })
+                }
+                if kind == .DateDiff && lower_date_diff(mut store, mapped, part, ctx.opts, ctx.source_spec, span, mut ctx.weights, mut ctx.kinds)? is .Some(id) {
+                    return .Ok(id)
+                }
+                if kind != .DateAdd && part == .Week && (!ctx.source_spec.week_start_iso_monday || !ctx.target_spec.week_start_iso_monday) {
+                    return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "WEEK boundary semantics differ across dialects" })
+                }
             }
-            if kind == .DateDiff && lower_date_diff(mut store, mapped, part, ctx.opts, ctx.source_spec, span, mut ctx.weights, mut ctx.kinds)? is .Some(id) {
-                return .Ok(id)
-            }
-            if kind != .DateAdd && part == .Week && (!ctx.source_spec.week_start_iso_monday || !ctx.target_spec.week_start_iso_monday) {
-                return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "WEEK boundary semantics differ across dialects" })
+            if crosses_or_etl && ctx.opts.target_dialect == .BigQuery && mapped.len() == 3 {
+                if kind == .DateAdd && (get_kind(ctx.kinds, mapped[2]) != .Date || !moves_whole_days(part)) {
+                    return lower_bigquery_datetime_add(mut store, mapped[2], mapped[1], part, span, mut ctx.weights, mut ctx.kinds)
+                }
+                if kind == .DateDiff && (get_kind(ctx.kinds, mapped[1]) != .Date || get_kind(ctx.kinds, mapped[2]) != .Date || !moves_whole_days(part)) {
+                    return lower_bigquery_datetime_diff(mut store, mapped[1], mapped[2], part, span, mut ctx.weights, mut ctx.kinds)
+                }
             }
         }
     }
@@ -626,6 +696,11 @@ priv fn lower_dynamic_call(
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
     if ctx.opts.source_dialect != ctx.opts.target_dialect {
+        if store.dynamic_call_at(spec_idx) is .Some(dc) {
+            if lower_portable_dynamic_call(mut store, mut ctx, dc, span)? is .Some(lowered) {
+                return .Ok(lowered)
+            }
+        }
         if ctx.opts.source_dialect == .TSql && ctx.opts.target_dialect != .Snowflake {
             if store.dynamic_call_at(spec_idx) is .Some(dc) && dc.args.len == 2 {
                 if store.interner.resolve(dc.callee) is .Some(cname) && ascii_upper_str(cname) == "DATENAME" {

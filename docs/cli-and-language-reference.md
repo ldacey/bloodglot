@@ -36,8 +36,8 @@ Passing `--help` or `-h` after any subcommand prints the help text and exits `0`
 | Flag | Applies To | Default | Behavior |
 |---|---|---|---|
 | `--from <name>` | `transpile`, `lineage`, `fingerprint` | `duckdb` | Sets the source SQL dialect or Tier 3 expression frontend name (case-insensitive). Alias: `--lang <name>`. |
-| `--to <dialect>` | `transpile`, `lineage`, `fingerprint`, `batch` | Tier 1 source dialect or `duckdb` for `lineage` without `--to`, and `duckdb` elsewhere | Sets the target SQL dialect (case-insensitive). Default supported targets are `databricks`, `duckdb`, `spark`, and `snowflake`. Source-only SQL dialects fail closed with `unsupported_dialect` unless `--allow-unverified-target` is passed. Passing a Tier 3 expression frontend fails with `error: source-only expression frontend cannot be a target dialect: <name>` and exit code `1`. |
-| `--allow-unverified-target` | `transpile`, `lineage`, `fingerprint`, `batch` | `false` | Permits SQL emission to the 14 source-only SQL dialects (`tsql`, `oracle`, `teradata`, `sapopensql`, `postgres`, `trino`, `bigquery`, `redshift`, `db2`, `mysql`, `hive`, `clickhouse`, `sqlite`, `netezza`) instead of failing closed with `unsupported_dialect`. |
+| `--to <dialect>` | `transpile`, `lineage`, `fingerprint`, `batch` | Tier 1 source dialect or `duckdb` for `lineage` without `--to`, and `duckdb` elsewhere | Sets the target SQL dialect (case-insensitive). Default supported targets are `databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, and `bigquery`. Source-only SQL dialects fail closed with `unsupported_dialect` unless `--allow-unverified-target` is passed. Passing a Tier 3 expression frontend fails with `error: source-only expression frontend cannot be a target dialect: <name>` and exit code `1`. |
+| `--allow-unverified-target` | `transpile`, `lineage`, `fingerprint`, `batch` | `false` | Permits SQL emission to the 11 source-only SQL dialects (`tsql`, `oracle`, `teradata`, `sapopensql`, `redshift`, `db2`, `mysql`, `hive`, `clickhouse`, `sqlite`, `netezza`) instead of failing closed with `unsupported_dialect`. |
 | `--expr` | `transpile`, `lineage`, `fingerprint` | Statement mode (`stmt`) | Parses input as an expression fragment (`mode = "expr"`). Required for Tier 3 expression frontends and scalar SQL expression fragments. |
 | `--rtrim` | `transpile`, `lineage`, `fingerprint` | `false` | Enables `PAD SPACE` trailing-space normalization by wrapping string comparison operands in `RTRIM`. |
 | `--strict-collation` | `transpile`, `lineage`, `fingerprint` | `false` | Fails closed with `unsupported_construct` when lowering case-insensitive text comparisons (T-SQL or MySQL) to a case-sensitive target instead of emitting a `warning` diagnostic. |
@@ -54,7 +54,7 @@ Passing `--help` or `-h` after any subcommand prints the help text and exits `0`
 
 ### C11 and Wasm32 Entrypoints (`bloodglot.cabi`)
 
-The native shared library (`build/libbloodglot.so` with `build/bloodglot.h`) and WebAssembly module (`build/bloodglot.wasm`) expose seven functions (`bloodglot_abi_version` returning `1`, `bloodglot_eval_json_into` using the JSON schema in [JSON Schema](#json-schema), `bloodglot_eval_ipc_into` for Arrow IPC streams, `bloodglot_transpile_into`, `bloodglot_fingerprint_into`, `bloodglot_transpile_sql`, and `bloodglot_fingerprint_len`). Buffer-writing functions return bytes written on success, `-1` on compile, malformed IPC, or UTF-8 failure, `-2` on invalid dialect tag, source-only target dialect (`4..17` in raw transpile functions or source-only `default_target_dialect` in IPC), or unknown IPC table name, or `-(needed + 1000)` when the caller buffer is too small.
+The native shared library (`build/libbloodglot.so` with `build/bloodglot.h`) and WebAssembly module (`build/bloodglot.wasm`) expose seven functions (`bloodglot_abi_version` returning `1`, `bloodglot_eval_json_into` using the JSON schema in [JSON Schema](#json-schema), `bloodglot_eval_ipc_into` for Arrow IPC streams, `bloodglot_transpile_into`, `bloodglot_fingerprint_into`, `bloodglot_transpile_sql`, and `bloodglot_fingerprint_len`). Buffer-writing functions return bytes written on success, `-1` on compile, malformed IPC, or UTF-8 failure, `-2` on invalid dialect tag, source-only target dialect (`4..7` or `11..17` in raw transpile functions or source-only `default_target_dialect` in IPC), or unknown IPC table name, or `-(needed + 1000)` when the caller buffer is too small.
 
 ## JSON Schema
 
@@ -67,8 +67,8 @@ The native shared library (`build/libbloodglot.so` with `build/bloodglot.h`) and
 | `id` | string or integer | `""` | Caller correlation identifier echoed in the response as a string. Integer values are converted to decimal strings. |
 | `mode` | string | `"stmt"` | Parse target: `"stmt"` (SQL statement or batch), `"expr"` or `"expression"` (scalar expression or Tier 3 frontend), `"datatype"` or `"type"` (SQL type fragment), `"table"` (table reference fragment), or `"column"` (column reference fragment). |
 | `source_lang` | string | `"duckdb"` | Case-insensitive source SQL dialect or Tier 3 expression frontend name or alias. Unknown names fail closed with `unsupported_dialect`. |
-| `target_dialect` | string | `"duckdb"` | Case-insensitive target SQL dialect name or alias. Default supported targets are `databricks`, `duckdb`, `spark`, and `snowflake`. Source-only SQL dialects fail closed with `unsupported_dialect` (preserving source lineage and fingerprints) unless `allow_unverified_target` is `true`. Unknown names or Tier 3 frontend names fail closed with `unsupported_dialect`. |
-| `allow_unverified_target` | boolean | `false` | When `true`, permits SQL emission to the 14 source-only SQL dialects instead of failing closed with `unsupported_dialect`. |
+| `target_dialect` | string | `"duckdb"` | Case-insensitive target SQL dialect name or alias. Default supported targets are `databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, and `bigquery`. Source-only SQL dialects fail closed with `unsupported_dialect` (preserving source lineage and fingerprints) unless `allow_unverified_target` is `true`. Unknown names or Tier 3 frontend names fail closed with `unsupported_dialect`. |
+| `allow_unverified_target` | boolean | `false` | When `true`, permits SQL emission to the 11 source-only SQL dialects instead of failing closed with `unsupported_dialect`. |
 | `text` | string | `""` | UTF-8 SQL statement, batch, or expression source text. Subject to the `1 MiB` (`1,048,576` bytes) input ceiling. |
 | `rtrim_comparisons` | boolean | `false` | Wraps string operands of `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`, and simple `CASE` in trailing-space `RTRIM`, skipping operands already right-trimmed. |
 | `collapse_tabs` | boolean | `true` | Controls DataStage `Trim`, `TrimF`, and `TrimB` tab stripping and collapsing (Server engine behavior when `true`, spaces only when `false`). |
@@ -196,7 +196,7 @@ The `ReasonCode` enum in `pkg/ir/src/meta.blood` defines 24 closed variants (`No
 | `UnsupportedStatement` | `"unsupported_statement"` | Unsupported SQL DDL or DML statement in strict mode (such as `MERGE`, `UPDATE`, `DELETE`, external or procedural UDFs, metric views, or unsupported write clauses). |
 | `UnsupportedConstruct` | `"unsupported_construct"` | Unsupported SQL or frontend construct or cross-dialect mismatch (such as `strict_collation` failures, `DATETIMEOFFSET` local-clock extraction outside T-SQL and Snowflake, non-portable regex features, unsupported `COLLATE` targets, ClickHouse `PREWHERE`/`FINAL`, `QUALIFY` with `SELECT *`, or unsupported ABAP/DAX constructs). |
 | `TypeUnsupported` | `"type_unsupported"` | Unmapped or non-portable type declaration or cast (such as arbitrary-scale bare `DECIMAL` from Postgres, Oracle, or Trino, `UUID`/`TIME` on Databricks or Spark, Postgres `MONEY`, T-SQL `TIMESTAMP` rowversion, `TIMESTAMP_NTZ` on Databricks or Spark, unmapped SSIS `DT_*` types, or invalid `--column-types` SQL types). |
-| `OperatorAmbiguous` | `"operator_ambiguous"` | Operator or cast semantics depend on unknown operand types (such as untyped T-SQL `+`, `/`, or `AVG`, untyped cross-dialect integer casts, untyped SSIS `+` or `/`, ABAP integer `/`, or untyped `INSERT` values when `cast_to_int_rounds` differs). Pass `column_types` to resolve. |
+| `OperatorAmbiguous` | `"operator_ambiguous"` | Operator or cast semantics depend on unknown operand types (such as untyped T-SQL `+`, `/`, or `AVG`, untyped cross-dialect integer casts, untyped SSIS `+` or `/`, ABAP integer `/`, an ISO date literal compared with an untyped operand on Trino, or untyped `INSERT` values when `cast_to_int_rounds` differs). Pass `column_types` to resolve. |
 | `FunctionUnsupported` | `"function_unsupported"` | Unmapped vendor function across dialects, unsupported table function, `TRY_CAST` or `SPLIT_PART` on unsupported targets, `MRoundEven` on targets without ties-to-even rounding, or unsupported Tier 3 builtins (`Table.SelectRows`, `SUMX`, `ALL`, `DATE_DIFF`). |
 | `ArityInvalid` | `"arity_invalid"` | Function or operator called with an invalid number of arguments. |
 | `NameAmbiguous` | `"name_ambiguous"` | Conflicting identifier bindings (such as two SSIS variables colliding onto one emitted name, or an ABAP routine assigning multiple variables without assigning `RESULT`). |
@@ -240,13 +240,13 @@ Every traversal in `bloodglot.ir`, `bloodglot.resolve`, `bloodglot.lineage`, `bl
 | Tier 1 | `duckdb` | `duckdb`, `ansi` | Source and Target | `stmt`, `expr` |
 | Tier 1 | `spark` | `spark`, `sparksql`, `spark2` | Source and Target | `stmt`, `expr` |
 | Tier 1 | `snowflake` | `snowflake` | Source and Target | `stmt`, `expr` |
+| Tier 1 | `postgres` | `postgres`, `postgresql` | Source and Target | `stmt`, `expr` |
+| Tier 1 | `trino` | `trino`, `presto` | Source and Target | `stmt`, `expr` |
+| Tier 1 | `bigquery` | `bigquery`, `bq` | Source and Target | `stmt`, `expr` |
 | Tier 2 | `tsql` | `tsql`, `mssql`, `sqlserver` | Source Only | `stmt`, `expr` |
 | Tier 2 | `oracle` | `oracle` | Source Only | `stmt`, `expr` |
 | Tier 2 | `teradata` | `teradata` | Source Only | `stmt`, `expr` |
 | Tier 2 | `sapopensql` | `sapopensql`, `sap`, `opensql` | Source Only | `stmt`, `expr` |
-| Tier 2 | `postgres` | `postgres`, `postgresql` | Source Only | `stmt`, `expr` |
-| Tier 2 | `trino` | `trino`, `presto` | Source Only | `stmt`, `expr` |
-| Tier 2 | `bigquery` | `bigquery`, `bq` | Source Only | `stmt`, `expr` |
 | Tier 2 | `redshift` | `redshift` | Source Only | `stmt`, `expr` |
 | Tier 2 | `db2` | `db2` | Source Only | `stmt`, `expr` |
 | Tier 2 | `mysql` | `mysql`, `mariadb` | Source Only | `stmt`, `expr` |

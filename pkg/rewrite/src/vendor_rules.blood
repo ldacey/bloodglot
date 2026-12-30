@@ -160,7 +160,7 @@ priv fn align_float_ties(
         return push_builtin(mut store, .Round, [expr, zero], kind, span, mut weights, mut kinds)
     }
     if source_ties_even && kind == .Float && !target_ties_even {
-        if is_spark_family(opts.target_dialect) {
+        if is_spark_family(opts.target_dialect) || opts.target_dialect == .BigQuery {
             let zero = push_int(mut store, 0, span)?
             return push_builtin(mut store, .Bround, [expr, zero], kind, span, mut weights, mut kinds)
         }
@@ -275,8 +275,32 @@ priv fn is_date_value(store: bloodglot.ir.Store, kinds: Vec<ValueKind>, id: bloo
     get_kind(kinds, id) == .Date
 }
 
-/// Wraps a temporal operand in DATE_TRUNC(part, expr) unless already truncated to that unit.
-priv fn truncate_to_unit(
+/// Reports whether an expression is already a BigQuery DATETIME expression.
+priv fn is_bigquery_datetime_expr(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    match store.expr_at(peel_groups(store, id)) {
+        .Some(.Cast { target_type, .. }) => store.type_at(target_type) == .Some(.Timestamp),
+        .Some(.DynamicCall { spec_idx }) => if store.dynamic_call_at(spec_idx) is .Some(dc) && store.interner.resolve(dc.callee) is .Some(name) {
+            name == "DATETIME_TRUNC" || name == "DATETIME_ADD"
+        } else {
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Casts an expression to BigQuery DATETIME unless it is already a DATETIME expression.
+priv fn ensure_bigquery_datetime(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if is_bigquery_datetime_expr(store, expr) { return .Ok(expr) }
+    ensure_cast(mut store, expr, .Timestamp, span, mut weights)
+}
+
+/// Lowers DATE_TRUNC to BigQuery DATETIME_TRUNC(CAST(expr AS DATETIME), PART).
+priv fn lower_bigquery_datetime_trunc(
     mut store: bloodglot.ir.Store,
     expr: bloodglot.ir.ExprId,
     part: bloodglot.ir.DatePart,
@@ -284,6 +308,70 @@ priv fn truncate_to_unit(
     mut weights: Vec<u64>,
     mut kinds: Vec<ValueKind>,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let dt_expr = ensure_bigquery_datetime(mut store, expr, span, mut weights)?
+    let part_lit = store.push_expr_budgeted(.DatePartLit { part }, span)?
+    let weight = 2 + get_weight(weights, dt_expr)
+    charge_tree_weight(mut store, weight, span)?
+    let id = push_target_call(mut store, "DATETIME_TRUNC", [dt_expr, part_lit], span)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, .Timestamp)
+    .Ok(id)
+}
+
+/// Lowers DATE_ADD to BigQuery DATETIME_ADD(CAST(base AS DATETIME), INTERVAL amount PART).
+priv fn lower_bigquery_datetime_add(
+    mut store: bloodglot.ir.Store,
+    base: bloodglot.ir.ExprId,
+    amount: bloodglot.ir.ExprId,
+    part: bloodglot.ir.DatePart,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let dt_base = ensure_bigquery_datetime(mut store, base, span, mut weights)?
+    let interval = store.push_expr_budgeted(.Interval { amount, unit: part, unit_in_text: false }, span)?
+    let weight = 3 + get_weight(weights, dt_base) + get_weight(weights, amount)
+    charge_tree_weight(mut store, weight, span)?
+    let id = push_target_call(mut store, "DATETIME_ADD", [dt_base, interval], span)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, .Timestamp)
+    .Ok(id)
+}
+
+/// Lowers DATE_DIFF to BigQuery DATETIME_DIFF(later, earlier, PART).
+priv fn lower_bigquery_datetime_diff(
+    mut store: bloodglot.ir.Store,
+    earlier: bloodglot.ir.ExprId,
+    later: bloodglot.ir.ExprId,
+    part: bloodglot.ir.DatePart,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let later_dt = ensure_bigquery_datetime(mut store, later, span, mut weights)?
+    let earlier_dt = ensure_bigquery_datetime(mut store, earlier, span, mut weights)?
+    let part_lit = store.push_expr_budgeted(.DatePartLit { part }, span)?
+    let weight = 3 + get_weight(weights, later_dt) + get_weight(weights, earlier_dt)
+    charge_tree_weight(mut store, weight, span)?
+    let id = push_target_call(mut store, "DATETIME_DIFF", [later_dt, earlier_dt, part_lit], span)?
+    set_weight(mut weights, id, weight)
+    set_kind(mut kinds, id, .Int)
+    .Ok(id)
+}
+
+/// Wraps a temporal operand in DATE_TRUNC(part, expr) unless already truncated to that unit.
+priv fn truncate_to_unit(
+    mut store: bloodglot.ir.Store,
+    expr: bloodglot.ir.ExprId,
+    part: bloodglot.ir.DatePart,
+    target_dialect: bloodglot.dialect.Kind,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+    mut kinds: Vec<ValueKind>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if target_dialect == .BigQuery && (get_kind(kinds, expr) != .Date || !moves_whole_days(part)) {
+        return lower_bigquery_datetime_trunc(mut store, expr, part, span, mut weights, mut kinds)
+    }
     if store.expr_at(expr) is .Some(.BuiltinCall { kind: .DateTrunc, args, .. }) {
         let unit = store.expr_lists[args.start.to_u64()]
         if store.expr_at(unit) is .Some(.StringLit { text, .. }) && store.interner.resolve(text) is .Some(raw) && raw == part.as_lower() {
@@ -353,13 +441,17 @@ priv fn lower_date_diff(
     if source_counts {
         if part == .Week && !source_spec.week_start_iso_monday { return .Ok(.None) }
         let compares_dates = part == .Day && is_spark_family(opts.target_dialect)
+        let bq_datetime = opts.target_dialect == .BigQuery && (get_kind(kinds, args[1]) != .Date || get_kind(kinds, args[2]) != .Date || !moves_whole_days(part))
         let aligned: Vec<bloodglot.ir.ExprId> = [args[0]]
         for index in 1..3 {
             aligned.push(if compares_dates {
                 ensure_cast(mut store, args[index], .Date, span, mut weights)?
             } else {
-                truncate_to_unit(mut store, args[index], part, span, mut weights, mut kinds)?
+                truncate_to_unit(mut store, args[index], part, opts.target_dialect, span, mut weights, mut kinds)?
             })
+        }
+        if bq_datetime {
+            return .Ok(.Some(lower_bigquery_datetime_diff(mut store, aligned[1], aligned[2], part, span, mut weights, mut kinds)?))
         }
         return .Ok(.Some(push_builtin(mut store, .DateDiff, aligned, .Int, span, mut weights, mut kinds)?))
     }
@@ -421,7 +513,7 @@ priv fn lower_date_truncation(
 
 /// Reports whether the target dialect supports native ties-to-even rounding (RoundEven/BROUND).
 priv fn supports_round_even(kind: bloodglot.dialect.Kind) -> bool {
-    kind == .DuckDb || kind == .Hive || is_spark_family(kind)
+    kind == .DuckDb || kind == .Hive || kind == .BigQuery || is_spark_family(kind)
 }
 
 /// Reports whether a dialect treats numeric expressions as boolean conditions in WHERE/IF clauses.
@@ -431,7 +523,7 @@ priv fn is_mysql_or_sqlite(kind: bloodglot.dialect.Kind) -> bool {
 
 /// Reports whether a target dialect accepts CAST(expr AS BOOLEAN) for untyped boolean coercion.
 priv fn target_accepts_bool_cast(kind: bloodglot.dialect.Kind) -> bool {
-    kind == .DuckDb || kind == .Databricks || kind == .Spark || kind == .Snowflake
+    kind == .DuckDb || kind == .Databricks || kind == .Spark || kind == .Snowflake || kind == .Postgres || kind == .Trino || kind == .BigQuery
 }
 
 /// Reports whether an expression is already statically a boolean predicate.

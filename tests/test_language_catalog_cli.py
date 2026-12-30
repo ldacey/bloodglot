@@ -13,15 +13,20 @@ from test_corpus_truth_vectors import SOURCE_LANGUAGES
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
 
-EXPECTED_VERIFIED_TARGETS = ["databricks", "duckdb", "spark", "snowflake"]
+EXPECTED_VERIFIED_TARGETS = [
+    "databricks",
+    "duckdb",
+    "spark",
+    "snowflake",
+    "postgres",
+    "trino",
+    "bigquery",
+]
 EXPECTED_SOURCE_SQL = [
     "tsql",
     "oracle",
     "teradata",
     "sapopensql",
-    "postgres",
-    "trino",
-    "bigquery",
     "redshift",
     "db2",
     "mysql",
@@ -128,6 +133,9 @@ def test_languages_json_matches_source_languages_and_three_tiers() -> None:
 
     entry_by_name = {entry["name"]: entry for entry in entries}
     assert entry_by_name["snowflake"]["verification"] == "recorded Snowflake 10.44 + sqlglot"
+    assert entry_by_name["postgres"]["verification"] == "recorded PostgreSQL 17 + sqlglot"
+    assert entry_by_name["trino"]["verification"] == "recorded Trino + sqlglot"
+    assert entry_by_name["bigquery"]["verification"] == "recorded ZetaSQL BigQuery + sqlglot"
 
 
 def test_languages_plain_text_lists_all_tiers_and_languages() -> None:
@@ -221,6 +229,25 @@ def test_cli_rejects_unknown_target_dialect_and_keeps_batch_json_contract() -> N
     assert response["reason_code"] == "unsupported_dialect"
 
 
+@pytest.mark.parametrize("target", ["postgres", "trino", "bigquery"])
+def test_promoted_targets_compile_without_unverified_opt_in(target: str) -> None:
+    """Checks that postgres, trino, and bigquery transpile directly as Tier 1 targets.
+
+    Args:
+        target: Promoted Tier 1 target dialect name.
+    """
+    query = "SELECT TOP 5 a FROM dbo.orders WHERE region = 'EMEA'"
+    completed = _run_cli(["transpile", "--from", "tsql", "--to", target, query])
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.stdout.strip() == "SELECT a FROM dbo.orders WHERE region = 'EMEA' LIMIT 5"
+
+    lineage = _run_cli(["lineage", "--from", "tsql", "--to", target, query])
+    assert lineage.returncode == 0, lineage.stdout + lineage.stderr
+    payload = json.loads(lineage.stdout)
+    assert payload["status"] == "compiled"
+    assert payload["sql"] == "SELECT a FROM dbo.orders WHERE region = 'EMEA' LIMIT 5"
+
+
 def test_unverified_target_cap_enforced_by_default_with_explicit_opt_in(
     tmp_path: Path,
 ) -> None:
@@ -231,7 +258,7 @@ def test_unverified_target_cap_enforced_by_default_with_explicit_opt_in(
     """
     query = "SELECT TOP 5 a FROM dbo.orders WHERE region = 'EMEA'"
 
-    denied = _run_cli(["transpile", "--from", "tsql", "--to", "bigquery", query])
+    denied = _run_cli(["transpile", "--from", "tsql", "--to", "oracle", query])
     assert denied.returncode == 1
     assert "unsupported_dialect" in denied.stdout
     assert "--allow-unverified-target" in denied.stdout
@@ -242,15 +269,18 @@ def test_unverified_target_cap_enforced_by_default_with_explicit_opt_in(
             "--from",
             "tsql",
             "--to",
-            "bigquery",
+            "oracle",
             "--allow-unverified-target",
             query,
         ]
     )
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
-    assert allowed.stdout.strip() == "SELECT a FROM dbo.orders WHERE region = 'EMEA' LIMIT 5"
+    assert (
+        allowed.stdout.strip()
+        == "SELECT a FROM dbo.orders WHERE region = 'EMEA' FETCH FIRST 5 ROWS ONLY"
+    )
 
-    lineage_denied = _run_cli(["lineage", "--from", "tsql", "--to", "bigquery", query])
+    lineage_denied = _run_cli(["lineage", "--from", "tsql", "--to", "oracle", query])
     assert lineage_denied.returncode == 1
     lineage_payload = json.loads(lineage_denied.stdout)
     assert lineage_payload["status"] == "failed_closed"
@@ -268,7 +298,7 @@ def test_unverified_target_cap_enforced_by_default_with_explicit_opt_in(
             "--from",
             "tsql",
             "--to",
-            "bigquery",
+            "oracle",
             "--allow-unverified-target",
             query,
         ]
@@ -276,9 +306,12 @@ def test_unverified_target_cap_enforced_by_default_with_explicit_opt_in(
     assert lineage_allowed.returncode == 0
     allowed_payload = json.loads(lineage_allowed.stdout)
     assert allowed_payload["status"] == "compiled"
-    assert allowed_payload["sql"] == "SELECT a FROM dbo.orders WHERE region = 'EMEA' LIMIT 5"
+    assert (
+        allowed_payload["sql"]
+        == "SELECT a FROM dbo.orders WHERE region = 'EMEA' FETCH FIRST 5 ROWS ONLY"
+    )
 
-    batch_to_denied = _run_cli(["batch", "--to", "bigquery"], stdin_text="")
+    batch_to_denied = _run_cli(["batch", "--to", "oracle"], stdin_text="")
     assert batch_to_denied.returncode == 1
     assert "unsupported_dialect" in batch_to_denied.stdout
     assert "--allow-unverified-target" in batch_to_denied.stdout
@@ -289,7 +322,7 @@ def test_unverified_target_cap_enforced_by_default_with_explicit_opt_in(
                 {
                     "id": "b1",
                     "source_lang": "tsql",
-                    "target_dialect": "bigquery",
+                    "target_dialect": "oracle",
                     "text": query,
                 }
             ),
@@ -297,7 +330,7 @@ def test_unverified_target_cap_enforced_by_default_with_explicit_opt_in(
                 {
                     "id": "b2",
                     "source_lang": "tsql",
-                    "target_dialect": "bigquery",
+                    "target_dialect": "oracle",
                     "allow_unverified_target": True,
                     "text": query,
                 }
@@ -316,7 +349,10 @@ def test_unverified_target_cap_enforced_by_default_with_explicit_opt_in(
     assert len(responses[0]["fingerprint_sha256"]) == 64
     assert responses[1]["id"] == "b2"
     assert responses[1]["status"] == "compiled"
-    assert responses[1]["sql"] == "SELECT a FROM dbo.orders WHERE region = 'EMEA' LIMIT 5"
+    assert (
+        responses[1]["sql"]
+        == "SELECT a FROM dbo.orders WHERE region = 'EMEA' FETCH FIRST 5 ROWS ONLY"
+    )
 
     out_file = tmp_path / "batch_out.jsonl"
     batch_file = _run_cli(

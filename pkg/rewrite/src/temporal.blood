@@ -11,7 +11,7 @@ priv fn peel_groups(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> blood
 /// Reports whether a target dialect supports lowered INTERVAL date/timestamp arithmetic.
 priv fn is_interval_target(kind: bloodglot.dialect.Kind) -> bool {
     match kind {
-        .DuckDb | .Databricks | .Spark | .Snowflake => true,
+        .DuckDb | .Databricks | .Spark | .Snowflake | .Postgres | .Trino | .BigQuery => true,
         _ => false,
     }
 }
@@ -119,10 +119,11 @@ priv fn keeps_zoned_shift(
     if is_now { return same_split && source != .Trino && source != .BigQuery }
 
     let reads_session_zone = source == .DuckDb || source == .Postgres
-    let zoned_matches = reads_session_zone && (target == .DuckDb || (is_spark_family(target) && same_split))
+    let zoned_matches = reads_session_zone && (target == .DuckDb || target == .Postgres || (is_spark_family(target) && same_split))
+    let unknown_matches = zoned_matches || (reads_session_zone && (target == .Trino || target == .BigQuery) && same_split)
     match base_kind {
         .TimestampTz => zoned_matches,
-        .Unknown => zoned_matches || is_spark_family(source),
+        .Unknown => unknown_matches || is_spark_family(source),
         _ => true,
     }
 }
@@ -178,7 +179,26 @@ priv fn push_date_add(
     .Ok(shifted)
 }
 
-/// Pushes a constant-amount INTERVAL shift, normalizing negative amounts and Spark quarters.
+/// Pushes a budgeted BigQuery `DATE_ADD(base, INTERVAL amount unit)` or `DATE_SUB(...)` call.
+priv fn push_bigquery_date_shift(
+    mut store: bloodglot.ir.Store,
+    op: bloodglot.ir.BinaryOp,
+    base: bloodglot.ir.ExprId,
+    amount: bloodglot.ir.ExprId,
+    unit: bloodglot.ir.DatePart,
+    span: bloodglot.ir.Span,
+    mut weights: Vec<u64>,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let weight = 3 + get_weight(weights, base) + get_weight(weights, amount)
+    charge_tree_weight(mut store, weight, span)?
+    let interval = store.push_expr_budgeted(.Interval { amount, unit, unit_in_text: false }, span)?
+    let callee = if op == .Sub { "DATE_SUB" } else { "DATE_ADD" }
+    let shifted = push_target_call(mut store, callee, [base, interval], span)?
+    set_weight(mut weights, shifted, weight)
+    .Ok(shifted)
+}
+
+/// Pushes a constant-amount INTERVAL shift, normalizing signs and target-missing units.
 priv fn push_constant_shift(
     mut store: bloodglot.ir.Store,
     op: bloodglot.ir.BinaryOp,
@@ -189,13 +209,24 @@ priv fn push_constant_shift(
     span: bloodglot.ir.Span,
     mut weights: Vec<u64>,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
-    let has_quarter = !is_spark_family(target)
+    let has_quarter = !is_spark_family(target) && target != .Postgres && target != .Trino
+    let has_week = target != .Trino
     let size = if amount < 0 { 0 - amount } else { amount }
-    let final_size = if unit == .Quarter && !has_quarter { size * 3 } else { size }
-    let final_unit = if unit == .Quarter && !has_quarter { bloodglot.ir.DatePart.Month } else { unit }
+    let (final_size, final_unit): (i64, bloodglot.ir.DatePart) = if unit == .Quarter && !has_quarter {
+        (size * 3, .Month)
+    } else if unit == .Week && !has_week {
+        (size * 7, .Day)
+    } else {
+        (size, unit)
+    }
     let final_op = if amount >= 0 { op } else if op == .Add { bloodglot.ir.BinaryOp.Sub } else { bloodglot.ir.BinaryOp.Add }
+    if target == .BigQuery {
+        let int_lit = store.push_expr_budgeted(.IntLit { value: final_size }, span)?
+        return push_shift(mut store, final_op, base, int_lit, final_unit, false, span, mut weights)
+    }
     let text = push_text_literal(mut store, "$final_size", span)?
-    push_shift(mut store, final_op, base, text, final_unit, target == .Snowflake, span, mut weights)
+    let unit_in_text = target == .Snowflake || target == .Postgres
+    push_shift(mut store, final_op, base, text, final_unit, unit_in_text, span, mut weights)
 }
 
 /// Validates and lowers cross-dialect date/timestamp +/- INTERVAL expressions.
@@ -215,6 +246,9 @@ priv fn lower_shift(
     }
     if !bloodglot.dialect.has_proven_interval_math(opts.source_dialect) || !is_interval_target(target) {
         return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "interval arithmetic between these dialects has no proven lowering" })
+    }
+    if target == .Trino && unit == .Microsecond {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "Trino interval arithmetic has no microsecond unit" })
     }
     let base_kind = shifted_operand_kind(store, kinds, base)
     if !is_temporal_kind(base_kind) && base_kind != .Unknown {
@@ -237,11 +271,21 @@ priv fn lower_shift(
     }
 
     let is_timestamp = is_naive_timestamp(base_kind) || base_kind == .TimestampTz
-    let uses_date_add = constant is .None && target != .DuckDb
     let source_shift = bloodglot.dialect.date_shift_result(opts.source_dialect, unit, unit_in_text)
-    let target_shift = if uses_date_add { bloodglot.dialect.DateShift.Unproven } else { bloodglot.dialect.date_shift_result(target, unit, target == .Snowflake) }
     if !is_timestamp && source_shift == .Unproven {
         return .Err(bloodglot.ir.Diagnostic { code: .OperatorAmbiguous, span, message: "source dialect does not document the result type of a date plus this interval" })
+    }
+    let bq_date_fn = target == .BigQuery && base_kind == .Date && source_shift == .KeepsDate && moves_whole_days(unit)
+    let trino_ms = target == .Trino && unit == .Millisecond
+    let uses_date_add = !bq_date_fn && ((constant is .None && target != .DuckDb && target != .BigQuery) || trino_ms)
+    let target_shift = if bq_date_fn {
+        bloodglot.dialect.DateShift.KeepsDate
+    } else if target == .Trino || target == .Postgres {
+        bloodglot.dialect.date_shift_result(target, unit, target == .Postgres)
+    } else if uses_date_add {
+        bloodglot.dialect.DateShift.Unproven
+    } else {
+        bloodglot.dialect.date_shift_result(target, unit, target == .Snowflake)
     }
     let casts_base = !is_timestamp && source_shift == .BecomesTimestamp && target_shift != .BecomesTimestamp
     let casts_result = !is_timestamp && source_shift == .KeepsDate && target_shift != .KeepsDate
@@ -250,10 +294,30 @@ priv fn lower_shift(
     }
 
     let typed_base = if casts_base { ensure_cast(mut store, base, .Timestamp, span, mut weights)? } else { base }
-    let shifted = if constant is .Some(value) {
+    let shifted = if bq_date_fn {
+        if constant is .Some(value) {
+            let size = if value < 0 { 0 - value } else { value }
+            let final_op = if value >= 0 { op } else if op == .Add { bloodglot.ir.BinaryOp.Sub } else { bloodglot.ir.BinaryOp.Add }
+            let int_lit = store.push_expr_budgeted(.IntLit { value: size }, span)?
+            push_bigquery_date_shift(mut store, final_op, typed_base, int_lit, unit, span, mut weights)?
+        } else {
+            push_bigquery_date_shift(mut store, op, typed_base, peel_groups(store, amount), unit, span, mut weights)?
+        }
+    } else if trino_ms && constant is .Some(value) {
+        let int_lit = store.push_expr_budgeted(.IntLit { value }, span)?
+        push_date_add(mut store, op == .Sub, typed_base, int_lit, .Millisecond, span, mut weights)?
+    } else if constant is .Some(value) {
         push_constant_shift(mut store, op, typed_base, value, unit, target, span, mut weights)?
     } else if uses_date_add {
-        push_date_add(mut store, op == .Sub, typed_base, peel_groups(store, amount), unit, span, mut weights)?
+        if target == .Postgres && unit == .Quarter {
+            let three = store.push_expr_budgeted(.IntLit { value: 3 }, span)?
+            let months = push_binary(mut store, .Mul, peel_groups(store, amount), three, span, mut weights)?
+            push_date_add(mut store, op == .Sub, typed_base, months, .Month, span, mut weights)?
+        } else {
+            push_date_add(mut store, op == .Sub, typed_base, peel_groups(store, amount), unit, span, mut weights)?
+        }
+    } else if target == .BigQuery {
+        push_shift(mut store, op, typed_base, peel_groups(store, amount), unit, false, span, mut weights)?
     } else {
         let grouped = store.push_expr_budgeted(.Group { inner: peel_groups(store, amount) }, span)?
         set_weight(mut weights, grouped, 1 + get_weight(weights, amount))

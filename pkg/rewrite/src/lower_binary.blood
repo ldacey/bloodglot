@@ -114,6 +114,38 @@ priv fn lower_clickhouse_int_div(
     .Ok(id)
 }
 
+/// Reports whether an operand kind is an exact number, or is untyped in a dialect whose DIV accepts exact numbers only.
+priv fn divides_exactly(kind: ValueKind, source: bloodglot.dialect.Kind) -> bool {
+    match kind {
+        .Int | .Decimal | .Money | .Null => true,
+        .Unknown | .Numeric => source != .MySQL,
+        _ => false,
+    }
+}
+
+/// Lowers DIV to Trino by dividing the exact multiple of the divisor, because Trino rounds decimal quotients and integer casts.
+priv fn lower_trino_int_div(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    l_new: bloodglot.ir.ExprId,
+    r_new: bloodglot.ir.ExprId,
+    lk: ValueKind,
+    rk: ValueKind,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    if !divides_exactly(lk, ctx.opts.source_dialect) || !divides_exactly(rk, ctx.opts.source_dialect) {
+        let pair = describe_operand_pair(store, l_new, r_new)
+        return .Err(rejection(.OperatorAmbiguous, span, "integer division$pair needs operands with a proven integer or decimal type on Trino"))
+    }
+
+    let remainder = push_binary(mut store, .Mod, l_new, r_new, span, mut ctx.weights)?
+    let multiple = push_binary(mut store, .Sub, l_new, remainder, span, mut ctx.weights)?
+    let quotient = push_binary(mut store, .Div, multiple, r_new, span, mut ctx.weights)?
+    let id = ensure_cast(mut store, quotient, .Int64, span, mut ctx.weights)?
+    set_kind(mut ctx.kinds, id, .Int)
+    .Ok(id)
+}
+
 /// Lowers '/' from truncating-integer-division dialects (such as T-SQL) to fractional-division targets.
 priv fn lower_truncating_div(
     mut store: bloodglot.ir.Store,
@@ -231,10 +263,98 @@ priv fn lower_special_binary(
     if op == .IntDiv && ctx.opts.source_dialect == .ClickHouse && ctx.opts.target_dialect != .ClickHouse {
         return .Ok(.Some(lower_clickhouse_int_div(mut store, mut ctx, l_new, r_new, lk, rk, span)?))
     }
+    let casts_text_to_int = is_spark_family(ctx.opts.source_dialect) && ((lk == .String && rk == .Int) || (lk == .Int && rk == .String))
+    if op == .IntDiv && ctx.opts.reads_sql && ctx.opts.target_dialect == .Trino && !(lk == .Int && rk == .Int) && !casts_text_to_int {
+        return .Ok(.Some(lower_trino_int_div(mut store, mut ctx, l_new, r_new, lk, rk, span)?))
+    }
     if op == .Div && ctx.source_spec.int_div_mode == .TruncateToInt && ctx.target_spec.int_div_mode != .TruncateToInt {
         return .Ok(.Some(lower_truncating_div(mut store, mut ctx, l_new, r_new, lk, rk, span)?))
     }
     .Ok(.None)
+}
+
+/// Layout of a string literal that starts with an ISO date.
+@derive(Copy, Eq)
+priv enum IsoLiteral {
+    Date
+    DateTime
+    Other
+}
+
+/// Classifies a string literal that starts with YYYY-MM-DD, returning none for any other expression.
+priv fn iso_literal_of(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<IsoLiteral> {
+    let .Some(.StringLit { text, .. }) = store.expr_at(peel_groups(store, id)) else { return .None }
+    let .Some(resolved) = store.interner.resolve(text) else { return .None }
+    let raw: [u8] = resolved
+    if raw.len() < 10 || raw[4] != '-' || raw[7] != '-' { return .None }
+    for idx in 0..10 {
+        if idx != 4 && idx != 7 && !is_ascii_digit(raw[idx]) { return .None }
+    }
+
+    if raw.len() == 10 { return .Some(.Date) }
+    if raw.len() == 11 || !is_ascii_digit(raw[11]) || (raw[10] != ' ' && raw[10] != 'T') { return .None }
+    if raw[10] == 'T' { return .Some(.Other) }
+    for idx in 11..raw.len() {
+        if !is_ascii_digit(raw[idx]) && raw[idx] != ':' && raw[idx] != '.' { return .Some(.Other) }
+    }
+    .Some(.DateTime)
+}
+
+/// Returns the Trino type that an ISO literal needs beside an operand of a temporal kind.
+priv fn trino_literal_type(literal: IsoLiteral, kind: ValueKind) -> Option<bloodglot.ir.DataType> {
+    if literal == .Other { return .None }
+    if kind == .Date { return if literal == .Date { .Some(.Date) } else { .None } }
+    if is_naive_timestamp(kind) { return .Some(.TimestampDigits { digits: 6 }) }
+    if kind == .TimestampTz { return .Some(.TimestampTzDigits { digits: 6 }) }
+    .None
+}
+
+/// Reports whether compared operands hold a temporal value that a Trino text function rejects.
+priv fn has_trino_temporal(ctx: LowerCtx, operands: Vec<bloodglot.ir.ExprId>) -> bool {
+    if ctx.opts.target_dialect != .Trino { return false }
+    for operand in operands {
+        if is_temporal_kind(get_kind(ctx.kinds, operand)) { return true }
+    }
+    false
+}
+
+/// Casts ISO literals among compared operands for Trino, which never coerces text to a temporal type.
+priv fn align_trino_literals(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    operands: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Result<Vec<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    if ctx.opts.target_dialect != .Trino || ctx.opts.source_dialect == .Trino { return .Ok(operands.clone()) }
+    let compared: ValueKind = .String
+    for operand in operands {
+        let kind = get_kind(ctx.kinds, operand)
+        if is_temporal_kind(kind) {
+            compared = kind
+            break
+        }
+        if kind == .Unknown { compared = .Unknown }
+    }
+    if compared == .String { return .Ok(operands.clone()) }
+
+    let aligned = Vec.with_capacity<bloodglot.ir.ExprId>(operands.len())
+    for operand in operands {
+        let .Some(literal) = iso_literal_of(store, operand) else {
+            aligned.push(operand)
+            continue
+        }
+        let .Some(dtype) = trino_literal_type(literal, compared) else {
+            return .Err(bloodglot.ir.Diagnostic {
+                code: .OperatorAmbiguous
+                span
+                message: "Trino does not compare text with dates or timestamps, so an ISO date literal needs a compared operand${describe_operand_pair(store, operands[0], operands[1])} with a proven type that matches the literal"
+            })
+        }
+        let cast = ensure_cast(mut store, operand, dtype, span, mut ctx.weights)?
+        set_kind(mut ctx.kinds, cast, compared)
+        aligned.push(cast)
+    }
+    .Ok(aligned)
 }
 
 /// Lowers any binary expression node with dialect division, scale, collation, and rtrim rules.
@@ -266,32 +386,76 @@ priv fn lower_binary_expr(
     if op == .Div {
         if div_target_decimal_scale(lk, rk, ls, rs, ctx.opts) is .Some(target_scale) {
             let div_left = if lk == .Int && rk == .Int && ctx.target_spec.int_div_mode == .TruncateToInt {
-                ensure_cast(mut store, l_new, .Float64, span, mut ctx.weights)?
+                let promote_dt: bloodglot.ir.DataType = if ctx.opts.target_dialect == .Postgres { .DecimalBare } else { .Float64 }
+                ensure_cast(mut store, l_new, promote_dt, span, mut ctx.weights)?
             } else {
                 l_new
             }
             let div_expr = push_binary(mut store, .Div, div_left, r_new, span, mut ctx.weights)?
             set_kind(mut ctx.kinds, div_expr, .Decimal)
-            return wrap_decimal_scale(mut store, div_expr, target_scale, span, mut ctx.weights, mut ctx.kinds, mut ctx.scales)
+            return wrap_decimal_scale(mut store, div_expr, target_scale, ctx.opts.target_dialect, span, mut ctx.weights, mut ctx.kinds, mut ctx.scales)
+        }
+        if ctx.opts.source_dialect != ctx.opts.target_dialect && ctx.source_spec.int_div_mode == .PromoteToFloat && ctx.target_spec.int_div_mode == .TruncateToInt {
+            let always_float_source = !ctx.opts.reads_sql || ctx.opts.source_dialect == .DuckDb
+            let already_fractional = lk == .Float || rk == .Float || lk == .Decimal || rk == .Decimal || lk == .Money || rk == .Money
+            if (lk == .Int && rk == .Int) || (always_float_source && !already_fractional) {
+                let div_left = ensure_cast(mut store, l_new, .Float64, span, mut ctx.weights)?
+                let div_expr = push_binary(mut store, .Div, div_left, r_new, span, mut ctx.weights)?
+                let div_kind = if lk == .Float || rk == .Float || (lk == .Int && rk == .Int) || !ctx.opts.reads_sql { ValueKind.Float } else { ValueKind.Numeric }
+                set_kind(mut ctx.kinds, div_expr, div_kind)
+                return .Ok(div_expr)
+            }
+            if !already_fractional && (lk == .Unknown || rk == .Unknown) {
+                let pair = describe_operand_pair(store, l_new, r_new)
+                return .Err(bloodglot.ir.Diagnostic {
+                    code: .OperatorAmbiguous
+                    span
+                    message: "division '/' with untyped operand$pair is ambiguous between float-promoting integer division and decimal division on target dialect"
+                })
+            }
         }
     }
 
     if op == .SafeDiv && !ctx.target_spec.supports_safe_div {
+        let needs_float = ctx.target_spec.int_div_mode == .TruncateToInt
+            && lk != .Float && rk != .Float && lk != .Decimal && rk != .Decimal && lk != .Money && rk != .Money
+        let safe_left = if needs_float {
+            ensure_cast(mut store, l_new, .Float64, span, mut ctx.weights)?
+        } else {
+            l_new
+        }
         let zero = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
         let denom = store.push_expr_budgeted(.NullIf { left: r_new, right: zero }, span)?
-        let w = 3 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
+        let w = 3 + get_weight(ctx.weights, safe_left) + get_weight(ctx.weights, r_new)
         charge_tree_weight(mut store, w, span)?
-        let id = store.push_expr_budgeted(.Binary { op: .Div, left: l_new, right: denom }, span)?
+        let id = store.push_expr_budgeted(.Binary { op: .Div, left: safe_left, right: denom }, span)?
         set_weight(mut ctx.weights, id, w)
         set_kind(mut ctx.kinds, id, .Float)
         return .Ok(id)
     }
 
+    let bpchar_source = (ctx.opts.source_dialect == .Postgres || ctx.opts.source_dialect == .Trino) && ctx.opts.target_dialect != ctx.opts.source_dialect
+    if op == .Concat && bpchar_source {
+        if is_char_cast(store, left) { l_new = ensure_rtrim(mut store, l_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
+        if is_char_cast(store, right) { r_new = ensure_rtrim(mut store, r_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
+    }
+
     let is_cmp_op = op == .Eq || op == .Neq || op == .Lt || op == .Lte || op == .Gt || op == .Gte
+    if is_cmp_op {
+        let aligned = align_trino_literals(mut store, mut ctx, [l_new, r_new], span)?
+        l_new = aligned[0]
+        r_new = aligned[1]
+        lk = get_kind(ctx.kinds, l_new)
+        rk = get_kind(ctx.kinds, r_new)
+    }
     if is_cmp_op { check_text_collation_drift([l_new, r_new], ctx.opts, ctx.kinds, span, mut ctx.warnings)? }
-    if ctx.opts.rtrim_comparisons && is_cmp_op && !is_non_string_literal(store, l_new) && !is_non_string_literal(store, r_new) {
-        let lt = ensure_rtrim(mut store, l_new, span, mut ctx.weights)?
-        let rt = ensure_rtrim(mut store, r_new, span, mut ctx.weights)?
+    if is_cmp_op && bpchar_source && (is_char_cast(store, left) || is_char_cast(store, right)) {
+        if is_char_cast(store, left) { l_new = ensure_rtrim(mut store, l_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
+        if is_char_cast(store, right) { r_new = ensure_rtrim(mut store, r_new, ctx.opts.target_dialect, span, mut ctx.weights)? }
+    }
+    if ctx.opts.rtrim_comparisons && is_cmp_op && !has_trino_temporal(ctx, [l_new, r_new]) && !is_non_string_literal(store, l_new) && !is_non_string_literal(store, r_new) {
+        let lt = ensure_rtrim(mut store, l_new, ctx.opts.target_dialect, span, mut ctx.weights)?
+        let rt = ensure_rtrim(mut store, r_new, ctx.opts.target_dialect, span, mut ctx.weights)?
         let w = 1 + get_weight(ctx.weights, lt) + get_weight(ctx.weights, rt)
         charge_tree_weight(mut store, w, span)?
         let id = store.push_expr_budgeted(.Binary { op, left: lt, right: rt }, span)?

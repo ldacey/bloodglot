@@ -19,7 +19,7 @@ To build from source instead, see [Building from Source](#building-from-source) 
 
 SQL dialects and legacy ETL/BI expression languages differ on integer division, decimal scale, `NULL` propagation, string truncation, rounding tie-breaks, regular expression syntax, and default `NULL` sort order. `bloodglot` handles four tasks in one tool:
 
-- **Cross-dialect translation without silent approximations:** SQL statements and legacy ETL or BI formulas translate into target SQL for Databricks, DuckDB, Spark, and Snowflake. When an operator or vendor function cannot be translated with matching behavior, `bloodglot` stops with `"status": "failed_closed"` and a `reason_code` instead of guessing.
+- **Cross-dialect translation without silent approximations:** SQL statements and legacy ETL or BI formulas translate into target SQL for Databricks, DuckDB, Spark, Snowflake, PostgreSQL, Trino, and BigQuery. When an operator or vendor function cannot be translated with matching behavior, `bloodglot` stops with `"status": "failed_closed"` and a `reason_code` instead of guessing.
 - **Physical base-table extraction:** Separates real base tables read by a query (`physical_tables`) from CTE names, subquery aliases, write targets, and `FROM` table functions such as `read_parquet`.
 - **Column lineage:** Traces projected output columns back to base-table columns across CTEs, joins, subqueries, and `UNION` branches. Passing `--schemas` disambiguates unqualified columns across joins, expands `SELECT *` in table order, and flags column names missing from the schema.
 - **Query fingerprinting:** Computes a 64-character SHA-256 digest over the normalized query structure so equivalent queries produce the same hash regardless of comments, whitespace, or identifier casing.
@@ -30,8 +30,8 @@ SQL dialects and legacy ETL/BI expression languages differ on integer division, 
 
 | Tier | Role | Modes | Count | Languages |
 |---|---|---|---|---|
-| Tier 1 | SQL Targets and Sources | `stmt`, `expr` | 4 | `databricks`, `duckdb`, `spark`, `snowflake` |
-| Tier 2 | Source-Only SQL Dialects | `stmt`, `expr` | 14 | `tsql`, `oracle`, `teradata`, `sapopensql`, `postgres`, `trino`, `bigquery`, `redshift`, `db2`, `mysql`, `hive`, `clickhouse`, `sqlite`, `netezza` |
+| Tier 1 | SQL Targets and Sources | `stmt`, `expr` | 7 | `databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, `bigquery` |
+| Tier 2 | Source-Only SQL Dialects | `stmt`, `expr` | 11 | `tsql`, `oracle`, `teradata`, `sapopensql`, `redshift`, `db2`, `mysql`, `hive`, `clickhouse`, `sqlite`, `netezza` |
 | Tier 3 | Source-Only Expression Frontends | `expr` | 7 | `datastage`, `m_query`, `atl`, `informatica`, `ssis`, `dax`, `abap` |
 
 Each Tier 1 target is tested against its engine or recorded warehouse snapshots alongside `sqlglot[c]`:
@@ -40,8 +40,11 @@ Each Tier 1 target is tested against its engine or recorded warehouse snapshots 
 - `duckdb`: tested against live DuckDB execution inside `just check`.
 - `spark`: tested against local PySpark 4.3 (`just pytest-spark`) and `sqlglot[c]`.
 - `snowflake`: tested against recorded Snowflake 10.44 runs and `sqlglot[c]`.
+- `postgres`: tested against recorded PostgreSQL 17 runs (`just record-postgres`) and `sqlglot[c]`.
+- `trino`: tested against recorded Trino runs (`just record-trino`) and `sqlglot[c]`.
+- `bigquery`: tested against recorded ZetaSQL BigQuery runs (`just record-bigquery`) and `sqlglot[c]`.
 
-By default, SQL emission across `transpile`, `lineage`, `batch`, and the C / WebAssembly entrypoints is restricted to the four Tier 1 targets. Targeting one of the 14 Tier 2 SQL dialects returns `failed_closed` with `unsupported_dialect` while still preserving parsed source lineage and AST fingerprints. Callers that want best-effort SQL emission to a Tier 2 dialect can pass `--allow-unverified-target` on the CLI or `"allow_unverified_target": true` in JSON requests.
+By default, SQL emission across `transpile`, `lineage`, `batch`, and the C / WebAssembly entrypoints is restricted to the seven Tier 1 targets. Targeting one of the 11 Tier 2 SQL dialects returns `failed_closed` with `unsupported_dialect` while still preserving parsed source lineage and AST fingerprints. Callers that want best-effort SQL emission to a Tier 2 dialect can pass `--allow-unverified-target` on the CLI or `"allow_unverified_target": true` in JSON requests.
 
 The seven Tier 3 expression frontends run in `expr` mode only and cannot be used as target dialects. Each Tier 3 frontend is tested against a Python reference evaluator in `tests/`.
 
@@ -58,15 +61,15 @@ Tier 1: Verified SQL Targets and Sources (source_and_target; modes: stmt, expr)
   duckdb  aliases: duckdb, ansi  [live DuckDB in gate]
   spark  aliases: spark, sparksql, spark2  [on-demand PySpark 4.3 + sqlglot]
   snowflake  aliases: snowflake  [recorded Snowflake 10.44 + sqlglot]
+  postgres  aliases: postgres, postgresql  [recorded PostgreSQL 17 + sqlglot]
+  trino  aliases: trino, presto  [recorded Trino + sqlglot]
+  bigquery  aliases: bigquery, bq  [recorded ZetaSQL BigQuery + sqlglot]
 
 Tier 2: Source-Only SQL Dialects (source_only; modes: stmt, expr)
   tsql  aliases: tsql, mssql, sqlserver
   oracle  aliases: oracle
   teradata  aliases: teradata
   sapopensql  aliases: sapopensql, sap, opensql
-  postgres  aliases: postgres, postgresql
-  trino  aliases: trino, presto
-  bigquery  aliases: bigquery, bq
   redshift  aliases: redshift
   db2  aliases: db2
   mysql  aliases: mysql, mariadb

@@ -443,7 +443,7 @@ priv fn clamp_lower_bound(
 /// Reports whether a dialect enforces strict integer-string parsing for TRY_CAST.
 priv fn is_strict_int_string_dialect(kind: bloodglot.dialect.Kind) -> bool {
     match kind {
-        .Databricks | .Spark | .TSql | .BigQuery | .Postgres | .ClickHouse => true,
+        .Databricks | .Spark | .TSql | .BigQuery | .Postgres | .Trino | .ClickHouse => true,
         _ => false,
     }
 }
@@ -470,11 +470,17 @@ priv fn ensure_cast(
 priv fn ensure_rtrim(
     mut store: bloodglot.ir.Store,
     expr: bloodglot.ir.ExprId,
+    target_dialect: bloodglot.dialect.Kind,
     span: bloodglot.ir.Span,
     mut weights: Vec<u64>,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
     if is_non_string_literal(store, expr) || is_already_rtrimmed(store, expr) { return .Ok(expr) }
-    let id = store.push_expr_budgeted(.Trim { expr, chars: bloodglot.ir.EXPR_NONE, mode: .Trailing }, span)?
+    let chars = if target_dialect == .BigQuery || target_dialect == .Trino {
+        push_text_literal(mut store, " ", span)?
+    } else {
+        bloodglot.ir.EXPR_NONE
+    }
+    let id = store.push_expr_budgeted(.Trim { expr, chars, mode: .Trailing }, span)?
     let child_w = weights.get_cloned(expr.index()) ?? 1
     while weights.len() <= id.index() { weights.push(1) }
     weights[id.index()] = child_w + 1

@@ -176,6 +176,21 @@ priv fn push_int_div_item(
         work.push(.Text { text: " / " })
         work.push(.Expr { id: left, parent_prec: 60 })
         work.push(.Text { text: "TRUNC(" })
+    } else if spec.kind == .Postgres {
+        work.push(.Text { text: " AS NUMERIC)) AS BIGINT)" })
+        work.push(.Expr { id: right, parent_prec: 0 })
+        work.push(.Text { text: " AS NUMERIC), CAST(" })
+        work.push(.Expr { id: left, parent_prec: 0 })
+        work.push(.Text { text: "CAST(DIV(CAST(" })
+    } else if spec.kind == .Trino {
+        let need_parens = 60 < parent_prec
+        if need_parens { work.push(.Text { text: ")" }) }
+        work.push(.Text { text: " AS BIGINT)" })
+        work.push(.Expr { id: right, parent_prec: 0 })
+        work.push(.Text { text: " AS BIGINT) / CAST(" })
+        work.push(.Expr { id: left, parent_prec: 0 })
+        work.push(.Text { text: "CAST(" })
+        if need_parens { work.push(.Text { text: "(" }) }
     } else {
         work.push(.Text { text: ") AS BIGINT)" })
         work.push(.Expr { id: right, parent_prec: 61 })

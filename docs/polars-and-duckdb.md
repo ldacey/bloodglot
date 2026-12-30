@@ -13,7 +13,7 @@ Every Arrow IPC request stream passed to `bloodglot batch --ipc` requires a `tex
 | `id` | Row index (`"0"`, `"1"`, ...) | Correlation key echoed across all five output tables |
 | `source_lang` | `"duckdb"` | Source SQL dialect or ETL/BI language (`tsql`, `oracle`, `snowflake`, `datastage`, `m_query`, `atl`, `informatica`, `ssis`, `dax`, `abap`, and others) |
 | `mode` | `"stmt"` | `"stmt"` for SQL queries/scripts, or `"expr"` for scalar formulas |
-| `target_dialect` | `--to <dialect>` (`"duckdb"`) | Per-row target SQL dialect (`databricks`, `duckdb`, `spark`, or `snowflake`) |
+| `target_dialect` | `--to <dialect>` (`"duckdb"`) | Per-row target SQL dialect (`databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, or `bigquery`) |
 | `column_types` (or `column_types_json`) | `"{}"` | JSON object mapping column names to SQL types (for example `'{"o.amount":"INT","o.qty":"INT"}'`) |
 | `schemas` (or `schemas_json`) | `"{}"` | JSON object mapping table names to ordered column arrays for column lineage and `SELECT *` expansion |
 | `params` (or `params_json`) | `"[]"` | JSON array of public job parameter names |
@@ -49,7 +49,7 @@ def eval_bloodglot_ipc(
 
     Args:
         requests_dataframe: Input DataFrame containing text or expression and optional metadata columns.
-        target_dialect: Default target SQL dialect (databricks, duckdb, spark, or snowflake).
+        target_dialect: Default target SQL dialect (databricks, duckdb, spark, snowflake, postgres, trino, or bigquery).
         table_name: Output Arrow IPC table (outcomes, outputs, statements, stages, or diagnostics).
     """
     stream_buffer = io.BytesIO()

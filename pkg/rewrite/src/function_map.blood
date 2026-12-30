@@ -134,7 +134,7 @@ priv fn supports_string_predicate_target(kind: bloodglot.ir.BuiltinFunc, target:
     }
 }
 
-/// Lowers STARTS_WITH, ENDS_WITH, and CONTAINS calls with DuckDB string coercions.
+/// Lowers STARTS_WITH, ENDS_WITH, and CONTAINS calls with DuckDB coercions and Postgres/Trino/BigQuery rewrites.
 priv fn lower_string_predicate(
     mut store: bloodglot.ir.Store,
     mut ctx: LowerCtx,
@@ -142,10 +142,36 @@ priv fn lower_string_predicate(
     mapped: Vec<bloodglot.ir.ExprId>,
     span: bloodglot.ir.Span,
 ) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
-    if ctx.opts.source_dialect != ctx.opts.target_dialect && !supports_string_predicate_target(kind, ctx.opts.target_dialect) {
+    let target = ctx.opts.target_dialect
+    let crosses = ctx.opts.source_dialect != target
+    if crosses && kind == .EndsWith && target == .Postgres {
+        let left = ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+        let right = ensure_cast(mut store, mapped[1], .Varchar { max_len: 0 }, span, mut ctx.weights)?
+        let w = 4 + get_weight(ctx.weights, left) + get_weight(ctx.weights, right) * 2
+        charge_tree_weight(mut store, w, span)?
+        let r_len = store.push_expr_budgeted(.BuiltinCall { kind: .Length, distinct: false, args: store.push_expr_list([right]) }, span)?
+        let tail = store.push_expr_budgeted(.BuiltinCall { kind: .Right, distinct: false, args: store.push_expr_list([left, r_len]) }, span)?
+        let eq = store.push_expr_budgeted(.Binary { op: .Eq, left: tail, right }, span)?
+        set_weight(mut ctx.weights, eq, w)
+        set_kind(mut ctx.kinds, eq, .Bool)
+        return .Ok(eq)
+    }
+    if crosses && kind == .Contains && (target == .Postgres || target == .Trino || target == .BigQuery) {
+        let left = if target == .Postgres { ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[0] }
+        let right = if target == .Postgres { ensure_cast(mut store, mapped[1], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[1] }
+        let w = 3 + get_weight(ctx.weights, left) + get_weight(ctx.weights, right)
+        charge_tree_weight(mut store, w, span)?
+        let pos = store.push_expr_budgeted(.BuiltinCall { kind: .StrPosition, distinct: false, args: store.push_expr_list([left, right]) }, span)?
+        let zero = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
+        let gt = store.push_expr_budgeted(.Binary { op: .Gt, left: pos, right: zero }, span)?
+        set_weight(mut ctx.weights, gt, w)
+        set_kind(mut ctx.kinds, gt, .Bool)
+        return .Ok(gt)
+    }
+    if crosses && !supports_string_predicate_target(kind, target) {
         return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "string predicate has no proven equivalent on target dialect" })
     }
-    let crosses_to_duckdb = ctx.opts.target_dialect == .DuckDb && ctx.opts.source_dialect != .DuckDb
+    let crosses_to_duckdb = target == .DuckDb && crosses
     let left = if crosses_to_duckdb { ensure_cast(mut store, mapped[0], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[0] }
     let right = if crosses_to_duckdb { ensure_cast(mut store, mapped[1], .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { mapped[1] }
     let w = 1 + get_weight(ctx.weights, left) + get_weight(ctx.weights, right)
@@ -620,6 +646,276 @@ priv fn lower_array_compact(
     set_weight(mut ctx.weights, id, w)
     set_kind(mut ctx.kinds, id, .Unknown)
     .Ok(id)
+}
+
+/// Lowers SPLIT_PART (and DataStage Field) across Snowflake, BigQuery, Trino, and DuckDB rules.
+priv fn lower_split_part_for_target(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    s_raw: bloodglot.ir.ExprId,
+    d_raw: bloodglot.ir.ExprId,
+    part_raw: bloodglot.ir.ExprId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> {
+    let target = ctx.opts.target_dialect
+    let part_adj = if ctx.opts.source_dialect == .Snowflake && target != .Snowflake {
+        match store.expr_at(part_raw) {
+            .Some(.IntLit { value: 0 }) => store.push_expr_budgeted(.IntLit { value: 1 }, span)?,
+            .Some(.IntLit { .. }) => part_raw,
+            _ => {
+                let zero_lit = store.push_expr_budgeted(.IntLit { value: 0 }, span)?
+                let one_lit = store.push_expr_budgeted(.IntLit { value: 1 }, span)?
+                let cond_eq = store.push_expr_budgeted(.Binary { op: .Eq, left: part_raw, right: zero_lit }, span)?
+                let br = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_eq, then_expr: one_lit }])
+                store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches: br, else_expr: part_raw }, span)
+            },
+        }
+    } else {
+        part_raw
+    }
+
+    if target == .BigQuery {
+        let .Some(delim_text) = literal_text(store, d_raw) else {
+            return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "BigQuery SPLIT_PART lowering requires a non-empty literal delimiter" })
+        }
+        if delim_text.is_empty() {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "BigQuery SPLIT splits characters on an empty delimiter unlike SPLIT_PART" })
+        }
+        let .Some(part_val) = signed_int_literal(store, part_adj) else {
+            return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "BigQuery SPLIT_PART lowering requires a positive constant 1-based part index" })
+        }
+        if part_val < 1 {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "BigQuery SPLIT_PART lowering requires a 1-based positive part index" })
+        }
+        let w = 8 + get_weight(ctx.weights, s_raw) * 2 + get_weight(ctx.weights, d_raw)
+        charge_tree_weight(mut store, w, span)?
+        let split_call = push_target_call(mut store, "SPLIT", [s_raw, d_raw], span)?
+        let zero_based = store.push_expr_budgeted(.IntLit { value: part_val - 1 }, span)?
+        let safe_off = push_target_call(mut store, "SAFE_OFFSET", [zero_based], span)?
+        if !store.budget.charge(1) {
+            return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output expression node budget exceeded" })
+        }
+        let indexed = store.push_subscript(
+            bloodglot.ir.SubscriptSpec {
+                expr: split_call
+                lower: safe_off
+                upper: bloodglot.ir.EXPR_NONE
+                step: bloodglot.ir.EXPR_NONE
+                is_slice: false
+            },
+            span
+        )
+        if ctx.opts.source_dialect == .Trino {
+            set_weight(mut ctx.weights, indexed, w)
+            set_kind(mut ctx.kinds, indexed, .String)
+            return .Ok(indexed)
+        }
+        let empty_lit = push_text_literal(mut store, "", span)?
+        let coalesced = store.push_expr_budgeted(.Coalesce { args: store.push_expr_list([indexed, empty_lit]) }, span)?
+        let result = if is_never_null(store, s_raw) {
+            coalesced
+        } else {
+            let cond_null = store.push_expr_budgeted(.IsNull { expr: s_raw, negated: false }, span)?
+            let null_lit = store.push_expr_budgeted(.NullLit, span)?
+            let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond_null, then_expr: null_lit }])
+            store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: coalesced }, span)
+        }
+        set_weight(mut ctx.weights, result, w)
+        set_kind(mut ctx.kinds, result, .String)
+        return .Ok(result)
+    }
+
+    if target == .Trino && ctx.opts.source_dialect != .Trino {
+        let src = ctx.opts.source_dialect
+        let src_has_negative_idx = ctx.opts.reads_sql && (src == .Postgres || src == .Snowflake || src == .DuckDb || src == .Databricks || src == .Spark)
+        match signed_int_literal(store, part_adj) {
+            .Some(v) => {
+                if v < 1 {
+                    return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "Trino SPLIT_PART requires a positive 1-based part index" })
+                }
+            },
+            .None => {
+                if src_has_negative_idx {
+                    return .Err(bloodglot.ir.Diagnostic { code: .FunctionUnsupported, span, message: "Trino SPLIT_PART cannot lower a dynamic part index from a dialect supporting negative positions" })
+                }
+            },
+        }
+        let w = 6 + get_weight(ctx.weights, s_raw) * 2 + get_weight(ctx.weights, d_raw) * 2 + get_weight(ctx.weights, part_adj) * 2
+        charge_tree_weight(mut store, w, span)?
+        let call = store.push_expr_budgeted(.BuiltinCall { kind: .SplitPart, distinct: false, args: store.push_expr_list([s_raw, d_raw, part_adj]) }, span)?
+        let empty_lit = push_text_literal(mut store, "", span)?
+        let coalesced = store.push_expr_budgeted(.Coalesce { args: store.push_expr_list([call, empty_lit]) }, span)?
+        let nullable_inputs: Vec<bloodglot.ir.ExprId> = []
+        if !is_never_null(store, s_raw) { nullable_inputs.push(s_raw) }
+        if !is_never_null(store, d_raw) { nullable_inputs.push(d_raw) }
+        if !is_never_null(store, part_adj) { nullable_inputs.push(part_adj) }
+        let result = if nullable_inputs.is_empty() {
+            coalesced
+        } else {
+            let (any_null, _) = build_any_null_condition(mut store, nullable_inputs, ctx.weights, span)?
+            let null_lit = store.push_expr_budgeted(.NullLit, span)?
+            let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: any_null, then_expr: null_lit }])
+            store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: coalesced }, span)
+        }
+        set_weight(mut ctx.weights, result, w)
+        set_kind(mut ctx.kinds, result, .String)
+        return .Ok(result)
+    }
+
+    if ctx.opts.source_dialect == .Trino && target == .DuckDb {
+        let s_arg = ensure_cast(mut store, s_raw, .Varchar { max_len: 0 }, span, mut ctx.weights)?
+        let d_arg = ensure_cast(mut store, d_raw, .Varchar { max_len: 0 }, span, mut ctx.weights)?
+        let p_arg = ensure_cast(mut store, part_adj, .Int64, span, mut ctx.weights)?
+        let w = 6 + get_weight(ctx.weights, s_arg) + get_weight(ctx.weights, d_arg) * 2 + get_weight(ctx.weights, p_arg)
+        charge_tree_weight(mut store, w, span)?
+        let split_call = push_target_call(mut store, "STRING_SPLIT", [s_arg, d_arg], span)?
+        if !store.budget.charge(1) {
+            return .Err(bloodglot.ir.Diagnostic { code: .LimitOutputNodes, span, message: "output expression node budget exceeded" })
+        }
+        let indexed = store.push_subscript(
+            bloodglot.ir.SubscriptSpec {
+                expr: split_call
+                lower: p_arg
+                upper: bloodglot.ir.EXPR_NONE
+                step: bloodglot.ir.EXPR_NONE
+                is_slice: false
+            },
+            span
+        )
+        let result = if is_never_null(store, d_raw) {
+            indexed
+        } else {
+            let d_is_null = store.push_expr_budgeted(.IsNull { expr: d_raw, negated: false }, span)?
+            let null_lit = store.push_expr_budgeted(.NullLit, span)?
+            let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: d_is_null, then_expr: null_lit }])
+            store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: indexed }, span)
+        }
+        set_weight(mut ctx.weights, result, w)
+        set_kind(mut ctx.kinds, result, .String)
+        return .Ok(result)
+    }
+
+    if ctx.opts.source_dialect == .Trino && target != .Trino {
+        return .Err(bloodglot.ir.Diagnostic {
+            code: .FunctionUnsupported
+            span
+            message: "Trino SPLIT_PART returns NULL on out-of-range index whereas target dialect returns empty string"
+        })
+    }
+
+    let s_arg = if ctx.is_duckdb { ensure_cast(mut store, s_raw, .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { s_raw }
+    let d_arg = if ctx.is_duckdb { ensure_cast(mut store, d_raw, .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { d_raw }
+    let p_arg = if ctx.is_duckdb { ensure_cast(mut store, part_adj, .Int64, span, mut ctx.weights)? } else { part_adj }
+    let w = 3 + get_weight(ctx.weights, s_arg) + get_weight(ctx.weights, d_arg) + get_weight(ctx.weights, p_arg)
+    charge_tree_weight(mut store, w, span)?
+    let range = store.push_expr_list([s_arg, d_arg, p_arg])
+    let id = store.push_expr_budgeted(.BuiltinCall { kind: .SplitPart, distinct: false, args: range }, span)?
+    set_weight(mut ctx.weights, id, w)
+    set_kind(mut ctx.kinds, id, .String)
+    .Ok(id)
+}
+
+/// Lowers portable cross-dialect DynamicCall functions (REVERSE, MD5, SHA256, ANY_VALUE) across verified targets.
+priv fn lower_portable_dynamic_call(
+    mut store: bloodglot.ir.Store,
+    mut ctx: LowerCtx,
+    dc: bloodglot.ir.DynamicCallSpec,
+    span: bloodglot.ir.Span,
+) -> Result<Option<bloodglot.ir.ExprId>, bloodglot.ir.Diagnostic> {
+    let source = ctx.opts.source_dialect
+    let target = ctx.opts.target_dialect
+    if !ctx.opts.reads_sql || !dc.catalog.is_none() || !dc.schema.is_none() || dc.callee_quoted || dc.distinct || !target.is_supported_target() {
+        return .Ok(.None)
+    }
+    if source == .Snowflake && target == .DuckDb { return .Ok(.None) }
+    let .Some(raw_name) = store.interner.resolve(dc.callee) else { return .Ok(.None) }
+    let upper = ascii_upper_str(raw_name)
+    let mapped = map_list(store, ctx.expr_map, dc.args)
+    if mapped.len() != 1 { return .Ok(.None) }
+    let arg0 = mapped[0]
+
+    if upper == "REVERSE" {
+        let string_only_source = source == .DuckDb || source == .Postgres || source == .Snowflake
+        if !string_only_source && get_kind(ctx.kinds, arg0) != .String { return .Ok(.None) }
+        let s_arg = if ctx.is_duckdb { ensure_cast(mut store, arg0, .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { arg0 }
+        let w = 2 + get_weight(ctx.weights, s_arg)
+        charge_tree_weight(mut store, w, span)?
+        let id = push_target_call(mut store, "REVERSE", [s_arg], span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .String)
+        return .Ok(.Some(id))
+    }
+
+    if upper == "MD5" {
+        let hex_md5_source = source == .DuckDb || source == .Databricks || source == .Spark || source == .Snowflake || source == .Postgres
+        if !hex_md5_source { return .Ok(.None) }
+        let s_arg = if ctx.is_duckdb { ensure_cast(mut store, arg0, .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { arg0 }
+        let w = 5 + get_weight(ctx.weights, s_arg)
+        charge_tree_weight(mut store, w, span)?
+        let id = match target {
+            .BigQuery => {
+                let raw_hash = push_target_call(mut store, "MD5", [s_arg], span)?
+                push_target_call(mut store, "TO_HEX", [raw_hash], span)?
+            },
+            .Trino => {
+                let utf8 = push_target_call(mut store, "TO_UTF8", [s_arg], span)?
+                let raw_hash = push_target_call(mut store, "MD5", [utf8], span)?
+                let hex = push_target_call(mut store, "TO_HEX", [raw_hash], span)?
+                store.push_expr_budgeted(.BuiltinCall { kind: .Lower, distinct: false, args: store.push_expr_list([hex]) }, span)?
+            },
+            _ => push_target_call(mut store, "MD5", [s_arg], span)?,
+        }
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .String)
+        return .Ok(.Some(id))
+    }
+
+    if upper == "SHA256" && source == .DuckDb {
+        let w = 5 + get_weight(ctx.weights, arg0)
+        charge_tree_weight(mut store, w, span)?
+        let id = match target {
+            .Databricks | .Spark | .Snowflake => {
+                let bits = store.push_expr_budgeted(.IntLit { value: 256 }, span)?
+                push_target_call(mut store, "SHA2", [arg0, bits], span)?
+            },
+            .BigQuery => {
+                let raw_hash = push_target_call(mut store, "SHA256", [arg0], span)?
+                push_target_call(mut store, "TO_HEX", [raw_hash], span)?
+            },
+            .Trino => {
+                let utf8 = push_target_call(mut store, "TO_UTF8", [arg0], span)?
+                let raw_hash = push_target_call(mut store, "SHA256", [utf8], span)?
+                let hex = push_target_call(mut store, "TO_HEX", [raw_hash], span)?
+                store.push_expr_budgeted(.BuiltinCall { kind: .Lower, distinct: false, args: store.push_expr_list([hex]) }, span)?
+            },
+            .Postgres => {
+                let utf8_lit = push_text_literal(mut store, "UTF8", span)?
+                let bytes = push_target_call(mut store, "CONVERT_TO", [arg0, utf8_lit], span)?
+                let raw_hash = push_target_call(mut store, "SHA256", [bytes], span)?
+                let hex_lit = push_text_literal(mut store, "hex", span)?
+                push_target_call(mut store, "ENCODE", [raw_hash, hex_lit], span)?
+            },
+            _ => push_target_call(mut store, "SHA256", [arg0], span)?,
+        }
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, .String)
+        return .Ok(.Some(id))
+    }
+
+    if upper == "ANY_VALUE" {
+        let non_null_source = source == .DuckDb || source == .Postgres || source == .Snowflake
+        let non_null_target = target == .DuckDb || target == .Postgres || target == .Snowflake || target == .Trino
+        if !non_null_source || !non_null_target { return .Ok(.None) }
+        let w = 2 + get_weight(ctx.weights, arg0)
+        charge_tree_weight(mut store, w, span)?
+        let callee = if target == .Trino { "ARBITRARY" } else { "ANY_VALUE" }
+        let id = push_target_call(mut store, callee, [arg0], span)?
+        set_weight(mut ctx.weights, id, w)
+        set_kind(mut ctx.kinds, id, get_kind(ctx.kinds, arg0))
+        return .Ok(.Some(id))
+    }
+
+    .Ok(.None)
 }
 
 /// Dispatches cross-dialect builtin function map rewrites handled in this module.

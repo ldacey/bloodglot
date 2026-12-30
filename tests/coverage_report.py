@@ -369,8 +369,8 @@ def build_report() -> str:
             ],
             summary_row("`sqlglot` sources to their own dialect", self_counts),
             summary_row("`sqlglot` pairs to another dialect", cross_counts),
-            summary_row("TPC queries from DuckDB to four targets", tpc_counts),
-            summary_row("Extracted expressions to four targets", extracted),
+            summary_row("TPC queries from DuckDB to seven targets", tpc_counts),
+            summary_row("Extracted expressions to seven targets", extracted),
             summary_row("Power Query files and row expressions", powerquery),
         ],
     )
@@ -451,12 +451,12 @@ def build_report() -> str:
                 format_reason_breakdown(cross_split.reasons),
             ],
             [
-                "TPC queries (to four targets)",
+                "TPC queries (to seven targets)",
                 tpc_reasons.total(),
                 format_reason_breakdown(tpc_reasons),
             ],
             [
-                "Extracted expressions (to four targets)",
+                "Extracted expressions (to seven targets)",
                 extracted_reasons.total(),
                 format_reason_breakdown(extracted_reasons),
             ],

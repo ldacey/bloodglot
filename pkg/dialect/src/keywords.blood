@@ -69,6 +69,14 @@ pub fn accepts_keyword_alias(kind: Kind, upper: view str) -> bool {
 
 /// Reports whether a name needs quotes because the dialect reads it as a keyword.
 pub fn needs_keyword_quotes(kind: Kind, upper: view str) -> bool {
+    if kind == .BigQuery {
+        match upper {
+            "HASH" | "AT" | "PROTO" | "ENUM" | "LOOKUP" | "DEFINE" | "QUALIFY" | "WITHIN"
+            | "RESPECT" | "IGNORE" | "CUBE" | "ROLLUP" | "PRECEDING" | "FOLLOWING" | "UNBOUNDED"
+            | "RECURSIVE" | "COLLATE" | "ESCAPE" | "ASSERT_ROWS_MODIFIED" => { return true },
+            _ => {},
+        }
+    }
     match upper {
         "GROUPS" | "ROWS" | "RANGE" | "PERCENT" | "TIES" | "PARTITION" | "OVER" | "WINDOW" | "PIVOT"
         | "UNPIVOT" | "ISNULL" | "NOTNULL" | "SEMI" | "ANTI" | "LATERAL" | "TABLESAMPLE" | "INTERVAL"

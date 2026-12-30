@@ -109,7 +109,7 @@ test "arrow ipc batch evaluation supports bloodpbi expressions schema and all fi
     }
 
     assert eval_ipc_stream(input_ipc, "not_a_dialect", "outcomes") is .Err(.InvalidDialect { .. })
-    assert eval_ipc_stream(input_ipc, "bigquery", "outcomes") is .Err(.UnverifiedTarget { .. })
+    assert eval_ipc_stream(input_ipc, "oracle", "outcomes") is .Err(.UnverifiedTarget { .. })
     assert eval_ipc_stream(input_ipc, "duckdb", "bogus_table") is .Err(.UnknownTable { .. })
     assert eval_ipc_stream([1, 2, 3], "duckdb", "outcomes") is .Err(.MalformedIpc { .. })
 }
@@ -167,7 +167,7 @@ test "arrow ipc batch evaluation supports schemas, column_types, secret_params, 
 
 test "unverified target dialects fail closed by default while preserving source facts and compile with opt-in" {
     let sql = "SELECT TOP 5 o.a FROM dbo.orders AS o WHERE o.status = 'OPEN'"
-    let blocked = compile(Request.sql("tsql", .BigQuery, sql))
+    let blocked = compile(Request.sql("tsql", .Oracle, sql))
     assert blocked.status == .FailedClosed
     assert blocked.reason_code == .UnsupportedDialect
     assert blocked.sql.is_empty()
@@ -183,13 +183,13 @@ test "unverified target dialects fail closed by default while preserving source 
     assert blocked.statements[0].reason_code == "unsupported_dialect"
     assert blocked.statements[0].fingerprint_sha256 == blocked.fingerprint_sha256
     assert blocked.diagnostics.len() == 1
-    assert blocked.diagnostics[0].message == "target dialect 'bigquery' is source-only and not verified against a live engine; verified targets are databricks, duckdb, spark, and snowflake (pass --allow-unverified-target or allow_unverified_target to emit unverified SQL)"
+    assert blocked.diagnostics[0].message == "target dialect 'oracle' is source-only and not verified against a live engine; verified targets are databricks, duckdb, spark, snowflake, postgres, trino, and bigquery (pass --allow-unverified-target or allow_unverified_target to emit unverified SQL)"
 
-    let opt_in = Request.sql("tsql", .BigQuery, sql)
+    let opt_in = Request.sql("tsql", .Oracle, sql)
     opt_in.allow_unverified_target = true
     let compiled = compile(opt_in)
     assert compiled.status == .Compiled
-    assert compiled.sql == "SELECT o.a FROM dbo.orders AS o WHERE o.status = 'OPEN' LIMIT 5"
+    assert compiled.sql == "SELECT o.a FROM dbo.orders AS o WHERE o.status = 'OPEN' FETCH FIRST 5 ROWS ONLY"
     assert compiled.fingerprint_sha256 == blocked.fingerprint_sha256
     assert compiled.fingerprint_blake3 == blocked.fingerprint_blake3
 }

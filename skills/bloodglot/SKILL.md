@@ -3,9 +3,9 @@ name: bloodglot
 description: >-
   Transpile SQL across dialects and compile legacy ETL or BI expressions (DataStage, Power Query M,
   SAP Data Services ATL, Informatica PowerCenter, SSIS, Power BI DAX, SAP ABAP) to Databricks,
-  DuckDB, Spark, and Snowflake, extract physical tables and schema-bound column lineage, and
-  compute structural AST fingerprints using bloodglot. Use whenever migrating, auditing, or
-  fingerprinting SQL or legacy ETL/BI expressions.
+  DuckDB, Spark, Snowflake, PostgreSQL, Trino, and BigQuery, extract physical tables and
+  schema-bound column lineage, and compute structural AST fingerprints using bloodglot. Use whenever
+  migrating, auditing, or fingerprinting SQL or legacy ETL/BI expressions.
 ---
 
 # bloodglot Workflow Guide
@@ -24,7 +24,7 @@ Check `command -v bloodglot` first (or `./build/bloodglot` inside a `bloodglot` 
 | Extract base tables, filter columns, and output lineage | `bloodglot lineage --from <src> [--to <dst>] [--schemas '<json>'] "<sql>"` (or `batch` in bulk) | Regex-scraping SQL for table names, which confuses CTEs, derived aliases, write targets, and `read_parquet` table functions with base tables |
 | Deduplicate queries across formatting and comments | `bloodglot fingerprint --from <src> "<sql>"` (or `fingerprint_sha256` / `fingerprint_blake3` in `batch`) | Hashing raw SQL text |
 
-Default supported `--to` targets are `databricks`, `duckdb`, `spark`, and `snowflake` (run `bloodglot languages` for all 25 language names and aliases).
+Default supported `--to` targets are `databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, and `bigquery` (run `bloodglot languages` for all 25 language names and aliases).
 
 ## 2. Run Migrations and Audits in Four Passes
 
@@ -62,7 +62,7 @@ Build the enclosing SQL query by adding one `LEFT JOIN <relation>` per `lookup_j
 - **Multi-statement SQL scripts (`SET`, `GO`, `EXEC`, `MERGE`, `DECLARE`)**: Top-level `sql` is `""` whenever any statement in a script fails closed. Always check `statements[]` on `failed_closed` script responses: `bloodglot` recovers at top-level `;` and `GO` boundaries, so every supported `SELECT`, `CREATE VIEW`, `CREATE TABLE AS`, `INSERT`, or pure SQL `CREATE FUNCTION` inside the script still carries its own `"status": "compiled"`, target `statement.sql`, 1-based `line` and `col` span, `fingerprint_sha256`, and per-statement lineage.
 - **Lineage on uncompilable queries**: Whenever source parsing succeeds, `failed_closed` responses still populate `physical_tables`, `used_columns`, `row_columns`, `row_tables`, `table_functions` (with file URIs in `locations` for `read_parquet` / `OPENROWSET`), `outputs`, and `fingerprint_sha256`.
 - **Collation and trailing spaces**: Lowering case-insensitive T-SQL or MySQL text comparisons to case-sensitive targets (`duckdb`, `databricks`, `spark`, `snowflake`) returns `"status": "compiled"` with a `"severity": "warning"` entry in `diagnostics[]`. Pass `--strict-collation` (`"strict_collation": true`) to fail closed instead, and pass `--rtrim` (`"rtrim_comparisons": true`) when migrating `PAD SPACE` trailing-space comparison semantics.
-- **Tier 2 target opt-in**: Targeting one of the 14 source-only SQL dialects fails closed with `unsupported_dialect` by default, so pass `--allow-unverified-target` (`"allow_unverified_target": true`) only when unverified SQL emission to a Tier 2 dialect is explicitly wanted.
+- **Tier 2 target opt-in**: Targeting one of the 11 source-only SQL dialects fails closed with `unsupported_dialect` by default, so pass `--allow-unverified-target` (`"allow_unverified_target": true`) only when unverified SQL emission to a Tier 2 dialect is explicitly wanted.
 
 ## 3. Columnar Audits with `batch --ipc`
 
@@ -80,7 +80,7 @@ def audit_ipc_batch(ipc_request_bytes: bytes, target_dialect: str) -> polars.Dat
 
     Args:
         ipc_request_bytes: Arrow IPC stream with text or expression and optional metadata columns.
-        target_dialect: Verified target SQL dialect (databricks, duckdb, spark, or snowflake).
+        target_dialect: Verified target SQL dialect (databricks, duckdb, spark, snowflake, postgres, trino, or bigquery).
     """
     outcomes_bytes = subprocess.run(
         ["bloodglot", "batch", "--ipc", "--to", target_dialect, "--table", "outcomes"],

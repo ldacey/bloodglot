@@ -442,6 +442,18 @@ priv fn push_string_or_math_builtin(
         work.push(.Text { text: "(LEN(CAST(" })
         return true
     }
+    if (kind == .RoundEven || kind == .Bround) && spec.kind == .BigQuery && (count == 1 || count == 2) {
+        work.push(.Text { text: ", 'ROUND_HALF_EVEN')" })
+        if count == 2 {
+            work.push(.Expr { id: store.expr_lists[start + 1], parent_prec: 0 })
+        } else {
+            work.push(.Text { text: "0" })
+        }
+        work.push(.Text { text: ", " })
+        work.push(.Expr { id: store.expr_lists[start], parent_prec: 0 })
+        work.push(.Text { text: "ROUND(" })
+        return true
+    }
     if kind == .Trunc && (spec.kind == .TSql || spec.kind == .MySQL) && (count == 1 || count == 2) {
         work.push(.Text { text: if spec.kind == .TSql { ", 1)" } else { ")" } })
         if count == 2 {

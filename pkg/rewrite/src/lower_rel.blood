@@ -237,6 +237,63 @@ priv fn lower_sort_rel(
     store.push_rel_budgeted(.Sort { input: in_new, keys: range, limit: map_expr(ctx.expr_map, limit), offset: map_expr(ctx.expr_map, offset) }, span)
 }
 
+/// Wraps a self-recursive CTE relation in RenameColumns when targeting Trino without explicit aliases.
+priv fn ensure_trino_recursive_cte_columns(
+    mut store: bloodglot.ir.Store,
+    rel: bloodglot.ir.RelId,
+    span: bloodglot.ir.Span,
+) -> Result<bloodglot.ir.RelId, bloodglot.ir.Diagnostic> {
+    if store.rel_at(rel) is .Some(.RenameColumns { .. }) { return .Ok(rel) }
+    let current = rel
+    let items_opt: Option<bloodglot.ir.ListRange> = .None
+    let steps: u64 = 0
+    while steps < 256 {
+        steps += 1
+        match store.rel_at(current) {
+            .Some(.Project { items, .. }) => {
+                items_opt = .Some(items)
+                break
+            },
+            .Some(.SetOp { left, .. }) => { current = left },
+            .Some(.Sort { input, .. }) | .Some(.Qualify { input, .. }) => { current = input },
+            .Some(.WithCte { body, .. }) => { current = body },
+            _ => { break },
+        }
+    }
+    let .Some(items) = items_opt else {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "Trino recursive CTE requires explicit column aliases" })
+    }
+    if items.len == 0 {
+        return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "Trino recursive CTE requires explicit column aliases" })
+    }
+    let cols: Vec<bloodglot.ir.ExprId> = []
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        let item = store.project_items[start + offset]
+        if store.expr_at(item.expr) is .Some(.Star { .. }) {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "Trino recursive CTE with SELECT * requires explicit column aliases" })
+        }
+        let (col_sym, col_quoted): (bloodglot.ir.SymId, bool) = if !item.alias.is_none() {
+            (item.alias, item.quoted)
+        } else {
+            match store.expr_at(peel_groups(store, item.expr)) {
+                .Some(.Ident { name, quoted }) => (name, quoted),
+                .Some(.ColumnRef { ref_idx }) => if store.col_ref_at(ref_idx) is .Some(cr) {
+                    (cr.column, cr.column_quoted)
+                } else {
+                    (bloodglot.ir.SYM_NONE, false)
+                },
+                _ => (bloodglot.ir.SYM_NONE, false),
+            }
+        }
+        if col_sym.is_none() {
+            return .Err(bloodglot.ir.Diagnostic { code: .UnsupportedConstruct, span, message: "Trino recursive CTE requires named projection items for column aliases" })
+        }
+        cols.push(store.push_expr_budgeted(.Ident { name: col_sym, quoted: col_quoted }, span)?)
+    }
+    store.push_rel_budgeted(.RenameColumns { input: rel, columns: store.push_expr_list(cols) }, span)
+}
+
 /// Lowers one relational IR node using LowerCtx.
 priv fn lower_rel_node(
     mut store: bloodglot.ir.Store,
@@ -322,8 +379,15 @@ priv fn lower_rel_node(
             let start = ctes.start.to_u64()
             for offset in 0..ctes.len.to_u64() {
                 let cte = store.cte_defs[start + offset]
-                if !is_rec && bloodglot.resolve.cte_is_self_recursive(store, cte, ctx.source_spec) { is_rec = true }
-                mapped.push(bloodglot.ir.CteDef { name: cte.name, name_quoted: cte.name_quoted, rel: map_rel(ctx.rel_map, cte.rel) })
+                let self_rec = bloodglot.resolve.cte_is_self_recursive(store, cte, ctx.source_spec)
+                if !is_rec && self_rec { is_rec = true }
+                let mapped_rel = map_rel(ctx.rel_map, cte.rel)
+                let final_rel = if self_rec && ctx.opts.target_dialect == .Trino && ctx.opts.source_dialect != .Trino {
+                    ensure_trino_recursive_cte_columns(mut store, mapped_rel, span)?
+                } else {
+                    mapped_rel
+                }
+                mapped.push(bloodglot.ir.CteDef { name: cte.name, name_quoted: cte.name_quoted, rel: final_rel })
             }
             store.push_rel_budgeted(.WithCte { ctes: store.push_cte_defs(mapped), body: map_rel(ctx.rel_map, body), recursive: is_rec }, span)
         },

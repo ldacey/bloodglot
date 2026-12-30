@@ -70,6 +70,18 @@ test "pipeline parses infix div on databricks spark mysql and hive" {
     assert compile_expr("hive", .DuckDb, "a DIV b").sql == "a // NULLIF(b, 0)"
 }
 
+test "pipeline divides the exact multiple for fractional div operands on trino" {
+    assert compile_expr("databricks", .Trino, "7 DIV 2").sql == "CAST(7 AS BIGINT) / CAST(2 AS BIGINT)"
+    assert compile_expr("databricks", .Trino, "'7' DIV 2").sql == "CAST('7' AS BIGINT) / CAST(2 AS BIGINT)"
+    assert compile_expr("databricks", .Trino, "7.5 DIV 2").sql == "CAST((7.5 - 7.5 % 2) / 2 AS BIGINT)"
+    assert compile_expr("spark", .Trino, "a DIV b").sql == "CAST((a - a % b) / b AS BIGINT)"
+    assert compile_expr("mysql", .Trino, "7.5 DIV 2").sql == "CAST((7.5 - 7.5 % 2) / 2 AS BIGINT)"
+    for text in ["CAST(a AS DOUBLE) DIV 2", "a DIV b", "'7.5' DIV 2"] {
+        let failed: Outcome = compile_expr("mysql", .Trino, text)
+        assert failed.status == .FailedClosed && failed.reason_code == .OperatorAmbiguous
+    }
+}
+
 test "pipeline preserves decimal scale for avg and division across dialects" {
     let req_mysql: Request = Request.sql("mysql", .DuckDb, "SELECT AVG(q) FROM t")
     req_mysql.column_types = [ColumnType { name: "q", type_sql: "INTEGER" }]

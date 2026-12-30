@@ -74,7 +74,7 @@ FAIL_CLOSED = (
     ("duckdb", "spark", "SELECT a // 2 FROM t", "operator_ambiguous"),
     ("duckdb", "spark", "SELECT * FROM (VALUES (1))", "unsupported_construct"),
     ("tsql", "duckdb", "SELECT * FROM (VALUES (1), ('2')) AS v (x)", "operator_ambiguous"),
-    ("duckdb", "bigquery", "WITH c(a) AS (SELECT 1) SELECT a FROM c", "unsupported_construct"),
+    ("duckdb", "bigquery", "WITH c(a) AS (SELECT * FROM t) SELECT a FROM c", "unsupported_construct"),
     ("spark", "spark", "SELECT (VALUES -1)", "unsupported_construct"),
 )
 LINEAGE_QUERIES = (

@@ -56,8 +56,8 @@ test "three-tier language catalog covers all 25 languages and every alias resolv
         }
     }
 
-    assert verified_count == 4
-    assert source_sql_count == 14
+    assert verified_count == 7
+    assert source_sql_count == 11
     assert expr_count == 7
 }
 
@@ -79,6 +79,9 @@ test "encode_languages_json serializes valid three-tier JSON for all 25 language
     assert raw.contains("\"direction\":\"source_only\"")
     assert raw.contains("\"databricks\"")
     assert raw.contains("\"recorded Snowflake 10.44 + sqlglot\"")
+    assert raw.contains("\"recorded PostgreSQL 17 + sqlglot\"")
+    assert raw.contains("\"recorded Trino + sqlglot\"")
+    assert raw.contains("\"recorded ZetaSQL BigQuery + sqlglot\"")
     assert raw.contains("\"netezza\"")
     assert raw.contains("\"datastage\"")
     assert raw.contains("\"abap\"")

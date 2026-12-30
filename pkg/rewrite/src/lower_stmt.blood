@@ -251,6 +251,17 @@ priv fn push_rel_deps(store: bloodglot.ir.Store, id: bloodglot.ir.RelId, mut sta
     }
 }
 
+/// Reports whether an expression is a printable-ASCII string literal with no non-space whitespace.
+priv fn is_trim_safe_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let .Some(.StringLit { text, .. }) = store.expr_at(peel_groups(store, id)) else { return false }
+    let .Some(resolved) = store.interner.resolve(text) else { return false }
+    let raw: [u8] = resolved
+    for b in raw {
+        if b < 32 || b >= 127 { return false }
+    }
+    true
+}
+
 /// Lowers collation, boolean test, distinct-from, NULLIF, and TRIM expression nodes.
 priv fn lower_predicate_and_trim_node(
     mut store: bloodglot.ir.Store,
@@ -282,8 +293,9 @@ priv fn lower_predicate_and_trim_node(
             .Ok(.Some(id))
         },
         .IsDistinctFrom { left, right, negated } => {
-            let l_new = map_expr(ctx.expr_map, left)
-            let r_new = map_expr(ctx.expr_map, right)
+            let aligned = align_trino_literals(mut store, mut ctx, [map_expr(ctx.expr_map, left), map_expr(ctx.expr_map, right)], span)?
+            let l_new = aligned[0]
+            let r_new = aligned[1]
             check_text_collation_drift([l_new, r_new], ctx.opts, ctx.kinds, span, mut ctx.warnings)?
             let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
             charge_tree_weight(mut store, w, span)?
@@ -293,8 +305,9 @@ priv fn lower_predicate_and_trim_node(
             .Ok(.Some(id))
         },
         .NullIf { left, right } => {
-            let l_new = map_expr(ctx.expr_map, left)
-            let r_new = map_expr(ctx.expr_map, right)
+            let aligned = align_trino_literals(mut store, mut ctx, [map_expr(ctx.expr_map, left), map_expr(ctx.expr_map, right)], span)?
+            let l_new = aligned[0]
+            let r_new = aligned[1]
             let w = 1 + get_weight(ctx.weights, l_new) + get_weight(ctx.weights, r_new)
             charge_tree_weight(mut store, w, span)?
             let id = store.push_expr_budgeted(.NullIf { left: l_new, right: r_new }, span)?
@@ -305,7 +318,14 @@ priv fn lower_predicate_and_trim_node(
         },
         .Trim { expr, chars, mode } => {
             let e_new = map_expr(ctx.expr_map, expr)
-            let c_new = map_expr(ctx.expr_map, chars)
+            let c_raw = map_expr(ctx.expr_map, chars)
+            let space_only_source = ctx.opts.source_dialect != .BigQuery && ctx.opts.source_dialect != .Trino
+            let whitespace_target = ctx.opts.target_dialect == .BigQuery || ctx.opts.target_dialect == .Trino
+            let c_new = if c_raw.is_none() && whitespace_target && (space_only_source || !ctx.opts.reads_sql) && !is_trim_safe_literal(store, e_new) {
+                push_text_literal(mut store, " ", span)?
+            } else {
+                c_raw
+            }
             let final_e = if ctx.is_duckdb { ensure_cast(mut store, e_new, .Varchar { max_len: 0 }, span, mut ctx.weights)? } else { e_new }
             let w = 1 + get_weight(ctx.weights, final_e) + get_weight(ctx.weights, c_new)
             charge_tree_weight(mut store, w, span)?

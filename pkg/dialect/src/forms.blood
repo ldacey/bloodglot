@@ -68,7 +68,7 @@ pub enum StringAggStyle {
 /// Returns the ordered string aggregation syntax of a dialect.
 pub fn string_agg_style(kind: Kind) -> StringAggStyle {
     match kind {
-        .Databricks | .Spark | .Snowflake | .Oracle | .Redshift | .Teradata | .Db2 => .WithinGroup,
+        .Databricks | .Spark | .Snowflake | .Oracle | .Redshift | .Teradata | .Db2 | .Trino => .WithinGroup,
         .TSql => .TSqlWithinGroup,
         .DuckDb | .Postgres | .BigQuery => .InlineOrder,
         _ => .Unsupported,
@@ -91,7 +91,7 @@ pub fn string_agg_distinct_requires_matching_order(kind: Kind) -> bool {
 /// Reports whether a dialect requires WITHIN GROUP (ORDER BY ...) on LISTAGG calls.
 pub fn string_agg_requires_within_group(kind: Kind) -> bool {
     match kind {
-        .Oracle | .Teradata | .Db2 | .Redshift => true,
+        .Oracle | .Teradata | .Db2 | .Redshift | .Trino => true,
         _ => false,
     }
 }

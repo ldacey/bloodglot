@@ -213,8 +213,16 @@ EXTRACTED_LANGUAGE_FILES = {
     "ssis": "ssis_expressions.jsonl",
 }
 OPENSQL_KINDS = frozenset({"opensql_select", "opensql_with"})
-EXTRACTED_ETL_TARGETS = ("databricks", "duckdb", "snowflake", "spark")
-CORPUS_SWEEP_SECONDS = 15.0
+EXTRACTED_ETL_TARGETS = (
+    "bigquery",
+    "databricks",
+    "duckdb",
+    "postgres",
+    "snowflake",
+    "spark",
+    "trino",
+)
+CORPUS_SWEEP_SECONDS = 25.0
 
 SHARED_SELF_NAMES = frozenset({"CAST", "COALESCE", "LOWER", "SUBSTRING", "UPPER"})
 SELF_NAMES_BY_DIALECT = {
@@ -300,22 +308,28 @@ MIN_EXTRACTED_COMPILED_BY_LANGUAGE = {
     "abap": 9,
     "atl": 22,
     "datastage": 153,
-    "dax": 239,
+    "dax": 298,
     "informatica": 546,
     "sapopensql": 162,
     "ssis": 5,
 }
-MIN_EXTRACTED_STAGED_BY_LANGUAGE = {"abap": 1, "atl": 2, "dax": 118}
+MIN_EXTRACTED_STAGED_BY_LANGUAGE = {"abap": 1, "atl": 2, "dax": 119}
 MIN_POWERQUERY_COMPILED = 73
 MIN_TPC_COMPILED_BY_TARGET = {
+    "tpc-ds/bigquery": 99,
     "tpc-ds/databricks": 99,
     "tpc-ds/duckdb": 99,
+    "tpc-ds/postgres": 99,
     "tpc-ds/snowflake": 98,
     "tpc-ds/spark": 99,
+    "tpc-ds/trino": 99,
+    "tpc-h/bigquery": 22,
     "tpc-h/databricks": 22,
     "tpc-h/duckdb": 22,
+    "tpc-h/postgres": 22,
     "tpc-h/snowflake": 22,
     "tpc-h/spark": 22,
+    "tpc-h/trino": 22,
 }
 MIN_DUCKDB_VALUE_COMPARISONS = 72
 SQLGLOT_EQUAL_COMMA_PRECEDENCE = frozenset(
@@ -4519,7 +4533,7 @@ def _read_tpc_queries(benchmark: str) -> list[str]:
 
 
 def _sweep_tpc_queries() -> SweepCounts:
-    """Compiles the TPC queries from DuckDB to four targets and checks round trips."""
+    """Compiles the TPC queries from DuckDB to seven targets and checks round trips."""
     compiled: Counter[str] = Counter()
     total: Counter[str] = Counter()
     for benchmark in TPC_QUERY_COUNTS:
@@ -4652,7 +4666,7 @@ def _extracted_payload(
 
 
 def _sweep_extracted_expressions() -> tuple[SweepCounts, Counter[str]]:
-    """Compiles every extracted record to four targets and counts compiled and staged SQL."""
+    """Compiles every extracted record to seven targets and counts compiled and staged SQL."""
     compiled: Counter[str] = Counter()
     staged: Counter[str] = Counter()
     total: Counter[str] = Counter()

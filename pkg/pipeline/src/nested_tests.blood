@@ -46,7 +46,8 @@ test "pipeline moves VALUES and column lists with their names" {
     assert sql_text("tsql", .DuckDb, "SELECT a FROM (VALUES (1), ('2')) AS v (a)") == "failed: operator_ambiguous"
     assert sql_text("duckdb", .Spark, "SELECT col0 FROM (VALUES (1))") == "failed: unsupported_construct"
     assert sql_text("duckdb", .Spark, "WITH c(a) AS (SELECT 1, 2) SELECT a FROM c") == "failed: unsupported_construct"
-    assert sql_text("duckdb", .BigQuery, "WITH c(a) AS (SELECT 1) SELECT a FROM c") == "failed: unsupported_construct"
+    assert sql_text("duckdb", .BigQuery, "WITH c(a) AS (SELECT 1) SELECT a FROM c") == "WITH c AS (SELECT 1 AS a) SELECT a FROM c"
+    assert sql_text("duckdb", .BigQuery, "WITH c(a) AS (SELECT * FROM t) SELECT a FROM c") == "failed: unsupported_construct"
 }
 
 test "lineage follows nested access and column lists" {

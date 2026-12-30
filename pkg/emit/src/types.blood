@@ -64,13 +64,11 @@ priv fn clickhouse_try_cast_fn(dtype: bloodglot.ir.DataType) -> Option<str> {
 /// Writes Float32 or Float64 in the target dialect's spelling.
 priv fn emit_float_type_into(mut out: std.bytes.Bytes, is_f64: bool, kind: bloodglot.dialect.Kind) {
     if !is_f64 {
-        if kind == .Postgres {
-            out.push_str("FLOAT4")
-        } else if kind == .BigQuery {
+        if kind == .BigQuery {
             out.push_str("FLOAT64")
         } else if kind == .ClickHouse {
             out.push_str("Float32")
-        } else if kind == .TSql || kind == .Snowflake || kind == .Oracle || kind == .Redshift || kind == .Db2 || kind == .Trino || kind == .SQLite || kind == .Netezza {
+        } else if kind == .TSql || kind == .Snowflake || kind == .Oracle || kind == .Postgres || kind == .Redshift || kind == .Db2 || kind == .Trino || kind == .SQLite || kind == .Netezza {
             out.push_str("REAL")
         } else {
             out.push_str("FLOAT")

@@ -1,6 +1,6 @@
 # bloodglot
 
-`bloodglot` translates SQL queries and legacy ETL or BI formulas (DataStage, Power Query M, SAP Data Services, Informatica, SSIS, Power BI DAX, and SAP ABAP) into SQL for Databricks, DuckDB, Spark, and Snowflake. It also extracts base-table and column lineage and computes structural query fingerprints for deduplicating queries across formatting and comment changes.
+`bloodglot` translates SQL queries and legacy ETL or BI formulas (DataStage, Power Query M, SAP Data Services, Informatica, SSIS, Power BI DAX, and SAP ABAP) into SQL for Databricks, DuckDB, Spark, Snowflake, PostgreSQL, Trino, and BigQuery. It also extracts base-table and column lineage and computes structural query fingerprints for deduplicating queries across formatting and comment changes.
 
 When a query uses an ambiguous operator or an unmapped vendor function whose behavior could differ on the target database, `bloodglot` stops and returns a reason code instead of guessing.
 
@@ -102,7 +102,7 @@ def compile_queries(requests_dataframe: polars.DataFrame, target_dialect: str = 
 
     Args:
         requests_dataframe: DataFrame with text (or expression) and optional id, source_lang, mode, schemas, or column_types columns.
-        target_dialect: Target SQL dialect (databricks, duckdb, spark, or snowflake).
+        target_dialect: Target SQL dialect (databricks, duckdb, spark, snowflake, postgres, trino, or bigquery).
     """
     buffer = io.BytesIO()
     requests_dataframe.write_ipc_stream(buffer, compat_level=polars.CompatLevel.oldest())
@@ -121,25 +121,25 @@ See [docs/polars-and-duckdb.md](docs/polars-and-duckdb.md) for schema-bound colu
 
 ## Supported Languages
 
-`bloodglot` reads 25 languages grouped into three tiers. By default, SQL emission targets the 4 verified dialects (`databricks`, `duckdb`, `spark`, `snowflake`), while targeting one of the 14 source-only SQL dialects returns `unsupported_dialect` (preserving parsed source lineage and fingerprints) unless `--allow-unverified-target` is passed. Run `bloodglot languages` or see [docs/cli-and-language-reference.md](docs/cli-and-language-reference.md#language-catalog) for accepted aliases.
+`bloodglot` reads 25 languages grouped into three tiers. By default, SQL emission targets the 7 verified dialects (`databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, `bigquery`), while targeting one of the 11 source-only SQL dialects returns `unsupported_dialect` (preserving parsed source lineage and fingerprints) unless `--allow-unverified-target` is passed. Run `bloodglot languages` or see [docs/cli-and-language-reference.md](docs/cli-and-language-reference.md#language-catalog) for accepted aliases.
 
 | Tier | Direction | Modes | Count | Languages |
 |---|---|---|---:|---|
-| SQL Targets and Sources | Source + Target | `stmt`, `expr` | 4 | `databricks`, `duckdb`, `spark`, `snowflake` |
-| Source-Only SQL Dialects | Source Only | `stmt`, `expr` | 14 | `tsql`, `oracle`, `teradata`, `sapopensql`, `postgres`, `trino`, `bigquery`, `redshift`, `db2`, `mysql`, `hive`, `clickhouse`, `sqlite`, `netezza` |
+| SQL Targets and Sources | Source + Target | `stmt`, `expr` | 7 | `databricks`, `duckdb`, `spark`, `snowflake`, `postgres`, `trino`, `bigquery` |
+| Source-Only SQL Dialects | Source Only | `stmt`, `expr` | 11 | `tsql`, `oracle`, `teradata`, `sapopensql`, `redshift`, `db2`, `mysql`, `hive`, `clickhouse`, `sqlite`, `netezza` |
 | Source-Only Expression Frontends | Source Only | `expr` | 7 | `datastage`, `m_query`, `atl`, `informatica`, `ssis`, `dax`, `abap` |
 
 ## Benchmarks vs `sqlglot`
 
-Measured against `sqlglot` `30.41.0` and `mypyc`-compiled `sqlglot[c]` `30.41.0` on identical query sets on an AMD Ryzen 7 9800X3D Linux machine (`just bench`, with CLI runs streaming Arrow IPC batches via Polars):
+Measured against pure-Python `sqlglot` (`30.41.0`) and `mypyc`-compiled `sqlglot[c]` (`30.41.0`) on identical query sets on an AMD Ryzen 7 9800X3D Linux machine (`just bench`). `bloodglot` has one compiler core, measured both in-process via `libbloodglot.so` and in batch mode via `bloodglot batch --ipc` (median milliseconds, lower is better):
 
-| Workload | Operations | `bloodglot` C-ABI (ms) | `bloodglot` CLI `--ipc` (ms) | `sqlglot[c]` (ms) | `sqlglot` Python (ms) |
+| Workload | Queries | `bloodglot` (C library) | `bloodglot` (CLI batch) | `sqlglot[c]` | `sqlglot` (Python) |
 |---|---:|---:|---:|---:|---:|
-| Cross-Dialect SQL Pairs | 2,962 | 29.99 | 19.12 | 126.06 | 398.35 |
-| TPC-H Transpilation (`22 x 3`) | 66 | 2.87 | 3.43 | 17.97 | 49.60 |
-| TPC-DS Transpilation (`98 x 3`) | 294 | 29.60 | 31.46 | 167.25 | 499.67 |
-| TPC-H Schema-Bound Lineage (76 outputs) | 22 | 1.39 | 1.82 | 32.06 | 58.19 |
-| AST Fingerprinting (TPC-H + TPC-DS) | 121 | 11.95 | 12.88 | 56.43 | 171.98 |
+| Cross-Dialect SQL Pairs | 2,962 | 29.99 ms | 19.12 ms | 126.06 ms | 398.35 ms |
+| TPC-H Transpilation (`22 x 3`) | 66 | 2.87 ms | 3.43 ms | 17.97 ms | 49.60 ms |
+| TPC-DS Transpilation (`98 x 3`) | 294 | 29.60 ms | 31.46 ms | 167.25 ms | 499.67 ms |
+| TPC-H Column Lineage (76 outputs) | 22 | 1.39 ms | 1.82 ms | 32.06 ms | 58.19 ms |
+| AST Fingerprinting (TPC-H + TPC-DS) | 121 | 11.95 ms | 12.88 ms | 56.43 ms | 171.98 ms |
 
 Cold-start latency, memory usage, binary sizes, and trade-offs (including when `sqlglot` is the better choice) are in [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -147,7 +147,7 @@ Cold-start latency, memory usage, binary sizes, and trade-offs (including when `
 
 No SQL dialect is completely covered. [docs/coverage.md](docs/coverage.md) reports the compiled share of the test corpus for each dialect and ETL language alongside out-of-scope DDL counts, error reason codes, and known defects (`just coverage` regenerates the page automatically and `just check` verifies it stays current).
 
-The `corpus/` directory holds 4,783 committed files from 20 open-source repositories pinned in `corpus/corpus_sources.json`, six extracted ETL/BI expression sets, nine clean-room fixtures, and 278 executable test vectors (`corpus/ATTRIBUTION.md` records every license). Differential tests in `tests/` check emitted SQL against `sqlglot[c]`, live DuckDB queries, PySpark 4.3 (`just pytest-spark`), Python reference evaluators for the seven expression languages, and recorded Databricks SQL and Snowflake engine snapshots.
+The `corpus/` directory holds 4,783 committed files from 20 open-source repositories pinned in `corpus/corpus_sources.json`, six extracted ETL/BI expression sets, nine clean-room fixtures, and 278 executable test vectors (`corpus/ATTRIBUTION.md` records every license). Differential tests in `tests/` check emitted SQL against `sqlglot[c]`, live DuckDB queries, PySpark 4.3 (`just pytest-spark`), Python reference evaluators for the seven expression languages, and recorded Databricks SQL, Snowflake, PostgreSQL 17, Trino, and ZetaSQL BigQuery engine snapshots.
 
 ## Build from Source
 
