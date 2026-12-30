@@ -391,8 +391,7 @@ priv fn resolve_string_type_alias(
             .Some(.Varchar { max_len: 0 })
         },
         "CHAR" | "NCHAR" | "CHARACTER" => {
-            if kind == .BigQuery { return .None }
-            if is_max { return .Some(.Char { len: 0 }) }
+            if kind == .BigQuery || is_max { return .None }
             if kind == .MySQL && arg1 is .None && arg2 is .None { return .Some(.Varchar { max_len: 0 }) }
             let default_len: i64 = if kind == .TSql { 30 } else { 1 }
             let n = arg1 ?? default_len

@@ -1,7 +1,7 @@
 /// Power Query M scalar and filter expression frontend entrypoint, options, and result.
 namespace bloodglot.frontend.m_query
 
-/// Configuration options for Power Query M scalar and filter expression parsing.
+/// Configuration options for Power Query M scalar and relational expression parsing.
 @derive(Copy, Eq, Show)
 pub struct Options {
     pub max_depth: u32
@@ -17,16 +17,23 @@ pub fn Options.default() -> Options {
 pub struct Result {
     pub status: bloodglot.ir.FrontendStatus
     pub expr: Option<bloodglot.ir.ExprId>
+    pub stages: Vec<bloodglot.ir.StageRequirement>
     pub diagnostics: Vec<bloodglot.ir.Diagnostic>
     pub lex_steps: u64
     pub parse_steps: u64
 }
 
 /// Builds a FailedClosed result carrying partial expression, diagnostics, and step counts.
-priv fn failed(expr: Option<bloodglot.ir.ExprId>, move diagnostics: Vec<bloodglot.ir.Diagnostic>, lex_steps: u64, parse_steps: u64) -> Result {
+priv fn failed(
+    expr: Option<bloodglot.ir.ExprId>,
+    move diagnostics: Vec<bloodglot.ir.Diagnostic>,
+    lex_steps: u64,
+    parse_steps: u64,
+) -> Result {
     Result {
         status: .FailedClosed
         expr
+        stages: []
         diagnostics
         lex_steps
         parse_steps
@@ -44,39 +51,47 @@ pub fn compile(source: [u8], options: Options, mut store: bloodglot.ir.Store) ->
         return failed(.None, move lex_diags, lex_steps, 0)
     }
 
-    let budget = bloodglot.ir.OutputBudget.for_input(tokens.len())
-    let parser = Parser {
-        cursor: 0
-        steps: 0
-        max_steps: bloodglot.ir.frontend_step_budget(tokens.len())
-        max_depth: bloodglot.ir.clamp_frontend_depth(options.max_depth)
-        max_output_nodes: budget.limit
-        in_each: false
-        weights: []
-        let_slots: []
-        let_scopes: []
-        current_scope: 0
-        expansion: budget
-        diagnostics: []
-    }
+    let parser = new_parser(tokens.len(), options, false, [])
+    let parsed_val = parse_document_or_expr(mut parser, mut store, source, tokens)
 
-    let parsed = parse_expr(mut parser, mut store, source, tokens, 0, 0)
-    if parsed is .Some(_) {
+    if parsed_val is .Some(val_id) {
         let trailing = peek(parser, tokens)
         if trailing.kind != .Eof {
-            let span = bloodglot.ir.Span.new(trailing.start, trailing.start + trailing.len)
-            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseIncomplete, span, "unexpected trailing token in M expression"))
-            return failed(parsed, move parser.diagnostics, lex_steps, parser.steps)
+            let partial_expr: Option<bloodglot.ir.ExprId> = if val_at(parser, val_id) is .Some(.Expr { id, .. }) { .Some(id) } else { .None }
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseIncomplete, tok_span(trailing), "unexpected trailing token in M expression"))
+            return failed(partial_expr, move parser.diagnostics, lex_steps, parser.steps)
         }
     }
 
-    if !parser.diagnostics.is_empty() || parsed is .None {
-        return failed(parsed, move parser.diagnostics, lex_steps, parser.steps)
+    let resolved_val = parsed_val
+    if resolved_val is .Some(vid) {
+        if val_at(parser, vid) is .Some(.Lambda { lambda_idx, span }) {
+            if parser.lambdas[lambda_idx].is_each {
+                let row_ctx = push_val(mut parser, .RowContext { span })
+                resolved_val = invoke_lambda(mut parser, mut store, source, tokens, lambda_idx, [row_ctx], span, true, false, 0)
+            }
+        }
     }
 
+    if parser.diagnostics.is_empty() && !check_unread_syntax(mut parser, source, tokens) {
+        return failed(.None, move parser.diagnostics, lex_steps, parser.steps)
+    }
+
+    let final_expr: Option<bloodglot.ir.ExprId> = if resolved_val is .Some(vid) {
+        expect_scalar_expr(mut parser, mut store, vid, "M expression")
+    } else {
+        .None
+    }
+
+    if !parser.diagnostics.is_empty() || final_expr is .None {
+        return failed(final_expr, move parser.diagnostics, lex_steps, parser.steps)
+    }
+
+    let status: bloodglot.ir.FrontendStatus = if parser.stages.is_empty() { .Compiled } else { .NeedsStage }
     Result {
-        status: .Compiled
-        expr: parsed
+        status
+        expr: final_expr
+        stages: move parser.stages
         diagnostics: []
         lex_steps
         parse_steps: parser.steps

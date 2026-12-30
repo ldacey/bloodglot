@@ -253,6 +253,11 @@ priv fn lower_ds_function(
             .Some(store.push_expr(.NullIf { left: args[0], right: empty }, call_span))
         },
         "EREPLACE" => build_ereplace(mut parser, mut store, args, call_span),
+        "CONVERT" => {
+            if !require_arity(mut parser, args.len(), 3, call_span, "Convert") { return .None }
+            let range = store.push_expr_list([args[2], args[0], args[1]])
+            .Some(store.push_expr(.BuiltinCall { kind: .Translate, distinct: false, args: range }, call_span))
+        },
         "FIELD" => build_field(mut parser, mut store, args, call_span),
         "SUBSTRINGS" => {
             if !require_arity(mut parser, args.len(), 3, call_span, "Substrings") { return .None }

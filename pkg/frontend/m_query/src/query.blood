@@ -1,0 +1,2331 @@
+/// Relational Power Query M `let ... in` query folding and `Table.*` lowering.
+namespace bloodglot.frontend.m_query
+
+/// Schema column list for one known external table supplied to relational M query folding.
+pub struct TableColumns {
+    pub name: str
+    pub columns: Vec<str>
+}
+
+/// Three-state compilation result for a relational Power Query M query pipeline.
+pub struct QueryResult {
+    pub status: bloodglot.ir.FrontendStatus
+    pub rel: Option<bloodglot.ir.RelId>
+    pub stages: Vec<bloodglot.ir.StageRequirement>
+    pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+    pub lex_steps: u64
+    pub parse_steps: u64
+}
+
+/// Builds a FailedClosed relational QueryResult carrying diagnostics and step counts.
+priv fn failed_query(
+    move diagnostics: Vec<bloodglot.ir.Diagnostic>,
+    lex_steps: u64,
+    parse_steps: u64,
+) -> QueryResult {
+    QueryResult {
+        status: .FailedClosed
+        rel: .None
+        stages: []
+        diagnostics
+        lex_steps
+        parse_steps
+    }
+}
+
+/// Reports whether a function name is a supported SQL database navigation connector.
+priv fn is_db_connector(full_name: view str) -> bool {
+    match full_name {
+        "Sql.Database" | "Sql.Databases" | "PostgreSQL.Database" | "Snowflake.Databases"
+        | "Databricks.Catalogs" | "Databricks.Query" | "GoogleBigQuery.Database"
+        | "Oracle.Database" | "MySQL.Database" | "AmazonRedshift.Database"
+        | "Lakehouse.Contents" | "Warehouse.Contents" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a connector takes the database name as its second argument.
+priv fn connector_names_database(full_name: view str) -> bool {
+    match full_name {
+        "Sql.Database" | "PostgreSQL.Database" | "MySQL.Database" | "AmazonRedshift.Database" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether a function name is a supported relational `Table.*` operator.
+priv fn is_table_operator(full_name: view str) -> bool {
+    match full_name {
+        "Table.FromRecords" | "Table.FromRows" | "Table.FromList"
+        | "Table.SelectRows" | "Table.SelectColumns"
+        | "Table.RemoveColumns" | "Table.RenameColumns" | "Table.AddColumn"
+        | "Table.DuplicateColumn" | "Table.ReorderColumns" | "Table.ReplaceValue"
+        | "Table.TransformColumnTypes" | "Table.TransformColumns" | "Table.Distinct"
+        | "Table.Sort" | "Table.FirstN" | "Table.Skip" | "Table.Group"
+        | "Table.Combine" | "Table.Join" => true,
+        _ => false,
+    }
+}
+
+/// Initializes a NavVal handle for a database connector call.
+priv fn lower_db_connector_call(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    full_name: view str,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    let key_expr = if !args.is_empty() {
+        match val_at(parser, args[0]) {
+            .Some(.Expr { id, .. }) => id,
+            .Some(.Staged { key_expr: inner_key, .. }) => inner_key,
+            _ => bloodglot.ir.EXPR_NONE,
+        }
+    } else {
+        bloodglot.ir.EXPR_NONE
+    }
+    let nav_idx = parser.nav_vals.len()
+    parser.nav_vals.push(NavVal {
+        connector: store.interner.intern(full_name)
+        key_expr
+        database: if connector_names_database(full_name) && args.len() >= 2 { args[1] } else { VAL_NONE }
+        parts: []
+        explicit_schema: bloodglot.ir.SYM_NONE
+        explicit_table: bloodglot.ir.SYM_NONE
+        pending_data: false
+        span: call_span
+    })
+    .Some(push_val(mut parser, .Nav { nav_idx, span: call_span }))
+}
+
+/// Reports whether a ValId is an unnavigated database connector root (`n_parts == 0 && exp_table.is_none()`).
+priv fn unnavigated_nav_idx(parser: Parser, vid: ValId) -> Option<u64> {
+    let .Some(.Nav { nav_idx, .. }) = val_at(parser, vid) else { return .None }
+    if parser.nav_vals[nav_idx].parts.is_empty()
+        && parser.nav_vals[nav_idx].explicit_table.is_none()
+        && !parser.nav_vals[nav_idx].pending_data
+    {
+        return .Some(nav_idx)
+    }
+    .None
+}
+
+/// Converts an unnavigated database connector NavVal into a LookupJoin stage requirement.
+priv fn stage_unnavigated_nav(
+    mut parser: Parser,
+    nav_idx: u64,
+    span: bloodglot.ir.Span,
+) -> ValId {
+    let connector = parser.nav_vals[nav_idx].connector
+    let key_expr = parser.nav_vals[nav_idx].key_expr
+    let stage_id = parser.stages.len().to_u32()
+    parser.stages.push(.LookupJoin {
+        stage_id
+        relation: connector
+        key_expr
+        default_expr: bloodglot.ir.EXPR_NONE
+        return_expr: bloodglot.ir.EXPR_NONE
+        span
+    })
+    push_val(mut parser, .Staged { stage_id, key_expr, span })
+}
+
+/// Pushes a RelVal and returns its index, and records an error when two of its columns share one name in SQL.
+priv fn push_rel_val(
+    mut parser: Parser,
+    store: bloodglot.ir.Store,
+    rel: bloodglot.ir.RelId,
+    columns: Option<Vec<bloodglot.ir.SymId>>,
+    order: RowOrder,
+) -> u64 {
+    if columns is .Some(listed) {
+        let folded = Vec.with_capacity<str>(listed.len())
+        for column in listed {
+            if store.interner.resolve(column) is .Some(name) { folded.push(bloodglot.ir.ascii_lower(name)) }
+        }
+        folded.sort()
+        for idx in 1..folded.len() {
+            if folded[idx] != folded[idx - 1] { continue }
+            let span = store.rel_span_at(rel) ?? bloodglot.ir.Span.new(0, 0)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, span, "M table columns differ only by case, which SQL reads as one name: ${folded[idx]}"))
+            break
+        }
+    }
+
+    let idx = parser.rel_vals.len()
+    parser.rel_vals.push(RelVal { rel, columns: columns.clone(), order })
+    idx
+}
+
+/// Stores sort keys in the parser arena as a known row order.
+priv fn push_row_order(mut parser: Parser, keys: Vec<OrderKey>) -> RowOrder {
+    let start = parser.order_keys.len().to_u32()
+    for key in keys { parser.order_keys.push(key) }
+    .Sorted { keys: bloodglot.ir.ListRange { start, len: keys.len().to_u32() } }
+}
+
+/// Counts the sort keys that name one of the given columns.
+priv fn count_order_keys_in(parser: Parser, keys: bloodglot.ir.ListRange, columns: Vec<bloodglot.ir.SymId>) -> u64 {
+    let found: u64 = 0
+    for offset in 0..keys.len.to_u64() {
+        if columns.contains(parser.order_keys[keys.start.to_u64() + offset].column) { found += 1 }
+    }
+    found
+}
+
+/// Keeps a row order only when every sort key is still an output column.
+priv fn order_after_projection(parser: Parser, rel_idx: u64, visible: Vec<bloodglot.ir.SymId>) -> RowOrder {
+    let order = parser.rel_vals[rel_idx].order
+    let .Sorted { keys } = order else { return order }
+    if count_order_keys_in(parser, keys, visible) == keys.len.to_u64() { order } else { .Lost }
+}
+
+/// Keeps a row order only when no sort key column gets new values.
+priv fn order_after_rewrite(parser: Parser, rel_idx: u64, rewritten: Vec<bloodglot.ir.SymId>) -> RowOrder {
+    let order = parser.rel_vals[rel_idx].order
+    let .Sorted { keys } = order else { return order }
+    if count_order_keys_in(parser, keys, rewritten) == 0 { order } else { .Lost }
+}
+
+/// Renames the sort key columns of a row order.
+priv fn order_after_rename(
+    mut parser: Parser,
+    rel_idx: u64,
+    in_cols: Vec<bloodglot.ir.SymId>,
+    out_cols: Vec<bloodglot.ir.SymId>,
+) -> RowOrder {
+    let order = parser.rel_vals[rel_idx].order
+    let .Sorted { keys } = order else { return order }
+    let renamed: Vec<OrderKey> = []
+    for offset in 0..keys.len.to_u64() {
+        let key = parser.order_keys[keys.start.to_u64() + offset]
+        for idx in 0..in_cols.len() {
+            if in_cols[idx] == key.column { renamed.push(OrderKey { column: out_cols[idx], descending: key.descending }) }
+        }
+    }
+    push_row_order(mut parser, renamed)
+}
+
+/// Returns the row order of two merged tables, which SQL never keeps.
+priv fn order_after_merge(left: RowOrder, right: RowOrder) -> RowOrder {
+    if left == .Unordered && right == .Unordered { .Unordered } else { .Lost }
+}
+
+/// Builds SQL sort keys for a known row order with M's null-smallest rule.
+priv fn push_order_sort_keys(parser: Parser, mut store: bloodglot.ir.Store, order: RowOrder, span: bloodglot.ir.Span) -> bloodglot.ir.ListRange {
+    let .Sorted { keys } = order else { return bloodglot.ir.LIST_EMPTY }
+    let sort_keys = Vec.with_capacity<bloodglot.ir.SortKey>(keys.len.to_u64())
+    for offset in 0..keys.len.to_u64() {
+        let key = parser.order_keys[keys.start.to_u64() + offset]
+        sort_keys.push(bloodglot.ir.SortKey {
+            expr: col_ident_expr(mut store, key.column, span)
+            descending: key.descending
+            null_order: if key.descending { .NullsLast } else { .NullsFirst }
+        })
+    }
+    store.push_sort_keys(sort_keys)
+}
+
+/// Validates a group column symbol against known input table columns during Table.Group lowering.
+priv fn validate_group_col(
+    mut parser: Parser,
+    col: bloodglot.ir.SymId,
+    span: bloodglot.ir.Span,
+) -> bool {
+    if parser.active_group_rel is .Some(rel_idx) {
+        if parser.rel_vals[rel_idx].columns is .Some(known) {
+            if !known.contains(col) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, span, "column in Table.Group aggregation does not exist in input table"))
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Clones the optional known column symbol list of a RelVal.
+priv fn clone_rel_cols(parser: Parser, rel_idx: u64) -> Option<Vec<bloodglot.ir.SymId>> {
+    let .Some(cols) = parser.rel_vals[rel_idx].columns else { return .None }
+    let out: Vec<bloodglot.ir.SymId> = []
+    for c in cols { out.push(c) }
+    .Some(out)
+}
+
+/// Builds an Ident expression for a column symbol with quote detection.
+priv fn col_ident_expr(mut store: bloodglot.ir.Store, sym: bloodglot.ir.SymId, span: bloodglot.ir.Span) -> bloodglot.ir.ExprId {
+    let text = if store.interner.resolve(sym) is .Some(v) { v.to_owned() } else { "" }
+    store.push_expr(.Ident { name: sym, quoted: !bloodglot.ir.is_simple_sql_ident(text) }, span)
+}
+
+/// Extracts a string literal value from a ValId.
+priv fn extract_string_lit(parser: Parser, store: bloodglot.ir.Store, vid: ValId) -> Option<str> {
+    let .Some(.Expr { id, .. }) = val_at(parser, vid) else { return .None }
+    let .Some(.StringLit { text, .. }) = store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) else { return .None }
+    if store.interner.resolve(text) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// Extracts a single string literal or list of string literals as interned column symbols.
+priv fn extract_string_list(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    vid: ValId,
+    allow_empty: bool,
+    context: view str,
+) -> Option<Vec<bloodglot.ir.SymId>> {
+    let span = val_span(parser, store, vid)
+    if extract_string_lit(parser, store, vid) is .Some(single) {
+        return .Some([store.interner.intern(single)])
+    }
+    let .Some(.List { items, .. }) = val_at(parser, vid) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "expected column name or list of column names in $context"))
+        return .None
+    }
+    if items.len == 0 && !allow_empty {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "empty column list is not supported in $context"))
+        return .None
+    }
+    let out: Vec<bloodglot.ir.SymId> = []
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        let .Some(s) = extract_string_lit(parser, store, parser.list_items[start + offset]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "expected string literal column name in $context"))
+            return .None
+        }
+        out.push(store.interner.intern(s))
+    }
+    .Some(out)
+}
+
+/// Returns the name of an identifier expression inside optional parentheses.
+priv fn ident_expr_name(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<str> {
+    let .Some(.Ident { name, .. }) = store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) else { return .None }
+    if store.interner.resolve(name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// Extracts a dotted identifier name such as `Order.Descending` or `JoinKind.LeftOuter` from a ValId.
+priv fn extract_ident_name(parser: Parser, store: bloodglot.ir.Store, vid: ValId) -> Option<str> {
+    let .Some(.Expr { id, bare_ident: true, .. }) = val_at(parser, vid) else { return .None }
+    ident_expr_name(store, id)
+}
+
+/// Applies a record key selector `{[Schema="dbo", Item="Orders"]}` to a database navigation value.
+priv fn nav_apply_selector(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    nav_idx: u64,
+    selector_val: ValId,
+    is_optional: bool,
+    span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if is_optional {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "optional navigation selector is not supported"))
+        return .None
+    }
+    if parser.nav_vals[nav_idx].pending_data {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "expected '[Data]' before next navigation selector"))
+        return .None
+    }
+    let .Some(.Record { fields, .. }) = val_at(parser, selector_val) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "database navigation selector must be a record literal"))
+        return .None
+    }
+
+    let sel_schema: Option<str> = .None
+    let sel_item: Option<str> = .None
+    let start = fields.start.to_u64()
+    for offset in 0..fields.len.to_u64() {
+        let f = parser.record_fields[start + offset]
+        let fname = if store.interner.resolve(f.name) is .Some(v) { v.to_owned() } else { "" }
+        let .Some(fval) = extract_string_lit(parser, store, f.value) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "database navigation selector values must be string literals"))
+            return .None
+        }
+        if fname == "Schema" {
+            sel_schema = .Some(fval)
+        } else if fname == "Item" || fname == "Name" {
+            sel_item = .Some(fval)
+        } else if fname != "Kind" {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "unsupported database navigation selector field: $fname"))
+            return .None
+        }
+    }
+
+    let prev_parts: Vec<bloodglot.ir.SymId> = []
+    for p in parser.nav_vals[nav_idx].parts { prev_parts.push(p) }
+    let connector = parser.nav_vals[nav_idx].connector
+    let key_expr = parser.nav_vals[nav_idx].key_expr
+    let exp_schema = parser.nav_vals[nav_idx].explicit_schema
+    let exp_table = parser.nav_vals[nav_idx].explicit_table
+
+    if sel_schema is .Some(sc) && sel_item is .Some(it) {
+        if !exp_table.is_none() || prev_parts.len() > 1 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "too many navigation levels for database TableScan"))
+            return .None
+        }
+        let next_idx = parser.nav_vals.len()
+        parser.nav_vals.push(NavVal {
+            connector
+            key_expr
+            database: parser.nav_vals[nav_idx].database
+            parts: prev_parts
+            explicit_schema: store.interner.intern(sc)
+            explicit_table: store.interner.intern(it)
+            pending_data: true
+            span
+        })
+        return .Some(push_val(mut parser, .Nav { nav_idx: next_idx, span }))
+    }
+
+    if sel_item is .Some(it) {
+        if !exp_table.is_none() || prev_parts.len() >= 3 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "too many navigation levels for database TableScan"))
+            return .None
+        }
+        prev_parts.push(store.interner.intern(it))
+        let next_idx = parser.nav_vals.len()
+        parser.nav_vals.push(NavVal {
+            connector
+            key_expr
+            database: parser.nav_vals[nav_idx].database
+            parts: prev_parts
+            explicit_schema: exp_schema
+            explicit_table: exp_table
+            pending_data: true
+            span
+        })
+        return .Some(push_val(mut parser, .Nav { nav_idx: next_idx, span }))
+    }
+
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "database navigation selector requires Name or Item"))
+    .None
+}
+
+/// Applies `[Data]` or `[Content]` step to a pending database navigation value.
+priv fn nav_apply_field(
+    mut parser: Parser,
+    nav_idx: u64,
+    field_name: view str,
+    is_optional: bool,
+    span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if is_optional || !parser.nav_vals[nav_idx].pending_data || (field_name != "Data" && field_name != "Content") {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "expected '[Data]' on database navigation step"))
+        return .None
+    }
+    let parts: Vec<bloodglot.ir.SymId> = []
+    for p in parser.nav_vals[nav_idx].parts { parts.push(p) }
+    let connector = parser.nav_vals[nav_idx].connector
+    let key_expr = parser.nav_vals[nav_idx].key_expr
+    let next_idx = parser.nav_vals.len()
+    parser.nav_vals.push(NavVal {
+        connector
+        key_expr
+        database: parser.nav_vals[nav_idx].database
+        parts
+        explicit_schema: parser.nav_vals[nav_idx].explicit_schema
+        explicit_table: parser.nav_vals[nav_idx].explicit_table
+        pending_data: false
+        span
+    })
+    .Some(push_val(mut parser, .Nav { nav_idx: next_idx, span }))
+}
+
+/// Looks up a case-insensitive schema column list matching catalog, schema, and table names.
+priv fn lookup_table_schema(
+    parser: Parser,
+    mut store: bloodglot.ir.Store,
+    catalog: bloodglot.ir.SymId,
+    schema: bloodglot.ir.SymId,
+    table: bloodglot.ir.SymId,
+) -> Option<Vec<bloodglot.ir.SymId>> {
+    let t_str = if store.interner.resolve(table) is .Some(v) { v.to_owned() } else { "" }
+    let s_str = if !schema.is_none() && store.interner.resolve(schema) is .Some(v) { v.to_owned() } else { "" }
+    let c_str = if !catalog.is_none() && store.interner.resolve(catalog) is .Some(v) { v.to_owned() } else { "" }
+
+    let full_3 = if !c_str.is_empty() && !s_str.is_empty() { "$c_str.$s_str.$t_str" } else { "" }
+    let full_2 = if !s_str.is_empty() { "$s_str.$t_str" } else { "" }
+
+    for candidate in [full_3, full_2, t_str] {
+        if candidate.is_empty() { continue }
+        for entry in parser.schemas {
+            if bloodglot.ir.eq_ignore_ascii_case(entry.name, candidate) {
+                let cols: Vec<bloodglot.ir.SymId> = []
+                for col in entry.columns { cols.push(store.interner.intern(col)) }
+                return .Some(cols)
+            }
+        }
+    }
+    .None
+}
+
+/// Adds the database argument of a connector call to a navigated table identity, or fails closed when it stays ambiguous.
+priv fn qualify_with_database(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    nav_idx: u64,
+    catalog: bloodglot.ir.SymId,
+    schema: bloodglot.ir.SymId,
+    span: bloodglot.ir.Span,
+) -> Option<(bloodglot.ir.SymId, bloodglot.ir.SymId)> {
+    let database = parser.nav_vals[nav_idx].database
+    if database == VAL_NONE { return .Some((catalog, schema)) }
+    if val_at(parser, database) is .Some(.Expr { id, bare_ident: true, .. }) {
+        return if admit_free_name(mut parser, mut store, id, "database connector argument") { .Some((catalog, schema)) } else { .None }
+    }
+    let .Some(name) = extract_string_lit(parser, store, database) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "database connector argument must be a string literal"))
+        return .None
+    }
+    let name_sym = store.interner.intern(name)
+
+    if store.interner.resolve(parser.nav_vals[nav_idx].connector) == .Some("MySQL.Database") {
+        if schema.is_none() || (store.interner.resolve(schema) is .Some(text) && bloodglot.ir.eq_ignore_ascii_case(text, name)) {
+            return .Some((catalog, name_sym))
+        }
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "navigated MySQL schema differs from the connected database '$name'"))
+        return .None
+    }
+    if !catalog.is_none() || schema.is_none() {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "navigation inside database '$name' requires one schema and one table"))
+        return .None
+    }
+    .Some((name_sym, schema))
+}
+
+/// Materializes a completed database navigation chain into a RelNode.TableScan.
+priv fn materialize_nav(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    nav_idx: u64,
+    span: bloodglot.ir.Span,
+) -> Option<u64> {
+    if parser.nav_vals[nav_idx].pending_data {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "database navigation chain missing trailing '[Data]'"))
+        return .None
+    }
+    let exp_table = parser.nav_vals[nav_idx].explicit_table
+    let exp_schema = parser.nav_vals[nav_idx].explicit_schema
+    let n_parts = parser.nav_vals[nav_idx].parts.len()
+
+    let catalog = bloodglot.ir.SYM_NONE
+    let schema = bloodglot.ir.SYM_NONE
+    let table = bloodglot.ir.SYM_NONE
+
+    if !exp_table.is_none() {
+        if n_parts == 1 { catalog = parser.nav_vals[nav_idx].parts[0] }
+        schema = exp_schema
+        table = exp_table
+    } else if n_parts == 1 {
+        table = parser.nav_vals[nav_idx].parts[0]
+    } else if n_parts == 2 {
+        schema = parser.nav_vals[nav_idx].parts[0]
+        table = parser.nav_vals[nav_idx].parts[1]
+    } else if n_parts == 3 {
+        catalog = parser.nav_vals[nav_idx].parts[0]
+        schema = parser.nav_vals[nav_idx].parts[1]
+        table = parser.nav_vals[nav_idx].parts[2]
+    } else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "database connector was never navigated to a table"))
+        return .None
+    }
+    let .Some((qualified_catalog, qualified_schema)) = qualify_with_database(mut parser, mut store, nav_idx, catalog, schema, span) else { return .None }
+    catalog = qualified_catalog
+    schema = qualified_schema
+
+    let c_text = if !catalog.is_none() && store.interner.resolve(catalog) is .Some(v) { v.to_owned() } else { "" }
+    let s_text = if !schema.is_none() && store.interner.resolve(schema) is .Some(v) { v.to_owned() } else { "" }
+    let t_text = if store.interner.resolve(table) is .Some(v) { v.to_owned() } else { "" }
+    let spec = bloodglot.ir.TableScanSpec {
+        catalog
+        catalog_quoted: !catalog.is_none() && !bloodglot.ir.is_simple_sql_ident(c_text)
+        schema
+        schema_quoted: !schema.is_none() && !bloodglot.ir.is_simple_sql_ident(s_text)
+        table
+        table_quoted: !bloodglot.ir.is_simple_sql_ident(t_text)
+        alias: bloodglot.ir.SYM_NONE
+        alias_quoted: false
+    }
+    let rel = store.push_table_scan(spec, span)
+    let cols = lookup_table_schema(parser, mut store, catalog, schema, table)
+    .Some(push_rel_val(mut parser, store, rel, cols, .Unordered))
+}
+
+/// Resolves a ValId to a RelVal index, materializing completed NavVal chains on demand.
+priv fn resolve_rel_val(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    vid: ValId,
+    context: view str,
+) -> Option<u64> {
+    let span = val_span(parser, store, vid)
+    let .Some(v) = val_at(parser, vid) else { return .None }
+    match v {
+        .Rel { rel_idx, .. } => .Some(rel_idx),
+        .Nav { nav_idx, .. } => materialize_nav(mut parser, mut store, nav_idx, span),
+        _ => {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "expected relational M table in $context"))
+            .None
+        },
+    }
+}
+
+/// Builds `Values -> SubqueryScan("_v") -> RenameColumns` for an inline M table literal.
+priv fn build_values_rel(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    cols: Vec<bloodglot.ir.SymId>,
+    cells: Vec<bloodglot.ir.ExprId>,
+    span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if cols.is_empty() || cells.is_empty() {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, span, "inline M table must have at least one column and one row"))
+        return .None
+    }
+    let rows_range = store.push_expr_list(cells)
+    let values_rel = store.push_rel(.Values { rows: rows_range, width: cols.len().to_u32() }, span)
+    let alias_sym = store.interner.intern("_v")
+    let subq = store.push_rel(.SubqueryScan { rel: values_rel, alias: alias_sym, alias_quoted: false, lateral: false }, span)
+    let col_exprs: Vec<bloodglot.ir.ExprId> = []
+    for c in cols { col_exprs.push(col_ident_expr(mut store, c, span)) }
+    let renamed = store.push_rel(.RenameColumns { input: subq, columns: store.push_expr_list(col_exprs) }, span)
+    let rel_idx = push_rel_val(mut parser, store, renamed, .Some(cols.clone()), .Unordered)
+    .Some(push_val(mut parser, .Rel { rel_idx, span }))
+}
+
+/// Lowers `#table(columns_or_table_type, rows)` into Values + RenameColumns.
+priv fn lower_hash_table(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if !require_arity(mut parser, args.len(), 2, call_span, "#table") { return .None }
+    let cols: Vec<bloodglot.ir.SymId> = []
+    match val_at(parser, args[0]) {
+        .Some(.Type { type_idx, .. }) => {
+            let .Some(.Table { cols: col_range, .. }) = parser.m_types.get_cloned(type_idx) else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "#table type argument must be 'type table [...]'"))
+                return .None
+            }
+            let start = col_range.start.to_u64()
+            for offset in 0..col_range.len.to_u64() {
+                let c_sym = parser.table_type_cols[start + offset].name
+                if cols.contains(c_sym) {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "duplicate column name in #table schema"))
+                    return .None
+                }
+                cols.push(c_sym)
+            }
+        },
+        _ => {
+            let .Some(parsed_cols) = extract_string_list(mut parser, mut store, args[0], false, "#table") else { return .None }
+            for c_sym in parsed_cols {
+                if cols.contains(c_sym) {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "duplicate column name in #table schema"))
+                    return .None
+                }
+                cols.push(c_sym)
+            }
+        },
+    }
+    if cols.is_empty() {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "#table requires at least one column"))
+        return .None
+    }
+
+    let .Some(.List { items: row_range, .. }) = val_at(parser, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "#table rows must be a static list of row lists"))
+        return .None
+    }
+    if row_range.len == 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "empty #table values cannot be lowered to SQL VALUES"))
+        return .None
+    }
+    let cells: Vec<bloodglot.ir.ExprId> = []
+    let r_start = row_range.start.to_u64()
+    for r_off in 0..row_range.len.to_u64() {
+        let row_vid = parser.list_items[r_start + r_off]
+        let .Some(.List { items: cell_range, .. }) = val_at(parser, row_vid) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "each #table row must be a static list"))
+            return .None
+        }
+        if cell_range.len.to_u64() != cols.len() {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "#table row width does not match column count"))
+            return .None
+        }
+        let c_start = cell_range.start.to_u64()
+        for c_off in 0..cell_range.len.to_u64() {
+            let .Some(eid) = expect_scalar_expr(mut parser, mut store, parser.list_items[c_start + c_off], "#table cell") else { return .None }
+            cells.push(eid)
+        }
+    }
+    build_values_rel(mut parser, mut store, cols, cells, call_span)
+}
+
+/// Checks that an optional type argument is an M type, which only ascribes metadata and never changes values.
+priv fn require_ascribed_type(mut parser: Parser, val_id: ValId, context: view str, span: bloodglot.ir.Span) -> bool {
+    if val_at(parser, val_id) is .Some(.Type { .. }) { return true }
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, span, "$context must be a Power Query M type"))
+    false
+}
+
+/// Parses an optional column name list or the column names of a `type table [...]` schema for an inline table.
+priv fn parse_inline_table_columns(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    col_arg: ValId,
+    fn_name: view str,
+    call_span: bloodglot.ir.Span,
+) -> Option<Option<Vec<bloodglot.ir.SymId>>> {
+    match val_at(parser, col_arg) {
+        .Some(.Expr { id, .. }) => {
+            let unwrapped = bloodglot.ir.unwrap_group_expr(store, id)
+            if store.expr_at(unwrapped) is .Some(.NullLit) {
+                return .Some(.None)
+            }
+            if bloodglot.ir.signed_int_literal(store, unwrapped) is .Some(n) {
+                if n < 1 || n > 256 {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "$fn_name column count must be between 1 and 256"))
+                    return .None
+                }
+                let cols: Vec<bloodglot.ir.SymId> = []
+                for idx in 1..=(n.to_u64()) {
+                    cols.push(store.interner.intern("Column$idx"))
+                }
+                return .Some(.Some(cols))
+            }
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "$fn_name columns argument must be a column list or table type"))
+            .None
+        },
+        .Some(.Type { type_idx, .. }) => {
+            let .Some(.Table { cols: col_range, .. }) = parser.m_types.get_cloned(type_idx) else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "$fn_name type argument must be 'type table [...]'"))
+                return .None
+            }
+            if col_range.len == 0 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "$fn_name table type must define at least one column"))
+                return .None
+            }
+            let cols: Vec<bloodglot.ir.SymId> = []
+            let start = col_range.start.to_u64()
+            for offset in 0..col_range.len.to_u64() {
+                let entry = parser.table_type_cols[start + offset]
+                if cols.contains(entry.name) {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "duplicate column name in $fn_name table type"))
+                    return .None
+                }
+                cols.push(entry.name)
+            }
+            .Some(.Some(cols))
+        },
+        .Some(.List { .. }) => {
+            let .Some(parsed_cols) = extract_string_list(mut parser, mut store, col_arg, false, fn_name) else { return .None }
+            let cols: Vec<bloodglot.ir.SymId> = []
+            for c_sym in parsed_cols {
+                if cols.contains(c_sym) {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "duplicate column name in $fn_name schema"))
+                    return .None
+                }
+                cols.push(c_sym)
+            }
+            .Some(.Some(cols))
+        },
+        _ => {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "$fn_name columns argument must be a column list or table type"))
+            .None
+        },
+    }
+}
+
+/// Builds `Project(EmptyScan) UNION ALL ...` for portable inline `Table.FromRows` and `Table.FromList` tables.
+priv fn build_union_rows_rel(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    cols: Vec<bloodglot.ir.SymId>,
+    rows: Vec<Vec<bloodglot.ir.ExprId>>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if cols.is_empty() || rows.is_empty() {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "inline M table must have at least one column and one row"))
+        return .None
+    }
+    let acc_rel = bloodglot.ir.REL_NONE
+    for r_idx in 0..rows.len() {
+        if !charge_expansion(mut parser, cols.len() + 2, call_span) { return .None }
+        let proj_items = Vec.with_capacity<bloodglot.ir.ProjectItem>(cols.len())
+        for c_idx in 0..cols.len() {
+            let col_sym = cols[c_idx]
+            let col_text = if store.interner.resolve(col_sym) is .Some(v) { v.to_owned() } else { "" }
+            proj_items.push(bloodglot.ir.ProjectItem {
+                expr: rows[r_idx][c_idx]
+                alias: col_sym
+                quoted: !bloodglot.ir.is_simple_sql_ident(col_text)
+            })
+        }
+        let empty_rel = store.push_rel(.EmptyScan, call_span)
+        let row_proj = store.push_rel(.Project { input: empty_rel, items: store.push_project_items(proj_items), distinct: false }, call_span)
+        acc_rel = if r_idx == 0 {
+            row_proj
+        } else {
+            store.push_rel(.SetOp { op: .Union, left: acc_rel, right: row_proj, all: true }, call_span)
+        }
+    }
+    let rel_idx = push_rel_val(mut parser, store, acc_rel, .Some(cols.clone()), .Unordered)
+    .Some(push_val(mut parser, .Rel { rel_idx, span: call_span }))
+}
+
+/// Lowers `Table.FromRows(rows[, columns])` for both staged compressed inputs and static row lists.
+priv fn lower_table_from_rows(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.is_empty() || args.len() > 2 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Table.FromRows requires 1 or 2 arguments"))
+        return .None
+    }
+    let rows_staged = val_at(parser, args[0]) is .Some(.Staged { .. })
+    let cols_staged = args.len() == 2 && (val_at(parser, args[1]) is .Some(.Staged { .. }))
+    let opt_cols: Option<Vec<bloodglot.ir.SymId>> = if args.len() == 2 && !cols_staged {
+        let .Some(listed) = parse_inline_table_columns(mut parser, mut store, args[1], "Table.FromRows", call_span) else { return .None }
+        listed
+    } else {
+        .None
+    }
+    if rows_staged { return .Some(args[0]) }
+    if cols_staged { return .Some(args[1]) }
+
+    let .Some(.List { items: row_range, .. }) = val_at(parser, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.FromRows rows must be a static list of row lists"))
+        return .None
+    }
+    if row_range.len == 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "empty Table.FromRows cannot be lowered to SQL"))
+        return .None
+    }
+
+    let r_start = row_range.start.to_u64()
+    let cols: Vec<bloodglot.ir.SymId> = if opt_cols is .Some(c) {
+        c
+    } else {
+        let .Some(.List { items: first_cells, .. }) = val_at(parser, parser.list_items[r_start]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "each Table.FromRows row must be a static list"))
+            return .None
+        }
+        if first_cells.len == 0 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.FromRows rows must have at least one column"))
+            return .None
+        }
+        let generated: Vec<bloodglot.ir.SymId> = []
+        for idx in 1..=(first_cells.len.to_u64()) {
+            generated.push(store.interner.intern("Column$idx"))
+        }
+        generated
+    }
+
+    let rows = Vec.with_capacity<Vec<bloodglot.ir.ExprId>>(row_range.len.to_u64())
+    for r_off in 0..row_range.len.to_u64() {
+        let .Some(.List { items: cell_range, .. }) = val_at(parser, parser.list_items[r_start + r_off]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "each Table.FromRows row must be a static list"))
+            return .None
+        }
+        if cell_range.len.to_u64() != cols.len() {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.FromRows row width does not match column count"))
+            return .None
+        }
+        let row_exprs = Vec.with_capacity<bloodglot.ir.ExprId>(cols.len())
+        let c_start = cell_range.start.to_u64()
+        for c_off in 0..cols.len() {
+            let .Some(eid) = expect_scalar_expr(mut parser, mut store, parser.list_items[c_start + c_off], "Table.FromRows cell") else { return .None }
+            row_exprs.push(eid)
+        }
+        rows.push(row_exprs)
+    }
+    build_union_rows_rel(mut parser, mut store, cols, rows, call_span)
+}
+
+/// Lowers `Table.FromList(list, Splitter.SplitByNothing()[, columns])` over a static scalar list.
+priv fn lower_table_from_list(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.is_empty() || args.len() > 5 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Table.FromList requires 1 to 5 arguments"))
+        return .None
+    }
+    if val_at(parser, args[0]) is .Some(.Staged { .. }) { return .Some(args[0]) }
+    if args.len() < 2 || args.len() > 3 || !(val_at(parser, args[1]) is .Some(.SplitterNothing { .. })) {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.FromList requires Splitter.SplitByNothing()"))
+        return .None
+    }
+    let opt_cols: Option<Vec<bloodglot.ir.SymId>> = if args.len() == 3 {
+        let .Some(listed) = parse_inline_table_columns(mut parser, mut store, args[2], "Table.FromList", call_span) else { return .None }
+        listed
+    } else {
+        .None
+    }
+    let cols: Vec<bloodglot.ir.SymId> = if opt_cols is .Some(c) {
+        if c.len() != 1 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.FromList with Splitter.SplitByNothing() produces exactly 1 column"))
+            return .None
+        }
+        c
+    } else {
+        [store.interner.intern("Column1")]
+    }
+    let .Some(.List { items, .. }) = val_at(parser, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.FromList requires a static list"))
+        return .None
+    }
+    if items.len == 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "empty Table.FromList cannot be lowered to SQL"))
+        return .None
+    }
+    let rows = Vec.with_capacity<Vec<bloodglot.ir.ExprId>>(items.len.to_u64())
+    let start = items.start.to_u64()
+    for off in 0..items.len.to_u64() {
+        let .Some(eid) = expect_scalar_expr(mut parser, mut store, parser.list_items[start + off], "Table.FromList item") else { return .None }
+        rows.push([eid])
+    }
+    build_union_rows_rel(mut parser, mut store, cols, rows, call_span)
+}
+
+/// Lowers `Table.FromRecords(records[, columns])` over static records into Values + RenameColumns.
+priv fn lower_table_from_records(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() < 1 || args.len() > 2 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Table.FromRecords requires 1 or 2 arguments"))
+        return .None
+    }
+    let .Some(.List { items: rec_range, .. }) = val_at(parser, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.FromRecords requires a static list of records"))
+        return .None
+    }
+    if rec_range.len == 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "empty Table.FromRecords cannot be lowered to SQL VALUES"))
+        return .None
+    }
+
+    let r_start = rec_range.start.to_u64()
+    let .Some(.Record { fields: first_fields, .. }) = val_at(parser, parser.list_items[r_start]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.FromRecords elements must be static record literals"))
+        return .None
+    }
+    if first_fields.len == 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.FromRecords records must have at least one field"))
+        return .None
+    }
+
+    let opt_cols: Option<Vec<bloodglot.ir.SymId>> = if args.len() == 2 {
+        let .Some(schema) = parse_inline_table_columns(mut parser, mut store, args[1], "Table.FromRecords", call_span) else { return .None }
+        schema
+    } else {
+        .None
+    }
+    let is_projected = opt_cols.is_some()
+    let cols: Vec<bloodglot.ir.SymId> = if opt_cols is .Some(listed) {
+        listed
+    } else {
+        let field_names: Vec<bloodglot.ir.SymId> = []
+        for f_off in 0..first_fields.len.to_u64() {
+            field_names.push(parser.record_fields[first_fields.start.to_u64() + f_off].name)
+        }
+        field_names
+    }
+
+    let cells: Vec<bloodglot.ir.ExprId> = []
+    for r_off in 0..rec_range.len.to_u64() {
+        let .Some(.Record { fields: rec_fields, .. }) = val_at(parser, parser.list_items[r_start + r_off]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.FromRecords elements must be static record literals"))
+            return .None
+        }
+        if !is_projected && rec_fields.len.to_u64() != cols.len() {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.FromRecords records must have identical keys"))
+            return .None
+        }
+        for col_sym in cols {
+            let found_val: Option<ValId> = .None
+            for f_off in 0..rec_fields.len.to_u64() {
+                let f = parser.record_fields[rec_fields.start.to_u64() + f_off]
+                if f.name == col_sym { found_val = .Some(f.value); break }
+            }
+            let .Some(fv) = found_val else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.FromRecords record is missing a table column"))
+                return .None
+            }
+            let .Some(eid) = expect_scalar_expr(mut parser, mut store, fv, "Table.FromRecords value") else { return .None }
+            cells.push(eid)
+        }
+    }
+    build_values_rel(mut parser, mut store, cols, cells, call_span)
+}
+
+/// Lowers `Table.SelectRows(tbl, fn)` into `RelNode.Filter`.
+priv fn lower_table_select_rows(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<ValId> {
+    if !require_arity(mut parser, args.len(), 2, call_span, "Table.SelectRows") { return .None }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.SelectRows") else { return .None }
+    let .Some(.Lambda { lambda_idx, .. }) = val_at(parser, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.SelectRows predicate must be an 'each' or lambda expression"))
+        return .None
+    }
+    let row_ctx = push_val(mut parser, .RowContext { span: call_span })
+    let .Some(pred_val) = invoke_lambda(mut parser, mut store, source, tokens, lambda_idx, [row_ctx], call_span, true, false, depth) else { return .None }
+    let .Some(predicate) = expect_scalar_expr(mut parser, mut store, pred_val, "Table.SelectRows predicate") else { return .None }
+    let input_rel = parser.rel_vals[rel_idx].rel
+    let cols = clone_rel_cols(parser, rel_idx)
+    let filter_rel = store.push_rel(.Filter { input: input_rel, predicate }, call_span)
+    let next_idx = push_rel_val(mut parser, store, filter_rel, cols, parser.rel_vals[rel_idx].order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.SelectColumns(tbl, cols[, missingField])` into `RelNode.Project`.
+priv fn lower_table_select_columns(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() < 2 || args.len() > 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Table.SelectColumns requires 2 or 3 arguments"))
+        return .None
+    }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.SelectColumns") else { return .None }
+    let .Some(selected) = extract_string_list(mut parser, mut store, args[1], false, "Table.SelectColumns") else { return .None }
+    let in_cols = clone_rel_cols(parser, rel_idx)
+
+    if args.len() == 3 {
+        let mode_name = extract_ident_name(parser, store, args[2]) ?? ""
+        if mode_name == "MissingField.UseNull" || mode_name == "MissingField.Ignore" {
+            let .Some(known) = in_cols else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.SelectColumns with $mode_name requires a known input schema containing all columns"))
+                return .None
+            }
+            for col in selected {
+                if !known.contains(col) {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.SelectColumns with $mode_name cannot project missing column"))
+                    return .None
+                }
+            }
+        } else if mode_name != "MissingField.Error" {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "unsupported MissingField mode in Table.SelectColumns"))
+            return .None
+        }
+    }
+
+    if in_cols is .Some(known) {
+        for col in selected {
+            if !known.contains(col) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "selected column does not exist in input table"))
+                return .None
+            }
+        }
+    }
+
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    for col in selected {
+        items.push(bloodglot.ir.ProjectItem {
+            expr: col_ident_expr(mut store, col, call_span)
+            alias: bloodglot.ir.SYM_NONE
+            quoted: false
+        })
+    }
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: false }, call_span)
+    let order = order_after_projection(parser, rel_idx, selected)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(selected), order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.RemoveColumns(tbl, cols[, missingField])` into `RelNode.Project`.
+priv fn lower_table_remove_columns(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() < 2 || args.len() > 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Table.RemoveColumns requires 2 or 3 arguments"))
+        return .None
+    }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.RemoveColumns") else { return .None }
+    let .Some(in_cols) = clone_rel_cols(parser, rel_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.RemoveColumns requires a known input table schema"))
+        return .None
+    }
+    let .Some(removed) = extract_string_list(mut parser, mut store, args[1], false, "Table.RemoveColumns") else { return .None }
+    let ignore_missing = false
+    if args.len() == 3 {
+        let mode_name = extract_ident_name(parser, store, args[2]) ?? ""
+        if mode_name == "MissingField.Ignore" {
+            ignore_missing = true
+        } else if mode_name != "MissingField.Error" {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "unsupported MissingField mode in Table.RemoveColumns"))
+            return .None
+        }
+    }
+    if !ignore_missing {
+        for r in removed {
+            if !in_cols.contains(r) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "column to remove does not exist in input table"))
+                return .None
+            }
+        }
+    }
+    let remaining: Vec<bloodglot.ir.SymId> = []
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    for c in in_cols {
+        if !removed.contains(c) {
+            remaining.push(c)
+            items.push(bloodglot.ir.ProjectItem {
+                expr: col_ident_expr(mut store, c, call_span)
+                alias: bloodglot.ir.SYM_NONE
+                quoted: false
+            })
+        }
+    }
+    if remaining.is_empty() {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.RemoveColumns cannot remove all columns"))
+        return .None
+    }
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: false }, call_span)
+    let order = order_after_projection(parser, rel_idx, remaining)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(remaining), order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.RenameColumns(tbl, renames[, missingField])` into `RelNode.Project`.
+priv fn lower_table_rename_columns(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() < 2 || args.len() > 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Table.RenameColumns requires 2 or 3 arguments"))
+        return .None
+    }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.RenameColumns") else { return .None }
+    let .Some(in_cols) = clone_rel_cols(parser, rel_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.RenameColumns requires a known input table schema"))
+        return .None
+    }
+    let ignore_missing = false
+    if args.len() == 3 {
+        let mode_name = extract_ident_name(parser, store, args[2]) ?? ""
+        if mode_name == "MissingField.Ignore" {
+            ignore_missing = true
+        } else if mode_name != "MissingField.Error" {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "unsupported MissingField mode in Table.RenameColumns"))
+            return .None
+        }
+    }
+
+    let .Some(.List { items: outer_range, .. }) = val_at(parser, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.RenameColumns renames must be a static list"))
+        return .None
+    }
+    if outer_range.len == 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.RenameColumns requires at least one rename pair"))
+        return .None
+    }
+
+    let old_syms: Vec<bloodglot.ir.SymId> = []
+    let new_syms: Vec<bloodglot.ir.SymId> = []
+    let o_start = outer_range.start.to_u64()
+    let is_single_pair = extract_string_lit(parser, store, parser.list_items[o_start]).is_some()
+    if is_single_pair {
+        if outer_range.len != 2 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.RenameColumns pair must have 2 string names"))
+            return .None
+        }
+        let .Some(o) = extract_string_lit(parser, store, parser.list_items[o_start]) else { return .None }
+        let .Some(n) = extract_string_lit(parser, store, parser.list_items[o_start + 1]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.RenameColumns pair must have 2 string names"))
+            return .None
+        }
+        old_syms.push(store.interner.intern(o))
+        new_syms.push(store.interner.intern(n))
+    } else {
+        for off in 0..outer_range.len.to_u64() {
+            let .Some(.List { items: pair_range, .. }) = val_at(parser, parser.list_items[o_start + off]) else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.RenameColumns entries must be 2-element lists"))
+                return .None
+            }
+            if pair_range.len != 2 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.RenameColumns pair must have 2 string names"))
+                return .None
+            }
+            let ps = pair_range.start.to_u64()
+            let .Some(o) = extract_string_lit(parser, store, parser.list_items[ps]) else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.RenameColumns pair must contain string literals"))
+                return .None
+            }
+            let .Some(n) = extract_string_lit(parser, store, parser.list_items[ps + 1]) else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.RenameColumns pair must contain string literals"))
+                return .None
+            }
+            old_syms.push(store.interner.intern(o))
+            new_syms.push(store.interner.intern(n))
+        }
+    }
+
+    if !ignore_missing {
+        for o in old_syms {
+            if !in_cols.contains(o) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "renamed column does not exist in input table"))
+                return .None
+            }
+        }
+    }
+
+    let out_cols: Vec<bloodglot.ir.SymId> = []
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    for c in in_cols {
+        let target = c
+        for idx in 0..old_syms.len() {
+            if old_syms[idx] == c { target = new_syms[idx]; break }
+        }
+        if out_cols.contains(target) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "Table.RenameColumns produces duplicate column name"))
+            return .None
+        }
+        out_cols.push(target)
+        let expr = col_ident_expr(mut store, c, call_span)
+        if target != c {
+            let t_text = if store.interner.resolve(target) is .Some(v) { v.to_owned() } else { "" }
+            items.push(bloodglot.ir.ProjectItem { expr, alias: target, quoted: !bloodglot.ir.is_simple_sql_ident(t_text) })
+        } else {
+            items.push(bloodglot.ir.ProjectItem { expr, alias: bloodglot.ir.SYM_NONE, quoted: false })
+        }
+    }
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: false }, call_span)
+    let order = order_after_rename(mut parser, rel_idx, in_cols, out_cols)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(out_cols), order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.AddColumn(tbl, "new_col", fn[, typeExpr])` into `RelNode.Project`.
+priv fn lower_table_add_column(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<ValId> {
+    if args.len() < 3 || args.len() > 4 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Table.AddColumn requires 3 or 4 arguments"))
+        return .None
+    }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.AddColumn") else { return .None }
+    let .Some(in_cols) = clone_rel_cols(parser, rel_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.AddColumn requires a known input table schema"))
+        return .None
+    }
+    let .Some(new_name) = extract_string_lit(parser, store, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.AddColumn column name must be a string literal"))
+        return .None
+    }
+    let new_sym = store.interner.intern(new_name)
+    if in_cols.contains(new_sym) {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "Table.AddColumn target column '$new_name' already exists"))
+        return .None
+    }
+    let .Some(.Lambda { lambda_idx, .. }) = val_at(parser, args[2]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.AddColumn generator must be an 'each' or lambda expression"))
+        return .None
+    }
+    let row_ctx = push_val(mut parser, .RowContext { span: call_span })
+    let .Some(col_val) = invoke_lambda(mut parser, mut store, source, tokens, lambda_idx, [row_ctx], call_span, true, false, depth) else { return .None }
+    let .Some(raw_expr) = expect_scalar_expr(mut parser, mut store, col_val, "Table.AddColumn expression") else { return .None }
+    if args.len() == 4 && !require_ascribed_type(mut parser, args[3], "Table.AddColumn type argument", call_span) { return .None }
+
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    let out_cols: Vec<bloodglot.ir.SymId> = []
+    for c in in_cols {
+        out_cols.push(c)
+        items.push(bloodglot.ir.ProjectItem { expr: col_ident_expr(mut store, c, call_span), alias: bloodglot.ir.SYM_NONE, quoted: false })
+    }
+    out_cols.push(new_sym)
+    items.push(bloodglot.ir.ProjectItem { expr: raw_expr, alias: new_sym, quoted: !bloodglot.ir.is_simple_sql_ident(new_name) })
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: false }, call_span)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(out_cols), parser.rel_vals[rel_idx].order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.DuplicateColumn(tbl, columnName, newColumnName[, columnType])` into `RelNode.Project`.
+priv fn lower_table_duplicate_column(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() < 3 || args.len() > 4 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Table.DuplicateColumn requires 3 or 4 arguments"))
+        return .None
+    }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.DuplicateColumn") else { return .None }
+    let .Some(in_cols) = clone_rel_cols(parser, rel_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.DuplicateColumn requires a known input table schema"))
+        return .None
+    }
+    let .Some(src_name) = extract_string_lit(parser, store, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.DuplicateColumn source column name must be a string literal"))
+        return .None
+    }
+    let .Some(new_name) = extract_string_lit(parser, store, args[2]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.DuplicateColumn new column name must be a string literal"))
+        return .None
+    }
+    let src_sym = store.interner.intern(src_name)
+    if !in_cols.contains(src_sym) {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "Table.DuplicateColumn source column '$src_name' does not exist in input table"))
+        return .None
+    }
+    let new_sym = store.interner.intern(new_name)
+    if in_cols.contains(new_sym) {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "Table.DuplicateColumn target column '$new_name' already exists"))
+        return .None
+    }
+
+    if args.len() == 4 && !require_ascribed_type(mut parser, args[3], "Table.DuplicateColumn type argument", call_span) { return .None }
+    let raw_expr = col_ident_expr(mut store, src_sym, call_span)
+
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    let out_cols: Vec<bloodglot.ir.SymId> = []
+    for c in in_cols {
+        out_cols.push(c)
+        items.push(bloodglot.ir.ProjectItem { expr: col_ident_expr(mut store, c, call_span), alias: bloodglot.ir.SYM_NONE, quoted: false })
+    }
+    out_cols.push(new_sym)
+    items.push(bloodglot.ir.ProjectItem { expr: raw_expr, alias: new_sym, quoted: !bloodglot.ir.is_simple_sql_ident(new_name) })
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: false }, call_span)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(out_cols), parser.rel_vals[rel_idx].order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers full-permutation `Table.ReorderColumns(tbl, columnOrder[, missingField])` into `RelNode.Project`.
+priv fn lower_table_reorder_columns(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() < 2 || args.len() > 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Table.ReorderColumns requires 2 or 3 arguments"))
+        return .None
+    }
+    if args.len() == 3 {
+        let is_null_mode = if val_at(parser, args[2]) is .Some(.Expr { id, .. }) {
+            store.expr_at(bloodglot.ir.unwrap_group_expr(store, id)) is .Some(.NullLit)
+        } else {
+            false
+        }
+        let mode_name = extract_ident_name(parser, store, args[2]) ?? ""
+        if !is_null_mode && mode_name != "MissingField.Error" {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "unsupported MissingField mode in Table.ReorderColumns"))
+            return .None
+        }
+    }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.ReorderColumns") else { return .None }
+    let .Some(in_cols) = clone_rel_cols(parser, rel_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.ReorderColumns requires a known input table schema"))
+        return .None
+    }
+    let .Some(order_cols) = extract_string_list(mut parser, mut store, args[1], false, "Table.ReorderColumns") else { return .None }
+
+    let seen: Vec<bloodglot.ir.SymId> = []
+    for col in order_cols {
+        if seen.contains(col) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "duplicate column name in Table.ReorderColumns"))
+            return .None
+        }
+        if !in_cols.contains(col) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "column in Table.ReorderColumns does not exist in input table"))
+            return .None
+        }
+        seen.push(col)
+    }
+    if order_cols.len() != in_cols.len() {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.ReorderColumns requires a complete permutation of input columns"))
+        return .None
+    }
+
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    for col in order_cols {
+        items.push(bloodglot.ir.ProjectItem {
+            expr: col_ident_expr(mut store, col, call_span)
+            alias: bloodglot.ir.SYM_NONE
+            quoted: false
+        })
+    }
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: false }, call_span)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(order_cols), parser.rel_vals[rel_idx].order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Reports whether an expression is valid as a non-null string argument to `Replacer.ReplaceText`.
+priv fn is_replace_text_arg(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId, allow_empty: bool) -> bool {
+    let inner = bloodglot.ir.unwrap_group_expr(store, id)
+    match store.expr_at(inner) {
+        .Some(.StringLit { text, .. }) => {
+            if allow_empty { return true }
+            if store.interner.resolve(text) is .Some(s) { !s.is_empty() } else { false }
+        },
+        .Some(.NullLit | .BoolLit { .. } | .IntLit { .. } | .FloatLit { .. } | .DecimalLit { .. } | .Unary { .. }) => false,
+        _ => true,
+    }
+}
+
+/// Lowers `Table.ReplaceValue(tbl, oldValue, newValue, replacer, columnsToSearch)` into `RelNode.Project`.
+priv fn lower_table_replace_value(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if !require_arity(mut parser, args.len(), 5, call_span, "Table.ReplaceValue") { return .None }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.ReplaceValue") else { return .None }
+    let .Some(in_cols) = clone_rel_cols(parser, rel_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.ReplaceValue requires a known input table schema"))
+        return .None
+    }
+    let replacer = extract_ident_name(parser, store, args[3]) ?? ""
+    if replacer != "Replacer.ReplaceValue" && replacer != "Replacer.ReplaceText" {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "unsupported replacer in Table.ReplaceValue"))
+        return .None
+    }
+    let .Some(old_expr) = expect_scalar_expr(mut parser, mut store, args[1], "Table.ReplaceValue oldValue") else { return .None }
+    let .Some(repl_id) = expect_scalar_expr(mut parser, mut store, args[2], "Table.ReplaceValue newValue") else { return .None }
+    let is_text_mode = replacer == "Replacer.ReplaceText"
+    if is_text_mode && (!is_replace_text_arg(store, old_expr, false) || !is_replace_text_arg(store, repl_id, true)) {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Replacer.ReplaceText requires non-null string arguments with non-empty oldValue"))
+        return .None
+    }
+    let .Some(target_cols) = extract_string_list(mut parser, mut store, args[4], false, "Table.ReplaceValue columnsToSearch") else { return .None }
+    for tc in target_cols {
+        if !in_cols.contains(tc) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "column in Table.ReplaceValue does not exist in input table"))
+            return .None
+        }
+    }
+
+    let old_w = weight_of(parser, old_expr)
+    let new_w = weight_of(parser, repl_id)
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    for c in in_cols {
+        if !target_cols.contains(c) {
+            items.push(bloodglot.ir.ProjectItem { expr: col_ident_expr(mut store, c, call_span), alias: bloodglot.ir.SYM_NONE, quoted: false })
+            continue
+        }
+        let step_w = add_weight(5, add_weight(old_w, new_w))
+        if !charge_expansion(mut parser, step_w, call_span) { return .None }
+        let c_text = if store.interner.resolve(c) is .Some(v) { v.to_owned() } else { "" }
+        let replaced_opt: Option<bloodglot.ir.ExprId> = if is_text_mode {
+            let col_arg = col_ident_expr(mut store, c, call_span)
+            let range = store.push_expr_list([col_arg, old_expr, repl_id])
+            push_node(mut parser, mut store, .BuiltinCall { kind: .Replace, distinct: false, args: range }, call_span, step_w)
+        } else {
+            let col_cmp = col_ident_expr(mut store, c, call_span)
+            let col_else = col_ident_expr(mut store, c, call_span)
+            let cond = store.push_vendor(.MEq, store.push_expr_list([col_cmp, old_expr]), call_span)
+            let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond, then_expr: repl_id }])
+            let case_id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: col_else }, call_span)
+            record_weight(mut parser, case_id, call_span, step_w)
+        }
+        let .Some(replaced) = replaced_opt else { return .None }
+        items.push(bloodglot.ir.ProjectItem { expr: replaced, alias: c, quoted: !bloodglot.ir.is_simple_sql_ident(c_text) })
+    }
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: false }, call_span)
+    let order = order_after_rewrite(parser, rel_idx, target_cols)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(in_cols), order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.TransformColumnTypes(tbl, {{"c1", Int64.Type}, ...})` into `RelNode.Project`.
+priv fn lower_table_transform_column_types(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() == 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "Table.TransformColumnTypes with explicit culture is not supported"))
+        return .None
+    }
+    if !require_arity(mut parser, args.len(), 2, call_span, "Table.TransformColumnTypes") { return .None }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.TransformColumnTypes") else { return .None }
+    let .Some(in_cols) = clone_rel_cols(parser, rel_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.TransformColumnTypes requires a known input table schema"))
+        return .None
+    }
+    let .Some(.List { items: outer_range, .. }) = val_at(parser, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.TransformColumnTypes specs must be a static list"))
+        return .None
+    }
+
+    let col_syms: Vec<bloodglot.ir.SymId> = []
+    let type_ids: Vec<u64> = []
+    let o_start = outer_range.start.to_u64()
+    let is_single = outer_range.len > 0 && extract_string_lit(parser, store, parser.list_items[o_start]).is_some()
+    if is_single {
+        if outer_range.len != 2 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.TransformColumnTypes spec must be {col, type}"))
+            return .None
+        }
+        let .Some(c_name) = extract_string_lit(parser, store, parser.list_items[o_start]) else { return .None }
+        let .Some(.Type { type_idx, .. }) = val_at(parser, parser.list_items[o_start + 1]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, call_span, "expected M type in Table.TransformColumnTypes"))
+            return .None
+        }
+        col_syms.push(store.interner.intern(c_name))
+        type_ids.push(type_idx)
+    } else {
+        for off in 0..outer_range.len.to_u64() {
+            let .Some(.List { items: pair_range, .. }) = val_at(parser, parser.list_items[o_start + off]) else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.TransformColumnTypes entries must be {col, type} lists"))
+                return .None
+            }
+            if pair_range.len != 2 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.TransformColumnTypes spec must be {col, type}"))
+                return .None
+            }
+            let ps = pair_range.start.to_u64()
+            let .Some(c_name) = extract_string_lit(parser, store, parser.list_items[ps]) else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.TransformColumnTypes column name must be a string literal"))
+                return .None
+            }
+            let .Some(.Type { type_idx, .. }) = val_at(parser, parser.list_items[ps + 1]) else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, call_span, "expected M type in Table.TransformColumnTypes"))
+                return .None
+            }
+            col_syms.push(store.interner.intern(c_name))
+            type_ids.push(type_idx)
+        }
+    }
+
+    for cs in col_syms {
+        if !in_cols.contains(cs) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "column in Table.TransformColumnTypes does not exist in input table"))
+            return .None
+        }
+    }
+
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    for c in in_cols {
+        let matched_type: Option<u64> = .None
+        for idx in 0..col_syms.len() {
+            if col_syms[idx] == c { matched_type = .Some(type_ids[idx]) }
+        }
+        let base_expr = col_ident_expr(mut store, c, call_span)
+        if matched_type is .Some(tid) {
+            let .Some((casted, _)) = apply_m_type_conversion(mut parser, mut store, base_expr, 1, tid, call_span) else { return .None }
+            let c_text = if store.interner.resolve(c) is .Some(v) { v.to_owned() } else { "" }
+            items.push(bloodglot.ir.ProjectItem { expr: casted, alias: c, quoted: !bloodglot.ir.is_simple_sql_ident(c_text) })
+        } else {
+            items.push(bloodglot.ir.ProjectItem { expr: base_expr, alias: bloodglot.ir.SYM_NONE, quoted: false })
+        }
+    }
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: false }, call_span)
+    let order = order_after_rewrite(parser, rel_idx, col_syms)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(in_cols), order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.TransformColumns(tbl, {{"c1", each _ * 2[, type]}})` into `RelNode.Project`.
+priv fn lower_table_transform_columns(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<ValId> {
+    if args.len() > 2 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "Table.TransformColumns with defaultTransform or missingField is not supported"))
+        return .None
+    }
+    if !require_arity(mut parser, args.len(), 2, call_span, "Table.TransformColumns") { return .None }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.TransformColumns") else { return .None }
+    let .Some(in_cols) = clone_rel_cols(parser, rel_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.TransformColumns requires a known input table schema"))
+        return .None
+    }
+    let .Some(.List { items: outer_range, .. }) = val_at(parser, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.TransformColumns specs must be a static list"))
+        return .None
+    }
+
+    let col_syms: Vec<bloodglot.ir.SymId> = []
+    let fn_ids: Vec<u64> = []
+    let o_start = outer_range.start.to_u64()
+    let is_single = outer_range.len > 0 && extract_string_lit(parser, store, parser.list_items[o_start]).is_some()
+    let spec_ranges: Vec<bloodglot.ir.ListRange> = []
+    if is_single {
+        spec_ranges.push(outer_range)
+    } else {
+        for off in 0..outer_range.len.to_u64() {
+            let .Some(.List { items: sr, .. }) = val_at(parser, parser.list_items[o_start + off]) else {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.TransformColumns entries must be {col, fn[, type]} lists"))
+                return .None
+            }
+            spec_ranges.push(sr)
+        }
+    }
+
+    for sr in spec_ranges {
+        if sr.len < 2 || sr.len > 3 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.TransformColumns entry must have 2 or 3 elements"))
+            return .None
+        }
+        let s = sr.start.to_u64()
+        let .Some(c_name) = extract_string_lit(parser, store, parser.list_items[s]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.TransformColumns column name must be a string literal"))
+            return .None
+        }
+        let .Some(.Lambda { lambda_idx, .. }) = val_at(parser, parser.list_items[s + 1]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.TransformColumns transform must be an 'each' or lambda expression"))
+            return .None
+        }
+        if sr.len == 3 && !require_ascribed_type(mut parser, parser.list_items[s + 2], "Table.TransformColumns 3rd element", call_span) { return .None }
+        let c_sym = store.interner.intern(c_name)
+        if !in_cols.contains(c_sym) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "column '$c_name' in Table.TransformColumns does not exist in input table"))
+            return .None
+        }
+        col_syms.push(c_sym)
+        fn_ids.push(lambda_idx)
+    }
+
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    for c in in_cols {
+        let base_expr = col_ident_expr(mut store, c, call_span)
+        let matched: Option<u64> = .None
+        for idx in 0..col_syms.len() {
+            if col_syms[idx] == c { matched = .Some(idx); break }
+        }
+        if matched is .Some(m_idx) {
+            let col_arg = push_expr_val(mut parser, base_expr, false)
+            let saved_disallow = parser.disallow_implicit_field
+            parser.disallow_implicit_field = true
+            let res_opt = invoke_lambda(mut parser, mut store, source, tokens, fn_ids[m_idx], [col_arg], call_span, false, false, depth)
+            parser.disallow_implicit_field = saved_disallow
+            let .Some(res_val) = res_opt else { return .None }
+            let .Some(raw_expr) = expect_scalar_expr(mut parser, mut store, res_val, "Table.TransformColumns result") else { return .None }
+            let c_text = if store.interner.resolve(c) is .Some(v) { v.to_owned() } else { "" }
+            items.push(bloodglot.ir.ProjectItem { expr: raw_expr, alias: c, quoted: !bloodglot.ir.is_simple_sql_ident(c_text) })
+        } else {
+            items.push(bloodglot.ir.ProjectItem { expr: base_expr, alias: bloodglot.ir.SYM_NONE, quoted: false })
+        }
+    }
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: false }, call_span)
+    let order = order_after_rewrite(parser, rel_idx, col_syms)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(in_cols), order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers whole-table `Table.Distinct(tbl)` into `RelNode.Project { distinct: true }`, failing closed on column subsets.
+priv fn lower_table_distinct(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() == 2 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "subset-column Table.Distinct cannot be lowered safely to SQL DISTINCT"))
+        return .None
+    }
+    if !require_arity(mut parser, args.len(), 1, call_span, "Table.Distinct") { return .None }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.Distinct") else { return .None }
+    let in_cols = clone_rel_cols(parser, rel_idx)
+    let items: Vec<bloodglot.ir.ProjectItem> = []
+    if in_cols is .Some(cols) {
+        for c in cols {
+            items.push(bloodglot.ir.ProjectItem { expr: col_ident_expr(mut store, c, call_span), alias: bloodglot.ir.SYM_NONE, quoted: false })
+        }
+    } else {
+        let star = store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, call_span)
+        items.push(bloodglot.ir.ProjectItem { expr: star, alias: bloodglot.ir.SYM_NONE, quoted: false })
+    }
+    let proj_rel = store.push_rel(.Project { input: parser.rel_vals[rel_idx].rel, items: store.push_project_items(items), distinct: true }, call_span)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, in_cols, parser.rel_vals[rel_idx].order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Parses one sort direction token (`Order.Ascending` / `Order.Descending` / 0 / 1).
+priv fn parse_m_sort_order(parser: Parser, store: bloodglot.ir.Store, vid: ValId) -> Option<bool> {
+    if extract_ident_name(parser, store, vid) is .Some(name) {
+        if name == "Order.Ascending" { return .Some(false) }
+        if name == "Order.Descending" { return .Some(true) }
+    }
+    if val_at(parser, vid) is .Some(.Expr { id, .. }) {
+        if bloodglot.ir.signed_int_literal(store, id) is .Some(n) {
+            if n == 0 { return .Some(false) }
+            if n == 1 { return .Some(true) }
+        }
+    }
+    .None
+}
+
+/// Lowers `Table.Sort(tbl, criteria)` into `RelNode.Sort` honoring M's null-smallest rule.
+priv fn lower_table_sort(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if !require_arity(mut parser, args.len(), 2, call_span, "Table.Sort") { return .None }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.Sort") else { return .None }
+    let in_cols = clone_rel_cols(parser, rel_idx)
+
+    let keys: Vec<OrderKey> = []
+    if extract_string_lit(parser, store, args[1]) is .Some(col_name) {
+        let sym = store.interner.intern(col_name)
+        if in_cols is .Some(known) && !known.contains(sym) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "sort column '$col_name' does not exist in input table"))
+            return .None
+        }
+        keys.push(OrderKey { column: sym, descending: false })
+    } else if val_at(parser, args[1]) is .Some(.List { items: range, .. }) {
+        if range.len == 0 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Sort requires at least one sort key"))
+            return .None
+        }
+        let s = range.start.to_u64()
+        let is_single_pair = range.len == 2 && extract_string_lit(parser, store, parser.list_items[s]).is_some() && parse_m_sort_order(parser, store, parser.list_items[s + 1]).is_some()
+        if is_single_pair {
+            let .Some(col_name) = extract_string_lit(parser, store, parser.list_items[s]) else { return .None }
+            let .Some(desc) = parse_m_sort_order(parser, store, parser.list_items[s + 1]) else { return .None }
+            let sym = store.interner.intern(col_name)
+            if in_cols is .Some(known) && !known.contains(sym) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "sort column '$col_name' does not exist in input table"))
+                return .None
+            }
+            keys.push(OrderKey { column: sym, descending: desc })
+        } else {
+            for off in 0..range.len.to_u64() {
+                let item_vid = parser.list_items[s + off]
+                if extract_string_lit(parser, store, item_vid) is .Some(col_name) {
+                    let sym = store.interner.intern(col_name)
+                    if in_cols is .Some(known) && !known.contains(sym) {
+                        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "sort column '$col_name' does not exist in input table"))
+                        return .None
+                    }
+                    keys.push(OrderKey { column: sym, descending: false })
+                } else if val_at(parser, item_vid) is .Some(.List { items: pair, .. }) && pair.len == 2 {
+                    let ps = pair.start.to_u64()
+                    let .Some(col_name) = extract_string_lit(parser, store, parser.list_items[ps]) else {
+                        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Sort key column must be a string literal"))
+                        return .None
+                    }
+                    let .Some(desc) = parse_m_sort_order(parser, store, parser.list_items[ps + 1]) else {
+                        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Sort direction must be Order.Ascending or Order.Descending"))
+                        return .None
+                    }
+                    let sym = store.interner.intern(col_name)
+                    if in_cols is .Some(known) && !known.contains(sym) {
+                        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "sort column '$col_name' does not exist in input table"))
+                        return .None
+                    }
+                    keys.push(OrderKey { column: sym, descending: desc })
+                } else {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "unsupported sort criterion in Table.Sort"))
+                    return .None
+                }
+            }
+        }
+    } else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Sort requires static column name criteria"))
+        return .None
+    }
+
+    let order = push_row_order(mut parser, keys)
+    let sort_keys = push_order_sort_keys(parser, mut store, order, call_span)
+    let sort_rel = store.push_rel(
+        .Sort { input: parser.rel_vals[rel_idx].rel, keys: sort_keys, limit: bloodglot.ir.EXPR_NONE, offset: bloodglot.ir.EXPR_NONE },
+        call_span
+    )
+    let next_idx = push_rel_val(mut parser, store, sort_rel, in_cols, order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.FirstN(tbl, count)` or `Table.Skip(tbl, count)` into `RelNode.Sort` limit/offset.
+priv fn lower_table_limit_offset(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    is_limit: bool,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    let name = if is_limit { "Table.FirstN" } else { "Table.Skip" }
+    if !require_arity(mut parser, args.len(), 2, call_span, name) { return .None }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], name) else { return .None }
+    let .Some(.Expr { id: count_expr, .. }) = val_at(parser, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "$name requires a non-negative constant integer count"))
+        return .None
+    }
+    let .Some(count_val) = bloodglot.ir.signed_int_literal(store, count_expr) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "$name requires a non-negative constant integer count"))
+        return .None
+    }
+    if count_val < 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "$name count must be non-negative"))
+        return .None
+    }
+
+    let order = parser.rel_vals[rel_idx].order
+    if order == .Lost {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NeedsRowOrder, call_span, "$name follows a step that dropped or rewrote the Table.Sort key columns"))
+        return .None
+    }
+    let carried_keys = push_order_sort_keys(parser, mut store, order, call_span)
+    let lit = store.push_expr(.IntLit { value: count_val }, call_span)
+    let input_rel = parser.rel_vals[rel_idx].rel
+    let cols = clone_rel_cols(parser, rel_idx)
+
+    let out_rel: bloodglot.ir.RelId = match store.rel_at(input_rel) {
+        .Some(.Sort { input: inner, keys, limit, offset }) => {
+            if is_limit && limit.is_none() {
+                store.push_rel(.Sort { input: inner, keys, limit: lit, offset }, call_span)
+            } else if !is_limit && limit.is_none() && offset.is_none() {
+                store.push_rel(.Sort { input: inner, keys, limit: bloodglot.ir.EXPR_NONE, offset: lit }, call_span)
+            } else if is_limit {
+                store.push_rel(.Sort { input: input_rel, keys: carried_keys, limit: lit, offset: bloodglot.ir.EXPR_NONE }, call_span)
+            } else {
+                store.push_rel(.Sort { input: input_rel, keys: carried_keys, limit: bloodglot.ir.EXPR_NONE, offset: lit }, call_span)
+            }
+        },
+        _ => {
+            if is_limit {
+                store.push_rel(.Sort { input: input_rel, keys: carried_keys, limit: lit, offset: bloodglot.ir.EXPR_NONE }, call_span)
+            } else {
+                store.push_rel(.Sort { input: input_rel, keys: carried_keys, limit: bloodglot.ir.EXPR_NONE, offset: lit }, call_span)
+            }
+        },
+    }
+    let next_idx = push_rel_val(mut parser, store, out_rel, cols, order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.Group(tbl, keys, aggs[, groupKind])` into `RelNode.Aggregate` + `RelNode.Project`.
+priv fn lower_table_group(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<ValId> {
+    if args.len() < 3 || args.len() > 4 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "Table.Group requires 3 arguments (or 4 with GroupKind.Global)"))
+        return .None
+    }
+    if args.len() == 4 {
+        let gk = extract_ident_name(parser, store, args[3]) ?? ""
+        if gk != "GroupKind.Global" {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "Table.Group with $gk is not supported"))
+            return .None
+        }
+    }
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.Group") else { return .None }
+    let in_cols = clone_rel_cols(parser, rel_idx)
+    let .Some(key_syms) = extract_string_list(mut parser, mut store, args[1], true, "Table.Group keys") else { return .None }
+    if in_cols is .Some(known) {
+        for k in key_syms {
+            if !known.contains(k) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "group key column does not exist in input table"))
+                return .None
+            }
+        }
+    }
+
+    let .Some(.List { items: agg_range, .. }) = val_at(parser, args[2]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Group aggregations must be a static list"))
+        return .None
+    }
+
+    let out_cols: Vec<bloodglot.ir.SymId> = []
+    let group_exprs: Vec<bloodglot.ir.ExprId> = []
+    let proj_items: Vec<bloodglot.ir.ProjectItem> = []
+    for k in key_syms {
+        if out_cols.contains(k) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "duplicate key column in Table.Group"))
+            return .None
+        }
+        out_cols.push(k)
+        let k_expr = col_ident_expr(mut store, k, call_span)
+        group_exprs.push(k_expr)
+        proj_items.push(bloodglot.ir.ProjectItem { expr: k_expr, alias: bloodglot.ir.SYM_NONE, quoted: false })
+    }
+
+    let a_start = agg_range.start.to_u64()
+    for off in 0..agg_range.len.to_u64() {
+        let .Some(.List { items: spec_range, .. }) = val_at(parser, parser.list_items[a_start + off]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Group aggregation entry must be {name, fn[, type]}"))
+            return .None
+        }
+        if spec_range.len < 2 || spec_range.len > 3 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.Group aggregation entry must have 2 or 3 elements"))
+            return .None
+        }
+        let ss = spec_range.start.to_u64()
+        let .Some(out_name) = extract_string_lit(parser, store, parser.list_items[ss]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Group output column name must be a string literal"))
+            return .None
+        }
+        let out_sym = store.interner.intern(out_name)
+        if out_cols.contains(out_sym) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "duplicate output column '$out_name' in Table.Group"))
+            return .None
+        }
+        let .Some(.Lambda { lambda_idx, .. }) = val_at(parser, parser.list_items[ss + 1]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Group aggregation must be an 'each' or lambda expression"))
+            return .None
+        }
+        let grp_tbl = push_val(mut parser, .GroupTable { span: call_span })
+        let saved_group_rel = parser.active_group_rel
+        parser.active_group_rel = .Some(rel_idx)
+        let agg_opt = invoke_lambda(mut parser, mut store, source, tokens, lambda_idx, [grp_tbl], call_span, true, true, depth)
+        parser.active_group_rel = saved_group_rel
+        let .Some(agg_val) = agg_opt else { return .None }
+        let .Some(agg_expr) = expect_scalar_expr(mut parser, mut store, agg_val, "Table.Group aggregation") else { return .None }
+        if spec_range.len == 3 && !require_ascribed_type(mut parser, parser.list_items[ss + 2], "Table.Group 3rd element", call_span) { return .None }
+        out_cols.push(out_sym)
+        proj_items.push(bloodglot.ir.ProjectItem { expr: agg_expr, alias: out_sym, quoted: !bloodglot.ir.is_simple_sql_ident(out_name) })
+    }
+
+    if proj_items.is_empty() {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Group must produce at least one output column"))
+        return .None
+    }
+    let agg_rel = store.push_rel(
+        .Aggregate {
+            input: parser.rel_vals[rel_idx].rel
+            group_by: store.push_expr_list(group_exprs)
+            having: bloodglot.ir.EXPR_NONE
+            by_all: false
+        },
+        call_span
+    )
+    let proj_rel = store.push_rel(.Project { input: agg_rel, items: store.push_project_items(proj_items), distinct: false }, call_span)
+    let order = order_after_projection(parser, rel_idx, key_syms)
+    let next_idx = push_rel_val(mut parser, store, proj_rel, .Some(out_cols), order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Lowers `Table.Combine({t1, t2, ...})` into name-aligned `RelNode.SetOp { op: .Union, all: true }`.
+priv fn lower_table_combine(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() != 1 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "Table.Combine expects 1 list argument"))
+        return .None
+    }
+    let .Some(.List { items: range, .. }) = val_at(parser, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Combine requires a static list of tables"))
+        return .None
+    }
+    if range.len == 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Combine requires at least one table"))
+        return .None
+    }
+
+    let s = range.start.to_u64()
+    for off in 0..range.len.to_u64() {
+        let item_vid = parser.list_items[s + off]
+        if val_at(parser, item_vid) is .Some(.Staged { .. }) {
+            return .Some(item_vid)
+        }
+    }
+
+    let .Some(first_idx) = resolve_rel_val(mut parser, mut store, parser.list_items[s], "Table.Combine") else { return .None }
+    if range.len == 1 {
+        return .Some(push_val(mut parser, .Rel { rel_idx: first_idx, span: call_span }))
+    }
+
+    let .Some(canonical) = clone_rel_cols(parser, first_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Combine requires known schemas on all branches for name-based column alignment"))
+        return .None
+    }
+
+    let first_items: Vec<bloodglot.ir.ProjectItem> = []
+    for c in canonical {
+        first_items.push(bloodglot.ir.ProjectItem { expr: col_ident_expr(mut store, c, call_span), alias: bloodglot.ir.SYM_NONE, quoted: false })
+    }
+    let acc_rel = store.push_rel(.Project { input: parser.rel_vals[first_idx].rel, items: store.push_project_items(first_items), distinct: false }, call_span)
+
+    let order = parser.rel_vals[first_idx].order
+    for off in 1..range.len.to_u64() {
+        let .Some(b_idx) = resolve_rel_val(mut parser, mut store, parser.list_items[s + off], "Table.Combine") else { return .None }
+        let .Some(b_cols) = clone_rel_cols(parser, b_idx) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Combine requires known schemas on all branches for name-based column alignment"))
+            return .None
+        }
+        if b_cols.len() != canonical.len() {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Combine branches must have matching column sets"))
+            return .None
+        }
+        for c in canonical {
+            if !b_cols.contains(c) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.Combine branches must have matching column sets"))
+                return .None
+            }
+        }
+        let b_items: Vec<bloodglot.ir.ProjectItem> = []
+        for c in canonical {
+            b_items.push(bloodglot.ir.ProjectItem { expr: col_ident_expr(mut store, c, call_span), alias: bloodglot.ir.SYM_NONE, quoted: false })
+        }
+        let aligned_rel = store.push_rel(.Project { input: parser.rel_vals[b_idx].rel, items: store.push_project_items(b_items), distinct: false }, call_span)
+        acc_rel = store.push_rel(.SetOp { op: .Union, left: acc_rel, right: aligned_rel, all: true }, call_span)
+        order = order_after_merge(order, parser.rel_vals[b_idx].order)
+    }
+
+    let next_idx = push_rel_val(mut parser, store, acc_rel, .Some(canonical), order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Wraps a join input relation with a deterministic table alias for unambiguous join predicates.
+priv fn alias_join_input(
+    mut store: bloodglot.ir.Store,
+    rel: bloodglot.ir.RelId,
+    alias_sym: bloodglot.ir.SymId,
+    span: bloodglot.ir.Span,
+) -> bloodglot.ir.RelId {
+    match store.rel_at(rel) {
+        .Some(.TableScan { spec_idx }) => {
+            if store.table_scan_at(spec_idx) is .Some(ts) {
+                let aliased = bloodglot.ir.TableScanSpec {
+                    catalog: ts.catalog
+                    catalog_quoted: ts.catalog_quoted
+                    schema: ts.schema
+                    schema_quoted: ts.schema_quoted
+                    table: ts.table
+                    table_quoted: ts.table_quoted
+                    alias: alias_sym
+                    alias_quoted: false
+                }
+                return store.push_table_scan(aliased, span)
+            }
+            rel
+        },
+        .Some(.Project { .. } | .Filter { .. } | .Sort { .. } | .SetOp { .. } | .WithCte { .. }) => {
+            store.push_rel(.SubqueryScan { rel, alias: alias_sym, alias_quoted: false, lateral: false }, span)
+        },
+        _ => {
+            let star = store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, span)
+            let items = store.push_project_items([bloodglot.ir.ProjectItem { expr: star, alias: bloodglot.ir.SYM_NONE, quoted: false }])
+            let proj = store.push_rel(.Project { input: rel, items, distinct: false }, span)
+            store.push_rel(.SubqueryScan { rel: proj, alias: alias_sym, alias_quoted: false, lateral: false }, span)
+        },
+    }
+}
+
+/// Parses an M JoinKind constant to canonical IR JoinKind.
+priv fn parse_m_join_kind(parser: Parser, store: bloodglot.ir.Store, vid: ValId) -> Option<bloodglot.ir.JoinKind> {
+    if extract_ident_name(parser, store, vid) is .Some(name) {
+        return match name {
+            "JoinKind.Inner" => .Some(.Inner),
+            "JoinKind.LeftOuter" => .Some(.Left),
+            "JoinKind.RightOuter" => .Some(.Right),
+            "JoinKind.FullOuter" => .Some(.Full),
+            "JoinKind.LeftAnti" => .Some(.LeftAnti),
+            "JoinKind.LeftSemi" => .Some(.LeftSemi),
+            _ => .None,
+        }
+    }
+    if val_at(parser, vid) is .Some(.Expr { id, .. }) {
+        if bloodglot.ir.signed_int_literal(store, id) is .Some(n) {
+            return match n {
+                0 => .Some(.Inner),
+                1 => .Some(.Left),
+                2 => .Some(.Right),
+                3 => .Some(.Full),
+                4 => .Some(.LeftAnti),
+                _ => .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Lowers `Table.Join(t1, k1, t2, k2[, joinKind])` into `RelNode.Join` with null-safe MEq keys.
+priv fn lower_table_join(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() < 4 || args.len() > 5 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "Table.Join requires 4 or 5 arguments"))
+        return .None
+    }
+    if val_at(parser, args[0]) is .Some(.Staged { .. }) { return .Some(args[0]) }
+    if val_at(parser, args[2]) is .Some(.Staged { .. }) { return .Some(args[2]) }
+    if unnavigated_nav_idx(parser, args[0]) is .Some(n0) { return .Some(stage_unnavigated_nav(mut parser, n0, call_span)) }
+    if unnavigated_nav_idx(parser, args[2]) is .Some(n2) { return .Some(stage_unnavigated_nav(mut parser, n2, call_span)) }
+
+    let .Some(left_idx) = resolve_rel_val(mut parser, mut store, args[0], "Table.Join left") else { return .None }
+    let .Some(right_idx) = resolve_rel_val(mut parser, mut store, args[2], "Table.Join right") else { return .None }
+    let .Some(keys1) = extract_string_list(mut parser, mut store, args[1], false, "Table.Join left keys") else { return .None }
+    let .Some(keys2) = extract_string_list(mut parser, mut store, args[3], false, "Table.Join right keys") else { return .None }
+    if keys1.len() != keys2.len() {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Table.Join left and right key lists must have the same length"))
+        return .None
+    }
+
+    let kind: bloodglot.ir.JoinKind = if args.len() == 5 {
+        let .Some(jk) = parse_m_join_kind(parser, store, args[4]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "unsupported JoinKind in Table.Join"))
+            return .None
+        }
+        jk
+    } else {
+        .Inner
+    }
+
+    let left_cols = clone_rel_cols(parser, left_idx)
+    let right_cols = clone_rel_cols(parser, right_idx)
+    if left_cols is .Some(lc) {
+        for k in keys1 {
+            if !lc.contains(k) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "left join key column does not exist in left table"))
+                return .None
+            }
+        }
+    }
+    if right_cols is .Some(rc) {
+        for k in keys2 {
+            if !rc.contains(k) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameUnresolved, call_span, "right join key column does not exist in right table"))
+                return .None
+            }
+        }
+    }
+
+    let out_cols: Option<Vec<bloodglot.ir.SymId>> = if kind == .LeftAnti || kind == .LeftSemi {
+        left_cols
+    } else if left_cols is .Some(lc) && right_cols is .Some(rc) {
+        let merged: Vec<bloodglot.ir.SymId> = []
+        for c in lc { merged.push(c) }
+        for c in rc {
+            if merged.contains(c) {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, call_span, "Table.Join inputs have overlapping column names"))
+                return .None
+            }
+            merged.push(c)
+        }
+        .Some(merged)
+    } else {
+        .None
+    }
+
+    let left_alias = store.interner.intern("_l")
+    let right_alias = store.interner.intern("_r")
+    let left_rel = alias_join_input(mut store, parser.rel_vals[left_idx].rel, left_alias, call_span)
+    let right_rel = alias_join_input(mut store, parser.rel_vals[right_idx].rel, right_alias, call_span)
+
+    let cond = bloodglot.ir.EXPR_NONE
+    for idx in 0..keys1.len() {
+        let k1_text = if store.interner.resolve(keys1[idx]) is .Some(v) { v.to_owned() } else { "" }
+        let k2_text = if store.interner.resolve(keys2[idx]) is .Some(v) { v.to_owned() } else { "" }
+        let l_ref = store.push_col_ref(
+            bloodglot.ir.ColumnRefSpec {
+                schema: bloodglot.ir.SYM_NONE
+                schema_quoted: false
+                qualifier: left_alias
+                qualifier_quoted: false
+                column: keys1[idx]
+                column_quoted: !bloodglot.ir.is_simple_sql_ident(k1_text)
+            },
+            call_span
+        )
+        let r_ref = store.push_col_ref(
+            bloodglot.ir.ColumnRefSpec {
+                schema: bloodglot.ir.SYM_NONE
+                schema_quoted: false
+                qualifier: right_alias
+                qualifier_quoted: false
+                column: keys2[idx]
+                column_quoted: !bloodglot.ir.is_simple_sql_ident(k2_text)
+            },
+            call_span
+        )
+        let eq = store.push_vendor(.MEq, store.push_expr_list([l_ref, r_ref]), call_span)
+        cond = if cond.is_none() { eq } else { store.push_expr(.Binary { op: .And, left: cond, right: eq }, call_span) }
+    }
+
+    let join_rel = store.push_join(
+        bloodglot.ir.JoinSpec {
+            left: left_rel
+            right: right_rel
+            kind
+            natural: false
+            condition: cond
+            using_cols: bloodglot.ir.LIST_EMPTY
+        },
+        call_span
+    )
+    let order = order_after_merge(parser.rel_vals[left_idx].order, parser.rel_vals[right_idx].order)
+    let next_idx = push_rel_val(mut parser, store, join_rel, out_cols, order)
+    .Some(push_val(mut parser, .Rel { rel_idx: next_idx, span: call_span }))
+}
+
+/// Dispatches relational table roots and `Table.*` operators in query folding mode.
+priv fn lower_relational_call(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    full_name: view str,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<ValId> {
+    if full_name == "#table" {
+        return lower_hash_table(mut parser, mut store, args, call_span)
+    }
+    if full_name == "Table.FromRows" {
+        return lower_table_from_rows(mut parser, mut store, args, call_span)
+    }
+    if full_name == "Table.FromList" {
+        return lower_table_from_list(mut parser, mut store, args, call_span)
+    }
+    if !args.is_empty() && full_name != "Table.Combine" && full_name != "Table.FromRecords" {
+        if val_at(parser, args[0]) is .Some(.Staged { .. }) {
+            return .Some(args[0])
+        }
+        if unnavigated_nav_idx(parser, args[0]) is .Some(nav_idx) {
+            return .Some(stage_unnavigated_nav(mut parser, nav_idx, call_span))
+        }
+    }
+
+    match full_name {
+        "Table.FromRecords" => lower_table_from_records(mut parser, mut store, args, call_span),
+        "Table.SelectRows" => lower_table_select_rows(mut parser, mut store, source, tokens, args, call_span, depth),
+        "Table.SelectColumns" => lower_table_select_columns(mut parser, mut store, args, call_span),
+        "Table.RemoveColumns" => lower_table_remove_columns(mut parser, mut store, args, call_span),
+        "Table.RenameColumns" => lower_table_rename_columns(mut parser, mut store, args, call_span),
+        "Table.AddColumn" => lower_table_add_column(mut parser, mut store, source, tokens, args, call_span, depth),
+        "Table.DuplicateColumn" => lower_table_duplicate_column(mut parser, mut store, args, call_span),
+        "Table.ReorderColumns" => lower_table_reorder_columns(mut parser, mut store, args, call_span),
+        "Table.ReplaceValue" => lower_table_replace_value(mut parser, mut store, args, call_span),
+        "Table.TransformColumnTypes" => lower_table_transform_column_types(mut parser, mut store, args, call_span),
+        "Table.TransformColumns" => lower_table_transform_columns(mut parser, mut store, source, tokens, args, call_span, depth),
+        "Table.Distinct" => lower_table_distinct(mut parser, mut store, args, call_span),
+        "Table.Sort" => lower_table_sort(mut parser, mut store, args, call_span),
+        "Table.FirstN" => lower_table_limit_offset(mut parser, mut store, args, true, call_span),
+        "Table.Skip" => lower_table_limit_offset(mut parser, mut store, args, false, call_span),
+        "Table.Group" => lower_table_group(mut parser, mut store, source, tokens, args, call_span, depth),
+        "Table.Combine" => lower_table_combine(mut parser, mut store, args, call_span),
+        "Table.Join" => lower_table_join(mut parser, mut store, args, call_span),
+        _ => {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "unsupported Power Query M table operator: $full_name"))
+            .None
+        },
+    }
+}
+
+/// Compiles a relational Power Query M `let ... in` query pipeline into canonical relational IR.
+pub fn compile_query(
+    source: [u8],
+    options: Options,
+    schemas: [TableColumns],
+    mut store: bloodglot.ir.Store,
+) -> QueryResult {
+    if bloodglot.ir.check_frontend_input_limit(source.len(), options.max_input_bytes) is .Some(diag) {
+        return failed_query([diag], 0, 0)
+    }
+
+    let (tokens, lex_diags, lex_steps) = lex_m(source)
+    if !lex_diags.is_empty() {
+        return failed_query(move lex_diags, lex_steps, 0)
+    }
+
+    let parser = new_parser(tokens.len(), options, true, schemas)
+    let parsed_val = parse_document_or_expr(mut parser, mut store, source, tokens)
+    if parsed_val is .Some(_) {
+        let trailing = peek(parser, tokens)
+        if trailing.kind != .Eof {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseIncomplete, tok_span(trailing), "unexpected trailing token in M query"))
+            return failed_query(move parser.diagnostics, lex_steps, parser.steps)
+        }
+    }
+
+    if !parser.diagnostics.is_empty() || !check_unread_syntax(mut parser, source, tokens) {
+        return failed_query(move parser.diagnostics, lex_steps, parser.steps)
+    }
+
+    let .Some(root_val) = parsed_val else {
+        return failed_query(move parser.diagnostics, lex_steps, parser.steps)
+    }
+
+    let final_root = if unnavigated_nav_idx(parser, root_val) is .Some(nav_idx) {
+        let nav_span = parser.nav_vals[nav_idx].span
+        stage_unnavigated_nav(mut parser, nav_idx, nav_span)
+    } else {
+        root_val
+    }
+
+    if val_at(parser, final_root) is .Some(.Staged { span, .. }) {
+        let diag = bloodglot.ir.Diagnostic.new(.NeedsLookup, span, "external Power Query M connector requires a staging step")
+        return QueryResult {
+            status: .NeedsStage
+            rel: .None
+            stages: move parser.stages
+            diagnostics: [diag]
+            lex_steps
+            parse_steps: parser.steps
+        }
+    }
+
+    let .Some(rel_idx) = resolve_rel_val(mut parser, mut store, final_root, "M query root") else {
+        return failed_query(move parser.diagnostics, lex_steps, parser.steps)
+    }
+    if !parser.diagnostics.is_empty() {
+        return failed_query(move parser.diagnostics, lex_steps, parser.steps)
+    }
+    if !parser.stages.is_empty() {
+        let root_span = val_span(parser, store, final_root)
+        let diag = bloodglot.ir.Diagnostic.new(.NeedsLookup, root_span, "external Power Query M connector requires a staging step")
+        return QueryResult {
+            status: .NeedsStage
+            rel: .None
+            stages: move parser.stages
+            diagnostics: [diag]
+            lex_steps
+            parse_steps: parser.steps
+        }
+    }
+
+    if !parser.free_names.is_empty() {
+        return failed_query(move parser.free_names, lex_steps, parser.steps)
+    }
+
+    QueryResult {
+        status: .Compiled
+        rel: .Some(parser.rel_vals[rel_idx].rel)
+        stages: []
+        diagnostics: []
+        lex_steps
+        parse_steps: parser.steps
+    }
+}

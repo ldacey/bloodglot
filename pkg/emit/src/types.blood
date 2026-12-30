@@ -244,6 +244,10 @@ priv fn emit_column_type_into(
                 if max_len == 0 { out.push_str("TEXT") } else { push_sized_type(mut out, "VARCHAR", max_len) }
                 return .Ok(())
             },
+            .Varbinary { max_len } => {
+                if max_len == 0 { out.push_str("BLOB") } else { push_sized_type(mut out, "VARBINARY", max_len) }
+                return .Ok(())
+            },
             _ => {},
         }
     }

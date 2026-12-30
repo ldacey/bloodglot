@@ -639,3 +639,53 @@ def test_review_regressions_shadowing_if_not_exists_tsql_bigquery_translate_and_
         assert resp["status"] == "failed_closed"
         assert resp["reason_code"] == "unsupported_construct"
 
+
+def test_mysql_ddl_varbinary_blob_and_char_max_rejection(
+    evaluator: BatchEvaluatorClient,
+) -> None:
+    """Verifies MySQL DDL emits VARBINARY(n) and BLOB while CHAR/NCHAR/CHARACTER(MAX) fail closed.
+
+    Args:
+        evaluator: Persistent bloodglot batch-eval client.
+    """
+    mysql_cases = [
+        ("CREATE TABLE t (foo VARBINARY(5))", "CREATE TABLE t (foo VARBINARY(5))"),
+        ("CREATE TABLE t (foo BLOB)", "CREATE TABLE t (foo BLOB)"),
+        (
+            "CREATE TABLE t (a VARBINARY(16), b BLOB)",
+            "CREATE TABLE t (a VARBINARY(16), b BLOB)",
+        ),
+    ]
+    for source_sql, expected_sql in mysql_cases:
+        response = evaluator.evaluate(
+            {
+                "id": "mysql_ddl_bin",
+                "mode": "stmt",
+                "source_lang": "mysql",
+                "target_dialect": "mysql",
+                "allow_unverified_target": True,
+                "text": source_sql,
+            }
+        )
+        assert response["status"] == "compiled", (source_sql, response)
+        assert response["sql"] == expected_sql
+        parsed = sqlglot.parse_one(response["sql"], read="mysql")
+        assert isinstance(parsed, exp.Create) and parsed.kind == "TABLE"
+
+    for dialect in ("tsql", "postgres", "duckdb"):
+        for invalid_sql in (
+            "CREATE TABLE t (col CHAR(MAX))",
+            "CREATE TABLE t (col NCHAR(MAX))",
+            "CREATE TABLE t (col CHARACTER(MAX))",
+            "SELECT CAST(x AS CHAR(MAX))",
+            "SELECT CAST(x AS NCHAR(MAX))",
+            "SELECT CAST(x AS CHARACTER(MAX))",
+        ):
+            rejected = compile_sql(evaluator, dialect, "duckdb", invalid_sql)
+            assert rejected["status"] == "failed_closed", (dialect, invalid_sql, rejected)
+            assert rejected["reason_code"] == "type_unsupported", (
+                dialect,
+                invalid_sql,
+                rejected,
+            )
+

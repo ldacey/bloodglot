@@ -44,7 +44,11 @@ test "three-tier language catalog covers all 25 languages and every alias resolv
             .SourceOnlyExpression => {
                 expr_count += 1
                 assert info.direction == "source_only"
-                assert info.modes.len() == 1 && info.modes[0] == "expr"
+                if info.name == "m_query" {
+                    assert info.modes.len() == 2 && info.modes[0] == "expr" && info.modes[1] == "stmt"
+                } else {
+                    assert info.modes.len() == 1 && info.modes[0] == "expr"
+                }
                 for alias in info.aliases {
                     assert seen_aliases.insert(alias.clone())
                     let .Some(frontend) = ExpressionFrontend.from_name(alias) else { assert false; return }

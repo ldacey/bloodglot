@@ -76,6 +76,32 @@ test "verify property m query arbitrary bytes terminate linearly" {
     }
 }
 
+test "m query rejects unbalanced brackets in a lambda return type without a trap" {
+    for text in ["(x) as [)", "(x) as {)", "(x) as [ } )", "((x) as [))"] {
+        assert first_reason(text) == .Some(.ParseUnexpectedToken)
+        assert first_query_reason(text, []) == .Some(.ParseUnexpectedToken)
+    }
+}
+
+test "verify property m query token sequences never trap" {
+    let words: Vec<str> = [
+        "(", ")", "[", "]", "{", "}", ",", ";", "=", "=>", "..", ".", "?", "??", "@", "-", "+", "&", "x", "_", "1", "\"s\"",
+        "as", "is", "type", "nullable", "table", "function", "optional", "meta", "let", "in", "each", "if", "then", "else", "not",
+        "section", "shared", "#date", "#table", "Table.FirstN", "Table.Sort", "List.Count",
+    ]
+    verify.property(seed: 779, trials: 600, name: "m_query_token_sequences") { mut tape =>
+        let text: str = "(x) as "
+        for pick in tape.bytes(24) {
+            text.push(words[pick.to_u64() % words.len()])
+            text.push(" ")
+        }
+        let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+        let scalar: Result = compile(text, Options.default(), mut store)
+        let relational: QueryResult = compile_query(text, Options.default(), [], mut store)
+        scalar.lex_steps <= text.len() + 2 && relational.lex_steps <= text.len() + 2
+    }
+}
+
 priv fn first_reason(text: str) -> Option<bloodglot.ir.ReasonCode> {
     let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
     let out: Result = compile(text, Options.default(), mut store)
@@ -100,7 +126,11 @@ test "m query decodes quoted identifiers in names, bindings, and field brackets"
     assert store.expr_at(bound_root) == .Some(.IntLit { value: 5 })
 
     assert first_reason("#\"open") == .Some(.LexUnterminated)
-    assert first_reason("#\"a#(lf)b\"") == .Some(.UnsupportedConstruct)
+    let esc_ident: Result = compile("#\"a#(lf)b\"", Options.default(), mut store)
+    assert esc_ident.status == .Compiled
+    let .Some(esc_root) = esc_ident.expr else { assert false }
+    let .Some(.Ident { name: esc_name, .. }) = store.expr_at(esc_root) else { assert false }
+    assert store.interner.resolve(esc_name) == .Some("a\nb")
 }
 
 test "m query resolves let bindings in their declaring scope" {
@@ -217,8 +247,21 @@ test "m query lowers #date, #datetime, and #time literals with calendar validati
     assert first_reason("#datetime(2024, 1, 1, 24, 0, 0)") == .Some(.InvalidRequest)
     assert first_reason("#datetime(2024, 1, 1, 12, 0, 0.5)") == .Some(.UnsupportedConstruct)
     assert first_reason("#Date(2024, 1, 1)") == .Some(.LexInvalidChar)
-    assert first_reason("#duration(1, 0, 0, 0)") == .Some(.LexInvalidChar)
+    assert first_reason("#duration(1, 0, 0, 0)") == .Some(.UnsupportedConstruct)
+    assert first_reason("#duration(1, 0, 0)") == .Some(.ArityInvalid)
     assert first_reason("#(lf)") == .Some(.LexInvalidChar)
+
+    let dtz_out: Result = compile("#datetimezone(2024, 2, 29, 8, 5, 9, -5, -30)", Options.default(), mut store)
+    assert dtz_out.status == .Compiled
+    let .Some(dtz_root) = dtz_out.expr else { assert false }
+    let .Some(.Cast { expr: dtz_lit, target_type: dtz_tid, .. }) = store.expr_at(dtz_root) else { assert false }
+    assert store.type_at(dtz_tid) == .Some(.TimestampTz)
+    let .Some(.StringLit { text: dtz_sym, .. }) = store.expr_at(dtz_lit) else { assert false }
+    assert store.interner.resolve(dtz_sym) == .Some("2024-02-29 08:05:09-05:30")
+    assert first_reason("#datetimezone(2024, 2, 29, 8, 5, 9, 5)") == .Some(.ArityInvalid)
+    assert first_reason("#datetimezone(2024, 2, 29, 8, 5, 9, 15, 0)") == .Some(.InvalidRequest)
+    assert first_reason("#datetimezone(2024, 2, 29, 8, 5, 9, 5, -30)") == .Some(.InvalidRequest)
+    assert first_reason("#datetimezone(2024, 2, 29, 8, 5, 9, 14, 1)") == .Some(.InvalidRequest)
 }
 
 test "m query lowers Value arithmetic and Text builtins with strict bounds" {
@@ -261,4 +304,681 @@ test "m query bounds nested Text.PositionOf expansion under OutputBudget" {
         nested = "Text.PositionOf($nested, \"a\")"
     }
     assert first_reason(nested) == .Some(.LimitOutputNodes)
+}
+
+priv fn first_query_reason(text: str, schemas: [TableColumns]) -> Option<bloodglot.ir.ReasonCode> {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: QueryResult = compile_query(text, Options.default(), schemas, mut store)
+    if out.status != .FailedClosed || out.diagnostics.is_empty() { return .None }
+    .Some(out.diagnostics[0].code)
+}
+
+test "m query decodes string escapes, hex literals, and rejects invalid escapes" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let s1: Result = compile("\"a#(lf)b#(cr)c#(tab)d#(#)e#(cr,lf)f\"", Options.default(), mut store)
+    assert s1.status == .Compiled
+    let .Some(r1) = s1.expr else { assert false }
+    let .Some(.StringLit { text: t1, .. }) = store.expr_at(r1) else { assert false }
+    assert store.interner.resolve(t1) == .Some("a\nb\rc\td#e\r\nf")
+
+    let s2: Result = compile("\"#(00A0)#(00000041)#(0001F600)\"", Options.default(), mut store)
+    assert s2.status == .Compiled
+    let .Some(r2) = s2.expr else { assert false }
+    let .Some(.StringLit { text: t2, .. }) = store.expr_at(r2) else { assert false }
+    assert store.interner.resolve(t2) == .Some("\u{00A0}A\u{1F600}")
+
+    let hex_out: Result = compile("0x1F + 0X10", Options.default(), mut store)
+    assert hex_out.status == .Compiled
+    let .Some(hr) = hex_out.expr else { assert false }
+    let .Some(.Binary { op: .Add, left: hl, right: hrhs }) = store.expr_at(hr) else { assert false }
+    assert store.expr_at(hl) == .Some(.IntLit { value: 31 })
+    assert store.expr_at(hrhs) == .Some(.IntLit { value: 16 })
+
+    for bad in ["\"#(D800)\"", "\"#(00110000)\"", "\"#(bad)\"", "\"#(123)\"", "\"#()\"", "\"#(cr,)\"", "\"#(lf\""] {
+        assert first_reason(bad) == .Some(.LexInvalidChar)
+    }
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query handles section documents, ?? coalesce, types, as/is, and Value.ReplaceType" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let sec_ok: Result = compile("[Version = \"1.0.0\"] section Demo; helper = 10; shared Main = helper + 5;", Options.default(), mut store)
+    assert sec_ok.status == .Compiled
+    assert first_reason("section Empty;") == .Some(.UnsupportedConstruct)
+    assert first_reason("section Multi; shared A = 1; shared B = 2;") == .Some(.UnsupportedConstruct)
+    assert first_reason("[DataSource.Kind = \"Demo\"] section Conn; shared Entry = 1;") == .Some(.UnsupportedConstruct)
+    assert first_reason("section Conn; [Publish = \"Demo\"] shared Entry = 1;") == .Some(.UnsupportedConstruct)
+
+    let coal: Result = compile("[a] ?? [b] ?? 0", Options.default(), mut store)
+    assert coal.status == .Compiled
+    let .Some(cr) = coal.expr else { assert false }
+    assert store.expr_at(cr) is .Some(.Coalesce { .. })
+
+    let rep: Result = compile("Value.ReplaceType([a], type nullable Int64.Type)", Options.default(), mut store)
+    assert rep.status == .Compiled
+    let .Some(rr) = rep.expr else { assert false }
+    assert store.expr_at(rr) is .Some(.Ident { .. })
+
+    assert compile("null as nullable text", Options.default(), mut store).status == .Compiled
+    assert compile("[a] as any", Options.default(), mut store).status == .Compiled
+    assert first_reason("1 as text") == .Some(.UnsupportedConstruct)
+    assert first_reason("[a] as number") == .Some(.UnsupportedConstruct)
+
+    let is_null_out: Result = compile("[a] is null", Options.default(), mut store)
+    assert is_null_out.status == .Compiled
+    let .Some(inr) = is_null_out.expr else { assert false }
+    assert store.expr_at(inr) is .Some(.IsNull { negated: false, .. })
+    assert first_reason("[a] is text") == .Some(.UnsupportedConstruct)
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query supports records, lists, ranges, List.Contains null semantics, and inline lambdas" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let rec_idx: Result = compile("[a = 1, #\"b c\" = 42][#\"b c\"]", Options.default(), mut store)
+    assert rec_idx.status == .Compiled
+    let .Some(rr1) = rec_idx.expr else { assert false }
+    assert store.expr_at(rr1) == .Some(.IntLit { value: 42 })
+
+    let rec_fn: Result = compile("Record.Field([a = 7], \"a\")", Options.default(), mut store)
+    assert rec_fn.status == .Compiled
+    let .Some(rr2) = rec_fn.expr else { assert false }
+    assert store.expr_at(rr2) == .Some(.IntLit { value: 7 })
+
+    let rec_opt: Result = compile("[a = 1][missing]?", Options.default(), mut store)
+    assert rec_opt.status == .Compiled
+    let .Some(rr3) = rec_opt.expr else { assert false }
+    assert store.expr_at(rr3) == .Some(.NullLit)
+
+    assert first_reason("[a = 1][missing]") == .Some(.NameUnresolved)
+    assert first_reason("[Col]?") == .Some(.UnsupportedConstruct)
+    assert first_reason("row[Col]?") == .Some(.UnsupportedConstruct)
+    assert compile("@[Col] + 1", Options.default(), mut store).status == .Compiled
+    assert compile("each _[Col] > 0", Options.default(), mut store).status == .Compiled
+
+    let rng: Result = compile("{10..15}{2}", Options.default(), mut store)
+    assert rng.status == .Compiled
+    let .Some(r_rng) = rng.expr else { assert false }
+    assert store.expr_at(r_rng) == .Some(.IntLit { value: 12 })
+
+    let opt_idx: Result = compile("{10, 20}{5}?", Options.default(), mut store)
+    assert opt_idx.status == .Compiled
+    let .Some(r_oi) = opt_idx.expr else { assert false }
+    assert store.expr_at(r_oi) == .Some(.NullLit)
+
+    assert first_reason("{10, 20}{5}") == .Some(.InvalidRequest)
+    assert first_reason("{1..300}{0}") == .Some(.UnsupportedConstruct)
+    assert first_reason("{[a]..10}{0}") == .Some(.UnsupportedConstruct)
+
+    assert compile("List.Count({1, 2, 3})", Options.default(), mut store).status == .Compiled
+    assert compile("List.IsEmpty({})", Options.default(), mut store).status == .Compiled
+    assert compile("List.First({9, 8})", Options.default(), mut store).status == .Compiled
+    assert compile("List.Last({9, 8})", Options.default(), mut store).status == .Compiled
+    assert compile("List.Min({3, null, 1})", Options.default(), mut store).status == .Compiled
+    assert compile("List.Max({[a], [b]})", Options.default(), mut store).status == .Compiled
+    assert compile("List.Sum({1, null, 2})", Options.default(), mut store).status == .Compiled
+    assert compile("List.Average({[a], [b]})", Options.default(), mut store).status == .Compiled
+
+    let lc1: Result = compile("List.Contains({1, 2}, [a])", Options.default(), mut store)
+    assert lc1.status == .Compiled
+    let .Some(lcr1) = lc1.expr else { assert false }
+    assert store.expr_at(lcr1) is .Some(.Coalesce { .. })
+
+    let lc2: Result = compile("List.Contains({1, null}, [a])", Options.default(), mut store)
+    assert lc2.status == .Compiled
+    let .Some(lcr2) = lc2.expr else { assert false }
+    assert store.expr_at(lcr2) is .Some(.Case { .. })
+
+    let lc3: Result = compile("List.Contains({[a], [b]}, [c])", Options.default(), mut store)
+    assert lc3.status == .Compiled
+
+    let lam1: Result = compile("let f = (x as nullable number, optional y as number) as number => (x ?? 0) + (y ?? 10) in f(5)", Options.default(), mut store)
+    assert lam1.status == .Compiled
+    let lam2: Result = compile("((x) => x * 2)(5)", Options.default(), mut store)
+    assert lam2.status == .Compiled
+
+    assert first_reason("let f = (x) => f(x) in f(1)") == .Some(.DependencyCycle)
+
+    let blowup_lam: str = "let f0 = (x) => x + x, f1 = (x) => f0(f0(x)), f2 = (x) => f1(f1(x)), f3 = (x) => f2(f2(x)), f4 = (x) => f3(f3(x)), f5 = (x) => f4(f4(x)), f6 = (x) => f5(f5(x)), f7 = (x) => f6(f6(x)), f8 = (x) => f7(f7(x)) in f8([a])"
+    assert first_reason(blowup_lam) == .Some(.LimitOutputNodes)
+
+    let blowup_lc: str = "let x0 = [a]"
+    for idx in 1..15 {
+        let prev: u64 = idx - 1
+        blowup_lc.push(", x$idx = List.Contains({1, null}, x$prev)")
+    }
+    blowup_lc.push(" in x14")
+    assert first_reason(blowup_lc) == .Some(.LimitOutputNodes)
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query compile_query folds #table, Table.FromRecords, db navigation, and external stages" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let t1: QueryResult = compile_query("#table({\"c1\", \"c2\"}, {{1, \"a\"}, {2, \"b\"}})", Options.default(), [], mut store)
+    assert t1.status == .Compiled
+    let .Some(r1) = t1.rel else { assert false }
+    let .Some(.RenameColumns { input: sub1, columns: cols1 }) = store.rel_at(r1) else { assert false }
+    assert cols1.len == 2
+    let .Some(.SubqueryScan { rel: vals1, .. }) = store.rel_at(sub1) else { assert false }
+    assert store.rel_at(vals1) is .Some(.Values { width: 2, .. })
+
+    let t2: QueryResult = compile_query("#table(type table [c1 = Int64.Type, c2 = text], {{1, \"a\"}})", Options.default(), [], mut store)
+    assert t2.status == .Compiled
+    assert first_query_reason("#table({\"c1\"}, {})", []) == .Some(.UnsupportedConstruct)
+
+    let t3: QueryResult = compile_query("Table.FromRecords({[a = 1, b = \"x\"], [b = \"y\", a = 2]})", Options.default(), [], mut store)
+    assert t3.status == .Compiled
+    assert first_query_reason("Table.FromRecords({[a = 1], [b = 2]})", []) == .Some(.InvalidRequest)
+
+    let schemas: Vec<TableColumns> = [
+        TableColumns { name: "dbo.Orders", columns: ["OrderId", "CustomerId", "Amount"] }
+        TableColumns { name: "PROD.PUBLIC.ORDERS", columns: ["ID", "TOTAL"] }
+    ]
+    let nav1: QueryResult = compile_query(
+        "let Source = Sql.Database(\"srv\", \"db\"), Orders = Source{[Schema=\"dbo\", Item=\"Orders\"]}[Data] in Orders",
+        Options.default(),
+        schemas,
+        mut store
+    )
+    assert nav1.status == .Compiled
+    let .Some(nr1) = nav1.rel else { assert false }
+    let .Some(.TableScan { spec_idx: ts1_idx }) = store.rel_at(nr1) else { assert false }
+    let .Some(ts1) = store.table_scan_at(ts1_idx) else { assert false }
+    assert store.interner.resolve(ts1.schema) == .Some("dbo")
+    assert store.interner.resolve(ts1.table) == .Some("Orders")
+
+    let nav2: QueryResult = compile_query(
+        "Snowflake.Databases(\"acct\", \"wh\"){[Name=\"PROD\"]}[Data]{[Name=\"PUBLIC\"]}[Data]{[Name=\"ORDERS\"]}[Data]",
+        Options.default(),
+        schemas,
+        mut store
+    )
+    assert nav2.status == .Compiled
+    let .Some(nr2) = nav2.rel else { assert false }
+    let .Some(.TableScan { spec_idx: ts2_idx }) = store.rel_at(nr2) else { assert false }
+    let .Some(ts2) = store.table_scan_at(ts2_idx) else { assert false }
+    assert store.interner.resolve(ts2.catalog) == .Some("PROD")
+    assert store.interner.resolve(ts2.schema) == .Some("PUBLIC")
+    assert store.interner.resolve(ts2.table) == .Some("ORDERS")
+
+    let staged: QueryResult = compile_query(
+        "let Raw = Csv.Document(File.Contents(\"sales.csv\")), Filtered = Table.SelectRows(Raw, each [Amount] > 0) in Filtered",
+        Options.default(),
+        [],
+        mut store
+    )
+    assert staged.status == .NeedsStage
+    assert !staged.stages.is_empty() && staged.stages[0] is .LookupJoin { .. }
+    assert !staged.diagnostics.is_empty() && staged.diagnostics[0].code == .NeedsLookup
+
+    let scalar_staged: Result = compile("Web.Contents(\"https://example.com/api\")", Options.default(), mut store)
+    assert scalar_staged.status == .NeedsStage
+    assert scalar_staged.stages.len() == 1
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query compile_query folds relational Table pipeline operators with exact M semantics" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let schemas: Vec<TableColumns> = [
+        TableColumns { name: "dbo.Orders", columns: ["OrderId", "CustomerId", "Amount", "Qty"] }
+        TableColumns { name: "dbo.Customers", columns: ["CustKey", "Region"] }
+    ]
+    let pipeline_q: str = "let\n  Source = Sql.Database(\"srv\", \"db\"),\n  Orders = Source{[Schema=\"dbo\", Item=\"Orders\"]}[Data],\n  Filtered = Table.SelectRows(Orders, each [Amount] > 10),\n  Added = Table.AddColumn(Filtered, \"Total\", (r) => r[Amount] * r[Qty], Int64.Type),\n  Typed = Table.TransformColumnTypes(Added, {{\"Amount\", type number}}),\n  Transformed = Table.TransformColumns(Typed, {{\"Qty\", each _ + 1}}),\n  Renamed = Table.RenameColumns(Transformed, {{\"OrderId\", \"Id\"}}),\n  Removed = Table.RemoveColumns(Renamed, {\"Qty\"}),\n  Selected = Table.SelectColumns(Removed, {\"Id\", \"CustomerId\", \"Total\"}),\n  Dedup = Table.Distinct(Selected),\n  Sorted = Table.Sort(Dedup, {{\"Total\", Order.Descending}, \"Id\"}),\n  Skipped = Table.Skip(Sorted, 5),\n  Top = Table.FirstN(Skipped, 20)\nin\n  Top"
+    let out: QueryResult = compile_query(pipeline_q, Options.default(), schemas, mut store)
+    assert out.status == .Compiled
+    let .Some(top_rel) = out.rel else { assert false }
+    let .Some(.Sort { keys: sort_keys, limit, offset, .. }) = store.rel_at(top_rel) else { assert false }
+    assert !limit.is_none() && !offset.is_none()
+    assert sort_keys.len == 2
+    let sk0: bloodglot.ir.SortKey = store.sort_keys[sort_keys.start.to_u64()]
+    let sk1: bloodglot.ir.SortKey = store.sort_keys[sort_keys.start.to_u64() + 1]
+    assert sk0.descending && sk0.null_order == .NullsLast
+    assert !sk1.descending && sk1.null_order == .NullsFirst
+
+    let grp_q: str = "let\n  T = #table({\"k\", \"v\"}, {{1, 10}, {1, 20}}),\n  G = Table.Group(T, {\"k\"}, {\n    {\"s\", each List.Sum([v]), type number},\n    {\"a\", each List.Average([v])},\n    {\"mn\", each List.Min([v])},\n    {\"mx\", each List.Max([v])},\n    {\"rc\", each Table.RowCount(_), Int64.Type},\n    {\"lc\", each List.Count([v])},\n    {\"nnc\", each List.NonNullCount([v])},\n    {\"dc\", each List.Count(List.Distinct([v]))},\n    {\"nndc\", each List.NonNullCount(List.Distinct([v]))}\n  })\nin G"
+    let grp_out: QueryResult = compile_query(grp_q, Options.default(), [], mut store)
+    assert grp_out.status == .Compiled
+    let .Some(gr) = grp_out.rel else { assert false }
+    let .Some(.Project { input: agg_in, items: g_items, .. }) = store.rel_at(gr) else { assert false }
+    assert g_items.len == 10
+    assert store.rel_at(agg_in) is .Some(.Aggregate { .. })
+
+    let dc_item: bloodglot.ir.ProjectItem = store.project_items[g_items.start.to_u64() + 8]
+    let .Some(.Binary { op: .Add, left: dc_left, right: dc_right }) = store.expr_at(dc_item.expr) else { assert false }
+    assert store.expr_at(dc_left) is .Some(.BuiltinCall { kind: .Count, distinct: true, .. })
+    let .Some(.Case { spec_idx: dc_case_idx }) = store.expr_at(dc_right) else { assert false }
+    let .Some(dc_case) = store.case_spec_at(dc_case_idx) else { assert false }
+    assert dc_case.branches.len == 1
+    let dc_when: bloodglot.ir.ExprId = store.case_branches[dc_case.branches.start.to_u64()].when_expr
+    assert store.expr_at(dc_when) is .Some(.Binary { op: .Gt, .. })
+
+    let nndc_item: bloodglot.ir.ProjectItem = store.project_items[g_items.start.to_u64() + 9]
+    assert store.expr_at(nndc_item.expr) is .Some(.BuiltinCall { kind: .Count, distinct: true, .. })
+
+    assert first_query_reason("let T = #table({\"k\", \"v\"}, {{1, 10}}) in Table.Group(T, {\"k\"}, {{\"s\", each List.Sum([missing])}})", []) == .Some(.NameUnresolved)
+    assert first_query_reason("let T = #table({\"k\", \"v\"}, {{1, 10}}) in Table.Group(T, {\"k\"}, {{\"s\", (g) => List.Sum(g[missing])}})", []) == .Some(.NameUnresolved)
+    assert compile_query("let Src = Sql.Database(\"srv\", \"db\"), T = Src{[Schema=\"dbo\", Item=\"Unknown\"]}[Data] in Table.Group(T, {\"k\"}, {{\"s\", each List.Sum([v])}})", Options.default(), [], mut store).status == .Compiled
+
+    assert first_query_reason("let T = #table({\"a\", \"b\"}, {{1, 2}}) in Table.TransformColumns(T, {{\"a\", each [b] + 1}})", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("let T = #table({\"a\", \"b\"}, {{1, 2}}) in Table.TransformColumns(T, {{\"a\", each _[b] + 1}})", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("let T = #table({\"a\", \"b\"}, {{1, 2}}) in Table.TransformColumns(T, {{\"a\", (x) => [b] + x}})", []) == .Some(.UnsupportedConstruct)
+    assert compile_query("let T = #table({\"a\", \"b\"}, {{1, 2}}) in Table.TransformColumns(T, {{\"a\", each _ + [k = 1][k]}})", Options.default(), [], mut store).status == .Compiled
+
+    let comb_q: str = "let T1 = #table({\"a\", \"b\"}, {{1, 2}}), T2 = #table({\"b\", \"a\"}, {{4, 3}}) in Table.Combine({T1, T2})"
+    let comb_out: QueryResult = compile_query(comb_q, Options.default(), [], mut store)
+    assert comb_out.status == .Compiled
+    let .Some(cr) = comb_out.rel else { assert false }
+    assert store.rel_at(cr) is .Some(.SetOp { op: .Union, all: true, .. })
+
+    let join_q: str = "let\n  Src = Sql.Database(\"srv\", \"db\"),\n  O = Src{[Schema=\"dbo\", Item=\"Orders\"]}[Data],\n  C = Src{[Schema=\"dbo\", Item=\"Customers\"]}[Data]\nin\n  Table.Join(O, {\"CustomerId\"}, C, {\"CustKey\"}, JoinKind.LeftOuter)"
+    let join_out: QueryResult = compile_query(join_q, Options.default(), schemas, mut store)
+    assert join_out.status == .Compiled
+    let .Some(jr) = join_out.rel else { assert false }
+    let .Some(.Join { spec_idx: j_idx }) = store.rel_at(jr) else { assert false }
+    let .Some(js) = store.join_spec_at(j_idx) else { assert false }
+    assert js.kind == .Left
+
+    let anti_q: str = "let T1 = #table({\"id\", \"x\"}, {{1, 10}}), T2 = #table({\"id\", \"y\"}, {{1, 20}}) in Table.Join(T1, {\"id\"}, T2, {\"id\"}, JoinKind.LeftAnti)"
+    assert compile_query(anti_q, Options.default(), [], mut store).status == .Compiled
+
+    assert first_query_reason("let T = #table({\"a\", \"b\"}, {{1, 2}}) in Table.Distinct(T, {\"a\"})", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("let Src = Sql.Database(\"srv\", \"db\"), T = Src{[Schema=\"dbo\", Item=\"Unknown\"]}[Data] in Table.RemoveColumns(T, {\"a\"})", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("let Src = Sql.Database(\"srv\", \"db\"), T = Src{[Schema=\"dbo\", Item=\"Unknown\"]}[Data] in Table.SelectColumns(T, {\"a\"}, MissingField.UseNull)", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("let Src = Sql.Database(\"srv\", \"db\"), T1 = Src{[Schema=\"dbo\", Item=\"U1\"]}[Data], T2 = Src{[Schema=\"dbo\", Item=\"U2\"]}[Data] in Table.Combine({T1, T2})", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("let T1 = #table({\"id\", \"x\"}, {{1, 10}}), T2 = #table({\"id\", \"y\"}, {{1, 20}}) in Table.Join(T1, {\"id\"}, T2, {\"id\"}, JoinKind.Inner)", []) == .Some(.NameAmbiguous)
+
+    let sec_q: QueryResult = compile_query("section Queries; shared ActiveOrders = let T = #table({\"id\", \"amt\"}, {{1, 50}}) in Table.SelectRows(T, each [amt] > 10);", Options.default(), [], mut store)
+    assert sec_q.status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query fails closed on an unbound name that is not a row column" {
+    let source: str = "let S = Sql.Database(\"s\", \"d\"), T = S{[Schema=\"dbo\", Item=\"Orders\"]}[Data], RangeStart = #date(2024, 1, 1) in "
+    let schemas: Vec<TableColumns> = [TableColumns { name: "dbo.Orders", columns: ["OrderDate", "Amount"] }]
+    for step in [
+        "Table.SelectRows(T, each [OrderDate] >= RangeStart and [OrderDate] < RangeEnd)",
+        "Table.SelectRows(T, each [OrderDate] < (RangeEnd))",
+        "Table.SelectRows(T, (row) => row[OrderDate] < RangeEnd)",
+        "Table.SelectRows(T, each [Amount] > Limits[Low])",
+        "Table.SelectRows(T, each IsActive)",
+        "Table.AddColumn(T, \"x\", each [Amount] * Number.PI)",
+        "Table.AddColumn(T, \"x\", each let rate = Rate in [Amount] * rate)",
+        "Table.TransformColumns(T, {{\"Amount\", each _ * Rate}})",
+        "Table.ReplaceValue(T, 0, Fallback, Replacer.ReplaceValue, {\"Amount\"})",
+        "#table({\"a\"}, {{Rate}})",
+    ] {
+        assert first_query_reason("$source$step", schemas) == .Some(.NameUnresolved)
+    }
+    for fragment in ["each [a] > Threshold", "each Threshold", "each (Threshold)", "each [a] > Limits[Low]", "let t = Threshold in each [a] > t"] {
+        assert first_reason(fragment) == .Some(.NameUnresolved)
+    }
+    assert first_reason("each Text.Contains([a], \"x\", Comparer.OrdinalIgnoreCase)") == .Some(.FunctionUnsupported)
+    assert first_query_reason("${source}Table.SelectRows(T, each Text.Contains([Amount], \"x\", Comparer.OrdinalIgnoreCase))", schemas) == .Some(.FunctionUnsupported)
+
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    for step in [
+        "Table.SelectRows(T, each [OrderDate] >= RangeStart)",
+        "Table.AddColumn(T, \"x\", each Number.Round([Amount], 1, RoundingMode.AwayFromZero))",
+        "Table.Sort(T, {{\"Amount\", (Order.Descending)}})",
+    ] {
+        assert compile_query("$source$step", Options.default(), schemas, mut store).status == .Compiled
+    }
+    assert compile("[a] > Threshold", Options.default(), mut store).status == .Compiled
+    assert compile_query("Csv.Document(File.Contents(Root & \"/a.csv\"))", Options.default(), [], mut store).status == .NeedsStage
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query projects Table.FromRecords onto its columns argument" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    for columns_arg in ["{\"b\", \"a\"}", "type table [b = text, a = number]"] {
+        let out: QueryResult = compile_query("Table.FromRecords({[a = 1, b = \"x\", c = 3], [c = 4, b = \"y\", a = 2]}, $columns_arg)", Options.default(), [], mut store)
+        assert out.status == .Compiled
+        let .Some(root) = out.rel else { assert false }
+        let .Some(.RenameColumns { input, columns }) = store.rel_at(root) else { assert false }
+        assert columns.len == 2
+        assert ident_expr_name(store, store.expr_lists[columns.start.to_u64()]) == .Some("b")
+        assert ident_expr_name(store, store.expr_lists[columns.start.to_u64() + 1]) == .Some("a")
+        let .Some(.SubqueryScan { rel, .. }) = store.rel_at(input) else { assert false }
+        let .Some(.Values { rows, width: 2 }) = store.rel_at(rel) else { assert false }
+        assert store.expr_at(store.expr_lists[rows.start.to_u64() + 1]) == .Some(.IntLit { value: 1 })
+        assert store.expr_at(store.expr_lists[rows.start.to_u64() + 3]) == .Some(.IntLit { value: 2 })
+    }
+    assert compile_query("Table.FromRecords({[a = 1, b = 2]}, null)", Options.default(), [], mut store).status == .Compiled
+    assert first_query_reason("Table.FromRecords({[a = 1, b = 2]}, {\"a\", \"z\"})", []) == .Some(.InvalidRequest)
+    assert first_query_reason("Table.FromRecords({[a = 1], [b = 2]}, {\"a\"})", []) == .Some(.InvalidRequest)
+    assert first_query_reason("Table.FromRecords({[a = 1]}, {\"a\", \"a\"})", []) == .Some(.NameAmbiguous)
+    assert first_query_reason("Table.FromRecords({[a = 1]}, type number)", []) == .Some(.UnsupportedConstruct)
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query resolves record field names inside sibling fields" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    for text in [
+        "[a = 1, b = a + 1][b]",
+        "[b = a + 1, a = 1][b]",
+        "let a = 9 in [a = 1, b = a + 1][b]",
+        "let a = 1 in [c = 0, b = a + 1][b]",
+        "[a = 1, r = [b = a + 1]][r][b]",
+        "[a = 1, f = (x) => a + x][f](1)",
+    ] {
+        let out: Result = compile(text, Options.default(), mut store)
+        assert out.status == .Compiled
+        let .Some(root) = out.expr else { assert false }
+        let .Some(.Binary { op: .Add, left, right }) = store.expr_at(root) else { assert false }
+        assert store.expr_at(left) == .Some(.IntLit { value: 1 })
+        assert store.expr_at(right) == .Some(.IntLit { value: 1 })
+    }
+
+    for text in ["let a = 7 in [a = a][a]", "((a) => [a = a][a])(7)", "let a = 7 in let a = a in a"] {
+        let out: Result = compile(text, Options.default(), mut store)
+        let .Some(root) = out.expr else { assert false }
+        assert store.expr_at(root) == .Some(.IntLit { value: 7 })
+    }
+    assert first_reason("[a = b, b = a][a]") == .Some(.DependencyCycle)
+    assert first_reason("let a = 7 in [a = @a][a]") == .Some(.DependencyCycle)
+    assert first_reason("[a = 1 2][a]") == .Some(.ParseIncomplete)
+    assert first_reason("[a = , b = 1][b]") == .Some(.ParseUnexpectedToken)
+
+    let nested: str = "1"
+    for _ in 0..300 { nested = "[a = $nested]" }
+    assert first_reason(nested) == .Some(.LimitDepth)
+
+    let doubling: str = "[a0 = [x]"
+    for idx in 1..40 {
+        let prev: u64 = idx - 1
+        doubling.push(", a$idx = a$prev & a$prev")
+    }
+    doubling.push("][a39]")
+    assert first_reason(doubling) == .Some(.LimitOutputNodes)
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query converts Currency.Type half to even and rejects Decimal.Type" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: QueryResult = compile_query("Table.TransformColumnTypes(#table({\"a\"}, {{1.5}}), {{\"a\", Currency.Type}})", Options.default(), [], mut store)
+    let .Some(root) = out.rel else { assert false }
+    let .Some(.Project { items, .. }) = store.rel_at(root) else { assert false }
+    let .Some(.Cast { expr, target_type, .. }) = store.expr_at(store.project_items[items.start.to_u64()].expr) else { assert false }
+    assert store.type_at(target_type) == .Some(.Decimal { precision: 19, scale: 4 })
+    assert store.expr_at(expr) is .Some(.VendorCall { .. })
+
+    assert first_query_reason("Table.TransformColumnTypes(#table({\"a\"}, {{1.23456}}), {{\"a\", Decimal.Type}})", []) == .Some(.TypeUnsupported)
+    assert first_reason("Decimal.From([a])") == .Some(.TypeUnsupported)
+    assert compile_query("Table.AddColumn(#table({\"a\"}, {{1.23456}}), \"b\", each [a], Decimal.Type)", Options.default(), [], mut store).status == .Compiled
+}
+
+test "m query keeps the connector database in the table identity" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    for connector in ["Sql.Database", "PostgreSQL.Database", "AmazonRedshift.Database"] {
+        for navigation in ["{[Schema=\"dbo\", Item=\"Orders\"]}[Data]", "{[Name=\"dbo\"]}[Data]{[Name=\"Orders\"]}[Data]"] {
+            let out: QueryResult = compile_query("let d = \"TenantA\" in $connector(\"srv\", d)$navigation", Options.default(), [], mut store)
+            let .Some(root) = out.rel else { assert false }
+            let .Some(.TableScan { spec_idx }) = store.rel_at(root) else { assert false }
+            let .Some(scan) = store.table_scan_at(spec_idx) else { assert false }
+            assert store.interner.resolve(scan.catalog) == .Some("TenantA")
+            assert store.interner.resolve(scan.schema) == .Some("dbo")
+            assert store.interner.resolve(scan.table) == .Some("Orders")
+        }
+    }
+
+    for navigation in ["{[Schema=\"shop\", Item=\"Orders\"]}[Data]", "{[Name=\"Orders\"]}[Data]"] {
+        let out: QueryResult = compile_query("MySQL.Database(\"srv\", \"shop\")$navigation", Options.default(), [], mut store)
+        let .Some(root) = out.rel else { assert false }
+        let .Some(.TableScan { spec_idx }) = store.rel_at(root) else { assert false }
+        let .Some(scan) = store.table_scan_at(spec_idx) else { assert false }
+        assert scan.catalog.is_none()
+        assert store.interner.resolve(scan.schema) == .Some("shop")
+    }
+
+    assert first_query_reason("MySQL.Database(\"srv\", \"shop\"){[Schema=\"other\", Item=\"Orders\"]}[Data]", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("Sql.Database(\"srv\", \"db\"){[Name=\"Orders\"]}[Data]", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("Sql.Database(\"srv\", \"db\"){[Name=\"x\"]}[Data]{[Schema=\"dbo\", Item=\"Orders\"]}[Data]", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("Sql.Database(\"srv\", \"d\" & [x]){[Schema=\"dbo\", Item=\"Orders\"]}[Data]", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("Sql.Database(Server, Database){[Schema=\"dbo\", Item=\"Orders\"]}[Data]", []) == .Some(.NameUnresolved)
+    assert compile_query("Value.NativeQuery(Sql.Database(Server, Database), \"SELECT 1\")", Options.default(), [], mut store).status == .NeedsStage
+}
+
+test "m query rejects output columns whose names differ only by case" {
+    let source: str = "let T = #table({\"Amount\", \"b\"}, {{1, 2}}) in "
+    for step in [
+        "Table.SelectColumns(Table.AddColumn(T, \"amount\", each [Amount] * 2), {\"amount\"})",
+        "Table.DuplicateColumn(T, \"Amount\", \"AMOUNT\")",
+        "Table.RenameColumns(T, {{\"b\", \"amount\"}})",
+        "Table.Group(T, {\"Amount\"}, {{\"amount\", each List.Sum([b])}})",
+        "Table.Join(T, {\"b\"}, #table({\"amount\", \"c\"}, {{1, 2}}), {\"c\"}, JoinKind.Inner)",
+        "#table({\"x\", \"X\"}, {{1, 2}})",
+        "Table.FromRows({{1, 2}}, {\"x\", \"X\"})",
+        "Table.FromRecords({[x = 1, X = 2]})",
+    ] {
+        assert first_query_reason("$source$step", []) == .Some(.NameAmbiguous)
+    }
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let renamed: str = "Table.RenameColumns(T, {{\"Amount\", \"amount\"}})"
+    assert compile_query("$source$renamed", Options.default(), [], mut store).status == .Compiled
+}
+
+test "m query bounds a static range list to 256 elements" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    for bounds in ["1..256", "0..255", "-255..0", "-100..155"] {
+        assert compile("{$bounds}{255}", Options.default(), mut store).status == .Compiled
+    }
+    for bounds in ["0..256", "-256..0", "-100..156", "-9223372036854775807..9223372036854775807"] {
+        assert first_reason("{$bounds}{0}") == .Some(.UnsupportedConstruct)
+    }
+}
+
+test "m query checks the syntax of a lambda or section member that nothing evaluates" {
+    for text in [
+        "let f = (x) => 1 2 3 in 5",
+        "let f = each 1 2 3 in 5",
+        "section S; junk = 1 2 3; shared A = 1;",
+    ] {
+        assert first_reason(text) == .Some(.ParseIncomplete)
+    }
+    for text in [
+        "let f = (x) => ((y) => 1 2)(x) in 5",
+        "let f = (x) => x + in 5",
+        "let f = (x) => if x then 1 in 5",
+        "let f = (x) => [a = 1, 2] in 5",
+        "let f = (x) => {1, 2 in 5",
+        "let f = (x) => let y = 1 in 5",
+        "let f = each _[a = 1] in 5",
+        "let f = (x) => x as in 5",
+        "section S; junk = then; shared A = 1;",
+        "[a = 1 2] section S; shared A = 1;",
+        "section S; [Description 5] shared A = 1;",
+    ] {
+        assert first_reason(text) == .Some(.ParseUnexpectedToken)
+    }
+    assert first_query_reason("let f = (t) => Table.FirstN(t 1), T = #table({\"a\"}, {{1}}) in T", []) == .Some(.ParseUnexpectedToken)
+    assert first_query_reason("let f = (t) => 1 2, T = Csv.Document(File.Contents(\"/a.csv\")) in T", []) == .Some(.ParseIncomplete)
+
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    for body in [
+        "try Number.From(x) otherwise error \"bad\"",
+        "try x catch (e) => e[Message]",
+        "let y = -x, #\"z z\" = not (y > 1 and x <> 2) in if #\"z z\" then [a = y, B c = 2][[a], [B c]]? else {1..3, 7, x..9}{0}?",
+        "(optional a as nullable number, b) as text => @f(a){[Name = \"n\"]}[Data] & Section1!Member ?? #date(2024, 1, 1)",
+        "x is nullable number or type table [a = number, optional b = nullable text] = x meta [k = 1]",
+        "type function (a as number, optional b as {text}) as [c = date, ...]",
+        "Table.AddColumn(x, \"n\", each [a] * _[b] - 1, type (Int64.Type))",
+        "...",
+    ] {
+        assert compile("let f = (x) => $body in 5", Options.default(), mut store).status == .Compiled
+        assert compile("section S; [Description = \"d\"] f = $body; shared A = 5;", Options.default(), mut store).status == .Compiled
+    }
+
+    let nested: str = "1"
+    for _ in 0..300 { nested = "($nested)" }
+    assert first_reason("let f = (x) => $nested in 5") == .Some(.LimitDepth)
+}
+
+test "m query carries the sort order through steps to a row limit" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let source: str = "let T = #table({\"id\", \"v\", \"w\"}, {{1, 10, 5}, {2, 20, 6}}), S = Table.Sort(T, {{\"v\", Order.Descending}, \"id\"}) in "
+    for step in [
+        "Table.FirstN(Table.SelectRows(S, each [w] > 1), 1)",
+        "Table.Skip(Table.SelectRows(S, each [w] > 1), 1)",
+        "Table.FirstN(Table.AddColumn(S, \"x\", each [w] + 1), 1)",
+        "Table.FirstN(Table.SelectColumns(S, {\"id\", \"v\"}), 1)",
+        "Table.FirstN(Table.RemoveColumns(S, {\"w\"}), 1)",
+        "Table.FirstN(Table.DuplicateColumn(S, \"v\", \"v2\"), 1)",
+        "Table.FirstN(Table.ReorderColumns(S, {\"w\", \"v\", \"id\"}), 1)",
+        "Table.FirstN(Table.RenameColumns(S, {{\"v\", \"id\"}, {\"id\", \"v\"}}), 1)",
+        "Table.FirstN(Table.ReplaceValue(S, 5, 0, Replacer.ReplaceValue, {\"w\"}), 1)",
+        "Table.FirstN(Table.TransformColumnTypes(S, {{\"w\", type number}}), 1)",
+        "Table.FirstN(Table.TransformColumns(S, {{\"w\", each _ + 1}}), 1)",
+        "Table.FirstN(Table.Distinct(S), 1)",
+        "Table.FirstN(Table.Group(S, {\"id\", \"v\"}, {{\"n\", each Table.RowCount(_)}}), 1)",
+        "Table.Skip(Table.FirstN(S, 2), 1)",
+        "Table.FirstN(Table.FirstN(S, 2), 1)",
+        "Table.FirstN(Table.Skip(Table.SelectRows(S, each [w] > 1), 1), 1)",
+    ] {
+        let out: QueryResult = compile_query("$source$step", Options.default(), [], mut store)
+        assert out.status == .Compiled
+        let .Some(root) = out.rel else { assert false }
+        let .Some(.Sort { keys, .. }) = store.rel_at(root) else { assert false }
+        assert keys.len == 2
+        let first: bloodglot.ir.SortKey = store.sort_keys[keys.start.to_u64()]
+        let second: bloodglot.ir.SortKey = store.sort_keys[keys.start.to_u64() + 1]
+        assert first.descending && first.null_order == .NullsLast
+        assert !second.descending && second.null_order == .NullsFirst
+        let first_column: str = if step.contains("RenameColumns") { "id" } else { "v" }
+        assert ident_expr_name(store, first.expr) == .Some(first_column)
+    }
+    for step in [
+        "Table.FirstN(Table.SelectColumns(S, {\"id\"}), 1)",
+        "Table.FirstN(Table.RemoveColumns(S, {\"v\"}), 1)",
+        "Table.Skip(Table.TransformColumns(S, {{\"v\", each 0 - _}}), 1)",
+        "Table.FirstN(Table.TransformColumnTypes(S, {{\"v\", type text}}), 1)",
+        "Table.FirstN(Table.ReplaceValue(S, 10, 99, Replacer.ReplaceValue, {\"v\"}), 1)",
+        "Table.FirstN(Table.Group(S, {\"id\"}, {{\"n\", each Table.RowCount(_)}}), 1)",
+        "Table.FirstN(Table.Combine({S, S}), 1)",
+        "Table.FirstN(Table.Join(S, {\"id\"}, #table({\"k\"}, {{1}}), {\"k\"}), 1)",
+    ] {
+        assert first_query_reason("$source$step", []) == .Some(.NeedsRowOrder)
+    }
+    assert compile_query("${source}Table.Combine({S, S})", Options.default(), [], mut store).status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query supports UTF-8 NBSP, meta operator, Table.FromRows, List.Dates, and new Table/Text/Date builtins" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+
+    let nbsp_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    nbsp_buf.push_str("let")
+    nbsp_buf.push_byte(0xC2)
+    nbsp_buf.push_byte(0xA0)
+    nbsp_buf.push_str("x = 10,")
+    nbsp_buf.push_byte(0xC2)
+    nbsp_buf.push_byte(0xA0)
+    nbsp_buf.push_str("y = 32 in x + y")
+    let nbsp_out: Result = compile(nbsp_buf, Options.default(), mut store)
+    assert nbsp_out.status == .Compiled
+    assert nbsp_out.lex_steps <= nbsp_buf.len() + 2
+
+    let param_meta: Result = compile("\"PRD\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]", Options.default(), mut store)
+    assert param_meta.status == .Compiled
+    let .Some(pm_root) = param_meta.expr else { assert false }
+    let .Some(.StringLit { text: pm_sym, .. }) = store.expr_at(pm_root) else { assert false }
+    assert store.interner.resolve(pm_sym) == .Some("PRD")
+    assert first_query_reason("\"PRD\" meta [IsParameterQuery=true, Type=\"Text\"]", []) == .Some(.UnsupportedConstruct)
+    assert first_reason("\"PRD\" meta 123") == .Some(.UnsupportedConstruct)
+
+    let from_rows_static: QueryResult = compile_query(
+        "Table.FromRows({{\"Seattle\", \"WA\"}, {\"Austin\", \"TX\"}}, let _t = ((type nullable text) meta [Serialized.Text = true]) in type table [City = _t, State = _t])",
+        Options.default(),
+        [],
+        mut store
+    )
+    assert from_rows_static.status == .Compiled
+    let .Some(frs_rel) = from_rows_static.rel else { assert false }
+    assert store.rel_at(frs_rel) is .Some(.SetOp { op: .Union, all: true, .. })
+
+    let from_rows_staged: QueryResult = compile_query(
+        "let Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText(\"i44FAA==\", BinaryEncoding.Base64), Compression.Deflate)), let _t = ((type nullable text) meta [Serialized.Text = true]) in type table [Col1 = _t]) in Table.TransformColumnTypes(Source, {{\"Col1\", type text}})",
+        Options.default(),
+        [],
+        mut store
+    )
+    assert from_rows_staged.status == .NeedsStage
+    assert from_rows_staged.stages.len() == 3
+    assert first_query_reason(
+        "Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText(\"i44FAA==\", BinaryEncoding.Base64), Compression.Deflate)), 999)",
+        []
+    ) == .Some(.InvalidRequest)
+
+    let native_q: QueryResult = compile_query(
+        "Value.NativeQuery(Sql.Database(\"srv\", \"db\"), \"SELECT 1 AS id\")",
+        Options.default(),
+        [],
+        mut store
+    )
+    assert native_q.status == .NeedsStage
+    assert native_q.stages.len() == 1
+
+    let unnav_root: QueryResult = compile_query("Sql.Database(\"srv\", \"db\")", Options.default(), [], mut store)
+    assert unnav_root.status == .NeedsStage
+    let unnav_filt: QueryResult = compile_query(
+        "let Source = Sql.Database(\"srv\", \"db\"), Tables = Table.SelectRows(Source, each [Kind] = \"Table\") in Tables{0}[Data]",
+        Options.default(),
+        [],
+        mut store
+    )
+    assert unnav_filt.status == .NeedsStage
+
+    for ext_expr in [
+        "Dynamics365BusinessCentral.ApiContentsWithOptions(null, null, null, null)",
+        "AzureDataExplorer.Contents(\"https://kusto.windows.net\", \"db\")",
+        "SharePoint.Contents(\"https://contoso.sharepoint.com\")",
+        "Folder.Files(\"/data\")",
+    ] {
+        let ext_res: QueryResult = compile_query(ext_expr, Options.default(), [], mut store)
+        assert ext_res.status == .NeedsStage
+    }
+
+    let cal_q: QueryResult = compile_query(
+        "let Dates = List.Dates(#date(2024, 2, 28), Duration.Days(#duration(3, 0, 0, 0)), #duration(1, 0, 0, 0)) in Table.FromList(Dates, Splitter.SplitByNothing(), {\"Date\"})",
+        Options.default(),
+        [],
+        mut store
+    )
+    assert cal_q.status == .Compiled
+    assert first_query_reason(
+        "let Dates = List.Dates(#date(2020, 1, 1), 500, #duration(1, 0, 0, 0)) in Table.FromList(Dates, Splitter.SplitByNothing())",
+        []
+    ) == .Some(.LimitOutputNodes)
+
+    let table_ops_q: str = "let\n  T0 = Table.FromRows({{\"a-1\", 10}, {\"b-2\", 0}}, type table [code = type text, qty = Int64.Type]),\n  T1 = Table.DuplicateColumn(T0, \"code\", \"code_copy\", type text),\n  T2 = Table.ReplaceValue(T1, 0, null, Replacer.ReplaceValue, {\"qty\"}),\n  T3 = Table.ReplaceValue(T2, \"-\", \"_\", Replacer.ReplaceText, {\"code_copy\"}),\n  T4 = Table.AddColumn(T3, \"prefix\", each Text.BeforeDelimiter(Record.Field(_, \"code\"), \"-\")),\n  T5 = Table.ReorderColumns(T4, {\"prefix\", \"code\", \"code_copy\", \"qty\"})\nin T5"
+    let table_ops_out: QueryResult = compile_query(table_ops_q, Options.default(), [], mut store)
+    assert table_ops_out.status == .Compiled
+    assert first_query_reason("let T = Table.FromRows({{1, 2}}, {\"a\", \"b\"}) in Table.ReorderColumns(T, {\"a\"})", []) == .Some(.UnsupportedConstruct)
+    assert first_query_reason("let T = Table.FromRows({{1, 2}}, {\"a\", \"b\"}) in Table.ReorderColumns(T, {\"a\", \"a\"})", []) == .Some(.NameAmbiguous)
+    assert first_query_reason("let T = Table.FromRows({{1, 2}}, {\"a\", \"b\"}) in Table.DuplicateColumn(T, \"missing\", \"c\")", []) == .Some(.NameUnresolved)
+    assert first_query_reason("let T = Table.FromRows({{1, 2}}, {\"a\", \"b\"}) in Table.DuplicateColumn(T, \"a\", \"b\")", []) == .Some(.NameAmbiguous)
+
+    for scalar_ok in [
+        "Int32.From([a], \"en-US\")",
+        "Int64.From([a], null)",
+        "Double.From([a], \"\")",
+        "Logical.From([a], \"en-us\")",
+        "Date.Year([d])",
+        "Date.QuarterOfYear([d])",
+        "Date.Month([d])",
+        "Date.Day([d])",
+        "Date.DayOfYear([d])",
+        "Date.AddDays(#date(2024, 2, 28), 2)",
+        "Date.AddDays([d], 7)",
+        "Text.Repeat([s], 3)",
+        "Text.BeforeDelimiter([s], \"-\")",
+        "Text.AfterDelimiter([s], \"-\")",
+        "each Record.Field(_, \"Order Date\")",
+    ] {
+        assert compile(scalar_ok, Options.default(), mut store).status == .Compiled
+    }
+    assert first_reason("Double.From([a], \"de-DE\")") == .Some(.UnsupportedConstruct)
+    assert first_reason("Text.From([a], \"en-US\")") == .Some(.UnsupportedConstruct)
+    assert first_reason("Text.Repeat([s], -1)") == .Some(.UnsupportedConstruct)
+    assert first_reason("Text.BeforeDelimiter([s], \"-\", 0)") == .Some(.FunctionUnsupported)
+    assert first_reason("Text.AfterDelimiter([s], \"-\", 0)") == .Some(.FunctionUnsupported)
+    assert bloodglot.ir.verify_ir(store).is_ok()
 }

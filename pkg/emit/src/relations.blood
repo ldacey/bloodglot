@@ -40,20 +40,25 @@ priv fn push_limit_offset_clause(
     }
 }
 
+/// Reports whether a relational node is a FROM-clause item rather than a standalone SELECT query.
+priv fn is_from_item_rel(store: bloodglot.ir.Store, id: bloodglot.ir.RelId) -> bool {
+    match store.rel_at(id) {
+        .Some(.TableScan { .. }) | .Some(.TableFunction { .. }) | .Some(.SubqueryScan { .. }) | .Some(.RenameColumns { .. }) | .Some(.Join { .. }) => true,
+        _ => false,
+    }
+}
+
 /// Pushes the FROM clause for a SELECT chain, wrapping non-table inputs as a derived table.
 priv fn push_from_clause(store: bloodglot.ir.Store, mut work: Vec<Work>, from_rel: bloodglot.ir.RelId) {
     if from_rel.is_none() { return }
-    match store.rel_at(from_rel) {
-        .Some(.EmptyScan) => {},
-        .Some(.TableScan { .. }) | .Some(.TableFunction { .. }) | .Some(.SubqueryScan { .. }) | .Some(.RenameColumns { .. }) | .Some(.Join { .. }) => {
-            work.push(.Rel { id: from_rel })
-            work.push(.Text { text: " FROM " })
-        },
-        _ => {
-            work.push(.Text { text: ") AS _sub" })
-            work.push(.Rel { id: from_rel })
-            work.push(.Text { text: " FROM (" })
-        },
+    if store.rel_at(from_rel) is .Some(.EmptyScan) { return }
+    if is_from_item_rel(store, from_rel) {
+        work.push(.Rel { id: from_rel })
+        work.push(.Text { text: " FROM " })
+    } else {
+        work.push(.Text { text: ") AS _sub" })
+        work.push(.Rel { id: from_rel })
+        work.push(.Text { text: " FROM (" })
     }
 }
 
@@ -241,6 +246,7 @@ priv fn push_standalone_sort(
     offset: bloodglot.ir.ExprId,
     spec: bloodglot.dialect.Spec,
 ) {
+    let from_item = is_from_item_rel(store, input)
     let wrap_inner = match store.rel_at(input) {
         .Some(.Sort { .. }) | .Some(.WithCte { .. }) => true,
         .Some(.SetOp { .. }) => spec.sort_limit_binds_to_set_arm,
@@ -253,9 +259,14 @@ priv fn push_standalone_sort(
             push_sort_keys(store, mut work, keys)
             work.push(.Text { text: " ORDER BY " })
         }
-        work.push(.Text { text: ") AS _u" })
-        work.push(.Rel { id: input })
-        work.push(.Text { text: ") * FROM (" })
+        if from_item {
+            work.push(.Rel { id: input })
+            work.push(.Text { text: ") * FROM " })
+        } else {
+            work.push(.Text { text: ") AS _u" })
+            work.push(.Rel { id: input })
+            work.push(.Text { text: ") * FROM (" })
+        }
         work.push(.Expr { id: limit, parent_prec: 0 })
         work.push(.Text { text: "SELECT TOP (" })
         return
@@ -265,7 +276,10 @@ priv fn push_standalone_sort(
         push_sort_keys(store, mut work, keys)
         work.push(.Text { text: " ORDER BY " })
     }
-    if wrap_inner {
+    if from_item {
+        work.push(.Rel { id: input })
+        work.push(.Text { text: "SELECT * FROM " })
+    } else if wrap_inner {
         work.push(.Text { text: ") AS _bg_s" })
         work.push(.Rel { id: input })
         work.push(.Text { text: "SELECT * FROM (" })
@@ -333,9 +347,9 @@ priv fn push_rel_item(
         },
         .Filter { input, predicate } => {
             work.push(.Expr { id: predicate, parent_prec: 0 })
-            work.push(.Text { text: ") AS _q WHERE " })
-            work.push(.Rel { id: input })
-            work.push(.Text { text: "SELECT * FROM (" })
+            work.push(.Text { text: " WHERE " })
+            push_from_clause(store, mut work, input)
+            work.push(.Text { text: "SELECT *" })
         },
         .SetOp { op, left, right, all } => {
             let kw = match op {

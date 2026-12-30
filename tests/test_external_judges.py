@@ -226,20 +226,29 @@ CORPUS_SWEEP_SECONDS = 25.0
 
 SHARED_SELF_NAMES = frozenset({"CAST", "COALESCE", "LOWER", "SUBSTRING", "UPPER"})
 SELF_NAMES_BY_DIALECT = {
-    "bigquery": frozenset({"DECIMAL", "STRPOS"}),
+    "bigquery": frozenset({"DECIMAL", "STRING", "STRPOS"}),
     "clickhouse": frozenset({"CURRENT_TIMESTAMP", "DATEADD", "DATEDIFF", "NULLABLE"}),
     "databricks": frozenset({"DATEADD", "DATE_ADD", "DATEDIFF", "LENGTH"}),
     "duckdb": frozenset(
-        {"DATE_DIFF", "DECIMAL", "JOIN", "LENGTH", "LTRIM", "RTRIM", "STRUCT"}
+        {
+            "DATE_DIFF",
+            "DECIMAL",
+            "JOIN",
+            "LENGTH",
+            "LTRIM",
+            "RTRIM",
+            "STRUCT",
+            "VARCHAR",
+        }
     ),
     "hive": frozenset({"INSTR"}),
     "mysql": frozenset({"TRUNCATE"}),
     "oracle": frozenset({"DECIMAL"}),
     "postgres": frozenset({"DECIMAL", "LENGTH", "LTRIM", "RTRIM"}),
     "redshift": frozenset({"CHAR", "DATEADD", "DATEDIFF", "LENGTH"}),
-    "snowflake": frozenset({"DECIMAL", "TIMESTAMP_TZ"}),
+    "snowflake": frozenset({"DECIMAL", "TIMESTAMP", "TIMESTAMP_TZ"}),
     "spark": frozenset({"DATEADD", "INSTR", "LENGTH"}),
-    "sqlite": frozenset({"FROM"}),
+    "sqlite": frozenset({"FROM", "VARCHAR"}),
     "trino": frozenset({"CHR", "LTRIM"}),
     "tsql": frozenset({"CHAR", "DECIMAL", "TRY_CAST"}),
 }
@@ -247,70 +256,75 @@ MIN_SQL_FILES_COMPILED_BY_SOURCE = {
     "analysis_services_tsql": 2,
     "bigquery_utils": 19,
     "clickhouse_examples/clickhouse": 26,
-    "clickhouse_examples/postgres": 1,
-    "datafusion_sqlparser": 115,
-    "duckdb_benchmarks": 161,
+    "clickhouse_examples/postgres": 2,
+    "datafusion_sqlparser": 137,
+    "duckdb_benchmarks": 164,
+    "ibis_schemas/duckdb": 1,
+    "ibis_schemas/snowflake": 1,
     "redshift_utils": 37,
     "snowflake_quickstarts": 1,
     "spark_sql_tests": 2,
-    "sqlfluff/ansi": 101,
-    "sqlfluff/bigquery": 32,
+    "sqlc/mysql": 1,
+    "sqlc/postgres": 1,
+    "sqlc/sqlite": 1,
+    "sqlfluff/ansi": 111,
+    "sqlfluff/bigquery": 34,
     "sqlfluff/clickhouse": 9,
     "sqlfluff/databricks": 8,
     "sqlfluff/db2": 6,
-    "sqlfluff/duckdb": 13,
+    "sqlfluff/duckdb": 14,
     "sqlfluff/hive": 7,
     "sqlfluff/mysql": 9,
     "sqlfluff/oracle": 9,
-    "sqlfluff/postgres": 16,
-    "sqlfluff/redshift": 8,
-    "sqlfluff/snowflake": 22,
-    "sqlfluff/sparksql": 27,
+    "sqlfluff/postgres": 18,
+    "sqlfluff/redshift": 9,
+    "sqlfluff/snowflake": 26,
+    "sqlfluff/sparksql": 31,
     "sqlfluff/sqlite": 5,
     "sqlfluff/teradata": 2,
-    "sqlfluff/trino": 12,
+    "sqlfluff/trino": 13,
     "sqlfluff/tsql": 15,
     "sqlglot": 1,
     "trino_sql_tests": 23,
 }
 MIN_SQLGLOT_SELF_COMPILED_BY_DIALECT = {
-    "athena": 22,
-    "bigquery": 445,
-    "clickhouse": 204,
-    "databricks": 120,
-    "duckdb": 534,
-    "hive": 85,
-    "mysql": 193,
+    "athena": 26,
+    "bigquery": 475,
+    "clickhouse": 206,
+    "databricks": 126,
+    "duckdb": 566,
+    "hive": 90,
+    "mysql": 200,
     "oracle": 93,
-    "postgres": 305,
-    "presto": 188,
-    "redshift": 92,
-    "snowflake": 1031,
-    "spark": 258,
-    "spark2": 9,
-    "sqlite": 107,
-    "teradata": 80,
-    "trino": 126,
-    "tsql": 242,
+    "postgres": 318,
+    "presto": 190,
+    "redshift": 98,
+    "snowflake": 1044,
+    "spark": 273,
+    "spark2": 12,
+    "sqlite": 128,
+    "teradata": 83,
+    "trino": 131,
+    "tsql": 252,
 }
 MIN_SQLGLOT_TARGET_COMPILED_BY_DIALECT = {
-    "bigquery": 59,
+    "bigquery": 71,
     "clickhouse": 29,
-    "databricks": 39,
-    "duckdb": 180,
-    "hive": 61,
-    "mysql": 34,
-    "oracle": 11,
-    "postgres": 61,
-    "presto": 82,
-    "redshift": 6,
-    "snowflake": 60,
-    "spark": 149,
-    "spark2": 14,
-    "sqlite": 25,
+    "databricks": 44,
+    "duckdb": 193,
+    "hive": 65,
+    "mysql": 38,
+    "oracle": 13,
+    "postgres": 69,
+    "presto": 86,
+    "redshift": 8,
+    "snowflake": 61,
+    "spark": 153,
+    "spark2": 15,
+    "sqlite": 26,
     "teradata": 12,
-    "trino": 11,
-    "tsql": 34,
+    "trino": 13,
+    "tsql": 36,
 }
 MIN_EXTRACTED_COMPILED_BY_LANGUAGE = {
     "abap": 11,
@@ -321,8 +335,15 @@ MIN_EXTRACTED_COMPILED_BY_LANGUAGE = {
     "sapopensql": 162,
     "ssis": 596,
 }
-MIN_EXTRACTED_STAGED_BY_LANGUAGE = {"abap": 1, "atl": 2, "dax": 301}
-MIN_POWERQUERY_COMPILED = 120
+MIN_EXTRACTED_STAGED_BY_LANGUAGE = {"abap": 1, "atl": 2, "dax": 871}
+MIN_POWERQUERY_COMPILED = 128
+MIN_POWERQUERY_STAGED = 47
+MIN_POWERQUERY_COMPILED_BY_KIND = {
+    "extracted partition (stmt)": 4,
+    "file (expr)": 1,
+    "row expression": 123,
+}
+MIN_POWERQUERY_STAGED_BY_KIND = {"extracted partition (stmt)": 47}
 MIN_TPC_COMPILED_BY_TARGET = {
     "tpc-ds/bigquery": 99,
     "tpc-ds/databricks": 99,
@@ -1020,7 +1041,7 @@ def test_blocker_emitter_budget_escaping_and_identifier_quoting(
             "mode": "expr",
             "source_lang": "m_query",
             "target_dialect": "duckdb",
-            "text": "[a) OR (1=1] = 1",
+            "text": '[#"a) OR (1=1"] = 1',
         }
     )
     assert m_injection_response["status"] == "compiled"
@@ -3204,6 +3225,20 @@ def test_cross_dialect_conformance_matrix_v1_through_v10(
             {"a": "INT"},
             [(2,)],
         ),
+        (
+            "m1_derived_qualified_decimal_div",
+            "tsql",
+            "SELECT q.a / 2 FROM (SELECT a * 1.0 AS a FROM nums) q",
+            {"a": "INT"},
+            [(Decimal("2.5"),)],
+        ),
+        (
+            "m1_derived_unqualified_decimal_div",
+            "tsql",
+            "SELECT a / 2 FROM (SELECT a * 1.0 AS a FROM nums) q",
+            {"a": "INT"},
+            [(Decimal("2.5"),)],
+        ),
     ]
 
     for (
@@ -3394,7 +3429,7 @@ def test_cross_dialect_conformance_matrix_v1_through_v10(
             "m1_derived_qualified_column_types",
             "tsql",
             "duckdb",
-            "SELECT q.a / 2 FROM (SELECT a * 1.0 AS a FROM nums) q",
+            "SELECT q.a / 2 FROM (SELECT b AS a FROM nums) q",
             {"a": "INT"},
             "operator_ambiguous",
         ),
@@ -3402,7 +3437,7 @@ def test_cross_dialect_conformance_matrix_v1_through_v10(
             "m1_derived_unqualified_column_types",
             "tsql",
             "duckdb",
-            "SELECT a / 2 FROM (SELECT a * 1.0 AS a FROM nums) q",
+            "SELECT a / 2 FROM (SELECT b AS a FROM nums) q",
             {"a": "INT"},
             "operator_ambiguous",
         ),
@@ -3797,8 +3832,13 @@ def _canonical_data_type(data_type: exp.DataType, dialect: str) -> exp.DataType:
     if type_name in {exp.DType.FLOAT, exp.DType.DOUBLE} and parameters:
         is_single = int(parameters[0].name) <= 24
         return exp.DataType(this=exp.DType.FLOAT if is_single else exp.DType.DOUBLE)
-    if type_name == exp.DType.CHAR and not parameters and dialect == "redshift":
+    if type_name == exp.DType.CHAR and not parameters and dialect in {
+        "redshift",
+        "postgres",
+    }:
         parameters = [exp.DataTypeParam(this=exp.Literal.number(1))]
+    if type_name == exp.DType.VARCHAR and dialect == "duckdb":
+        parameters = []
 
     is_unbounded = len(parameters) == 1 and parameters[0].name.upper() == "MAX"
     if is_unbounded and dialect == "redshift":
@@ -4050,6 +4090,17 @@ def _canonical_node(node: exp.Expr, dialect: str) -> exp.Expr:
             node.args.get(key) for key in ("kind", "side", "method", "on", "using")
         ):
             node.set("kind", "CROSS")
+    if isinstance(node, exp.ColumnDef) and node.args.get("constraints"):
+        node.set(
+            "constraints",
+            sorted(
+                node.args["constraints"],
+                key=lambda constraint: (
+                    type(constraint.kind).__name__,
+                    constraint.sql(),
+                ),
+            ),
+        )
     if (
         isinstance(node, exp.Properties)
         and isinstance(node.parent, exp.Create)
@@ -4628,8 +4679,20 @@ def _expression_payload(
     return payload
 
 
-def _sweep_powerquery() -> SweepCounts:
-    """Compiles every Power Query file and its row expressions and counts successes."""
+def _read_extracted_m_partitions() -> list[str]:
+    """Reads all extracted Power Query M partition expressions from the Power BI corpus."""
+    path = CORPUS_DIR / "extracted" / "powerbi_expressions.jsonl"
+    return [
+        record["expression"]
+        for line in path.read_text(encoding="utf-8").split("\n")
+        if line
+        for record in (json.loads(line),)
+        if record["language"] == "m"
+    ]
+
+
+def _sweep_powerquery() -> tuple[SweepCounts, Counter[str]]:
+    """Compiles Power Query files, row expressions, and extracted M partitions in expr and stmt modes."""
     powerquery_paths = sorted((CORPUS_DIR / "powerbi" / "powerquery_m").rglob("*.pq"))
     assert len(powerquery_paths) == 459
     texts = [
@@ -4643,22 +4706,47 @@ def _sweep_powerquery() -> SweepCounts:
             text,
         )
     ]
+    m_partitions = _read_extracted_m_partitions()
+    assert len(m_partitions) == 441
 
-    responses = _evaluate_batch(
-        [
-            _expression_payload(text, "m_query", "duckdb")
-            for text in [*texts, *row_expressions]
-        ]
+    payloads = [
+        *(_expression_payload(text, "m_query", "duckdb") for text in texts),
+        *(_statement_payload(text, "m_query", "duckdb") for text in texts),
+        *(_expression_payload(text, "m_query", "duckdb") for text in row_expressions),
+        *(_statement_payload(text, "m_query", "duckdb") for text in m_partitions),
+    ]
+    kinds = (
+        ["file (expr)"] * len(texts)
+        + ["file (stmt)"] * len(texts)
+        + ["row expression"] * len(row_expressions)
+        + ["extracted partition (stmt)"] * len(m_partitions)
     )
-    kinds = ["file"] * len(texts) + ["row expression"] * len(row_expressions)
+    stmt_flags = (
+        [False] * len(texts)
+        + [True] * len(texts)
+        + [False] * len(row_expressions)
+        + [True] * len(m_partitions)
+    )
+    responses = _evaluate_batch(payloads)
+
     compiled: Counter[str] = Counter()
-    for kind, response in zip(kinds, responses, strict=True):
+    staged: Counter[str] = Counter()
+    for kind, is_stmt, response in zip(kinds, stmt_flags, responses, strict=True):
+        if response["status"] == "needs_stage":
+            assert response["stages"], response
+            assert response["reason_code"] == "needs_lookup", response
+            staged[kind] += 1
+            continue
         if response["status"] != "compiled":
             continue
         compiled[kind] += 1
-        parsed = sqlglot.parse_one(f"SELECT {response['sql']}", read="duckdb")
-        assert not isinstance(parsed, exp.Command), response["sql"]
-    return SweepCounts(compiled, Counter(kinds))
+        if is_stmt:
+            for parsed in _parse_statements(response["sql"], "duckdb"):
+                assert not isinstance(parsed, exp.Command), response["sql"]
+        else:
+            parsed = sqlglot.parse_one(f"SELECT {response['sql']}", read="duckdb")
+            assert not isinstance(parsed, exp.Command), response["sql"]
+    return SweepCounts(compiled, Counter(kinds)), staged
 
 
 def _read_extracted_records(language: str) -> list[dict[str, str]]:
@@ -4789,7 +4877,11 @@ def test_real_open_source_corpus_sweep_keeps_compiled_counts_and_meaning() -> No
         extracted.compiled, _minimums_by_target(MIN_EXTRACTED_COMPILED_BY_LANGUAGE)
     )
     _assert_ratchet(staged, _minimums_by_target(MIN_EXTRACTED_STAGED_BY_LANGUAGE))
-    assert _sweep_powerquery().compiled.total() >= MIN_POWERQUERY_COMPILED
+    powerquery, powerquery_staged = _sweep_powerquery()
+    _assert_ratchet(powerquery.compiled, MIN_POWERQUERY_COMPILED_BY_KIND)
+    _assert_ratchet(powerquery_staged, MIN_POWERQUERY_STAGED_BY_KIND)
+    assert powerquery.compiled.total() >= MIN_POWERQUERY_COMPILED
+    assert powerquery_staged.total() >= MIN_POWERQUERY_STAGED
 
     elapsed_seconds = time.perf_counter() - started
     assert elapsed_seconds < CORPUS_SWEEP_SECONDS, (
@@ -5452,14 +5544,21 @@ def test_tsql_create_view_round_trips_and_executes(
         "dbo.tableconfiguration",
     ]
 
+    ddl_response = _compile_text(
+        evaluator, "tsql", "duckdb", "CREATE TABLE t (a INT)", "stmt"
+    )
+    assert ddl_response["status"] == "compiled", ddl_response
+
     for sql in (
         "CREATE VIEW v WITH SCHEMABINDING AS SELECT 1 AS a",
         "CREATE VIEW v (a INT) AS SELECT 1 AS a",
         "CREATE VIEW v AS SELECT a FROM t WITH CHECK OPTION",
-        "CREATE TABLE t (a INT)",
+        "ALTER TABLE t ADD COLUMN b INT",
     ):
         rejected = _compile_text(evaluator, "tsql", "duckdb", sql, "stmt")
         assert rejected["status"] == "failed_closed", sql
+        if sql.startswith("ALTER TABLE"):
+            assert rejected["reason_code"] == "unsupported_statement", rejected
 
 
 def test_m_quoted_identifiers_and_scalar_let_bindings(

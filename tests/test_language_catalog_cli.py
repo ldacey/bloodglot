@@ -129,7 +129,10 @@ def test_languages_json_matches_source_languages_and_three_tiers() -> None:
         assert entry["verification"]
         expected_tier = tier_by_id[entry["tier"]]
         assert entry["direction"] == expected_tier["direction"]
-        assert entry["modes"] == expected_tier["modes"]
+        expected_modes = (
+            ["expr", "stmt"] if entry["name"] == "m_query" else expected_tier["modes"]
+        )
+        assert entry["modes"] == expected_modes
 
     entry_by_name = {entry["name"]: entry for entry in entries}
     assert entry_by_name["snowflake"]["verification"] == "recorded Snowflake 10.44 + sqlglot"

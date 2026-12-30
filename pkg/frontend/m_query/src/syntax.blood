@@ -1,0 +1,317 @@
+/// Grammar check for Power Query M token ranges that evaluation never reads.
+namespace bloodglot.frontend.m_query
+
+/// Reports whether an M identifier token is a reserved keyword.
+priv fn is_reserved_word(word: view str) -> bool {
+    match word {
+        "and" | "as" | "each" | "else" | "error" | "false" | "if" | "in" | "is" | "let" | "meta" | "not"
+        | "null" | "or" | "otherwise" | "section" | "shared" | "then" | "true" | "try" | "type" => true,
+        _ => false,
+    }
+}
+
+/// Records an unexpected token at the cursor and returns false.
+priv fn reject_token(mut parser: Parser, tokens: Vec<Tok>, expected: view str) -> bool {
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(peek(parser, tokens)), "expected $expected in M expression"))
+    false
+}
+
+/// Consumes the current token when it has the given kind.
+priv fn accept_kind(mut parser: Parser, tokens: Vec<Tok>, kind: TokKind) -> bool {
+    if peek(parser, tokens).kind != kind { return false }
+    parser.cursor += 1
+    true
+}
+
+/// Consumes the current token when it is the given bare word.
+priv fn accept_word(mut parser: Parser, source: [u8], tokens: Vec<Tok>, word: view str) -> bool {
+    let tok = peek(parser, tokens)
+    if tok.kind != .Ident || tok_text(source, tok) != word { return false }
+    parser.cursor += 1
+    true
+}
+
+/// Consumes a token of the given kind or records what was expected.
+priv fn require_kind(mut parser: Parser, tokens: Vec<Tok>, kind: TokKind, expected: view str) -> bool {
+    accept_kind(mut parser, tokens, kind) || reject_token(mut parser, tokens, expected)
+}
+
+/// Consumes a `...` marker.
+priv fn accept_ellipsis(mut parser: Parser, tokens: Vec<Tok>) -> bool {
+    if peek(parser, tokens).kind != .DotDot || peek_at(parser, tokens, 1).kind != .Dot { return false }
+    parser.cursor += 2
+    true
+}
+
+/// Consumes a non-reserved or quoted name with its dotted parts and an optional `!member` suffix.
+priv fn check_name(mut parser: Parser, source: [u8], tokens: Vec<Tok>) -> bool {
+    if accept_kind(mut parser, tokens, .QuotedIdent) { return true }
+    let tok = peek(parser, tokens)
+    if tok.kind != .Ident || is_reserved_word(tok_text(source, tok)) { return reject_token(mut parser, tokens, "a name") }
+    parser.cursor += 1
+    while peek(parser, tokens).kind == .Dot && peek_at(parser, tokens, 1).kind == .Ident { parser.cursor += 2 }
+    if accept_kind(mut parser, tokens, .Bang) { return check_name(mut parser, source, tokens) }
+    true
+}
+
+/// Checks a parameter list after its opening parenthesis up to and including `)`.
+priv fn check_params(mut parser: Parser, source: [u8], tokens: Vec<Tok>, depth: u32) -> bool {
+    if accept_kind(mut parser, tokens, .RParen) { return true }
+    loop {
+        if !charge_step(mut parser, tokens) { return false }
+        if peek_at(parser, tokens, 1).kind == .Ident || peek_at(parser, tokens, 1).kind == .QuotedIdent {
+            let _ = accept_word(mut parser, source, tokens, "optional")
+        }
+        if !check_name(mut parser, source, tokens) { return false }
+        if accept_word(mut parser, source, tokens, "as") && !check_type(mut parser, source, tokens, depth + 1) { return false }
+        if !accept_kind(mut parser, tokens, .Comma) { break }
+    }
+    require_kind(mut parser, tokens, .RParen, "')' closing M parameters")
+}
+
+/// Checks the fields of a record or table type after `[` up to and including `]`.
+priv fn check_type_fields(mut parser: Parser, source: [u8], tokens: Vec<Tok>, depth: u32) -> bool {
+    if accept_kind(mut parser, tokens, .RBracket) { return true }
+    loop {
+        if !charge_step(mut parser, tokens) { return false }
+        if accept_ellipsis(mut parser, tokens) { break }
+        if parse_bracket_field_name(mut parser, source, tokens) is .None { return reject_token(mut parser, tokens, "a field name") }
+        if accept_kind(mut parser, tokens, .Eq) && !check_type(mut parser, source, tokens, depth + 1) { return false }
+        if !accept_kind(mut parser, tokens, .Comma) { break }
+    }
+    require_kind(mut parser, tokens, .RBracket, "']' closing M type fields")
+}
+
+/// Checks one M type expression at the cursor.
+priv fn check_type(mut parser: Parser, source: [u8], tokens: Vec<Tok>, depth: u32) -> bool {
+    if !charge_step(mut parser, tokens) { return false }
+    if depth > parser.max_depth {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitDepth, tok_span(peek(parser, tokens)), "M type nesting depth limit exceeded"))
+        return false
+    }
+
+    if token_starts_primary_m_type(parser, source, tokens, 1) { let _ = accept_word(mut parser, source, tokens, "type") }
+    if accept_word(mut parser, source, tokens, "nullable") { return check_type(mut parser, source, tokens, depth + 1) }
+    if accept_kind(mut parser, tokens, .LParen) {
+        return check_expr(mut parser, source, tokens, depth + 1) && require_kind(mut parser, tokens, .RParen, "')' closing M type")
+    }
+    if accept_kind(mut parser, tokens, .LBrace) {
+        return check_type(mut parser, source, tokens, depth + 1) && require_kind(mut parser, tokens, .RBrace, "'}' closing M list type")
+    }
+    if accept_kind(mut parser, tokens, .LBracket) { return check_type_fields(mut parser, source, tokens, depth) }
+
+    if peek_at(parser, tokens, 1).kind == .LBracket && accept_word(mut parser, source, tokens, "table") {
+        parser.cursor += 1
+        return check_type_fields(mut parser, source, tokens, depth)
+    }
+    if peek_at(parser, tokens, 1).kind == .LParen && accept_word(mut parser, source, tokens, "function") {
+        parser.cursor += 1
+        if !check_params(mut parser, source, tokens, depth) { return false }
+        return !accept_word(mut parser, source, tokens, "as") || check_type(mut parser, source, tokens, depth + 1)
+    }
+    if accept_word(mut parser, source, tokens, "null") || accept_word(mut parser, source, tokens, "type") { return true }
+    let _ = accept_kind(mut parser, tokens, .At)
+    check_name(mut parser, source, tokens)
+}
+
+/// Checks a `name = expr, ...` list, where names are record fields or `let` bindings.
+priv fn check_bindings(mut parser: Parser, source: [u8], tokens: Vec<Tok>, in_record: bool, depth: u32) -> bool {
+    loop {
+        if !charge_step(mut parser, tokens) { return false }
+        if in_record {
+            if parse_bracket_field_name(mut parser, source, tokens) is .None { return reject_token(mut parser, tokens, "a field name") }
+        } else if !check_name(mut parser, source, tokens) {
+            return false
+        }
+        if !require_kind(mut parser, tokens, .Eq, "'='") { return false }
+        if !check_expr(mut parser, source, tokens, depth + 1) { return false }
+        if !accept_kind(mut parser, tokens, .Comma) { return true }
+    }
+}
+
+/// Checks a `[...]` record literal, field selector, or field projection after its opening bracket.
+priv fn check_bracket(mut parser: Parser, source: [u8], tokens: Vec<Tok>, allow_record: bool, depth: u32) -> bool {
+    if allow_record && accept_kind(mut parser, tokens, .RBracket) { return true }
+    if accept_kind(mut parser, tokens, .LBracket) {
+        loop {
+            if !charge_step(mut parser, tokens) { return false }
+            if parse_bracket_field_name(mut parser, source, tokens) is .None { return reject_token(mut parser, tokens, "a field name") }
+            if !require_kind(mut parser, tokens, .RBracket, "']' closing M field selector") { return false }
+            if !accept_kind(mut parser, tokens, .Comma) { break }
+            if !require_kind(mut parser, tokens, .LBracket, "'[' opening M field selector") { return false }
+        }
+        return require_kind(mut parser, tokens, .RBracket, "']' closing M field projection")
+    }
+
+    let name_start = parser.cursor
+    if parse_bracket_field_name(mut parser, source, tokens) is .None { return reject_token(mut parser, tokens, "a field name") }
+    if allow_record && peek(parser, tokens).kind == .Eq {
+        parser.cursor = name_start
+        if !check_bindings(mut parser, source, tokens, true, depth) { return false }
+    }
+    require_kind(mut parser, tokens, .RBracket, "']'")
+}
+
+/// Checks comma-separated items up to and including the closing token, with `lo..hi` ranges inside lists.
+priv fn check_items(mut parser: Parser, source: [u8], tokens: Vec<Tok>, close: TokKind, depth: u32) -> bool {
+    if accept_kind(mut parser, tokens, close) { return true }
+    loop {
+        if !check_expr(mut parser, source, tokens, depth + 1) { return false }
+        if close == .RBrace && accept_kind(mut parser, tokens, .DotDot) && !check_expr(mut parser, source, tokens, depth + 1) { return false }
+        if !accept_kind(mut parser, tokens, .Comma) { break }
+    }
+    require_kind(mut parser, tokens, close, "a closing delimiter")
+}
+
+/// Checks the rest of a keyword expression whose keyword was just consumed.
+priv fn check_keyword_expr(mut parser: Parser, source: [u8], tokens: Vec<Tok>, word: view str, depth: u32) -> bool {
+    match word {
+        "null" | "true" | "false" => true,
+        "each" | "error" => check_expr(mut parser, source, tokens, depth + 1),
+        "type" => check_type(mut parser, source, tokens, depth + 1),
+        "let" => {
+            check_bindings(mut parser, source, tokens, false, depth)
+                && (accept_word(mut parser, source, tokens, "in") || reject_token(mut parser, tokens, "'in'"))
+                && check_expr(mut parser, source, tokens, depth + 1)
+        },
+        "if" => {
+            check_expr(mut parser, source, tokens, depth + 1)
+                && (accept_word(mut parser, source, tokens, "then") || reject_token(mut parser, tokens, "'then'"))
+                && check_expr(mut parser, source, tokens, depth + 1)
+                && (accept_word(mut parser, source, tokens, "else") || reject_token(mut parser, tokens, "'else'"))
+                && check_expr(mut parser, source, tokens, depth + 1)
+        },
+        "try" => {
+            if !check_expr(mut parser, source, tokens, depth + 1) { return false }
+            if !accept_word(mut parser, source, tokens, "otherwise") && !accept_word(mut parser, source, tokens, "catch") { return true }
+            check_expr(mut parser, source, tokens, depth + 1)
+        },
+        _ => {
+            parser.cursor -= 1
+            reject_token(mut parser, tokens, "an operand")
+        },
+    }
+}
+
+/// Checks one operand with its postfix selectors and calls.
+priv fn check_operand(mut parser: Parser, source: [u8], tokens: Vec<Tok>, depth: u32) -> bool {
+    if accept_ellipsis(mut parser, tokens) { return true }
+    let tok = peek(parser, tokens)
+    if tok.kind == .Ident && is_reserved_word(tok_text(source, tok)) {
+        parser.cursor += 1
+        return check_keyword_expr(mut parser, source, tokens, tok_text(source, tok), depth)
+    }
+    if tok.kind == .LParen && looks_like_lambda(source, tokens, parser.cursor) {
+        parser.cursor += 1
+        if !check_params(mut parser, source, tokens, depth) { return false }
+        if accept_word(mut parser, source, tokens, "as") && !check_type(mut parser, source, tokens, depth + 1) { return false }
+        return require_kind(mut parser, tokens, .FatArrow, "'=>'") && check_expr(mut parser, source, tokens, depth + 1)
+    }
+
+    let valid = match tok.kind {
+        .Ident | .QuotedIdent => check_name(mut parser, source, tokens),
+        .Int | .HexInt | .Number | .String | .HashKeyword => accept_kind(mut parser, tokens, tok.kind),
+        .At => {
+            parser.cursor += 1
+            if accept_kind(mut parser, tokens, .LBracket) {
+                check_bracket(mut parser, source, tokens, false, depth)
+            } else {
+                check_name(mut parser, source, tokens)
+            }
+        },
+        .LBracket => {
+            parser.cursor += 1
+            check_bracket(mut parser, source, tokens, true, depth)
+        },
+        .LBrace => {
+            parser.cursor += 1
+            check_items(mut parser, source, tokens, .RBrace, depth)
+        },
+        .LParen => {
+            parser.cursor += 1
+            check_expr(mut parser, source, tokens, depth + 1) && require_kind(mut parser, tokens, .RParen, "')'")
+        },
+        _ => reject_token(mut parser, tokens, "an operand"),
+    }
+    if !valid { return false }
+
+    loop {
+        if !charge_step(mut parser, tokens) { return false }
+        if accept_kind(mut parser, tokens, .LParen) {
+            if !check_items(mut parser, source, tokens, .RParen, depth) { return false }
+            continue
+        }
+        if accept_kind(mut parser, tokens, .LBracket) {
+            if !check_bracket(mut parser, source, tokens, false, depth) { return false }
+        } else if accept_kind(mut parser, tokens, .LBrace) {
+            if !check_expr(mut parser, source, tokens, depth + 1) || !require_kind(mut parser, tokens, .RBrace, "'}'") { return false }
+        } else {
+            return true
+        }
+        let _ = accept_kind(mut parser, tokens, .Question)
+    }
+}
+
+/// Checks one M expression at the cursor against the grammar without evaluating it.
+priv fn check_expr(mut parser: Parser, source: [u8], tokens: Vec<Tok>, depth: u32) -> bool {
+    if depth > parser.max_depth {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitDepth, tok_span(peek(parser, tokens)), "M nesting depth limit exceeded"))
+        return false
+    }
+    loop {
+        if !charge_step(mut parser, tokens) { return false }
+        if accept_kind(mut parser, tokens, .Minus) || accept_kind(mut parser, tokens, .Plus) || accept_word(mut parser, source, tokens, "not") { continue }
+        if !check_operand(mut parser, source, tokens, depth) { return false }
+
+        while accept_word(mut parser, source, tokens, "is") || accept_word(mut parser, source, tokens, "as") {
+            if !check_type(mut parser, source, tokens, depth + 1) { return false }
+        }
+        let next = peek(parser, tokens)
+        if next.kind != .Eq && next.kind != .Neq && next.kind != .NullCoalesce && infix_binding(source, next).is_none() {
+            if !accept_word(mut parser, source, tokens, "meta") { return true }
+            continue
+        }
+        parser.cursor += 1
+    }
+}
+
+/// Checks that the tokens in `[start, end)` form exactly one M expression.
+priv fn check_unread_range(mut parser: Parser, source: [u8], tokens: Vec<Tok>, start: u64, end: u64) -> bool {
+    let saved_cursor = parser.cursor
+    parser.cursor = start
+    let valid = check_expr(mut parser, source, tokens, 0)
+    if valid && parser.cursor != end {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseIncomplete, tok_span(peek(parser, tokens)), "unexpected trailing token in unused M expression"))
+        valid = false
+    }
+    parser.cursor = saved_cursor
+    valid
+}
+
+/// Checks a section attribute record at the cursor and moves past its closing bracket.
+priv fn check_attribute_record(mut parser: Parser, source: [u8], tokens: Vec<Tok>) -> bool {
+    if !require_kind(mut parser, tokens, .LBracket, "'['") { return false }
+    if accept_kind(mut parser, tokens, .RBracket) { return true }
+    check_bindings(mut parser, source, tokens, true, 0) && require_kind(mut parser, tokens, .RBracket, "']' closing M section attributes")
+}
+
+/// Checks every lambda body and binding that evaluation skipped, so that unread syntax errors fail closed.
+priv fn check_unread_syntax(mut parser: Parser, source: [u8], tokens: Vec<Tok>) -> bool {
+    let read = Vec.filled<bool>(tokens.len(), false)
+    for def in parser.lambdas {
+        if def.invoked { read[def.body_start] = true }
+    }
+
+    for lambda_idx in 0..parser.lambdas.len() {
+        let def = parser.lambdas[lambda_idx]
+        if read[def.body_start] { continue }
+        read[def.body_start] = true
+        if !check_unread_range(mut parser, source, tokens, def.body_start, def.body_end) { return false }
+    }
+    for slot_idx in 0..parser.let_slots.len() {
+        let slot = parser.let_slots[slot_idx]
+        if slot.state != 0 { continue }
+        if !check_unread_range(mut parser, source, tokens, slot.start_cursor, slot.end_cursor) { return false }
+    }
+    true
+}

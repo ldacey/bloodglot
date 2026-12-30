@@ -60,7 +60,7 @@ pub enum ExpressionFrontend {
 pub fn ExpressionFrontend.from_name(name: view str) -> Option<ExpressionFrontend> {
     match ascii_lower(name) {
         "datastage" | "ds" => .Some(.DataStage),
-        "m_query" | "m" | "powerquery" => .Some(.MQuery),
+        "m_query" | "m" | "powerquery" | "power_query_m" => .Some(.MQuery),
         "atl" | "bods" => .Some(.Atl),
         "informatica" | "infa" | "powercenter" => .Some(.Informatica),
         "ssis" | "dtsx" => .Some(.Ssis),
@@ -87,7 +87,7 @@ pub fn ExpressionFrontend.as_str(frontend: ExpressionFrontend) -> str {
 pub fn ExpressionFrontend.aliases(frontend: ExpressionFrontend) -> Vec<str> {
     match frontend {
         .DataStage => ["datastage", "ds"],
-        .MQuery => ["m_query", "m", "powerquery"],
+        .MQuery => ["m_query", "m", "powerquery", "power_query_m"],
         .Atl => ["atl", "bods"],
         .Informatica => ["informatica", "infa", "powercenter"],
         .Ssis => ["ssis", "dtsx"],
@@ -173,11 +173,12 @@ pub fn language_catalog() -> Vec<LanguageInfo> {
 
     for frontend in ExpressionFrontend.all() {
         let tier: LanguageTier = .SourceOnlyExpression
+        let modes: Vec<str> = if frontend == .MQuery { ["expr", "stmt"] } else { tier.modes() }
         entries.push(LanguageInfo {
             name: frontend.as_str()
             tier
             direction: tier.direction()
-            modes: tier.modes()
+            modes
             aliases: frontend.aliases()
             verification: "source-only expression reader + Python reference evaluator"
         })

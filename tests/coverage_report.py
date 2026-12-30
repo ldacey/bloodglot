@@ -25,6 +25,7 @@ from test_external_judges import (
     _expression_payload,
     _extracted_payload,
     _pair_payload,
+    _read_extracted_m_partitions,
     _read_extracted_records,
     _read_sqlglot_pairs,
     _read_tpc_queries,
@@ -258,7 +259,14 @@ def summarize_pair_responses(responses: list[dict[str, object]]) -> PairSplitSta
 
 def collect_pair_and_other_reasons(
     pairs: list[dict[str, str]],
-) -> tuple[PairSplitStats, PairSplitStats, Counter[str], Counter[str], Counter[str]]:
+) -> tuple[
+    PairSplitStats,
+    PairSplitStats,
+    Counter[str],
+    Counter[str],
+    Counter[str],
+    Counter[str],
+]:
     """Collects query-vs-DDL splits and fail-closed reason codes across non-file sweeps.
 
     Args:
@@ -326,7 +334,22 @@ def collect_pair_and_other_reasons(
         if resp["status"] == "failed_closed":
             pq_reasons[str(resp.get("reason_code") or "unknown")] += 1
 
-    return self_stats, cross_stats, tpc_reasons, extracted_reasons, pq_reasons
+    pq_stmt_inputs = [*pq_texts, *_read_extracted_m_partitions()]
+    pq_stmt_reasons: Counter[str] = Counter()
+    for resp in _evaluate_batch(
+        [_statement_payload(text, "m_query", "duckdb") for text in pq_stmt_inputs]
+    ):
+        if resp["status"] == "failed_closed":
+            pq_stmt_reasons[str(resp.get("reason_code") or "unknown")] += 1
+
+    return (
+        self_stats,
+        cross_stats,
+        tpc_reasons,
+        extracted_reasons,
+        pq_reasons,
+        pq_stmt_reasons,
+    )
 
 
 def build_report() -> str:
@@ -336,12 +359,17 @@ def build_report() -> str:
     pairs = _read_sqlglot_pairs()
     self_counts = _sweep_sqlglot_self(pairs)
     cross_counts, value_counts = _sweep_sqlglot_cross(pairs)
-    self_split, cross_split, tpc_reasons, extracted_reasons, pq_reasons = (
-        collect_pair_and_other_reasons(pairs)
-    )
+    (
+        self_split,
+        cross_split,
+        tpc_reasons,
+        extracted_reasons,
+        pq_reasons,
+        pq_stmt_reasons,
+    ) = collect_pair_and_other_reasons(pairs)
     tpc_counts = _sweep_tpc_queries()
     extracted, staged = _sweep_extracted_expressions()
-    powerquery = _sweep_powerquery()
+    powerquery, powerquery_staged = _sweep_powerquery()
     unread = Counter(
         dialect
         for dialect, _ in {
@@ -371,7 +399,9 @@ def build_report() -> str:
             summary_row("`sqlglot` pairs to another dialect", cross_counts),
             summary_row("TPC queries from DuckDB to seven targets", tpc_counts),
             summary_row("Extracted expressions to seven targets", extracted),
-            summary_row("Power Query files and row expressions", powerquery),
+            summary_row(
+                "Power Query files, partitions, and row expressions", powerquery
+            ),
         ],
     )
     query_vs_ddl = render_table(
@@ -461,9 +491,14 @@ def build_report() -> str:
                 format_reason_breakdown(extracted_reasons),
             ],
             [
-                "Power Query files (to DuckDB)",
+                "Power Query files (expr, to DuckDB)",
                 pq_reasons.total(),
                 format_reason_breakdown(pq_reasons),
+            ],
+            [
+                "Power Query files and partitions (stmt, to DuckDB)",
+                pq_stmt_reasons.total(),
+                format_reason_breakdown(pq_stmt_reasons),
             ],
         ],
     )
@@ -532,8 +567,11 @@ def build_report() -> str:
         ],
     )
     power_query = render_table(
-        ["Power Query input", "Compiled", "Total", "Rate"],
-        [[name, *count_cells(powerquery, name)] for name in sorted(powerquery.total)],
+        ["Power Query input", "Compiled", "Total", "Rate", "Needs a stage"],
+        [
+            [name, *count_cells(powerquery, name), powerquery_staged[name]]
+            for name in sorted(powerquery.total)
+        ],
     )
     unread_text = ", ".join(
         f"`{dialect}` ({count})" for dialect, count in sorted(unread.items())

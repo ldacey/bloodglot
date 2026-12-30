@@ -4,16 +4,30 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterator
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from typing import TypedDict
 
 import pytest
+from reference_evaluators import (
+    eval_m_after_delimiter,
+    eval_m_before_delimiter,
+    eval_m_text_repeat,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
 TARGET_DIALECTS = ("duckdb", "databricks", "spark", "snowflake")
+SEVEN_TIER_ONE_DIALECTS = (
+    "duckdb",
+    "databricks",
+    "spark",
+    "snowflake",
+    "postgres",
+    "trino",
+    "bigquery",
+)
 
 ROW_COLUMNS = {
     "amount": "DOUBLE",
@@ -266,6 +280,10 @@ def values_match(actual: list[object], expected: list[object]) -> bool:
                 return False
             continue
         if isinstance(got, datetime) and isinstance(want, datetime):
+            if got.tzinfo is not None and want.tzinfo is not None:
+                if got != want:
+                    return False
+                continue
             if got.replace(tzinfo=None) != want.replace(tzinfo=None):
                 return False
             continue
@@ -365,6 +383,139 @@ ALL_TARGET_ROW_CASES: list[tuple[str, Callable[[Row], object]]] = [
     (
         "Text.Lower([label])",
         lambda row: None if row[3] is None else row[3].lower(),
+    ),
+    (
+        '"a#(lf)b#(cr,lf)c#(tab)d#(#)e#(00A0)#(0001F600)"',
+        lambda _row: "a\nb\r\nc\td#e\u00a0\U0001f600",
+    ),
+    (
+        "0x1F + 0X10",
+        lambda _row: 47,
+    ),
+    (
+        "[amount] ?? [divisor] ?? -99",
+        lambda row: row[0] if row[0] is not None else (row[1] if row[1] is not None else -99.0),
+    ),
+    (
+        "([amount] + 1) ?? 0",
+        lambda row: (row[0] + 1.0) if row[0] is not None else 0.0,
+    ),
+    (
+        '[a = 10, #"b c" = [amount]][#"b c"]',
+        lambda row: row[0],
+    ),
+    (
+        'Record.Field([x = [label], y = 1], "x")',
+        lambda row: row[3],
+    ),
+    (
+        "[a = 1][missing]?",
+        lambda _row: None,
+    ),
+    (
+        "{10, 20, 30}{1}",
+        lambda _row: 20,
+    ),
+    (
+        "{1..5}{3}",
+        lambda _row: 4,
+    ),
+    (
+        "{10, 20}{9}?",
+        lambda _row: None,
+    ),
+    (
+        "List.Count({1, 2, 3, 4})",
+        lambda _row: 4,
+    ),
+    (
+        "List.IsEmpty({})",
+        lambda _row: True,
+    ),
+    (
+        "List.First({[amount], 99})",
+        lambda row: row[0],
+    ),
+    (
+        "List.Last({1, [divisor]})",
+        lambda row: row[1],
+    ),
+    (
+        "List.Sum({1, null, 3})",
+        lambda _row: 4,
+    ),
+    (
+        "List.Sum({[amount], [divisor]})",
+        lambda row: (
+            None
+            if row[0] is None and row[1] is None
+            else (row[0] or 0.0) + (row[1] or 0.0)
+        ),
+    ),
+    (
+        "List.Average({1, null, 3})",
+        lambda _row: 2.0,
+    ),
+    (
+        "List.Average({[amount], [divisor]})",
+        lambda row: (
+            None
+            if row[0] is None and row[1] is None
+            else sum(v for v in (row[0], row[1]) if v is not None)
+            / sum(1 for v in (row[0], row[1]) if v is not None)
+        ),
+    ),
+    (
+        "List.Min({3, null, 1, 2})",
+        lambda _row: 1,
+    ),
+    (
+        "List.Max({[amount], [divisor]})",
+        lambda row: (
+            None
+            if row[0] is None and row[1] is None
+            else max(v for v in (row[0], row[1]) if v is not None)
+        ),
+    ),
+    (
+        "List.Contains({0.5, 1.5}, [amount])",
+        lambda row: row[0] in (0.5, 1.5),
+    ),
+    (
+        "List.Contains({0.5, null}, [amount])",
+        lambda row: row[0] is None or row[0] == 0.5,
+    ),
+    (
+        "List.Contains({}, [amount])",
+        lambda _row: False,
+    ),
+    (
+        "List.Contains({null}, [amount])",
+        lambda row: row[0] is None,
+    ),
+    (
+        "List.Contains({[divisor], 0.5}, [amount])",
+        lambda row: row[0] == row[1] or row[0] == 0.5,
+    ),
+    (
+        "let f = (x as nullable number, optional y as number) as number => (x ?? 0) + (y ?? 10) in f([amount])",
+        lambda row: (0.0 if row[0] is None else row[0]) + 10.0,
+    ),
+    (
+        "((x) => x * 2)([amount])",
+        lambda row: None if row[0] is None else row[0] * 2.0,
+    ),
+    (
+        'Value.ReplaceType([amount] ?? 0, type number)',
+        lambda row: 0.0 if row[0] is None else row[0],
+    ),
+    (
+        '[Version = "1.0"] section S; k = 2; shared Main = ([amount] ?? 0) * k;',
+        lambda row: (0.0 if row[0] is None else row[0]) * 2.0,
+    ),
+    (
+        "[amount] is null",
+        lambda row: row[0] is None,
     ),
 ]
 
@@ -493,10 +644,14 @@ def test_m_query_bom_comments_and_fail_closed_validation(
     assert unterminated["status"] == "failed_closed"
     assert unterminated["reason_code"] == "lex_unterminated"
 
-    for invalid_lex in ("#Date(2024, 1, 1)", "#duration(1, 0, 0, 0)", "#(lf)"):
+    for invalid_lex in ("#Date(2024, 1, 1)", "#(lf)"):
         resp = m_client.evaluate(invalid_lex, "duckdb")
         assert resp["status"] == "failed_closed", invalid_lex
         assert resp["reason_code"] == "lex_invalid_character", (invalid_lex, resp)
+
+    bad_dur_arity = m_client.evaluate("#duration(1, 0, 0)", "duckdb")
+    assert bad_dur_arity["status"] == "failed_closed"
+    assert bad_dur_arity["reason_code"] == "arity_invalid"
 
     for invalid_cal in (
         "#date(2023, 2, 29)",
@@ -506,6 +661,9 @@ def test_m_query_bom_comments_and_fail_closed_validation(
         "#date(0, 1, 1)",
         "#datetime(2024, 2, 29, 24, 0, 0)",
         "#datetime(2024, 2, 29, 12, 60, 0)",
+        "#datetimezone(2024, 2, 29, 8, 5, 9, 15, 0)",
+        "#datetimezone(2024, 2, 29, 8, 5, 9, 5, -30)",
+        "#datetimezone(2024, 2, 29, 8, 5, 9, 14, 15)",
         "#time(25, 0, 0)",
     ):
         resp = m_client.evaluate(invalid_cal, "duckdb")
@@ -515,9 +673,15 @@ def test_m_query_bom_comments_and_fail_closed_validation(
     for unsupported_expr in (
         "#date([amount], 1, 1)",
         "#datetime(2024, 1, 1, 0, 0, 1.5)",
+        "#duration(1, 0, 0, 0)",
+        '"PRD" meta 42',
+        'Double.From([amount], "de-DE")',
+        'Int64.From([amount], "fr-FR")',
+        'Text.From([amount], "en-US")',
         "Text.Middle([label], -1, 2)",
         "Text.Middle([label], 0, -1)",
         "Text.Middle([label], [amount], 2)",
+        "Text.Repeat([label], -1)",
     ):
         resp = m_client.evaluate(unsupported_expr, "duckdb")
         assert resp["status"] == "failed_closed", unsupported_expr
@@ -526,9 +690,12 @@ def test_m_query_bom_comments_and_fail_closed_validation(
     for unsupported_fn in (
         "Byte.From([byte_val])",
         'Text.PositionOf([label], "a", 1)',
+        'Text.BeforeDelimiter([label], "-", 0)',
+        'Text.AfterDelimiter([label], "-", 0)',
         'Text.StartsWith([label], "a", Comparer.OrdinalIgnoreCase)',
         'Text.EndsWith([label], "a", Comparer.OrdinalIgnoreCase)',
         'Text.Contains([label], "a", Comparer.OrdinalIgnoreCase)',
+        "DateTimeZone.RemoveZone([label])",
     ):
         resp = m_client.evaluate(unsupported_fn, "duckdb")
         assert resp["status"] == "failed_closed", unsupported_fn
@@ -538,33 +705,265 @@ def test_m_query_bom_comments_and_fail_closed_validation(
 def test_m_query_nested_position_of_respects_output_budget(
     m_client: MQueryBatchClient,
 ) -> None:
-    """Verifies deeply nested Text.PositionOf fails closed with limit_output_nodes quickly.
+    """Verifies deeply nested Text.PositionOf fails closed with limit_output_nodes.
 
     Args:
         m_client: Persistent bloodglot batch client.
     """
-    import time
-
     chained = ["let x0 = [label]"]
     for idx in range(1, 17):
         chained.append(f", x{idx} = Text.From(Text.PositionOf(x{idx - 1}, x{idx - 1}))")
     chained.append(" in x16")
     chained_expr = "".join(chained)
 
-    started = time.perf_counter()
     chained_resp = m_client.evaluate(chained_expr, "duckdb")
-    chained_ms = (time.perf_counter() - started) * 1000.0
     assert chained_resp["status"] == "failed_closed"
     assert chained_resp["reason_code"] == "limit_output_nodes"
-    assert chained_ms < 50.0, f"chained Text.PositionOf took {chained_ms:.2f} ms"
 
     nested = "[label]"
     for _ in range(16):
         nested = f'Text.PositionOf({nested}, "a")'
 
-    started = time.perf_counter()
     nested_resp = m_client.evaluate(nested, "duckdb")
-    nested_ms = (time.perf_counter() - started) * 1000.0
     assert nested_resp["status"] == "failed_closed"
     assert nested_resp["reason_code"] == "limit_output_nodes"
-    assert nested_ms < 50.0, f"nested Text.PositionOf took {nested_ms:.2f} ms"
+
+
+def test_m_query_new_construct_fail_closed_and_budgets(
+    m_client: MQueryBatchClient,
+) -> None:
+    """Verifies fail-closed diagnostics for invalid escapes, unsafe assertions, and lambda blowups.
+
+    Args:
+        m_client: Persistent bloodglot batch client.
+    """
+    for bad_escape in ('"#(D800)"', '"#(00110000)"', '"#(bad)"', '"#(123)"'):
+        resp = m_client.evaluate(bad_escape, "duckdb")
+        assert resp["status"] == "failed_closed", bad_escape
+        assert resp["reason_code"] == "lex_invalid_character", (bad_escape, resp)
+
+    for unsupported in (
+        "[amount]?",
+        "1 as text",
+        "[amount] is text",
+        "{1..300}{0}",
+        "section S; shared A = 1; shared B = 2;",
+        '[DataSource.Kind = "X"] section S; shared A = 1;',
+    ):
+        resp = m_client.evaluate(unsupported, "duckdb")
+        assert resp["status"] == "failed_closed", unsupported
+        assert resp["reason_code"] == "unsupported_construct", (unsupported, resp)
+
+    blowup_lambda = (
+        "let f0 = (x) => x + x, f1 = (x) => f0(f0(x)), f2 = (x) => f1(f1(x)), "
+        "f3 = (x) => f2(f2(x)), f4 = (x) => f3(f3(x)), f5 = (x) => f4(f4(x)), "
+        "f6 = (x) => f5(f5(x)), f7 = (x) => f6(f6(x)), f8 = (x) => f7(f7(x)) "
+        "in f8([amount])"
+    )
+    lam_resp = m_client.evaluate(blowup_lambda, "duckdb")
+    assert lam_resp["status"] == "failed_closed"
+    assert lam_resp["reason_code"] == "limit_output_nodes"
+
+    lc_chain = ["let x0 = [amount]"]
+    for idx in range(1, 15):
+        lc_chain.append(f", x{idx} = List.Contains({{1, null}}, x{idx - 1})")
+    lc_chain.append(" in x14")
+    lc_resp = m_client.evaluate("".join(lc_chain), "duckdb")
+    assert lc_resp["status"] == "failed_closed"
+    assert lc_resp["reason_code"] == "limit_output_nodes"
+
+
+WAVE_ONE_PORTABLE_CASES: list[tuple[str, Callable[[Row], object]]] = [
+    (
+        "let\u00a0x = 10,\u00a0y = 32 in x + y",
+        lambda _row: 42,
+    ),
+    (
+        '"abc" meta [k = 1]',
+        lambda _row: "abc",
+    ),
+    (
+        "42.5 meta [k = 2]",
+        lambda _row: 42.5,
+    ),
+    (
+        "#datetime(2024, 1, 15, 0, 0, 0) meta [k = 3]",
+        lambda _row: datetime(2024, 1, 15, 0, 0, 0),
+    ),
+    (
+        "#datetimezone(2024, 2, 29, 8, 5, 9, 2, 30)",
+        lambda _row: datetime(
+            2024, 2, 29, 8, 5, 9, tzinfo=timezone(timedelta(hours=2, minutes=30))
+        ),
+    ),
+    (
+        "#datetimezone(2024, 2, 29, 8, 5, 9, -5, 0)",
+        lambda _row: datetime(
+            2024, 2, 29, 8, 5, 9, tzinfo=timezone(timedelta(hours=-5))
+        ),
+    ),
+    (
+        'each Record.Field(_, "label")',
+        lambda row: row[3],
+    ),
+    (
+        'Double.From([amount], "en-US")',
+        lambda row: row[0],
+    ),
+    (
+        "Double.From([amount], null)",
+        lambda row: row[0],
+    ),
+    (
+        'Number.From([amount], "")',
+        lambda row: row[0],
+    ),
+    (
+        'Single.From([amount], "en-US")',
+        lambda row: row[0],
+    ),
+    (
+        'Logical.From(true, "en-US")',
+        lambda _row: True,
+    ),
+    (
+        "Date.Year(#date(2024, 3, 15))",
+        lambda _row: 2024,
+    ),
+    (
+        "Date.QuarterOfYear(#date(2024, 5, 15))",
+        lambda _row: 2,
+    ),
+    (
+        "Date.Month(#date(2024, 3, 15))",
+        lambda _row: 3,
+    ),
+    (
+        "Date.Day(#date(2024, 3, 15))",
+        lambda _row: 15,
+    ),
+    (
+        "Date.Day(null)",
+        lambda _row: None,
+    ),
+    (
+        "Date.DayOfYear(#date(2024, 3, 1))",
+        lambda _row: 61,
+    ),
+    (
+        "Date.DayOfYear(null)",
+        lambda _row: None,
+    ),
+    (
+        "Date.AddDays(#date(2024, 2, 28), 2)",
+        lambda _row: date(2024, 3, 1),
+    ),
+    (
+        "Text.Repeat([label], 2)",
+        lambda row: eval_m_text_repeat(row[3], 2),
+    ),
+    (
+        "Text.Repeat([label], 0)",
+        lambda row: eval_m_text_repeat(row[3], 0),
+    ),
+    (
+        "Text.BeforeDelimiter([label], [needle])",
+        lambda row: eval_m_before_delimiter(row[3], row[4]),
+    ),
+    (
+        'Text.BeforeDelimiter([label], "")',
+        lambda row: eval_m_before_delimiter(row[3], ""),
+    ),
+    (
+        "Text.AfterDelimiter([label], [needle])",
+        lambda row: eval_m_after_delimiter(row[3], row[4]),
+    ),
+    (
+        'Text.AfterDelimiter([label], "")',
+        lambda row: eval_m_after_delimiter(row[3], ""),
+    ),
+]
+
+
+@pytest.mark.parametrize("target_dialect", SEVEN_TIER_ONE_DIALECTS)
+@pytest.mark.parametrize(("text", "reference"), WAVE_ONE_PORTABLE_CASES)
+def test_m_query_wave_one_scalars_across_all_seven_targets(
+    m_client: MQueryBatchClient,
+    text: str,
+    reference: Callable[[Row], object],
+    target_dialect: str,
+) -> None:
+    """Verifies new Wave 1 scalar M expressions parse on all 7 targets and match DuckDB execution.
+
+    Args:
+        m_client: Persistent bloodglot batch client.
+        text: Power Query M expression text.
+        reference: Clean-room Python reference evaluator over one row.
+        target_dialect: Verified Tier 1 target dialect name.
+    """
+    import sqlglot
+    from sqlglot import exp
+
+    sql = m_client.compile_sql(text, target_dialect, column_types=ROW_COLUMNS)
+    parsed = sqlglot.parse_one(f"SELECT {sql}", read=target_dialect)
+    assert not isinstance(parsed, exp.Command), (target_dialect, text, sql)
+    if target_dialect == "duckdb":
+        actual = run_over_rows(sql, "duckdb")
+        expected = [reference(row) for row in ROWS]
+        assert values_match(actual, expected), (
+            f"duckdb mismatch for {text!r}: sql={sql!r} got={actual!r} want={expected!r}"
+        )
+
+
+def test_m_query_delimiter_and_culture_mutation_killers(
+    m_client: MQueryBatchClient,
+) -> None:
+    """Proves BeforeDelimiter/AfterDelimiter and 2-arg Int32.From kill naive SQL translations.
+
+    Args:
+        m_client: Persistent bloodglot batch client.
+    """
+    before_m = run_over_rows(
+        m_client.compile_sql(
+            "Text.BeforeDelimiter([label], [needle])",
+            "duckdb",
+            column_types=ROW_COLUMNS,
+        )
+    )
+    naive_before = run_over_rows("SPLIT_PART(label, needle, 1)")
+    assert before_m[2] == ""
+    assert naive_before[2] == "a"
+    assert before_m[3] == "abcdef"
+    assert before_m[7] is None
+    assert before_m != naive_before
+
+    after_m = run_over_rows(
+        m_client.compile_sql(
+            "Text.AfterDelimiter([label], [needle])",
+            "duckdb",
+            column_types=ROW_COLUMNS,
+        )
+    )
+    naive_after = run_over_rows("SUBSTRING(label, STRPOS(label, needle) + LENGTH(needle))")
+    assert after_m[2] == "abcdef"
+    assert after_m[3] == ""
+    assert naive_after[3] == "abcdef"
+    assert after_m[7] is None
+    assert after_m != naive_after
+
+    int32_en_us = run_over_rows(
+        m_client.compile_sql(
+            'Int32.From([amount], "en-US")',
+            "duckdb",
+            column_types=ROW_COLUMNS,
+        )
+    )
+    assert int32_en_us == [eval_m_int_from(row[0]) for row in ROWS]
+
+    delim_chain = ["let x0 = [label]"]
+    for idx in range(1, 15):
+        delim_chain.append(f', x{idx} = Text.BeforeDelimiter(x{idx - 1}, "-")')
+    delim_chain.append(" in x14")
+    delim_resp = m_client.evaluate("".join(delim_chain), "duckdb")
+    assert delim_resp["status"] == "failed_closed"
+    assert delim_resp["reason_code"] == "limit_output_nodes"

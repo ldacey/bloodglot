@@ -1,4 +1,4 @@
-/// Built-in Power Query M standard library function lowering.
+/// Built-in Power Query M standard library function lowering and connector staging.
 namespace bloodglot.frontend.m_query
 
 /// Verifies exact argument count and records an ArityInvalid diagnostic on mismatch.
@@ -25,30 +25,146 @@ priv fn sum_arg_weights(parser: Parser, args: Vec<bloodglot.ir.ExprId>) -> u64 {
     total
 }
 
+/// Converts a list of ValId arguments into scalar ExprId handles for scalar builtin calls.
+priv fn scalar_args(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    name: view str,
+) -> Option<Vec<bloodglot.ir.ExprId>> {
+    let out = Vec.with_capacity<bloodglot.ir.ExprId>(args.len())
+    for arg in args {
+        let .Some(eid) = expect_scalar_expr(mut parser, mut store, arg, name) else { return .None }
+        out.push(eid)
+    }
+    .Some(out)
+}
+
+/// Reports whether an expression node is a non-null scalar literal.
+priv fn is_non_null_literal(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> bool {
+    let inner = bloodglot.ir.unwrap_group_expr(store, id)
+    match store.expr_at(inner) {
+        .Some(.BoolLit { .. } | .IntLit { .. } | .FloatLit { .. } | .DecimalLit { .. } | .StringLit { .. }) => true,
+        .Some(.Unary { op: .Neg | .Pos, operand }) => {
+            let op_inner = bloodglot.ir.unwrap_group_expr(store, operand)
+            store.expr_at(op_inner) is .Some(.IntLit { .. } | .DecimalLit { .. } | .FloatLit { .. })
+        },
+        _ => false,
+    }
+}
+
+/// Reports whether a function name identifies an external connector requiring a staging step.
+priv fn is_external_connector(full_name: view str) -> bool {
+    match full_name {
+        "Csv.Document" | "Excel.Workbook" | "Web.Contents" | "File.Contents"
+        | "Parquet.Document" | "Json.Document" | "OData.Feed"
+        | "SharePoint.Files" | "SharePoint.Tables"
+        | "Dynamics365BusinessCentral.ApiContentsWithOptions" | "AzureDataExplorer.Contents"
+        | "PowerPlatform.Dataflows" | "PowerBI.Dataflows"
+        | "Folder.Files" | "Folder.Contents"
+        | "Xml.Tables" | "Xml.Document" | "Html.Table" | "Pdf.Tables"
+        | "Access.Database" | "Lines.FromBinary" => true,
+        _ => full_name.starts_with("AzureStorage.")
+            || full_name.starts_with("Dynamics365BusinessCentral.")
+            || full_name.starts_with("SharePoint.")
+            || full_name.starts_with("AnalysisServices.")
+            || full_name.starts_with("Salesforce.")
+            || full_name.starts_with("SapHana.")
+            || full_name.starts_with("SapBusinessWarehouse.")
+            || full_name.starts_with("Exchange.")
+            || full_name.starts_with("Dataverse.")
+            || full_name.starts_with("CommonDataService.")
+            || full_name.starts_with("VSTS.")
+            || full_name.starts_with("TripPin.")
+            || full_name.starts_with("GoogleAnalytics.")
+            || full_name.starts_with("AdobeAnalytics."),
+    }
+}
+
+/// Stages an external Power Query M connector as a LookupJoin stage requirement.
+priv fn lower_external_connector(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    full_name: view str,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    let key_expr = bloodglot.ir.EXPR_NONE
+    if !args.is_empty() {
+        match val_at(parser, args[0]) {
+            .Some(.Expr { id, .. }) => { key_expr = id },
+            .Some(.Staged { key_expr: inner_key, .. }) => { key_expr = inner_key },
+            _ => {},
+        }
+    }
+    let stage_id = parser.stages.len().to_u32()
+    let rel_sym = store.interner.intern(full_name)
+    parser.stages.push(.LookupJoin {
+        stage_id
+        relation: rel_sym
+        key_expr
+        default_expr: bloodglot.ir.EXPR_NONE
+        return_expr: bloodglot.ir.EXPR_NONE
+        span: call_span
+    })
+    .Some(push_val(mut parser, .Staged { stage_id, key_expr, span: call_span }))
+}
+
+/// Stages `Value.NativeQuery(target, query_text[, params[, options]])` as a LookupJoin stage requirement.
+priv fn lower_value_native_query(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() < 2 || args.len() > 4 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Value.NativeQuery requires 2 to 4 arguments"))
+        return .None
+    }
+    if !(val_at(parser, args[0]) is .Some(.Nav { .. } | .Staged { .. })) {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Value.NativeQuery target must be a database or external connector"))
+        return .None
+    }
+    let key_expr = match val_at(parser, args[1]) {
+        .Some(.Expr { id, .. }) => id,
+        .Some(.Staged { key_expr: inner_key, .. }) => inner_key,
+        _ => bloodglot.ir.EXPR_NONE,
+    }
+    let stage_id = parser.stages.len().to_u32()
+    parser.stages.push(.LookupJoin {
+        stage_id
+        relation: store.interner.intern("Value.NativeQuery")
+        key_expr
+        default_expr: bloodglot.ir.EXPR_NONE
+        return_expr: bloodglot.ir.EXPR_NONE
+        span: call_span
+    })
+    .Some(push_val(mut parser, .Staged { stage_id, key_expr, span: call_span }))
+}
+
 /// Lowers `Number.Round` with optional digit count and explicit `RoundingMode`.
 priv fn lower_number_round(
     mut parser: Parser,
     mut store: bloodglot.ir.Store,
-    args: Vec<bloodglot.ir.ExprId>,
+    vals: Vec<ValId>,
     call_span: bloodglot.ir.Span,
 ) -> Option<bloodglot.ir.ExprId> {
-    if args.len() == 1 {
+    let operands = if vals.len() == 3 { vals.slice(0, 2) } else { vals.clone() }
+    let .Some(args) = scalar_args(mut parser, mut store, operands, "Number.Round") else { return .None }
+    if vals.len() == 1 {
         let zero = store.push_expr(.IntLit { value: 0 }, call_span)
         let range = store.push_expr_list([args[0], zero])
         let id = store.push_vendor(.MRoundEven, range, call_span)
         return record_weight(mut parser, id, call_span, add_weight(2, weight_of(parser, args[0])))
     }
-    if args.len() == 2 {
+    if vals.len() == 2 {
         let total_w = add_weight(1, sum_arg_weights(parser, args))
         let range = store.push_expr_list(args)
         let id = store.push_vendor(.MRoundEven, range, call_span)
         return record_weight(mut parser, id, call_span, total_w)
     }
-    if args.len() == 3 {
-        let mode_name = match store.expr_at(args[2]) {
-            .Some(.Ident { name, .. }) => if store.interner.resolve(name) is .Some(v) { v.to_owned() } else { "" },
-            _ => "",
-        }
+    if vals.len() == 3 {
+        let mode_name = extract_ident_name(parser, store, vals[2]) ?? ""
         let total_w = add_weight(1, add_weight(weight_of(parser, args[0]), weight_of(parser, args[1])))
         let pair = store.push_expr_list([args[0], args[1]])
         if mode_name == "RoundingMode.AwayFromZero" {
@@ -118,6 +234,69 @@ priv fn push_padded_digits(mut out: std.bytes.Bytes, value: i64, width: u64) {
     out.push_bytes(raw.view_of())
 }
 
+/// Converts a proleptic Gregorian date into days relative to 1970-01-01.
+priv fn civil_to_days(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts days relative to 1970-01-01 back into a proleptic Gregorian (year, month, day) triple.
+priv fn days_to_civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+/// Builds a `CAST('YYYY-MM-DD' AS DATE)` expression node for a validated Gregorian calendar date.
+priv fn push_iso_date_cast(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    year: i64,
+    month: i64,
+    day: i64,
+    span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    let out = std.bytes.Bytes.with_capacity(10)
+    push_padded_digits(mut out, year, 4)
+    out.push_byte('-')
+    push_padded_digits(mut out, month, 2)
+    out.push_byte('-')
+    push_padded_digits(mut out, day, 2)
+    let sym = store.interner.intern(out.to_str() ?? "")
+    let lit = store.push_expr(.StringLit { text: sym, national: false }, span)
+    let tid = store.push_type(.Date)
+    push_node(mut parser, mut store, .Cast { expr: lit, target_type: tid, try_cast: false }, span, 2)
+}
+
+/// Extracts `(year, month, day)` from a folded `CAST('YYYY-MM-DD' AS DATE)` constant expression.
+priv fn extract_iso_date_expr(store: bloodglot.ir.Store, id: bloodglot.ir.ExprId) -> Option<(i64, i64, i64)> {
+    let inner = bloodglot.ir.unwrap_group_expr(store, id)
+    let .Some(.Cast { expr, target_type, try_cast: false }) = store.expr_at(inner) else { return .None }
+    if store.type_at(target_type) != .Some(.Date) { return .None }
+    let .Some(.StringLit { text, .. }) = store.expr_at(expr) else { return .None }
+    let .Some(s) = store.interner.resolve(text) else { return .None }
+    let raw: [u8] = s
+    if raw.len() != 10 || raw[4] != '-' || raw[7] != '-' { return .None }
+    let .Some(y) = bloodglot.ir.parse_decimal_i64(raw[0..4]) else { return .None }
+    let .Some(m) = bloodglot.ir.parse_decimal_i64(raw[5..7]) else { return .None }
+    let .Some(d) = bloodglot.ir.parse_decimal_i64(raw[8..10]) else { return .None }
+    if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) { return .None }
+    .Some((y, m, d))
+}
+
 /// Lowers M `#date(year, month, day)` literals into `CAST('YYYY-MM-DD' AS DATE)`.
 priv fn lower_hash_date(
     mut parser: Parser,
@@ -142,16 +321,7 @@ priv fn lower_hash_date(
         parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "invalid Gregorian calendar date in M #date"))
         return .None
     }
-    let out = std.bytes.Bytes.with_capacity(10)
-    push_padded_digits(mut out, year, 4)
-    out.push_byte('-')
-    push_padded_digits(mut out, month, 2)
-    out.push_byte('-')
-    push_padded_digits(mut out, day, 2)
-    let sym = store.interner.intern(out.to_str() ?? "")
-    let lit = store.push_expr(.StringLit { text: sym, national: false }, call_span)
-    let tid = store.push_type(.Date)
-    push_node(mut parser, mut store, .Cast { expr: lit, target_type: tid, try_cast: false }, call_span, 2)
+    push_iso_date_cast(mut parser, mut store, year, month, day, call_span)
 }
 
 /// Lowers M `#datetime(year, month, day, hour, minute, second)` literals into `CAST('YYYY-MM-DD HH:MM:SS' AS TIMESTAMP)`.
@@ -246,7 +416,177 @@ priv fn lower_hash_time(
     push_node(mut parser, mut store, .Cast { expr: lit, target_type: tid, try_cast: false }, call_span, 2)
 }
 
-/// Lowers `Logical.From`, signed integer/float `.From` conversions, `Decimal.From`, and `Text.From`.
+/// Lowers M `#datetimezone(y, m, d, h, min, s, off_h, off_m)` into `CAST('YYYY-MM-DD HH:MM:SS±HH:MM' AS TIMESTAMPTZ)`.
+priv fn lower_hash_datetimezone(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 8, call_span, "#datetimezone") { return .None }
+    let .Some(year) = bloodglot.ir.signed_int_literal(store, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #datetimezone requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(month) = bloodglot.ir.signed_int_literal(store, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #datetimezone requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(day) = bloodglot.ir.signed_int_literal(store, args[2]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #datetimezone requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(hour) = bloodglot.ir.signed_int_literal(store, args[3]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #datetimezone requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(minute) = bloodglot.ir.signed_int_literal(store, args[4]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #datetimezone requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(second) = bloodglot.ir.signed_int_literal(store, args[5]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #datetimezone requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(off_h) = bloodglot.ir.signed_int_literal(store, args[6]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #datetimezone requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(off_m) = bloodglot.ir.signed_int_literal(store, args[7]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #datetimezone requires constant integer literal arguments"))
+        return .None
+    }
+    let valid_date = year >= 1 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= days_in_month(year, month)
+    let valid_time = hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59
+    let valid_sign = !(off_h > 0 && off_m < 0) && !(off_h < 0 && off_m > 0)
+    let abs_h = if off_h < 0 { 0 - off_h } else { off_h }
+    let abs_m = if off_m < 0 { 0 - off_m } else { off_m }
+    let valid_offset = valid_sign && abs_h <= 14 && abs_m <= 59 && (abs_h * 60 + abs_m <= 840)
+    if !valid_date || !valid_time || !valid_offset {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "invalid Gregorian timestamp or timezone offset in M #datetimezone"))
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(25)
+    push_padded_digits(mut out, year, 4)
+    out.push_byte('-')
+    push_padded_digits(mut out, month, 2)
+    out.push_byte('-')
+    push_padded_digits(mut out, day, 2)
+    out.push_byte(' ')
+    push_padded_digits(mut out, hour, 2)
+    out.push_byte(':')
+    push_padded_digits(mut out, minute, 2)
+    out.push_byte(':')
+    push_padded_digits(mut out, second, 2)
+    out.push_byte(if off_h < 0 || off_m < 0 { '-' } else { '+' })
+    push_padded_digits(mut out, abs_h, 2)
+    out.push_byte(':')
+    push_padded_digits(mut out, abs_m, 2)
+    let sym = store.interner.intern(out.to_str() ?? "")
+    let lit = store.push_expr(.StringLit { text: sym, national: false }, call_span)
+    let tid = store.push_type(.TimestampTz)
+    push_node(mut parser, mut store, .Cast { expr: lit, target_type: tid, try_cast: false }, call_span, 2)
+}
+
+/// Evaluates `#duration(days, hours, minutes, seconds)` into a compile-time `MValue.Duration`.
+priv fn lower_hash_duration(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if !require_arity(mut parser, args.len(), 4, call_span, "#duration") { return .None }
+    let .Some(s_args) = scalar_args(mut parser, mut store, args, "#duration") else { return .None }
+    let .Some(days) = bloodglot.ir.signed_int_literal(store, s_args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #duration requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(hours) = bloodglot.ir.signed_int_literal(store, s_args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #duration requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(minutes) = bloodglot.ir.signed_int_literal(store, s_args[2]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #duration requires constant integer literal arguments"))
+        return .None
+    }
+    let .Some(seconds) = bloodglot.ir.signed_int_literal(store, s_args[3]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "M #duration requires constant integer literal arguments"))
+        return .None
+    }
+    if days < -100_000_000 || days > 100_000_000 || hours < -1_000_000_000 || hours > 1_000_000_000
+        || minutes < -10_000_000_000 || minutes > 10_000_000_000 || seconds < -100_000_000_000 || seconds > 100_000_000_000
+    {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "M #duration component magnitude out of range"))
+        return .None
+    }
+    let total_seconds = days * 86_400 + hours * 3_600 + minutes * 60 + seconds
+    .Some(push_val(mut parser, .Duration { total_seconds, span: call_span }))
+}
+
+/// Evaluates bounded static `List.Dates(start_date, count, step_duration)` into a list of DATE literals.
+priv fn lower_list_dates(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if !require_arity(mut parser, args.len(), 3, call_span, "List.Dates") { return .None }
+    let .Some(.Expr { id: start_expr, .. }) = val_at(parser, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Dates start argument must be a constant #date literal"))
+        return .None
+    }
+    let .Some((start_y, start_m, start_d)) = extract_iso_date_expr(store, start_expr) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Dates start argument must be a constant #date literal"))
+        return .None
+    }
+    let .Some(.Expr { id: count_expr, .. }) = val_at(parser, args[1]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Dates count argument must be a constant integer"))
+        return .None
+    }
+    let .Some(count_val) = bloodglot.ir.signed_int_literal(store, count_expr) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Dates count argument must be a constant integer"))
+        return .None
+    }
+    if count_val < 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "List.Dates count cannot be negative"))
+        return .None
+    }
+    if count_val > 400 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, call_span, "List.Dates count exceeds maximum static bound of 400 dates"))
+        return .None
+    }
+    let .Some(.Duration { total_seconds, .. }) = val_at(parser, args[2]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Dates step argument must be a constant #duration literal"))
+        return .None
+    }
+    if total_seconds % 86_400 != 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Dates step #duration must be an exact multiple of whole days"))
+        return .None
+    }
+    if count_val == 0 {
+        return .Some(push_val(mut parser, .List { items: bloodglot.ir.LIST_EMPTY, span: call_span }))
+    }
+
+    let step_days = total_seconds / 86_400
+    let count_u64 = count_val.to_u64()
+    if !charge_expansion(mut parser, count_u64 * 2, call_span) { return .None }
+    let base_days = civil_to_days(start_y, start_m, start_d)
+    let elem_ids = Vec.with_capacity<ValId>(count_u64)
+    for offset in 0..count_u64 {
+        let (cy, cm, cd) = days_to_civil(base_days + offset.to_i64() * step_days)
+        if cy < 1 || cy > 9999 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "List.Dates generated date outside supported Gregorian range"))
+            return .None
+        }
+        let .Some(date_eid) = push_iso_date_cast(mut parser, mut store, cy, cm, cd, call_span) else { return .None }
+        elem_ids.push(push_expr_val(mut parser, date_eid, false))
+    }
+    let start = parser.list_items.len().to_u32()
+    for item in elem_ids { parser.list_items.push(item) }
+    .Some(push_val(mut parser, .List { items: bloodglot.ir.ListRange { start, len: count_u64.to_u32() }, span: call_span }))
+}
+
+/// Lowers `Logical.From`, signed integer/float `.From` conversions, and `Text.From` with optional neutral culture.
 priv fn lower_from_cast(
     mut parser: Parser,
     mut store: bloodglot.ir.Store,
@@ -254,7 +594,32 @@ priv fn lower_from_cast(
     args: Vec<bloodglot.ir.ExprId>,
     call_span: bloodglot.ir.Span,
 ) -> Option<bloodglot.ir.ExprId> {
-    if !require_arity(mut parser, args.len(), 1, call_span, full_name) { return .None }
+    if args.is_empty() || args.len() > 2 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "invalid argument count for M function $full_name"))
+        return .None
+    }
+    if args.len() == 2 {
+        let culture_node = store.expr_at(bloodglot.ir.unwrap_group_expr(store, args[1]))
+        let is_neutral = match culture_node {
+            .Some(.NullLit) => true,
+            .Some(.StringLit { text, .. }) => {
+                if store.interner.resolve(text) is .Some(c_str) {
+                    c_str.is_empty() || (full_name != "Text.From" && bloodglot.ir.eq_ignore_ascii_case(c_str, "en-US"))
+                } else {
+                    false
+                }
+            },
+            _ => false,
+        }
+        if !is_neutral {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "non-neutral or dynamic culture argument in $full_name is not supported"))
+            return .None
+        }
+    }
+    if full_name == "Decimal.From" {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, call_span, "M Decimal has a floating scale that no fixed SQL decimal preserves"))
+        return .None
+    }
     let dt: bloodglot.ir.DataType = match full_name {
         "Logical.From" => .Bool,
         "Int64.From" => .Int64,
@@ -263,7 +628,6 @@ priv fn lower_from_cast(
         "Int8.From" => .Int8,
         "Single.From" => .Float32,
         "Number.From" | "Double.From" => .Float64,
-        "Decimal.From" => .Decimal { precision: 18, scale: 4 },
         _ => .Varchar { max_len: 0 },
     }
     let tid = store.push_type(dt)
@@ -388,6 +752,146 @@ priv fn lower_text_position_of(
     record_weight(mut parser, id, call_span, total_w)
 }
 
+/// Lowers 2-argument `Text.BeforeDelimiter(text, delim)` and `Text.AfterDelimiter(text, delim)` with exact M edge semantics.
+priv fn lower_text_delimiter(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    full_name: view str,
+    is_before: bool,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if args.len() == 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "$full_name with index argument is not supported"))
+        return .None
+    }
+    if !require_arity(mut parser, args.len(), 2, call_span, full_name) { return .None }
+
+    let text_arg = args[0]
+    let delim_arg = args[1]
+    let text_w = weight_of(parser, text_arg)
+    let delim_w = weight_of(parser, delim_arg)
+    let total_w = add_weight(16, add_weight(mul_weight(text_w, 5), mul_weight(delim_w, 5)))
+    if total_w > parser.max_output_nodes {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, call_span, "expanded M $full_name exceeds the output node budget"))
+        return .None
+    }
+    let duplicated_w = add_weight(16, add_weight(mul_weight(text_w, 4), mul_weight(delim_w, 4)))
+    if !charge_expansion(mut parser, duplicated_w, call_span) { return .None }
+
+    let text_null = store.push_expr(.IsNull { expr: text_arg, negated: false }, call_span)
+    let delim_null = store.push_expr(.IsNull { expr: delim_arg, negated: false }, call_span)
+    let either_null = store.push_expr(.Binary { op: .Or, left: text_null, right: delim_null }, call_span)
+    let null_lit = store.push_expr(.NullLit, call_span)
+
+    let empty_sym = store.interner.intern("")
+    let empty_cmp_lit = store.push_expr(.StringLit { text: empty_sym, national: false }, call_span)
+    let delim_empty = store.push_expr(.Binary { op: .Eq, left: delim_arg, right: empty_cmp_lit }, call_span)
+
+    let pos_cond_call = store.push_expr(.BuiltinCall { kind: .StrPosition, distinct: false, args: store.push_expr_list([text_arg, delim_arg]) }, call_span)
+    let zero_cmp = store.push_expr(.IntLit { value: 0 }, call_span)
+    let found_cond = store.push_expr(.Binary { op: .Gt, left: pos_cond_call, right: zero_cmp }, call_span)
+
+    let pos_val_call = store.push_expr(.BuiltinCall { kind: .StrPosition, distinct: false, args: store.push_expr_list([text_arg, delim_arg]) }, call_span)
+    if is_before {
+        let empty_then = store.push_expr(.StringLit { text: empty_sym, national: false }, call_span)
+        let one_start = store.push_expr(.IntLit { value: 1 }, call_span)
+        let one_sub = store.push_expr(.IntLit { value: 1 }, call_span)
+        let prefix_len = store.push_expr(.Binary { op: .Sub, left: pos_val_call, right: one_sub }, call_span)
+        let found_slice = store.push_expr(.Substring { args: store.push_expr_list([text_arg, one_start, prefix_len]) }, call_span)
+        let branches = store.push_case_branches([
+            bloodglot.ir.CaseBranch { when_expr: either_null, then_expr: null_lit }
+            bloodglot.ir.CaseBranch { when_expr: delim_empty, then_expr: empty_then }
+            bloodglot.ir.CaseBranch { when_expr: found_cond, then_expr: found_slice }
+        ])
+        let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: text_arg }, call_span)
+        return record_weight(mut parser, id, call_span, total_w)
+    }
+
+    let delim_len = store.push_expr(.BuiltinCall { kind: .Length, distinct: false, args: store.push_expr_list([delim_arg]) }, call_span)
+    let suffix_start = store.push_expr(.Binary { op: .Add, left: pos_val_call, right: delim_len }, call_span)
+    let found_slice = store.push_expr(.Substring { args: store.push_expr_list([text_arg, suffix_start]) }, call_span)
+    let empty_else = store.push_expr(.StringLit { text: empty_sym, national: false }, call_span)
+    let branches = store.push_case_branches([
+        bloodglot.ir.CaseBranch { when_expr: either_null, then_expr: null_lit }
+        bloodglot.ir.CaseBranch { when_expr: delim_empty, then_expr: text_arg }
+        bloodglot.ir.CaseBranch { when_expr: found_cond, then_expr: found_slice }
+    ])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: empty_else }, call_span)
+    record_weight(mut parser, id, call_span, total_w)
+}
+
+/// Lowers `Text.Repeat(text, count)` rejecting constant negative repeat counts.
+priv fn lower_text_repeat(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 2, call_span, "Text.Repeat") { return .None }
+    if bloodglot.ir.signed_int_literal(store, args[1]) is .Some(cnt) && cnt < 0 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Text.Repeat count must be a non-negative integer"))
+        return .None
+    }
+    let total_w = add_weight(1, sum_arg_weights(parser, args))
+    let range = store.push_expr_list(args)
+    push_node(mut parser, mut store, .BuiltinCall { kind: .Repeat, distinct: false, args: range }, call_span, total_w)
+}
+
+/// Lowers `Date.Year`, `Date.QuarterOfYear`, `Date.Month`, `Date.Day`, and `Date.DayOfYear` via `EXTRACT(part FROM CAST(d AS DATE))`.
+priv fn lower_date_extract(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    full_name: view str,
+    part: bloodglot.ir.DatePart,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 1, call_span, full_name) { return .None }
+    let date_tid = store.push_type(.Date)
+    let as_date = store.push_expr(.Cast { expr: args[0], target_type: date_tid, try_cast: false }, call_span)
+    let part_lit = store.push_expr(.DatePartLit { part }, call_span)
+    let range = store.push_expr_list([part_lit, as_date])
+    push_node(mut parser, mut store, .BuiltinCall { kind: .Extract, distinct: false, args: range }, call_span, add_weight(3, weight_of(parser, args[0])))
+}
+
+/// Lowers `Date.AddDays(date, numberOfDays)` with constant date folding or typed `DateAddDays`.
+priv fn lower_date_add_days(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<bloodglot.ir.ExprId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<bloodglot.ir.ExprId> {
+    if !require_arity(mut parser, args.len(), 2, call_span, "Date.AddDays") { return .None }
+    if extract_iso_date_expr(store, args[0]) is .Some((y, m, d)) {
+        if bloodglot.ir.signed_int_literal(store, args[1]) is .Some(delta) {
+            if delta < -3_650_000 || delta > 3_650_000 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Date.AddDays offset out of range"))
+                return .None
+            }
+            let (ny, nm, nd) = days_to_civil(civil_to_days(y, m, d) + delta)
+            if ny < 1 || ny > 9999 {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.InvalidRequest, call_span, "Date.AddDays result outside Gregorian calendar range"))
+                return .None
+            }
+            return push_iso_date_cast(mut parser, mut store, ny, nm, nd, call_span)
+        }
+    }
+    let date_tid = store.push_type(.Date)
+    let date_arg = store.push_expr(.Cast { expr: args[0], target_type: date_tid, try_cast: false }, call_span)
+    let days_arg = if bloodglot.ir.signed_int_literal(store, args[1]) is .Some(iv) {
+        store.push_expr(.IntLit { value: iv }, call_span)
+    } else {
+        let zero = store.push_expr(.IntLit { value: 0 }, call_span)
+        let rounded = store.push_vendor(.MRoundEven, store.push_expr_list([args[1], zero]), call_span)
+        let int_tid = store.push_type(.Int32)
+        store.push_expr(.Cast { expr: rounded, target_type: int_tid, try_cast: false }, call_span)
+    }
+    let total_w = add_weight(6, add_weight(weight_of(parser, args[0]), weight_of(parser, args[1])))
+    let range = store.push_expr_list([date_arg, days_arg])
+    push_node(mut parser, mut store, .BuiltinCall { kind: .DateAddDays, distinct: false, args: range }, call_span, total_w)
+}
+
 /// Lowers 2-argument M string predicates, rejecting explicit 3-argument comparers.
 priv fn lower_text_predicate(
     mut parser: Parser,
@@ -420,8 +924,656 @@ priv fn lower_simple_builtin(
     push_node(mut parser, mut store, .BuiltinCall { kind, distinct: false, args: range }, call_span, total_w)
 }
 
-/// Dispatches a parsed Power Query M function call to canonical IR or vendor operators.
-priv fn lower_m_function(
+/// Extracts scalar expression handles from a compile-time M list value, filtering literal nulls if requested.
+priv fn extract_list_exprs(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    items: bloodglot.ir.ListRange,
+    skip_null_lits: bool,
+    context: view str,
+) -> Option<Vec<bloodglot.ir.ExprId>> {
+    let out: Vec<bloodglot.ir.ExprId> = []
+    let start = items.start.to_u64()
+    for offset in 0..items.len.to_u64() {
+        let vid = parser.list_items[start + offset]
+        let .Some(eid) = expect_scalar_expr(mut parser, mut store, vid, context) else { return .None }
+        if skip_null_lits && store.expr_at(bloodglot.ir.unwrap_group_expr(store, eid)) is .Some(.NullLit) {
+            continue
+        }
+        out.push(eid)
+    }
+    .Some(out)
+}
+
+/// Lowers `List.Sum` over a group column or static list literal with M null-skipping semantics.
+priv fn lower_list_sum(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if !require_arity(mut parser, args.len(), 1, call_span, "List.Sum") { return .None }
+    if parser.in_group_agg {
+        if val_at(parser, args[0]) is .Some(.GroupCol { col, distinct, .. }) {
+            let col_name = if store.interner.resolve(col) is .Some(v) { v.to_owned() } else { "" }
+            let col_expr = store.push_expr(.Ident { name: col, quoted: !bloodglot.ir.is_simple_sql_ident(col_name) }, call_span)
+            let id = store.push_expr(.BuiltinCall { kind: .Sum, distinct, args: store.push_expr_list([col_expr]) }, call_span)
+            return .Some(push_expr_val(mut parser, id, false))
+        }
+    }
+    let .Some(.List { items, .. }) = val_at(parser, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Sum requires a static list literal or group column"))
+        return .None
+    }
+    let .Some(elems) = extract_list_exprs(mut parser, mut store, items, true, "List.Sum") else { return .None }
+    if elems.is_empty() {
+        return .Some(push_expr_val(mut parser, store.push_expr(.NullLit, call_span), false))
+    }
+    if elems.len() == 1 {
+        return .Some(push_expr_val(mut parser, elems[0], false))
+    }
+
+    let all_lits = true
+    let elem_w: u64 = 0
+    for e in elems {
+        if !is_non_null_literal(store, e) { all_lits = false }
+        elem_w = add_weight(elem_w, weight_of(parser, e))
+    }
+    if all_lits {
+        let acc = elems[0]
+        let acc_w = weight_of(parser, acc)
+        for idx in 1..elems.len() {
+            acc_w = add_weight(1, add_weight(acc_w, weight_of(parser, elems[idx])))
+            let .Some(next) = push_node(mut parser, mut store, .Binary { op: .Add, left: acc, right: elems[idx] }, call_span, acc_w) else { return .None }
+            acc = next
+        }
+        return .Some(push_expr_val(mut parser, acc, false))
+    }
+
+    let total_w = add_weight(mul_weight(elems.len(), 5), mul_weight(elem_w, 2))
+    if !charge_expansion(mut parser, total_w, call_span) { return .None }
+    let all_null = store.push_expr(.IsNull { expr: elems[0], negated: false }, call_span)
+    let zero_first = store.push_expr(.IntLit { value: 0 }, call_span)
+    let sum_acc = store.push_expr(.Coalesce { args: store.push_expr_list([elems[0], zero_first]) }, call_span)
+    for idx in 1..elems.len() {
+        let is_n = store.push_expr(.IsNull { expr: elems[idx], negated: false }, call_span)
+        all_null = store.push_expr(.Binary { op: .And, left: all_null, right: is_n }, call_span)
+        let z = store.push_expr(.IntLit { value: 0 }, call_span)
+        let c = store.push_expr(.Coalesce { args: store.push_expr_list([elems[idx], z]) }, call_span)
+        sum_acc = store.push_expr(.Binary { op: .Add, left: sum_acc, right: c }, call_span)
+    }
+    let null_lit = store.push_expr(.NullLit, call_span)
+    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: all_null, then_expr: null_lit }])
+    let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: sum_acc }, call_span)
+    let .Some(checked) = record_weight(mut parser, id, call_span, total_w) else { return .None }
+    .Some(push_expr_val(mut parser, checked, false))
+}
+
+/// Lowers `List.Average` over a group column or static list literal with M null-skipping semantics.
+priv fn lower_list_average(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if !require_arity(mut parser, args.len(), 1, call_span, "List.Average") { return .None }
+    if parser.in_group_agg {
+        if val_at(parser, args[0]) is .Some(.GroupCol { col, distinct, .. }) {
+            let col_name = if store.interner.resolve(col) is .Some(v) { v.to_owned() } else { "" }
+            let col_expr = store.push_expr(.Ident { name: col, quoted: !bloodglot.ir.is_simple_sql_ident(col_name) }, call_span)
+            let id = store.push_expr(.BuiltinCall { kind: .Avg, distinct, args: store.push_expr_list([col_expr]) }, call_span)
+            return .Some(push_expr_val(mut parser, id, false))
+        }
+    }
+    let .Some(.List { items, .. }) = val_at(parser, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Average requires a static list literal or group column"))
+        return .None
+    }
+    let .Some(elems) = extract_list_exprs(mut parser, mut store, items, true, "List.Average") else { return .None }
+    if elems.is_empty() {
+        return .Some(push_expr_val(mut parser, store.push_expr(.NullLit, call_span), false))
+    }
+    let dbl_tid = store.push_type(.Float64)
+    if elems.len() == 1 {
+        let w = add_weight(1, weight_of(parser, elems[0]))
+        let .Some(cid) = push_node(mut parser, mut store, .Cast { expr: elems[0], target_type: dbl_tid, try_cast: false }, call_span, w) else { return .None }
+        return .Some(push_expr_val(mut parser, cid, false))
+    }
+
+    let all_lits = true
+    let elem_w: u64 = 0
+    for e in elems {
+        if !is_non_null_literal(store, e) { all_lits = false }
+        elem_w = add_weight(elem_w, weight_of(parser, e))
+    }
+    if all_lits {
+        let sum_acc = store.push_expr(.Cast { expr: elems[0], target_type: dbl_tid, try_cast: false }, call_span)
+        for idx in 1..elems.len() {
+            let casted = store.push_expr(.Cast { expr: elems[idx], target_type: dbl_tid, try_cast: false }, call_span)
+            sum_acc = store.push_expr(.Binary { op: .Add, left: sum_acc, right: casted }, call_span)
+        }
+        let cnt_lit = store.push_expr(.IntLit { value: elems.len().to_i64() }, call_span)
+        let cnt_dbl = store.push_expr(.Cast { expr: cnt_lit, target_type: dbl_tid, try_cast: false }, call_span)
+        let total_w = add_weight(mul_weight(elems.len(), 3), elem_w)
+        let .Some(div_id) = push_node(mut parser, mut store, .Binary { op: .Div, left: sum_acc, right: cnt_dbl }, call_span, total_w) else { return .None }
+        return .Some(push_expr_val(mut parser, div_id, false))
+    }
+
+    let total_w = add_weight(mul_weight(elems.len(), 9), mul_weight(elem_w, 2))
+    if !charge_expansion(mut parser, total_w, call_span) { return .None }
+    let zero_dbl = store.push_expr(.DecimalLit { text: store.interner.intern("0.0") }, call_span)
+    let first_cast = store.push_expr(.Cast { expr: elems[0], target_type: dbl_tid, try_cast: false }, call_span)
+    let num_acc = store.push_expr(.Coalesce { args: store.push_expr_list([first_cast, zero_dbl]) }, call_span)
+    let first_null = store.push_expr(.IsNull { expr: elems[0], negated: false }, call_span)
+    let den_acc = store.push_case(
+        bloodglot.ir.CaseSpec {
+            operand: bloodglot.ir.EXPR_NONE
+            branches: store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: first_null, then_expr: store.push_expr(.IntLit { value: 0 }, call_span) }])
+            else_expr: store.push_expr(.IntLit { value: 1 }, call_span)
+        },
+        call_span
+    )
+    for idx in 1..elems.len() {
+        let z_d = store.push_expr(.DecimalLit { text: store.interner.intern("0.0") }, call_span)
+        let c_d = store.push_expr(.Cast { expr: elems[idx], target_type: dbl_tid, try_cast: false }, call_span)
+        let term = store.push_expr(.Coalesce { args: store.push_expr_list([c_d, z_d]) }, call_span)
+        num_acc = store.push_expr(.Binary { op: .Add, left: num_acc, right: term }, call_span)
+
+        let is_n = store.push_expr(.IsNull { expr: elems[idx], negated: false }, call_span)
+        let cnt_term = store.push_case(
+            bloodglot.ir.CaseSpec {
+                operand: bloodglot.ir.EXPR_NONE
+                branches: store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: is_n, then_expr: store.push_expr(.IntLit { value: 0 }, call_span) }])
+                else_expr: store.push_expr(.IntLit { value: 1 }, call_span)
+            },
+            call_span
+        )
+        den_acc = store.push_expr(.Binary { op: .Add, left: den_acc, right: cnt_term }, call_span)
+    }
+    let den_dbl = store.push_expr(.Cast { expr: den_acc, target_type: dbl_tid, try_cast: false }, call_span)
+    let zero_guard = store.push_expr(.DecimalLit { text: store.interner.intern("0.0") }, call_span)
+    let safe_den = store.push_expr(.NullIf { left: den_dbl, right: zero_guard }, call_span)
+    let .Some(avg_id) = push_node(mut parser, mut store, .Binary { op: .Div, left: num_acc, right: safe_den }, call_span, total_w) else { return .None }
+    .Some(push_expr_val(mut parser, avg_id, false))
+}
+
+/// Lowers `List.Min` or `List.Max` over a group column or static list literal.
+priv fn lower_list_minmax(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    is_min: bool,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    let name = if is_min { "List.Min" } else { "List.Max" }
+    if args.len() < 1 || args.len() > 2 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "$name requires 1 or 2 arguments"))
+        return .None
+    }
+    if parser.in_group_agg && args.len() == 1 {
+        if val_at(parser, args[0]) is .Some(.GroupCol { col, distinct, .. }) {
+            let col_name = if store.interner.resolve(col) is .Some(v) { v.to_owned() } else { "" }
+            let col_expr = store.push_expr(.Ident { name: col, quoted: !bloodglot.ir.is_simple_sql_ident(col_name) }, call_span)
+            let kind: bloodglot.ir.BuiltinFunc = if is_min { .Min } else { .Max }
+            let id = store.push_expr(.BuiltinCall { kind, distinct, args: store.push_expr_list([col_expr]) }, call_span)
+            return .Some(push_expr_val(mut parser, id, false))
+        }
+    }
+    let .Some(.List { items, .. }) = val_at(parser, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "$name requires a static list literal or group column"))
+        return .None
+    }
+    let default_expr: Option<bloodglot.ir.ExprId> = if args.len() == 2 {
+        let .Some(d) = expect_scalar_expr(mut parser, mut store, args[1], name) else { return .None }
+        .Some(d)
+    } else {
+        .None
+    }
+    let .Some(elems) = extract_list_exprs(mut parser, mut store, items, true, name) else { return .None }
+    if elems.is_empty() {
+        let res = default_expr ?? store.push_expr(.NullLit, call_span)
+        return .Some(push_expr_val(mut parser, res, false))
+    }
+
+    let core: bloodglot.ir.ExprId = if elems.len() == 1 {
+        elems[0]
+    } else {
+        let all_ints = for e in elems {
+            if bloodglot.ir.signed_int_literal(store, e).is_none() { break false }
+        } else {
+            true
+        }
+        if all_ints {
+            let best: i64 = bloodglot.ir.signed_int_literal(store, elems[0]) ?? 0
+            for idx in 1..elems.len() {
+                let v = bloodglot.ir.signed_int_literal(store, elems[idx]) ?? best
+                if (is_min && v < best) || (!is_min && v > best) { best = v }
+            }
+            store.push_expr(.IntLit { value: best }, call_span)
+        } else {
+            let cmp_op: bloodglot.ir.BinaryOp = if is_min { .Lt } else { .Gt }
+            let acc = elems[0]
+            let acc_w = weight_of(parser, acc)
+            for idx in 1..elems.len() {
+                let b = elems[idx]
+                let bw = weight_of(parser, b)
+                let step_w = add_weight(8, add_weight(mul_weight(acc_w, 3), mul_weight(bw, 3)))
+                if step_w > parser.max_output_nodes {
+                    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, call_span, "expanded M $name exceeds the output node budget"))
+                    return .None
+                }
+                if !charge_expansion(mut parser, step_w, call_span) { return .None }
+                let a_null = store.push_expr(.IsNull { expr: acc, negated: false }, call_span)
+                let b_null = store.push_expr(.IsNull { expr: b, negated: false }, call_span)
+                let cmp = store.push_expr(.Binary { op: cmp_op, left: acc, right: b }, call_span)
+                let branches = store.push_case_branches([
+                    bloodglot.ir.CaseBranch { when_expr: a_null, then_expr: b }
+                    bloodglot.ir.CaseBranch { when_expr: b_null, then_expr: acc }
+                    bloodglot.ir.CaseBranch { when_expr: cmp, then_expr: acc }
+                ])
+                let next_id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: b }, call_span)
+                let .Some(checked) = record_weight(mut parser, next_id, call_span, step_w) else { return .None }
+                acc = checked
+                acc_w = step_w
+            }
+            acc
+        }
+    }
+
+    if default_expr is .Some(d) {
+        let w = add_weight(1, add_weight(weight_of(parser, core), weight_of(parser, d)))
+        let coal_args = store.push_expr_list([core, d])
+        let .Some(cid) = push_node(mut parser, mut store, .Coalesce { args: coal_args }, call_span, w) else { return .None }
+        return .Some(push_expr_val(mut parser, cid, false))
+    }
+    .Some(push_expr_val(mut parser, core, false))
+}
+
+/// Lowers `List.Contains({v1, v2, ...}, item)` with M's exact null-safe membership semantics.
+priv fn lower_list_contains(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if args.len() == 3 {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "List.Contains with explicit equationCriteria is not supported"))
+        return .None
+    }
+    if !require_arity(mut parser, args.len(), 2, call_span, "List.Contains") { return .None }
+    let .Some(.List { items, .. }) = val_at(parser, args[0]) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Contains requires a static list literal"))
+        return .None
+    }
+    let .Some(item_expr) = expect_scalar_expr(mut parser, mut store, args[1], "List.Contains item") else { return .None }
+
+    if items.len == 0 {
+        return .Some(push_expr_val(mut parser, store.push_expr(.BoolLit { value: false }, call_span), false))
+    }
+
+    let .Some(all_elems) = extract_list_exprs(mut parser, mut store, items, false, "List.Contains") else { return .None }
+    let non_nulls: Vec<bloodglot.ir.ExprId> = []
+    let has_lit_null = false
+    let has_dynamic = false
+    let elems_w: u64 = 0
+    for e in all_elems {
+        elems_w = add_weight(elems_w, weight_of(parser, e))
+        let unwrapped = bloodglot.ir.unwrap_group_expr(store, e)
+        if store.expr_at(unwrapped) is .Some(.NullLit) {
+            has_lit_null = true
+        } else {
+            if !is_non_null_literal(store, e) { has_dynamic = true }
+            non_nulls.push(e)
+        }
+    }
+
+    let item_w = weight_of(parser, item_expr)
+    if !has_dynamic {
+        if non_nulls.is_empty() {
+            let w = add_weight(1, item_w)
+            let .Some(id) = push_node(mut parser, mut store, .IsNull { expr: item_expr, negated: false }, call_span, w) else { return .None }
+            return .Some(push_expr_val(mut parser, id, false))
+        }
+        let in_items: Vec<bloodglot.ir.ExprId> = [item_expr]
+        for nn in non_nulls { in_items.push(nn) }
+        let in_expr = store.push_expr(.InList { items: store.push_expr_list(in_items), negated: false }, call_span)
+        let false_lit = store.push_expr(.BoolLit { value: false }, call_span)
+        let coal_expr = store.push_expr(.Coalesce { args: store.push_expr_list([in_expr, false_lit]) }, call_span)
+        if !has_lit_null {
+            let w = add_weight(3, add_weight(item_w, elems_w))
+            let .Some(checked) = record_weight(mut parser, coal_expr, call_span, w) else { return .None }
+            return .Some(push_expr_val(mut parser, checked, false))
+        }
+        let total_w = add_weight(7, add_weight(mul_weight(item_w, 2), elems_w))
+        if total_w > parser.max_output_nodes {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, call_span, "expanded M List.Contains exceeds the output node budget"))
+            return .None
+        }
+        if !charge_expansion(mut parser, add_weight(item_w, 4), call_span) { return .None }
+        let item_is_null = store.push_expr(.IsNull { expr: item_expr, negated: false }, call_span)
+        let true_lit = store.push_expr(.BoolLit { value: true }, call_span)
+        let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: item_is_null, then_expr: true_lit }])
+        let id = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: coal_expr }, call_span)
+        let .Some(checked) = record_weight(mut parser, id, call_span, total_w) else { return .None }
+        return .Some(push_expr_val(mut parser, checked, false))
+    }
+
+    let n = all_elems.len()
+    let total_w = add_weight(mul_weight(n, 2), add_weight(mul_weight(item_w, n), elems_w))
+    if total_w > parser.max_output_nodes {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, call_span, "expanded M List.Contains exceeds the output node budget"))
+        return .None
+    }
+    if n > 1 && !charge_expansion(mut parser, add_weight(mul_weight(item_w, n - 1), mul_weight(n, 2)), call_span) {
+        return .None
+    }
+    let acc = store.push_vendor(.MEq, store.push_expr_list([item_expr, all_elems[0]]), call_span)
+    for idx in 1..n {
+        let eq_i = store.push_vendor(.MEq, store.push_expr_list([item_expr, all_elems[idx]]), call_span)
+        acc = store.push_expr(.Binary { op: .Or, left: acc, right: eq_i }, call_span)
+    }
+    let .Some(checked) = record_weight(mut parser, acc, call_span, total_w) else { return .None }
+    .Some(push_expr_val(mut parser, checked, false))
+}
+
+/// Lowers `List.Count`, `List.NonNullCount`, `List.Distinct`, `List.IsEmpty`, `List.First`, and `List.Last`.
+priv fn lower_list_utility(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    full_name: view str,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if full_name == "List.Count" {
+        if !require_arity(mut parser, args.len(), 1, call_span, full_name) { return .None }
+        if parser.in_group_agg {
+            if val_at(parser, args[0]) is .Some(.GroupCol { col, distinct, .. }) {
+                if distinct {
+                    let total_w: u64 = 10
+                    if !charge_expansion(mut parser, total_w, call_span) { return .None }
+                    let col_name = if store.interner.resolve(col) is .Some(v) { v.to_owned() } else { "" }
+                    let quoted = !bloodglot.ir.is_simple_sql_ident(col_name)
+                    let col_expr_distinct = store.push_expr(.Ident { name: col, quoted }, call_span)
+                    let cnt_distinct = store.push_expr(.BuiltinCall { kind: .Count, distinct: true, args: store.push_expr_list([col_expr_distinct]) }, call_span)
+                    let star = store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, call_span)
+                    let cnt_all = store.push_expr(.BuiltinCall { kind: .Count, distinct: false, args: store.push_expr_list([star]) }, call_span)
+                    let col_expr_non_null = store.push_expr(.Ident { name: col, quoted }, call_span)
+                    let cnt_non_null = store.push_expr(.BuiltinCall { kind: .Count, distinct: false, args: store.push_expr_list([col_expr_non_null]) }, call_span)
+                    let has_null = store.push_expr(.Binary { op: .Gt, left: cnt_all, right: cnt_non_null }, call_span)
+                    let one_lit = store.push_expr(.IntLit { value: 1 }, call_span)
+                    let zero_lit = store.push_expr(.IntLit { value: 0 }, call_span)
+                    let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: has_null, then_expr: one_lit }])
+                    let null_bonus = store.push_case(bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: zero_lit }, call_span)
+                    let .Some(sum_id) = push_node(mut parser, mut store, .Binary { op: .Add, left: cnt_distinct, right: null_bonus }, call_span, total_w) else { return .None }
+                    return .Some(push_expr_val(mut parser, sum_id, false))
+                }
+                let star = store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, call_span)
+                let id = store.push_expr(.BuiltinCall { kind: .Count, distinct: false, args: store.push_expr_list([star]) }, call_span)
+                return .Some(push_expr_val(mut parser, id, false))
+            }
+        }
+        let .Some(.List { items, .. }) = val_at(parser, args[0]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Count requires a static list literal or group column"))
+            return .None
+        }
+        return .Some(push_expr_val(mut parser, store.push_expr(.IntLit { value: items.len.to_i64() }, call_span), false))
+    }
+
+    if full_name == "List.NonNullCount" {
+        if !require_arity(mut parser, args.len(), 1, call_span, full_name) { return .None }
+        if parser.in_group_agg {
+            if val_at(parser, args[0]) is .Some(.GroupCol { col, distinct, .. }) {
+                let col_name = if store.interner.resolve(col) is .Some(v) { v.to_owned() } else { "" }
+                let col_expr = store.push_expr(.Ident { name: col, quoted: !bloodglot.ir.is_simple_sql_ident(col_name) }, call_span)
+                let id = store.push_expr(.BuiltinCall { kind: .Count, distinct, args: store.push_expr_list([col_expr]) }, call_span)
+                return .Some(push_expr_val(mut parser, id, false))
+            }
+        }
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.NonNullCount is only supported inside Table.Group"))
+        return .None
+    }
+
+    if full_name == "List.Distinct" {
+        if !require_arity(mut parser, args.len(), 1, call_span, full_name) { return .None }
+        if parser.in_group_agg {
+            if val_at(parser, args[0]) is .Some(.GroupCol { col, .. }) {
+                return .Some(push_val(mut parser, .GroupCol { col, distinct: true, span: call_span }))
+            }
+        }
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.Distinct is only supported on group columns inside Table.Group"))
+        return .None
+    }
+
+    if full_name == "List.IsEmpty" {
+        if !require_arity(mut parser, args.len(), 1, call_span, full_name) { return .None }
+        let .Some(.List { items, .. }) = val_at(parser, args[0]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "List.IsEmpty requires a static list literal"))
+            return .None
+        }
+        return .Some(push_expr_val(mut parser, store.push_expr(.BoolLit { value: items.len == 0 }, call_span), false))
+    }
+
+    if full_name == "List.First" || full_name == "List.Last" {
+        if args.len() < 1 || args.len() > 2 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "$full_name requires 1 or 2 arguments"))
+            return .None
+        }
+        let .Some(.List { items, .. }) = val_at(parser, args[0]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "$full_name requires a static list literal"))
+            return .None
+        }
+        if items.len == 0 {
+            if args.len() == 2 { return .Some(args[1]) }
+            return .Some(push_expr_val(mut parser, store.push_expr(.NullLit, call_span), false))
+        }
+        let idx = if full_name == "List.First" { items.start.to_u64() } else { items.start.to_u64() + items.len.to_u64() - 1 }
+        let elem = parser.list_items[idx]
+        if !charge_expansion(mut parser, val_weight(parser, elem), call_span) { return .None }
+        return .Some(elem)
+    }
+
+    .None
+}
+
+/// Lowers `Record.Field(record, field)` and `Value.ReplaceType(value, type)`.
+priv fn lower_meta_or_record_fn(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    full_name: view str,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+) -> Option<ValId> {
+    if full_name == "Value.ReplaceType" {
+        if !require_arity(mut parser, args.len(), 2, call_span, full_name) { return .None }
+        if !(val_at(parser, args[1]) is .Some(.Type { .. })) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, call_span, "Value.ReplaceType second argument must be an M type"))
+            return .None
+        }
+        return .Some(args[0])
+    }
+    if full_name == "Record.Field" {
+        if !require_arity(mut parser, args.len(), 2, call_span, full_name) { return .None }
+        if val_at(parser, args[0]) is .Some(.Staged { .. }) {
+            return .Some(args[0])
+        }
+        let .Some(.Expr { id: name_expr, .. }) = val_at(parser, args[1]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Record.Field requires a constant string field name"))
+            return .None
+        }
+        let .Some(.StringLit { text: name_sym, .. }) = store.expr_at(bloodglot.ir.unwrap_group_expr(store, name_expr)) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Record.Field requires a constant string field name"))
+            return .None
+        }
+        let field_name = if store.interner.resolve(name_sym) is .Some(v) { v.to_owned() } else { "" }
+        return match val_at(parser, args[0]) {
+            .Some(.Record { fields, .. }) => lookup_record_field(mut parser, mut store, fields, field_name, false, call_span),
+            .Some(.RowContext { .. }) => {
+                let col_sym = store.interner.intern(field_name)
+                let id = store.push_expr(.Ident { name: col_sym, quoted: !bloodglot.ir.is_simple_sql_ident(field_name) }, call_span)
+                .Some(push_expr_val(mut parser, id, false))
+            },
+            .Some(.GroupTable { .. }) => {
+                let col_sym = store.interner.intern(field_name)
+                if !validate_group_col(mut parser, col_sym, call_span) {
+                    .None
+                } else {
+                    .Some(push_val(mut parser, .GroupCol { col: col_sym, distinct: false, span: call_span }))
+                }
+            },
+            _ => {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Record.Field requires a row context, static M record literal, or staged record"))
+                .None
+            },
+        }
+    }
+    .None
+}
+
+/// Dispatches a Power Query M function call across relational, connector, list/record, and scalar builtins.
+priv fn lower_m_call(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    full_name: view str,
+    args: Vec<ValId>,
+    call_span: bloodglot.ir.Span,
+    depth: u32,
+) -> Option<ValId> {
+    if is_external_connector(full_name) {
+        return lower_external_connector(mut parser, mut store, full_name, args, call_span)
+    }
+    if full_name == "Value.NativeQuery" {
+        return lower_value_native_query(mut parser, mut store, args, call_span)
+    }
+    if parser.query_mode && full_name == "Binary.FromText" {
+        if args.is_empty() || args.len() > 2 {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ArityInvalid, call_span, "Binary.FromText requires 1 or 2 arguments"))
+            return .None
+        }
+        return lower_external_connector(mut parser, mut store, full_name, args, call_span)
+    }
+    if parser.query_mode && full_name == "Binary.Decompress" {
+        if !require_arity(mut parser, args.len(), 2, call_span, full_name) { return .None }
+        return lower_external_connector(mut parser, mut store, full_name, args, call_span)
+    }
+    if full_name == "#duration" {
+        return lower_hash_duration(mut parser, mut store, args, call_span)
+    }
+    if full_name == "Duration.Days" {
+        if !require_arity(mut parser, args.len(), 1, call_span, full_name) { return .None }
+        let .Some(.Duration { total_seconds, .. }) = val_at(parser, args[0]) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Duration.Days requires a constant #duration value"))
+            return .None
+        }
+        return .Some(push_expr_val(mut parser, store.push_expr(.IntLit { value: total_seconds / 86_400 }, call_span), false))
+    }
+    if full_name == "Splitter.SplitByNothing" {
+        if !require_arity(mut parser, args.len(), 0, call_span, full_name) { return .None }
+        return .Some(push_val(mut parser, .SplitterNothing { span: call_span }))
+    }
+    if full_name == "List.Dates" {
+        return lower_list_dates(mut parser, mut store, args, call_span)
+    }
+    if full_name == "Value.ReplaceType" || full_name == "Record.Field" {
+        return lower_meta_or_record_fn(mut parser, mut store, full_name, args, call_span)
+    }
+    if is_db_connector(full_name) {
+        return lower_db_connector_call(mut parser, mut store, full_name, args, call_span)
+    }
+    if full_name == "Table.RowCount" && parser.in_group_agg {
+        if !require_arity(mut parser, args.len(), 1, call_span, full_name) { return .None }
+        if !(val_at(parser, args[0]) is .Some(.GroupTable { .. })) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, call_span, "Table.RowCount inside Table.Group requires the group table parameter"))
+            return .None
+        }
+        let star = store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, call_span)
+        let id = store.push_expr(.BuiltinCall { kind: .Count, distinct: false, args: store.push_expr_list([star]) }, call_span)
+        return .Some(push_expr_val(mut parser, id, false))
+    }
+
+    if parser.query_mode && full_name.starts_with("Table.")
+        && full_name != "Table.FromRows" && full_name != "Table.FromRecords"
+        && full_name != "Table.FromList" && full_name != "Table.Combine"
+        && !args.is_empty()
+    {
+        if val_at(parser, args[0]) is .Some(.Staged { .. }) {
+            return .Some(args[0])
+        }
+    }
+
+    if parser.query_mode && (full_name == "#table" || is_table_operator(full_name)) {
+        return lower_relational_call(mut parser, mut store, source, tokens, full_name, args, call_span, depth)
+    }
+
+    match full_name {
+        "List.Count" | "List.NonNullCount" | "List.Distinct" | "List.IsEmpty" | "List.First" | "List.Last" => {
+            return lower_list_utility(mut parser, mut store, full_name, args, call_span)
+        },
+        "List.Sum" => { return lower_list_sum(mut parser, mut store, args, call_span) },
+        "List.Average" => { return lower_list_average(mut parser, mut store, args, call_span) },
+        "List.Min" => { return lower_list_minmax(mut parser, mut store, args, true, call_span) },
+        "List.Max" => { return lower_list_minmax(mut parser, mut store, args, false, call_span) },
+        "List.Contains" => { return lower_list_contains(mut parser, mut store, args, call_span) },
+        _ => {},
+    }
+
+    if !is_known_scalar_function(full_name) {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.FunctionUnsupported, call_span, "unsupported Power Query M function: $full_name"))
+        let dyn_args: Vec<bloodglot.ir.ExprId> = []
+        for arg in args {
+            if val_at(parser, arg) is .Some(.Expr { id, .. }) { dyn_args.push(id) }
+        }
+        let total_w = add_weight(1, sum_arg_weights(parser, dyn_args))
+        let callee = store.interner.intern(full_name)
+        let range = store.push_expr_list(dyn_args)
+        let id = store.push_dynamic_call(
+            bloodglot.ir.DynamicCallSpec {
+                catalog: bloodglot.ir.SYM_NONE
+                catalog_quoted: false
+                schema: bloodglot.ir.SYM_NONE
+                schema_quoted: false
+                callee
+                callee_quoted: false
+                distinct: false
+                args: range
+            },
+            call_span
+        )
+        let .Some(checked) = record_weight(mut parser, id, call_span, total_w) else { return .None }
+        return .Some(push_expr_val(mut parser, checked, false))
+    }
+
+    if full_name == "Number.Round" {
+        let .Some(rounded) = lower_number_round(mut parser, mut store, args, call_span) else { return .None }
+        return .Some(push_expr_val(mut parser, rounded, false))
+    }
+
+    let .Some(s_args) = scalar_args(mut parser, mut store, args, full_name) else { return .None }
+    let res_opt = lower_m_scalar_function(mut parser, mut store, full_name, s_args, call_span)
+    let .Some(eid) = res_opt else { return .None }
+    .Some(push_expr_val(mut parser, eid, false))
+}
+
+/// Reports whether full_name is handled by the scalar Power Query M function table.
+priv fn is_known_scalar_function(full_name: view str) -> bool {
+    match full_name {
+        "#date" | "#datetime" | "#time" | "#datetimezone"
+        | "Number.Round" | "Number.Abs" | "Number.RoundUp" | "Number.RoundDown"
+        | "Value.Add" | "Value.Subtract" | "Value.Multiply" | "Value.Divide"
+        | "Text.Upper" | "Text.Lower" | "Text.Trim" | "Text.TrimStart" | "Text.TrimEnd"
+        | "Text.Start" | "Text.End" | "Text.Middle" | "Text.PositionOf"
+        | "Text.BeforeDelimiter" | "Text.AfterDelimiter" | "Text.Repeat"
+        | "Text.StartsWith" | "Text.EndsWith" | "Text.Contains" | "Text.Length" | "Text.Replace"
+        | "Date.Year" | "Date.QuarterOfYear" | "Date.Month" | "Date.Day" | "Date.DayOfYear" | "Date.AddDays"
+        | "Logical.From" | "Int64.From" | "Int32.From" | "Int16.From" | "Int8.From"
+        | "Number.From" | "Double.From" | "Single.From" | "Decimal.From" | "Text.From" => true,
+        _ => false,
+    }
+}
+
+/// Dispatches a scalar Power Query M function call to canonical IR or vendor operators.
+priv fn lower_m_scalar_function(
     mut parser: Parser,
     mut store: bloodglot.ir.Store,
     full_name: view str,
@@ -432,7 +1584,7 @@ priv fn lower_m_function(
         "#date" => lower_hash_date(mut parser, mut store, args, call_span),
         "#datetime" => lower_hash_datetime(mut parser, mut store, args, call_span),
         "#time" => lower_hash_time(mut parser, mut store, args, call_span),
-        "Number.Round" => lower_number_round(mut parser, mut store, args, call_span),
+        "#datetimezone" => lower_hash_datetimezone(mut parser, mut store, args, call_span),
         "Number.Abs" => lower_simple_builtin(mut parser, mut store, args, 1, "Number.Abs", .Abs, call_span),
         "Number.RoundUp" => lower_simple_builtin(mut parser, mut store, args, 1, "Number.RoundUp", .Ceil, call_span),
         "Number.RoundDown" => lower_simple_builtin(mut parser, mut store, args, 1, "Number.RoundDown", .Floor, call_span),
@@ -446,11 +1598,20 @@ priv fn lower_m_function(
         "Text.End" => lower_simple_builtin(mut parser, mut store, args, 2, "Text.End", .Right, call_span),
         "Text.Middle" => lower_text_middle(mut parser, mut store, args, call_span),
         "Text.PositionOf" => lower_text_position_of(mut parser, mut store, args, call_span),
+        "Text.BeforeDelimiter" => lower_text_delimiter(mut parser, mut store, "Text.BeforeDelimiter", true, args, call_span),
+        "Text.AfterDelimiter" => lower_text_delimiter(mut parser, mut store, "Text.AfterDelimiter", false, args, call_span),
+        "Text.Repeat" => lower_text_repeat(mut parser, mut store, args, call_span),
         "Text.StartsWith" => lower_text_predicate(mut parser, mut store, "Text.StartsWith", .StartsWith, args, call_span),
         "Text.EndsWith" => lower_text_predicate(mut parser, mut store, "Text.EndsWith", .EndsWith, args, call_span),
         "Text.Contains" => lower_text_predicate(mut parser, mut store, "Text.Contains", .Contains, args, call_span),
         "Text.Length" => lower_simple_builtin(mut parser, mut store, args, 1, "Text.Length", .Length, call_span),
         "Text.Replace" => lower_simple_builtin(mut parser, mut store, args, 3, "Text.Replace", .Replace, call_span),
+        "Date.Year" => lower_date_extract(mut parser, mut store, "Date.Year", .Year, args, call_span),
+        "Date.QuarterOfYear" => lower_date_extract(mut parser, mut store, "Date.QuarterOfYear", .Quarter, args, call_span),
+        "Date.Month" => lower_date_extract(mut parser, mut store, "Date.Month", .Month, args, call_span),
+        "Date.Day" => lower_date_extract(mut parser, mut store, "Date.Day", .Day, args, call_span),
+        "Date.DayOfYear" => lower_date_extract(mut parser, mut store, "Date.DayOfYear", .DayOfYear, args, call_span),
+        "Date.AddDays" => lower_date_add_days(mut parser, mut store, args, call_span),
         "Logical.From" | "Int64.From" | "Int32.From" | "Int16.From" | "Int8.From"
         | "Number.From" | "Double.From" | "Single.From" | "Decimal.From" | "Text.From" => {
             lower_from_cast(mut parser, mut store, full_name, args, call_span)

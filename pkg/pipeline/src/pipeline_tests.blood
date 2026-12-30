@@ -760,3 +760,138 @@ test "pipeline enforces max_input_bytes and hard 1 MiB ceiling across sql, front
     let huge_out: Outcome = compile(huge_req)
     assert huge_out.status == .FailedClosed && huge_out.reason_code == .LimitInput
 }
+
+test "pipeline forwards m_query scalar stages and compiles relational stmt pipelines" {
+    let scalar_staged: Outcome = compile(expr_request("m_query", .DuckDb, "Csv.Document(File.Contents(\"a.csv\"))"))
+    assert scalar_staged.status == .NeedsStage
+    assert scalar_staged.reason_code == .NeedsLookup
+    assert scalar_staged.stages.len() == 2
+    assert scalar_staged.stages[0].relation == "File.Contents"
+    assert scalar_staged.stages[0].key_sql == "'a.csv'"
+    assert scalar_staged.stages[1].relation == "Csv.Document"
+
+    let m_query_text: str = "let Source = Sql.Database(\"srv\", \"db\"), Orders = Source{[Schema=\"main\", Item=\"orders\"]}[Data], Filtered = Table.SelectRows(Orders, each [amount] > 10), Selected = Table.SelectColumns(Filtered, {\"id\", \"amount\"}) in Selected"
+    let stmt_req: Request = Request.sql("power_query_m", .Postgres, m_query_text)
+    stmt_req.schemas = [TableSchema { name: "main.orders", columns: ["id", "amount", "region"] }]
+    let stmt_out: Outcome = compile(stmt_req)
+    assert stmt_out.status == .Compiled
+    assert stmt_out.statements.len() == 1 && stmt_out.statements[0].kind == "query"
+    assert stmt_out.physical_tables == ["db.main.orders"]
+    assert stmt_out.row_columns == ["amount"]
+    assert stmt_out.outputs.len() == 2
+    assert stmt_out.outputs[0].name == "id" && stmt_out.outputs[0].inputs == ["db.main.orders.id"]
+    assert stmt_out.outputs[1].name == "amount" && stmt_out.outputs[1].inputs == ["db.main.orders.amount"]
+    assert stmt_out.fingerprint_sha256.len() == 64 && stmt_out.fingerprint_blake3.len() == 64
+
+    let staged_req: Request = Request.sql("m", .DuckDb, "let Raw = Csv.Document(File.Contents(\"sales.csv\")) in Table.SelectRows(Raw, each [amount] > 0)")
+    let staged_out: Outcome = compile(staged_req)
+    assert staged_out.status == .NeedsStage
+    assert staged_out.reason_code == .NeedsLookup
+    assert staged_out.sql == ""
+    assert staged_out.stages.len() == 2
+    assert staged_out.stages[0].relation == "File.Contents"
+    assert staged_out.stages[1].relation == "Csv.Document"
+
+    let failed_req: Request = Request.sql("m", .DuckDb, "let T = #table({\"a\"}, {{1}}) in Table.Distinct(T, {\"a\"})")
+    let failed_out: Outcome = compile(failed_req)
+    assert failed_out.status == .FailedClosed
+    assert failed_out.reason_code == .UnsupportedConstruct
+    assert !failed_out.diagnostics.is_empty()
+}
+
+test "pipeline compiles pure and colon-chained OpenSQL under abap stmt mode" {
+    let single_req: Request = Request.sql("abap", .DuckDb, "SELECT SINGLE carrid, carrname FROM scarr WHERE carrid = 'LH' INTO @DATA(wa).")
+    let single_out: Outcome = compile(single_req)
+    assert single_out.status == .Compiled
+    assert single_out.sql == "SELECT carrid, carrname FROM scarr WHERE carrid = 'LH' LIMIT 1"
+    assert single_out.statements.len() == 1
+    assert single_out.statements[0].kind == "Select"
+    assert single_out.statements[0].target == "scarr"
+    assert single_out.statements[0].status == "compiled"
+    assert single_out.statements[0].line == 1 && single_out.statements[0].col == 1
+    assert single_out.statements[0].fingerprint_sha256.len() == 64
+    assert single_out.physical_tables == ["SCARR"]
+    assert single_out.used_columns == ["CARRID", "CARRNAME"]
+    assert single_out.outputs.len() == 2
+    assert single_out.fingerprint_sha256.len() == 64 && single_out.fingerprint_blake3.len() == 64
+
+    let chained_sql: str = "SELECT SINGLE carrid FROM scarr : WHERE carrid = 'LH' INTO @DATA(a), WHERE carrid = 'AA' INTO @DATA(b)."
+    let chained_out: Outcome = compile(Request.sql("abap", .Databricks, chained_sql))
+    assert chained_out.status == .Compiled
+    assert chained_out.statements.len() == 2
+    assert chained_out.statements[0].kind == "Select" && chained_out.statements[0].status == "compiled"
+    assert chained_out.statements[1].kind == "Select" && chained_out.statements[1].status == "compiled"
+    assert chained_out.sql == "SELECT carrid FROM scarr WHERE carrid = 'LH' LIMIT 1;\nSELECT carrid FROM scarr WHERE carrid = 'AA' LIMIT 1"
+    assert chained_out.physical_tables == ["SCARR"]
+
+    let empty_out: Outcome = compile(Request.sql("abap", .DuckDb, "  .  "))
+    assert empty_out.status == .FailedClosed
+    assert empty_out.reason_code == .ParseIncomplete
+    assert empty_out.statements.is_empty()
+}
+
+test "pipeline extracts embedded OpenSQL, spans, lineage, and Arrow IPC statements from whole ABAP units" {
+    let unit_src: str = "CLASS zcl_demo IMPLEMENTATION.\n  METHOD run.\n    DATA lv_id TYPE c.\n    SELECT SINGLE carrid, carrname FROM scarr WHERE carrid = @lv_id INTO @DATA(wa).\n    SELECT matnr FROM mara INTO TABLE @DATA(lt_m) FOR ALL ENTRIES IN @lt_keys WHERE matnr = @lt_keys-matnr.\n    MODIFY zcustom_tbl FROM @ls_wa.\n  ENDMETHOD.\nENDCLASS.\n"
+    let out: Outcome = compile(Request.sql("abap", .DuckDb, unit_src))
+    assert out.status == .FailedClosed
+    assert out.sql.is_empty()
+    assert out.statements.len() == 8
+    assert out.statements[0].kind == "ClassImplementation" && out.statements[0].target == "zcl_demo" && out.statements[0].line == 1 && out.statements[0].col == 1
+    assert out.statements[1].kind == "MethodImplementation" && out.statements[1].target == "run" && out.statements[1].line == 2 && out.statements[1].col == 3
+    assert out.statements[2].kind == "Data" && out.statements[2].target == "lv_id" && out.statements[2].line == 3 && out.statements[2].col == 5
+
+    let sel: StatementSummary = out.statements[3]
+    assert sel.kind == "Select" && sel.target == "scarr" && sel.status == "compiled"
+    assert sel.line == 4 && sel.col == 5
+    assert sel.sql == "SELECT carrid, carrname FROM scarr WHERE carrid = :lv_id LIMIT 1"
+    assert sel.fingerprint_sha256.len() == 64
+    assert sel.physical_tables == ["SCARR"]
+    assert sel.used_columns == ["CARRID", "CARRNAME"]
+    assert sel.outputs.len() == 2
+
+    let fae: StatementSummary = out.statements[4]
+    assert fae.kind == "Select" && fae.target == "mara" && fae.status == "failed_closed"
+    assert fae.reason_code == "needs_lookup"
+    assert fae.line == 5 && fae.col == 5
+    assert fae.physical_tables == ["MARA"]
+
+    let mod_stmt: StatementSummary = out.statements[5]
+    assert mod_stmt.kind == "ModifyDatabase" && mod_stmt.target == "zcustom_tbl" && mod_stmt.status == "failed_closed"
+    assert mod_stmt.reason_code == "unsupported_construct"
+    assert mod_stmt.line == 6 && mod_stmt.col == 5
+    assert mod_stmt.physical_tables == ["ZCUSTOM_TBL"]
+
+    assert out.statements[6].kind == "EndMethod" && out.statements[6].line == 7
+    assert out.statements[7].kind == "EndClass" && out.statements[7].line == 8
+    assert out.physical_tables == ["MARA", "SCARR", "ZCUSTOM_TBL"]
+    assert out.used_columns == ["CARRID", "CARRNAME"]
+
+    let fields: Vec<arrow.Field> = [
+        arrow.Field.new("id", .Utf8, false),
+        arrow.Field.new("source_lang", .Utf8, false),
+        arrow.Field.new("mode", .Utf8, false),
+        arrow.Field.new("text", .Utf8, false),
+    ]
+    let schema = arrow.Schema.new(fields)
+    let arrays: Vec<arrow.Array> = [
+        arrow.Array.from_strs(["abap_unit_1"])?,
+        arrow.Array.from_strs(["abap"])?,
+        arrow.Array.from_strs(["stmt"])?,
+        arrow.Array.from_strs([unit_src])?,
+    ]
+    let batch = arrow.RecordBatch.with_row_count(schema.clone(), arrays, 1)?
+    let input_ipc = arrow.write_stream(schema, [batch])?.into_vec()
+    let .Ok(stmts_ipc) = eval_ipc_stream(input_ipc, "duckdb", "statements") else { assert false; return }
+    let (_, stmts_batches) = arrow.read_stream(stmts_ipc)?
+    assert stmts_batches.len() == 1
+    let tbl = stmts_batches[0]
+    assert tbl.num_rows() == 8
+    assert read_cell_text(tbl, .Some(0), 3, "")? == "abap_unit_1"
+    assert read_cell_text(tbl, .Some(2), 3, "")? == "Select"
+    assert read_cell_text(tbl, .Some(3), 3, "")? == "scarr"
+    assert read_cell_text(tbl, .Some(4), 3, "")? == "compiled"
+    assert read_cell_text(tbl, .Some(10), 3, "")? == "SELECT carrid, carrname FROM scarr WHERE carrid = :lv_id LIMIT 1"
+    assert read_cell_text(tbl, .Some(2), 4, "")? == "Select"
+    assert read_cell_text(tbl, .Some(5), 4, "")? == "needs_lookup"
+    assert read_cell_text(tbl, .Some(12), 4, "")? == "[\"MARA\"]"
+}

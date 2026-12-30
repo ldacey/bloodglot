@@ -1,0 +1,516 @@
+/// Power Query M type representation, type expression parser, and SQL conversion helpers.
+namespace bloodglot.frontend.m_query
+
+/// Primitive Power Query M type tag used for type expressions and column conversions.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum MPrimType {
+    Any
+    AnyNonNull
+    None
+    Null
+    Logical
+    Number
+    Int64
+    Int32
+    Int16
+    Int8
+    Double
+    Single
+    Decimal
+    Currency
+    Percentage
+    Text
+    Date
+    DateTime
+    DateTimeZone
+    Time
+    Duration
+    Binary
+    List
+    Record
+    Table
+    Function
+    Type
+}
+
+/// Column definition inside a Power Query M `type table [...]` declaration.
+@derive(Copy, Eq, Show)
+priv struct TableTypeCol {
+    pub name: bloodglot.ir.SymId
+    pub type_idx: u64
+}
+
+/// Parsed Power Query M type stored in the parser arena.
+@derive(Copy, Eq, Show)
+priv enum MType {
+    Prim { prim: MPrimType, nullable: bool }
+    Table { cols: bloodglot.ir.ListRange, nullable: bool }
+    Other { nullable: bool }
+}
+
+/// Maps a dotted standard M type name such as `Int64.Type` to its primitive tag.
+priv fn prim_type_from_dotted(name: view str) -> Option<MPrimType> {
+    match name {
+        "Int64.Type" => .Some(.Int64),
+        "Int32.Type" => .Some(.Int32),
+        "Int16.Type" => .Some(.Int16),
+        "Int8.Type" => .Some(.Int8),
+        "Number.Type" => .Some(.Number),
+        "Double.Type" => .Some(.Double),
+        "Single.Type" => .Some(.Single),
+        "Decimal.Type" => .Some(.Decimal),
+        "Currency.Type" => .Some(.Currency),
+        "Percentage.Type" => .Some(.Percentage),
+        "Text.Type" => .Some(.Text),
+        "Logical.Type" => .Some(.Logical),
+        "Date.Type" => .Some(.Date),
+        "DateTime.Type" => .Some(.DateTime),
+        "DateTimeZone.Type" => .Some(.DateTimeZone),
+        "Time.Type" => .Some(.Time),
+        "Duration.Type" => .Some(.Duration),
+        "Binary.Type" => .Some(.Binary),
+        "Any.Type" => .Some(.Any),
+        "List.Type" => .Some(.List),
+        "Record.Type" => .Some(.Record),
+        "Table.Type" => .Some(.Table),
+        "Function.Type" => .Some(.Function),
+        "Type.Type" => .Some(.Type),
+        _ => .None,
+    }
+}
+
+/// Maps a bare Power Query M primitive type keyword to its primitive tag.
+priv fn prim_type_from_keyword(word: view str) -> Option<MPrimType> {
+    match word {
+        "any" => .Some(.Any),
+        "anynonnull" => .Some(.AnyNonNull),
+        "none" => .Some(.None),
+        "null" => .Some(.Null),
+        "logical" => .Some(.Logical),
+        "number" => .Some(.Number),
+        "text" => .Some(.Text),
+        "date" => .Some(.Date),
+        "datetime" => .Some(.DateTime),
+        "datetimezone" => .Some(.DateTimeZone),
+        "time" => .Some(.Time),
+        "duration" => .Some(.Duration),
+        "binary" => .Some(.Binary),
+        "list" => .Some(.List),
+        "record" => .Some(.Record),
+        "table" => .Some(.Table),
+        "function" => .Some(.Function),
+        "type" => .Some(.Type),
+        _ => .None,
+    }
+}
+
+/// Pushes an MType into the parser type arena and returns its index.
+priv fn push_m_type(mut parser: Parser, m_type: MType) -> u64 {
+    let idx = parser.m_types.len()
+    parser.m_types.push(m_type)
+    idx
+}
+
+/// Maps an MType to its target canonical IR DataType, returning Unknown for pass-through `any`.
+priv fn m_type_to_ir_datatype(m_type: MType) -> Option<bloodglot.ir.DataType> {
+    let .Prim { prim, .. } = m_type else { return .None }
+    match prim {
+        .Int64 => .Some(.Int64),
+        .Int32 => .Some(.Int32),
+        .Int16 => .Some(.Int16),
+        .Int8 => .Some(.Int8),
+        .Number | .Double | .Percentage => .Some(.Float64),
+        .Single => .Some(.Float32),
+        .Currency => .Some(.Decimal { precision: 19, scale: 4 }),
+        .Text => .Some(.Varchar { max_len: 0 }),
+        .Logical => .Some(.Bool),
+        .Date => .Some(.Date),
+        .DateTime => .Some(.Timestamp),
+        .DateTimeZone => .Some(.TimestampTz),
+        .Time => .Some(.Time),
+        .Binary => .Some(.Varbinary { max_len: 0 }),
+        .Any | .AnyNonNull => .Some(.Unknown),
+        _ => .None,
+    }
+}
+
+/// Applies an M type conversion to a scalar expression, preserving ties-to-even rounding for integers and currency.
+priv fn apply_m_type_conversion(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    expr_id: bloodglot.ir.ExprId,
+    expr_weight: u64,
+    type_idx: u64,
+    span: bloodglot.ir.Span,
+) -> Option<(bloodglot.ir.ExprId, u64)> {
+    let .Some(m_type) = parser.m_types.get_cloned(type_idx) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, span, "unknown Power Query M type"))
+        return .None
+    }
+    let .Some(dt) = m_type_to_ir_datatype(m_type) else {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, span, "unsupported Power Query M column type conversion"))
+        return .None
+    }
+    if dt == .Unknown {
+        return .Some((expr_id, expr_weight))
+    }
+    let tid = store.push_type(dt)
+    let is_fixed_point = dt.is_integer() || (dt is .Decimal { .. })
+    let needs_round_even = is_fixed_point && bloodglot.ir.signed_int_literal(store, expr_id).is_none()
+    let extra_w: u64 = if needs_round_even { 3 } else { 1 }
+    let total_w = add_weight(extra_w, expr_weight)
+    let operand = if needs_round_even {
+        let digits = store.push_expr(.IntLit { value: if dt.is_integer() { 0 } else { 4 } }, span)
+        let range = store.push_expr_list([expr_id, digits])
+        store.push_vendor(.MRoundEven, range, span)
+    } else {
+        expr_id
+    }
+    let .Some(cast_id) = push_node(mut parser, mut store, .Cast { expr: operand, target_type: tid, try_cast: false }, span, total_w) else {
+        return .None
+    }
+    .Some((cast_id, total_w))
+}
+
+/// Reports whether an M `expr as type` assertion is provably safe without runtime error semantics.
+priv fn is_safe_as_assertion(store: bloodglot.ir.Store, expr_id: bloodglot.ir.ExprId, m_type: MType) -> bool {
+    let unwrapped = bloodglot.ir.unwrap_group_expr(store, expr_id)
+    let is_nullable = match m_type {
+        .Prim { nullable, .. } | .Table { nullable, .. } | .Other { nullable } => nullable,
+    }
+    let node_opt = store.expr_at(unwrapped)
+    if m_type is .Prim { prim: .Any, .. } { return true }
+    if node_opt is .Some(.NullLit) {
+        return is_nullable || (m_type is .Prim { prim: .Null, .. })
+    }
+    let .Prim { prim, .. } = m_type else { return false }
+    match node_opt {
+        .Some(.StringLit { .. }) => prim == .Text,
+        .Some(.BoolLit { .. }) => prim == .Logical,
+        .Some(.IntLit { .. }) => prim == .Number || prim == .Int64 || prim == .Double,
+        .Some(.DecimalLit { .. }) => prim == .Number || prim == .Double || prim == .Decimal,
+        _ => false,
+    }
+}
+
+/// Parses a generalized M field name inside `[...]` up to `=` or `]`.
+priv fn parse_bracket_field_name(
+    mut parser: Parser,
+    source: [u8],
+    tokens: Vec<Tok>,
+) -> Option<(str, bloodglot.ir.Span)> {
+    let first = peek(parser, tokens)
+    if first.kind == .QuotedIdent {
+        parser.cursor += 1
+        return .Some((ident_text(source, first), bloodglot.ir.Span.new(first.start, first.start + first.len)))
+    }
+    if first.kind != .Ident {
+        return .None
+    }
+    let start_byte = first.start
+    let end_byte = first.start + first.len
+    parser.cursor += 1
+    loop {
+        let next = peek(parser, tokens)
+        if next.kind == .Ident || next.kind == .Dot || next.kind == .Int {
+            end_byte = next.start + next.len
+            parser.cursor += 1
+            continue
+        }
+        break
+    }
+    let text = bloodglot.ir.slice_utf8(source, start_byte.to_u64(), end_byte.to_u64())
+    .Some((text, bloodglot.ir.Span.new(start_byte, end_byte)))
+}
+
+/// Parses a Power Query M `type table [Col1 = T1, ...]` column schema list.
+priv fn parse_table_type_cols(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    nullable: bool,
+    depth: u32,
+) -> Option<u64> {
+    parser.cursor += 1
+    let cols: Vec<TableTypeCol> = []
+    if peek(parser, tokens).kind != .RBracket {
+        loop {
+            if !charge_step(mut parser, tokens) { return .None }
+            let .Some((col_name, _)) = parse_bracket_field_name(mut parser, source, tokens) else {
+                let err_tok = peek(parser, tokens)
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(err_tok), "expected column name in M table type"))
+                return .None
+            }
+            if peek(parser, tokens).kind != .Eq {
+                let err_tok = peek(parser, tokens)
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(err_tok), "expected '=' after column name in M table type"))
+                return .None
+            }
+            parser.cursor += 1
+            let .Some(col_tid) = parse_m_type_expr(mut parser, mut store, source, tokens, depth + 1) else { return .None }
+            cols.push(TableTypeCol { name: store.interner.intern(col_name), type_idx: col_tid })
+            if peek(parser, tokens).kind == .Comma {
+                parser.cursor += 1
+                continue
+            }
+            break
+        }
+    }
+    if peek(parser, tokens).kind != .RBracket {
+        let err_tok = peek(parser, tokens)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(err_tok), "expected ']' closing M table type"))
+        return .None
+    }
+    parser.cursor += 1
+    let start = parser.table_type_cols.len().to_u32()
+    for col in cols { parser.table_type_cols.push(col) }
+    let range = bloodglot.ir.ListRange { start, len: cols.len().to_u32() }
+    .Some(push_m_type(mut parser, .Table { cols: range, nullable }))
+}
+
+/// Parses an M record type `[ [optional] field = T, ... ]`.
+priv fn parse_record_type_body(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    nullable: bool,
+    depth: u32,
+) -> Option<u64> {
+    parser.cursor += 1
+    if peek(parser, tokens).kind != .RBracket {
+        loop {
+            if !charge_step(mut parser, tokens) { return .None }
+            if peek(parser, tokens).kind == .DotDot && peek_at(parser, tokens, 1).kind == .Dot {
+                parser.cursor += 2
+                break
+            }
+            let next = peek(parser, tokens)
+            if next.kind == .Ident && tok_text(source, next) == "optional" {
+                parser.cursor += 1
+            }
+            let .Some((_, _)) = parse_bracket_field_name(mut parser, source, tokens) else {
+                let err_tok = peek(parser, tokens)
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(err_tok), "expected field name in M record type"))
+                return .None
+            }
+            if peek(parser, tokens).kind == .Eq {
+                parser.cursor += 1
+                if parse_m_type_expr(mut parser, mut store, source, tokens, depth + 1) is .None { return .None }
+            }
+            if peek(parser, tokens).kind == .Comma {
+                parser.cursor += 1
+                continue
+            }
+            break
+        }
+    }
+    if peek(parser, tokens).kind != .RBracket {
+        let err_tok = peek(parser, tokens)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(err_tok), "expected ']' closing M record type"))
+        return .None
+    }
+    parser.cursor += 1
+    .Some(push_m_type(mut parser, .Other { nullable }))
+}
+
+/// Parses an M function type `function (x as T, optional y as U) as R`.
+priv fn parse_function_type_body(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    nullable: bool,
+    depth: u32,
+) -> Option<u64> {
+    parser.cursor += 1
+    if peek(parser, tokens).kind != .RParen {
+        loop {
+            if !charge_step(mut parser, tokens) { return .None }
+            let next = peek(parser, tokens)
+            if next.kind == .Ident && tok_text(source, next) == "optional" {
+                parser.cursor += 1
+            }
+            let name_tok = peek(parser, tokens)
+            if name_tok.kind != .Ident && name_tok.kind != .QuotedIdent {
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(name_tok), "expected parameter name in M function type"))
+                return .None
+            }
+            parser.cursor += 1
+            let maybe_as = peek(parser, tokens)
+            if maybe_as.kind == .Ident && tok_text(source, maybe_as) == "as" {
+                parser.cursor += 1
+                if parse_m_type_expr(mut parser, mut store, source, tokens, depth + 1) is .None { return .None }
+            }
+            if peek(parser, tokens).kind == .Comma {
+                parser.cursor += 1
+                continue
+            }
+            break
+        }
+    }
+    if peek(parser, tokens).kind != .RParen {
+        let err_tok = peek(parser, tokens)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(err_tok), "expected ')' closing M function type parameters"))
+        return .None
+    }
+    parser.cursor += 1
+    let ret_as = peek(parser, tokens)
+    if ret_as.kind == .Ident && tok_text(source, ret_as) == "as" {
+        parser.cursor += 1
+        if parse_m_type_expr(mut parser, mut store, source, tokens, depth + 1) is .None { return .None }
+    }
+    .Some(push_m_type(mut parser, .Other { nullable }))
+}
+
+/// Clones an MType with nullable forced to true when `nullable` prefix was written.
+priv fn mark_m_type_nullable(mut parser: Parser, type_idx: u64) -> Option<u64> {
+    let .Some(existing) = parser.m_types.get_cloned(type_idx) else { return .None }
+    let updated: MType = match existing {
+        .Prim { prim, .. } => .Prim { prim, nullable: true },
+        .Table { cols, .. } => .Table { cols, nullable: true },
+        .Other { .. } => .Other { nullable: true },
+    }
+    .Some(push_m_type(mut parser, updated))
+}
+
+/// Reports whether the token after `type` begins a nested Power Query M primary type.
+priv fn token_starts_primary_m_type(parser: Parser, source: [u8], tokens: Vec<Tok>, offset: u64) -> bool {
+    let next = peek_at(parser, tokens, offset)
+    if next.kind == .LBrace || next.kind == .LBracket || next.kind == .LParen { return true }
+    if next.kind != .Ident { return false }
+    let word = tok_text(source, next)
+    if word == "nullable" || prim_type_from_keyword(word).is_some() { return true }
+    peek_at(parser, tokens, offset + 1).kind == .Dot
+}
+
+/// Parses the core of a Power Query M type expression before trailing `meta` clauses.
+priv fn parse_m_type_core(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    depth: u32,
+) -> Option<u64> {
+    let nullable = false
+    let tok = peek(parser, tokens)
+    if tok.kind == .Ident && tok_text(source, tok) == "type" && token_starts_primary_m_type(parser, source, tokens, 1) {
+        parser.cursor += 1
+        tok = peek(parser, tokens)
+    }
+    if tok.kind == .Ident && tok_text(source, tok) == "nullable" {
+        nullable = true
+        parser.cursor += 1
+        tok = peek(parser, tokens)
+    }
+
+    if tok.kind == .LParen {
+        parser.cursor += 1
+        let .Some(inner_idx) = parse_m_type_expr(mut parser, mut store, source, tokens, depth + 1) else { return .None }
+        let close = peek(parser, tokens)
+        if close.kind != .RParen {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(close), "expected ')' closing parenthesized M type"))
+            return .None
+        }
+        parser.cursor += 1
+        return if nullable { mark_m_type_nullable(mut parser, inner_idx) } else { .Some(inner_idx) }
+    }
+    if tok.kind == .LBrace {
+        parser.cursor += 1
+        if parse_m_type_expr(mut parser, mut store, source, tokens, depth + 1) is .None { return .None }
+        if peek(parser, tokens).kind != .RBrace {
+            let err_tok = peek(parser, tokens)
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(err_tok), "expected '}' closing M list type"))
+            return .None
+        }
+        parser.cursor += 1
+        return .Some(push_m_type(mut parser, .Other { nullable }))
+    }
+    if tok.kind == .LBracket {
+        return parse_record_type_body(mut parser, mut store, source, tokens, nullable, depth)
+    }
+    if tok.kind != .Ident && tok.kind != .QuotedIdent {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(tok), "expected Power Query M type name"))
+        return .None
+    }
+
+    let word = ident_text(source, tok)
+    if tok.kind == .Ident && word == "table" && peek_at(parser, tokens, 1).kind == .LBracket {
+        parser.cursor += 1
+        return parse_table_type_cols(mut parser, mut store, source, tokens, nullable, depth)
+    }
+    if tok.kind == .Ident && word == "function" && peek_at(parser, tokens, 1).kind == .LParen {
+        parser.cursor += 1
+        return parse_function_type_body(mut parser, mut store, source, tokens, nullable, depth)
+    }
+
+    parser.cursor += 1
+    let full = word.clone()
+    while tok.kind == .Ident && peek(parser, tokens).kind == .Dot && peek_at(parser, tokens, 1).kind == .Ident {
+        parser.cursor += 1
+        let part = peek(parser, tokens)
+        parser.cursor += 1
+        full.push(".")
+        full.push(tok_text(source, part))
+    }
+
+    let sym = store.interner.intern(full)
+    let .Some(bound) = resolve_name(mut parser, mut store, source, tokens, sym, false, tok_span(tok), depth) else { return .None }
+    if bound is .Some(value) {
+        let .Some(.Type { type_idx, .. }) = val_at(parser, value) else {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, tok_span(tok), "M let binding '$full' in type position is not a type"))
+            return .None
+        }
+        return if nullable { mark_m_type_nullable(mut parser, type_idx) } else { .Some(type_idx) }
+    }
+
+    if tok.kind == .Ident {
+        if prim_type_from_dotted(full) is .Some(prim) {
+            return .Some(push_m_type(mut parser, .Prim { prim, nullable }))
+        }
+        if prim_type_from_keyword(full) is .Some(prim) {
+            return .Some(push_m_type(mut parser, .Prim { prim, nullable }))
+        }
+    }
+
+    parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.TypeUnsupported, tok_span(tok), "unsupported Power Query M type: $full"))
+    .None
+}
+
+/// Reports whether an evaluated MValue can serve as the right-hand metadata record of `meta`.
+priv fn is_valid_meta_rhs(parser: Parser, val_id: ValId) -> bool {
+    match val_at(parser, val_id) {
+        .Some(.Record { .. } | .Staged { .. } | .Expr { bare_ident: true, .. }) => true,
+        _ => false,
+    }
+}
+
+/// Parses a Power Query M type expression with optional trailing `meta` metadata annotations.
+priv fn parse_m_type_expr(
+    mut parser: Parser,
+    mut store: bloodglot.ir.Store,
+    source: [u8],
+    tokens: Vec<Tok>,
+    depth: u32,
+) -> Option<u64> {
+    if !charge_step(mut parser, tokens) { return .None }
+    if depth > parser.max_depth {
+        let tok = peek(parser, tokens)
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitDepth, tok_span(tok), "M type nesting depth limit exceeded"))
+        return .None
+    }
+
+    let .Some(type_idx) = parse_m_type_core(mut parser, mut store, source, tokens, depth) else { return .None }
+    while peek(parser, tokens).kind == .Ident && tok_text(source, peek(parser, tokens)) == "meta" {
+        if !charge_step(mut parser, tokens) { return .None }
+        let meta_tok = peek(parser, tokens)
+        parser.cursor += 1
+        let .Some(rhs_val) = parse_val_expr(mut parser, mut store, source, tokens, 66, depth + 1) else { return .None }
+        if !is_valid_meta_rhs(parser, rhs_val) {
+            parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.UnsupportedConstruct, tok_span(meta_tok), "M meta right-hand operand must be a record"))
+            return .None
+        }
+    }
+    .Some(type_idx)
+}

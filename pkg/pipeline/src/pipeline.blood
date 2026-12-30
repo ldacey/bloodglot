@@ -408,7 +408,8 @@ priv fn build_final_outcome(
     move all_warnings: Vec<bloodglot.ir.Diagnostic>,
     move line_index: bloodglot.ir.LineIndex,
 ) -> Outcome {
-    let any_failed = !all_errors.is_empty() || phase.stmt_ids.is_empty()
+    let staged_without_stmts = phase.frontend_status == .NeedsStage && !stages.is_empty()
+    let any_failed = !all_errors.is_empty() || (phase.stmt_ids.is_empty() && !staged_without_stmts)
     if any_failed {
         let out_errors = move all_errors
         if out_errors.is_empty() {

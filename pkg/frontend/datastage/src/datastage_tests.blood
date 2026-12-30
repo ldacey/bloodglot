@@ -167,12 +167,33 @@ test "datastage fails closed on unsupported arguments and slices" {
     ]
     for text in unsupported { assert first_reason(text) == .Some(.FunctionUnsupported) }
 
-    let arity: Vec<str> = ["Trim()", "Ereplace(x, 'a')", "Field(x, '-')", "Cats(x)", "Str(x)", "Char()", "Substrings(x, 1)"]
+    let arity: Vec<str> = ["Trim()", "Ereplace(x, 'a')", "Convert('a', 'b')", "Convert('a', 'b', x, 'd')", "Field(x, '-')", "Cats(x)", "Str(x)", "Char()", "Substrings(x, 1)"]
     for text in arity { assert first_reason(text) == .Some(.ArityInvalid) }
 
     assert first_reason("x[3]") == .Some(.UnsupportedConstruct)
     assert first_reason("x[1, 2, 3]") == .Some(.UnsupportedConstruct)
     assert first_reason("x[1, 2") == .Some(.ParseUnexpectedToken)
+}
+
+test "datastage lowers Convert to Translate with reversed argument order" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile("Convert('-', '', src.order_date)", Options.default(), mut store)
+    assert out.status == .Compiled
+    let .Some(root) = out.expr else { assert false }
+    let .Some(.BuiltinCall { kind: .Translate, distinct: false, args }) = store.expr_at(root) else { assert false }
+    assert args.len == 3
+    let target_arg: bloodglot.ir.ExprId = store.expr_lists[args.start.to_u64()]
+    let from_arg: bloodglot.ir.ExprId = store.expr_lists[args.start.to_u64() + 1]
+    let to_arg: bloodglot.ir.ExprId = store.expr_lists[args.start.to_u64() + 2]
+    assert store.expr_at(target_arg) is .Some(.ColumnRef { .. })
+    let .Some(.StringLit { text: from_sym, .. }) = store.expr_at(from_arg) else { assert false }
+    let .Some(.StringLit { text: to_sym, .. }) = store.expr_at(to_arg) else { assert false }
+    assert store.interner.resolve(from_sym) == .Some("-")
+    assert store.interner.resolve(to_sym) == .Some("")
+
+    let lower_case: Result = compile("convert('abc', 'XYZ', 'cab')", Options.default(), mut store)
+    assert lower_case.status == .Compiled
+    assert bloodglot.ir.verify_ir(store).is_ok()
 }
 
 test "datastage slice binds tighter than concatenation" {

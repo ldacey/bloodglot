@@ -135,6 +135,77 @@ priv fn wrap_expr_frontend(
     }
 }
 
+/// Dispatches relational Power Query M `let ... in` query folding in statement mode.
+priv fn parse_m_query_stmt(
+    mut store: bloodglot.ir.Store,
+    req: Request,
+    depth_limit: u32,
+    input_limit: u64,
+) -> ParsePhase {
+    let text_len = req.text.len()
+    let m_schemas = Vec.with_capacity<bloodglot.frontend.m_query.TableColumns>(req.schemas.len())
+    for schema in req.schemas {
+        m_schemas.push(bloodglot.frontend.m_query.TableColumns {
+            name: schema.name.clone()
+            columns: schema.columns.clone()
+        })
+    }
+    let opts = bloodglot.frontend.m_query.Options { max_depth: depth_limit, max_input_bytes: input_limit }
+    let out = bloodglot.frontend.m_query.compile_query(req.text, opts, m_schemas.view_of(), mut store)
+
+    if out.status == .NeedsStage && !out.stages.is_empty() {
+        return ParsePhase {
+            stmt_ids: []
+            source_kind: .DuckDb
+            frontend_status: .NeedsStage
+            extra_reason: .NeedsLookup
+            raw_stages: out.stages
+            diagnostics: []
+            is_sql: false
+            is_atl: false
+            all_parsed_cleanly: true
+        }
+    }
+
+    if out.status == .Compiled {
+        if out.rel is .Some(rel_id) {
+            let span = store.rel_span_at(rel_id) ?? bloodglot.ir.Span.new(0, text_len.to_u32())
+            let query_rel = match store.rel_at(rel_id) {
+                .Some(.TableScan { .. } | .TableFunction { .. } | .SubqueryScan { .. } | .RenameColumns { .. } | .Join { .. }) => {
+                    let star = store.push_expr(.Star { qualifier: bloodglot.ir.SYM_NONE, quoted: false, edits: bloodglot.ir.STAR_PLAIN }, span)
+                    let items = store.push_project_items([bloodglot.ir.ProjectItem { expr: star, alias: bloodglot.ir.SYM_NONE, quoted: false }])
+                    store.push_rel(.Project { input: rel_id, items, distinct: false }, span)
+                },
+                _ => rel_id,
+            }
+            let sid = store.push_stmt(.Query { rel: query_rel }, span)
+            return ParsePhase {
+                stmt_ids: [sid]
+                source_kind: .DuckDb
+                frontend_status: .Compiled
+                extra_reason: .None
+                raw_stages: []
+                diagnostics: []
+                is_sql: false
+                is_atl: false
+                all_parsed_cleanly: true
+            }
+        }
+    }
+
+    ParsePhase {
+        stmt_ids: []
+        source_kind: .DuckDb
+        frontend_status: .FailedClosed
+        extra_reason: .None
+        raw_stages: []
+        diagnostics: out.diagnostics
+        is_sql: false
+        is_atl: false
+        all_parsed_cleanly: false
+    }
+}
+
 /// Dispatches parsing for one Tier 3 expression frontend.
 priv fn parse_expression_frontend(
     mut store: bloodglot.ir.Store,
@@ -153,9 +224,12 @@ priv fn parse_expression_frontend(
             wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
         },
         .MQuery => {
+            if ascii_lower(req.mode) == "stmt" {
+                return parse_m_query_stmt(mut store, req, depth_limit, input_limit)
+            }
             let opts = bloodglot.frontend.m_query.Options { max_depth: depth_limit, max_input_bytes: input_limit }
             let out = bloodglot.frontend.m_query.compile(req.text, opts, mut store)
-            wrap_expr_frontend(mut store, text_len, out.status, out.expr, [], move out.diagnostics, false)
+            wrap_expr_frontend(mut store, text_len, out.status, out.expr, move out.stages, move out.diagnostics, false)
         },
         .Atl => {
             let bindings = build_frontend_bindings(mut store, req, col_schema, false, false)

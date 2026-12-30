@@ -161,6 +161,32 @@ def eval_datastage_truthy(value: float | None) -> bool:
     return value is not None and value != 0
 
 
+def eval_datastage_convert(
+    from_characters: str | None,
+    to_characters: str | None,
+    expression: str | None,
+) -> str | None:
+    """Evaluates IBM DataStage Convert(from_chars, to_chars, expression) character mapping.
+
+    Args:
+        from_characters: Source characters to map or remove.
+        to_characters: Replacement characters matched positionally against from_characters.
+        expression: Target string to transform.
+    """
+    if from_characters is None or to_characters is None or expression is None:
+        return None
+
+    mapping: dict[str, str] = {}
+    for index, source_char in enumerate(from_characters):
+        if source_char in mapping:
+            continue
+        mapping[source_char] = (
+            to_characters[index] if index < len(to_characters) else ""
+        )
+
+    return "".join(mapping.get(character, character) for character in expression)
+
+
 def eval_m_text_trim(value: str | None, side: str = "both") -> str | None:
     """Evaluates Power Query M Text.Trim, Text.TrimStart, and Text.TrimEnd whitespace removal.
 
@@ -177,3 +203,47 @@ def eval_m_text_trim(value: str | None, side: str = "both") -> str | None:
     if side == "trailing":
         return value.rstrip(whitespace)
     return value.strip(whitespace)
+
+
+def eval_m_before_delimiter(text: str | None, delimiter: str | None) -> str | None:
+    """Evaluates 2-argument Power Query M Text.BeforeDelimiter(text, delimiter).
+
+    Args:
+        text: Input string or None.
+        delimiter: Delimiter substring or None.
+    """
+    if text is None or delimiter is None:
+        return None
+    if delimiter == "":
+        return ""
+    position = text.find(delimiter)
+    return text if position < 0 else text[:position]
+
+
+def eval_m_after_delimiter(text: str | None, delimiter: str | None) -> str | None:
+    """Evaluates 2-argument Power Query M Text.AfterDelimiter(text, delimiter).
+
+    Args:
+        text: Input string or None.
+        delimiter: Delimiter substring or None.
+    """
+    if text is None or delimiter is None:
+        return None
+    if delimiter == "":
+        return text
+    position = text.find(delimiter)
+    return "" if position < 0 else text[position + len(delimiter) :]
+
+
+def eval_m_text_repeat(text: str | None, count: int | None) -> str | None:
+    """Evaluates Power Query M Text.Repeat(text, count) for non-negative integer counts.
+
+    Args:
+        text: Input string or None.
+        count: Non-negative repetition count or None.
+    """
+    if text is None or count is None:
+        return None
+    if count < 0:
+        raise ValueError("Power Query M Text.Repeat count must be non-negative")
+    return text * count
