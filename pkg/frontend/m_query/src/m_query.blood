@@ -44,16 +44,19 @@ pub fn compile(source: [u8], options: Options, mut store: bloodglot.ir.Store) ->
         return failed(.None, move lex_diags, lex_steps, 0)
     }
 
+    let budget = bloodglot.ir.OutputBudget.for_input(tokens.len())
     let parser = Parser {
         cursor: 0
         steps: 0
         max_steps: bloodglot.ir.frontend_step_budget(tokens.len())
         max_depth: bloodglot.ir.clamp_frontend_depth(options.max_depth)
+        max_output_nodes: budget.limit
         in_each: false
+        weights: []
         let_slots: []
         let_scopes: []
         current_scope: 0
-        expansion: bloodglot.ir.OutputBudget.for_input(tokens.len())
+        expansion: budget
         diagnostics: []
     }
 

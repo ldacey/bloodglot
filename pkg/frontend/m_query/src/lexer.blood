@@ -9,6 +9,7 @@ priv enum TokKind {
     String
     Ident
     QuotedIdent
+    HashKeyword
     FieldBracket
     Dot
     Comma
@@ -169,8 +170,14 @@ priv fn lex_m(source: [u8]) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
     let diags: Vec<bloodglot.ir.Diagnostic> = []
     let total = source.len()
     let steps: u64 = 0
+    let start_pos: u64 = if total >= 3 && source[0] == 0xEF && source[1] == 0xBB && source[2] == 0xBF {
+        steps += 3
+        3
+    } else {
+        0
+    }
 
-    loop (pos: u64 = 0) {
+    loop (pos: u64 = start_pos) {
         if pos >= total {
             steps += 1
             tokens.push(Tok { kind: .Eof, start: total.to_u32(), len: 0 })
@@ -219,6 +226,18 @@ priv fn lex_m(source: [u8]) -> (Vec<Tok>, Vec<bloodglot.ir.Diagnostic>, u64) {
             steps += (end - pos)
             tokens.push(Tok { kind: .QuotedIdent, start: pos.to_u32(), len: (end - pos).to_u32() })
             continue(end)
+        }
+        if b == '#' && pos + 1 < total && bloodglot.ir.is_ascii_ident_start(source[pos + 1]) {
+            let end = loop (c: u64 = pos + 2) {
+                if c >= total || !bloodglot.ir.is_ascii_ident_continue(source[c]) { break c }
+                continue(c + 1)
+            }
+            let kw = bloodglot.ir.slice_utf8(source, pos + 1, end)
+            if kw == "date" || kw == "datetime" || kw == "time" {
+                steps += (end - pos)
+                tokens.push(Tok { kind: .HashKeyword, start: pos.to_u32(), len: (end - pos).to_u32() })
+                continue(end)
+            }
         }
         if b == '[' {
             let .Some(end) = scan_field_bracket_end(source, pos) else {

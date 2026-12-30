@@ -147,7 +147,11 @@ test "dax lowers scalar text, math, date, and aggregate builtins" {
     assert compiles("UPPER(LEFT([s], 3)) & LOWER(RIGHT([s], 2)) & MID([s], 2, 4)")
     assert compiles("SUBSTITUTE(REPT([s], 2), \"x\", \"y\")")
     assert compiles("CONCATENATE(\"hi \", BLANK())")
-    assert compiles("ABS([x]) + ROUND([x], 2) + TRUNC([x], 1) + ROUNDDOWN([x], 0) + INT([x])")
+    assert compiles("COMBINEVALUES(\",\", \"a\", BLANK(), \"b\")")
+    assert compiles("COMBINEVALUES(\"\", \"a\", BLANK(), \"b\")")
+    assert compiles("ABS([x]) + ROUND([x], 2) + TRUNC([x], 1) + ROUNDDOWN([x], 0) + INT([x]) + SIGN([x]) + QUOTIENT([a], [b])")
+    assert compiles("HASONEVALUE('Sales'[Region])")
+    assert compiles("SELECTEDVALUE('Sales'[Region], \"All\")")
     assert compiles("CEILING([x], 1) + FLOOR([x], 1) + MOD([x], 3) + DIVIDE([a], [b], 0)")
     assert compiles("YEAR([d]) + MONTH([d]) + DAY([d]) + HOUR([d]) + MINUTE([d]) + SECOND([d])")
     assert compiles("EOMONTH([d], 0)")
@@ -176,7 +180,26 @@ test "dax emits needs_stage for related and calculate" {
     assert bloodglot.ir.verify_ir(calc_store).is_ok()
     assert calc_out.stages[0] is .FilteredMeasure { .. }
 
+    let calc_sv_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let calc_sv_out: Result = compile("CALCULATE(SELECTEDVALUE('DimProduct'[Category], \"All\"), 'Date'[Year] = 2024)", Options.default(), mut calc_sv_store)
+    assert calc_sv_out.status == .NeedsStage
+    assert calc_sv_out.stages.len() == 1
+    let .FilteredMeasure { base: sv_base, .. } = calc_sv_out.stages[0] else { assert false }
+    assert calc_sv_store.interner.resolve(sv_base) == .Some("SELECTEDVALUE(DimProduct.Category)")
+
+    let lv_store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let lv_out: Result = compile("LOOKUPVALUE('DimProduct'[Category], 'DimProduct'[Code], 'Sales'[ProductCode], \"Unknown\")", Options.default(), mut lv_store)
+    assert lv_out.status == .NeedsStage
+    assert lv_out.stages.len() == 1
+    assert bloodglot.ir.verify_ir(lv_store).is_ok()
+    assert lv_out.stages[0] is .LookupJoin { .. }
+
     assert reason_for("RELATED([Unqualified])") == .UnsupportedConstruct
+    assert reason_for("HASONEVALUE([Unqualified])") == .UnsupportedConstruct
+    assert reason_for("SELECTEDVALUE([Unqualified] + 1)") == .UnsupportedConstruct
+    assert reason_for("LOOKUPVALUE('DimA'[X], 'DimB'[Y], [k])") == .UnsupportedConstruct
+    assert reason_for("LOOKUPVALUE('DimA'[X], 'DimA'[Y], [k1], 'DimA'[Z], [k2])") == .FunctionUnsupported
+    assert reason_for("COMBINEVALUES([sep], \"a\", \"b\")") == .UnsupportedConstruct
 }
 
 test "dax fails closed on unsupported functions, arities, and excessive depth" {
@@ -199,7 +222,6 @@ test "dax fails closed on unsupported functions, arities, and excessive depth" {
         "CEILING([x], 5)",
         "FLOOR([x], 0.5)",
         "SQRT([x])",
-        "SIGN([x])",
     ] {
         assert reason_for(unsupported) == .FunctionUnsupported
     }

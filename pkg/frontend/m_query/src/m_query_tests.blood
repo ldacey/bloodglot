@@ -146,10 +146,119 @@ test "m query maps one-sided text trims" {
 
 test "m query rounds ties to even before an integer conversion" {
     let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
-    let out: Result = compile("Int64.From([Amount])", Options.default(), mut store)
+    for expr_text in ["Int64.From([Amount])", "Int32.From([Amount])", "Int16.From([Amount])", "Int8.From([Amount])"] {
+        let out: Result = compile(expr_text, Options.default(), mut store)
+        assert out.status == .Compiled
+        let .Some(root) = out.expr else { assert false }
+        let .Some(.Cast { expr, .. }) = store.expr_at(root) else { assert false }
+        let .Some(.VendorCall { op_idx, .. }) = store.expr_at(expr) else { assert false }
+        assert store.vendor_op_at(op_idx) == .Some(.MRoundEven)
+    }
+
+    let dbl_out: Result = compile("Double.From([Amount])", Options.default(), mut store)
+    assert dbl_out.status == .Compiled
+    let .Some(dbl_root) = dbl_out.expr else { assert false }
+    let .Some(.Cast { target_type: dbl_tid, .. }) = store.expr_at(dbl_root) else { assert false }
+    assert store.type_at(dbl_tid) == .Some(.Float64)
+
+    let sng_out: Result = compile("Single.From([Amount])", Options.default(), mut store)
+    assert sng_out.status == .Compiled
+    let .Some(sng_root) = sng_out.expr else { assert false }
+    let .Some(.Cast { target_type: sng_tid, .. }) = store.expr_at(sng_root) else { assert false }
+    assert store.type_at(sng_tid) == .Some(.Float32)
+
+    assert first_reason("Byte.From([Amount])") == .Some(.FunctionUnsupported)
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query skips leading UTF-8 BOM and comments" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    buf.push_byte(0xEF)
+    buf.push_byte(0xBB)
+    buf.push_byte(0xBF)
+    buf.push_str("// leading comment\n/* block */ [Amount] + 1")
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let out: Result = compile(buf, Options.default(), mut store)
     assert out.status == .Compiled
-    let .Some(root) = out.expr else { assert false }
-    let .Some(.Cast { expr, .. }) = store.expr_at(root) else { assert false }
-    let .Some(.VendorCall { op_idx, .. }) = store.expr_at(expr) else { assert false }
-    assert store.vendor_op_at(op_idx) == .Some(.MRoundEven)
+    assert out.lex_steps <= buf.len() + 2
+    assert bloodglot.ir.verify_ir(store).is_ok()
+}
+
+test "m query lowers #date, #datetime, and #time literals with calendar validation" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let d_out: Result = compile("#date(2024, 2, 29)", Options.default(), mut store)
+    assert d_out.status == .Compiled
+    let .Some(d_root) = d_out.expr else { assert false }
+    let .Some(.Cast { expr: d_lit, target_type: d_tid, .. }) = store.expr_at(d_root) else { assert false }
+    assert store.type_at(d_tid) == .Some(.Date)
+    let .Some(.StringLit { text: d_sym, .. }) = store.expr_at(d_lit) else { assert false }
+    assert store.interner.resolve(d_sym) == .Some("2024-02-29")
+
+    let dt_out: Result = compile("#datetime(2020, 1, 5, 8, 9, 3)", Options.default(), mut store)
+    assert dt_out.status == .Compiled
+    let .Some(dt_root) = dt_out.expr else { assert false }
+    let .Some(.Cast { expr: dt_lit, target_type: dt_tid, .. }) = store.expr_at(dt_root) else { assert false }
+    assert store.type_at(dt_tid) == .Some(.Timestamp)
+    let .Some(.StringLit { text: dt_sym, .. }) = store.expr_at(dt_lit) else { assert false }
+    assert store.interner.resolve(dt_sym) == .Some("2020-01-05 08:09:03")
+
+    let t_out: Result = compile("#time(7, 5, 9)", Options.default(), mut store)
+    assert t_out.status == .Compiled
+    let .Some(t_root) = t_out.expr else { assert false }
+    let .Some(.Cast { expr: t_lit, target_type: t_tid, .. }) = store.expr_at(t_root) else { assert false }
+    assert store.type_at(t_tid) == .Some(.Time)
+    let .Some(.StringLit { text: t_sym, .. }) = store.expr_at(t_lit) else { assert false }
+    assert store.interner.resolve(t_sym) == .Some("07:05:09")
+
+    assert first_reason("#date(2023, 2, 29)") == .Some(.InvalidRequest)
+    assert first_reason("#date(1900, 2, 29)") == .Some(.InvalidRequest)
+    assert first_reason("#date(2024, 13, 1)") == .Some(.InvalidRequest)
+    assert first_reason("#date([y], 1, 1)") == .Some(.UnsupportedConstruct)
+    assert first_reason("#datetime(2024, 1, 1, 24, 0, 0)") == .Some(.InvalidRequest)
+    assert first_reason("#datetime(2024, 1, 1, 12, 0, 0.5)") == .Some(.UnsupportedConstruct)
+    assert first_reason("#Date(2024, 1, 1)") == .Some(.LexInvalidChar)
+    assert first_reason("#duration(1, 0, 0, 0)") == .Some(.LexInvalidChar)
+    assert first_reason("#(lf)") == .Some(.LexInvalidChar)
+}
+
+test "m query lowers Value arithmetic and Text builtins with strict bounds" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    for expr_text in [
+        "Value.Add([a], [b])",
+        "Value.Subtract([a], [b])",
+        "Value.Multiply([a], [b])",
+        "Value.Divide([a], [b])",
+        "Text.Middle([s], 0, 3)",
+        "Text.Middle([s], 2)",
+        "Text.PositionOf([s], \"ab\")",
+        "Text.StartsWith([s], \"a\")",
+        "Text.EndsWith([s], \"z\")",
+        "Text.Contains([s], \"m\")",
+    ] {
+        let out: Result = compile(expr_text, Options.default(), mut store)
+        assert out.status == .Compiled
+    }
+    assert bloodglot.ir.verify_ir(store).is_ok()
+
+    assert first_reason("Text.Middle([s], -1, 2)") == .Some(.UnsupportedConstruct)
+    assert first_reason("Text.Middle([s], 0, -2)") == .Some(.UnsupportedConstruct)
+    assert first_reason("Text.Middle([s], [n], 2)") == .Some(.UnsupportedConstruct)
+    assert first_reason("Text.PositionOf([s], \"a\", 1)") == .Some(.FunctionUnsupported)
+    assert first_reason("Text.StartsWith([s], \"a\", Comparer.OrdinalIgnoreCase)") == .Some(.FunctionUnsupported)
+}
+
+test "m query bounds nested Text.PositionOf expansion under OutputBudget" {
+    let chained: str = "let x0 = [s]"
+    for idx in 1..17 {
+        let prev: u64 = idx - 1
+        chained.push(", x$idx = Text.From(Text.PositionOf(x$prev, x$prev))")
+    }
+    chained.push(" in x16")
+    assert first_reason(chained) == .Some(.LimitOutputNodes)
+
+    let nested: str = "[s]"
+    for _ in 0..16 {
+        nested = "Text.PositionOf($nested, \"a\")"
+    }
+    assert first_reason(nested) == .Some(.LimitOutputNodes)
 }

@@ -325,6 +325,67 @@ def eval_dax_eomonth(value: datetime | None, months: int) -> date | None:
     return date(year, month, last_day)
 
 
+def eval_dax_sign(value: float | None) -> int:
+    """Evaluates DAX SIGN(x) where BLANK coerces to 0.
+
+    Args:
+        value: Numeric value or None for BLANK().
+    """
+    effective = 0.0 if value is None else value
+    if effective > 0:
+        return 1
+    if effective < 0:
+        return -1
+    return 0
+
+
+def eval_dax_quotient(numerator: float | None, denominator: float) -> int:
+    """Evaluates DAX QUOTIENT(numerator, denominator) truncating toward zero.
+
+    Args:
+        numerator: Numerator value or None for BLANK().
+        denominator: Non-zero denominator value.
+    """
+    effective = 0.0 if numerator is None else numerator
+    return math.trunc(effective / denominator)
+
+
+def eval_dax_combinevalues(delimiter: str, *parts: object) -> str:
+    """Evaluates DAX COMBINEVALUES coercing BLANK to empty string without skipping delimiters.
+
+    Args:
+        delimiter: Non-empty separator string.
+        *parts: Values to coerce and join.
+    """
+    return delimiter.join("" if part is None else str(part) for part in parts)
+
+
+def eval_dax_hasonevalue(values: list[int | None]) -> bool:
+    """Evaluates DAX HASONEVALUE counting BLANK as a distinct value in non-empty tables.
+
+    Args:
+        values: Column values present in the current filter context.
+    """
+    if not values:
+        return False
+    return len(set(values)) == 1
+
+
+def eval_dax_selectedvalue(
+    values: list[int | None],
+    alternate: int | None = None,
+) -> int | None:
+    """Evaluates DAX SELECTEDVALUE returning the sole distinct value or alternate.
+
+    Args:
+        values: Column values present in the current filter context.
+        alternate: Fallback value returned when distinct value count is not 1.
+    """
+    if not eval_dax_hasonevalue(values):
+        return alternate
+    return values[0]
+
+
 def run_over_rows(sql: str, dialect: str = "duckdb") -> list[object]:
     """Executes a lowered SQL expression over ROWS in DuckDB and returns row-ordered values.
 
@@ -456,6 +517,34 @@ ROW_CASES: list[tuple[str, Callable[[Row], object]]] = [
     (
         "MOD([amount], 3)",
         lambda row: eval_dax_mod(row[0], 3.0),
+    ),
+    (
+        "SIGN([amount])",
+        lambda row: eval_dax_sign(row[0]),
+    ),
+    (
+        "QUOTIENT([amount], 2)",
+        lambda row: eval_dax_quotient(row[0], 2.0),
+    ),
+    (
+        "QUOTIENT([amount], -3)",
+        lambda row: eval_dax_quotient(row[0], -3.0),
+    ),
+    (
+        'COMBINEVALUES(",", "a", BLANK(), "b")',
+        lambda _row: eval_dax_combinevalues(",", "a", None, "b"),
+    ),
+    (
+        'COMBINEVALUES("", "a", BLANK(), "b")',
+        lambda _row: eval_dax_combinevalues("", "a", None, "b"),
+    ),
+    (
+        'COMBINEVALUES("|", [label], BLANK(), "end")',
+        lambda row: eval_dax_combinevalues("|", row[2], None, "end"),
+    ),
+    (
+        'COMBINEVALUES("", [label], "end")',
+        lambda row: eval_dax_combinevalues("", row[2], "end"),
     ),
     (
         'SWITCH([amount], 0, "zero", 5, "five", "other")',
@@ -622,6 +711,97 @@ def test_dax_negative_mutations_diverge_from_naive_sql(
     assert naive_trunc_neg[0] == -8
     assert int_neg_lit_dax != naive_trunc_neg
 
+    combine_dax = run_over_rows(
+        dax_client.compile_sql('COMBINEVALUES(",", "a", BLANK(), "b")', "duckdb")
+    )
+    naive_concat_ws = run_over_rows("CONCAT_WS(',', 'a', NULL, 'b')")
+    assert combine_dax[0] == "a,,b"
+    assert naive_concat_ws[0] == "a,b"
+    assert combine_dax != naive_concat_ws
+
+
+@pytest.mark.parametrize("target_dialect", TARGET_DIALECTS)
+def test_dax_hasonevalue_and_selectedvalue_five_table_states(
+    dax_client: DaxBatchClient,
+    target_dialect: str,
+) -> None:
+    """Verifies HASONEVALUE and SELECTEDVALUE across all 5 table states including NULL and empty.
+
+    Args:
+        dax_client: Persistent bloodglot batch client.
+        target_dialect: Target SQL dialect name.
+    """
+    import duckdb
+    import sqlglot
+
+    states: list[list[int | None]] = [
+        [1, 1],
+        [1, 2],
+        [1, None],
+        [None, None],
+        [],
+    ]
+    hov_sql = dax_client.compile_sql("HASONEVALUE(Items[val])", target_dialect)
+    sv_default_sql = dax_client.compile_sql("SELECTEDVALUE(Items[val])", target_dialect)
+    sv_alt_sql = dax_client.compile_sql(
+        "SELECTEDVALUE(Items[val], -999)", target_dialect
+    )
+
+    for sql in (hov_sql, sv_default_sql, sv_alt_sql):
+        assert sqlglot.parse_one(sql, read=target_dialect) is not None
+
+    hov_duck = (
+        hov_sql
+        if target_dialect == "duckdb"
+        else sqlglot.transpile(hov_sql, read=target_dialect, write="duckdb")[0]
+    )
+    sv_default_duck = (
+        sv_default_sql
+        if target_dialect == "duckdb"
+        else sqlglot.transpile(sv_default_sql, read=target_dialect, write="duckdb")[0]
+    )
+    sv_alt_duck = (
+        sv_alt_sql
+        if target_dialect == "duckdb"
+        else sqlglot.transpile(sv_alt_sql, read=target_dialect, write="duckdb")[0]
+    )
+
+    for values in states:
+        connection = duckdb.connect()
+        connection.execute("CREATE TABLE Items (val INTEGER)")
+        if values:
+            connection.executemany(
+                "INSERT INTO Items VALUES (?)",
+                [(item,) for item in values],
+            )
+        hov_got = connection.execute(f"SELECT {hov_duck} FROM Items").fetchone()[0]
+        sv_def_got = connection.execute(f"SELECT {sv_default_duck} FROM Items").fetchone()[
+            0
+        ]
+        sv_alt_got = connection.execute(f"SELECT {sv_alt_duck} FROM Items").fetchone()[0]
+        assert hov_got is eval_dax_hasonevalue(values), (target_dialect, values, hov_got)
+        assert sv_def_got == eval_dax_selectedvalue(values), (
+            target_dialect,
+            values,
+            sv_def_got,
+        )
+        assert sv_alt_got == eval_dax_selectedvalue(values, -999), (
+            target_dialect,
+            values,
+            sv_alt_got,
+        )
+
+    if target_dialect == "duckdb":
+        connection = duckdb.connect()
+        connection.execute("CREATE TABLE Items (val INTEGER)")
+        connection.executemany("INSERT INTO Items VALUES (?)", [(1,), (None,)])
+        naive_hov = connection.execute(
+            "SELECT COUNT(DISTINCT Items.val) = 1 FROM Items"
+        ).fetchone()[0]
+        dax_hov = connection.execute(f"SELECT {hov_duck} FROM Items").fetchone()[0]
+        assert naive_hov is True
+        assert dax_hov is False
+
 
 def test_dax_related_calculate_secrets_and_safety_budgets(
     dax_client: DaxBatchClient,
@@ -671,6 +851,66 @@ def test_dax_related_calculate_secrets_and_safety_budgets(
         "region.code",
         "sales.amount",
     }
+
+    calc_sv_resp = dax_client.evaluate(
+        "CALCULATE(SELECTEDVALUE('DimProduct'[Category], \"All\"), 'Date'[Year] = 2024)",
+        "duckdb",
+        source_lang="dax",
+    )
+    assert calc_sv_resp["status"] == "needs_stage"
+    assert calc_sv_resp["stages"][0]["kind"] == "filtered_measure"
+    assert calc_sv_resp["stages"][0]["relation"] == "SELECTEDVALUE(DimProduct.Category)"
+
+    lv_resp = dax_client.evaluate(
+        "LOOKUPVALUE('DimProduct'[Category], 'DimProduct'[Code], 'Sales'[ProductCode], \"Unknown\")",
+        "duckdb",
+        source_lang="powerbi_dax",
+    )
+    assert lv_resp["status"] == "needs_stage"
+    assert lv_resp["reason_code"] == "needs_lookup"
+    assert lv_resp["stages"] == [
+        {
+            "stage_id": 0,
+            "kind": "lookup_join",
+            "relation": "DimProduct",
+            "key_sql": "DimProduct.Code IS NOT DISTINCT FROM Sales.ProductCode",
+            "default_sql": "'Unknown'",
+            "return_sql": "DimProduct.Category",
+            "span_start": 0,
+            "span_end": 88,
+        }
+    ]
+    assert lv_resp["physical_tables"] == ["dimproduct"]
+    assert set(lv_resp["used_columns"]) == {
+        "dimproduct.category",
+        "dimproduct.code",
+        "sales.productcode",
+    }
+
+    lv_mismatch = dax_client.evaluate(
+        "LOOKUPVALUE('DimA'[X], 'DimB'[Y], [k])", "duckdb"
+    )
+    assert lv_mismatch["status"] == "failed_closed"
+    assert lv_mismatch["reason_code"] == "unsupported_construct"
+
+    lv_multi = dax_client.evaluate(
+        "LOOKUPVALUE('DimA'[X], 'DimA'[Y], [k1], 'DimA'[Z], [k2])", "duckdb"
+    )
+    assert lv_multi["status"] == "failed_closed"
+    assert lv_multi["reason_code"] == "function_unsupported"
+
+    for invalid_col_fn in (
+        "HASONEVALUE([amount])",
+        "SELECTEDVALUE([amount] + 1)",
+        'COMBINEVALUES([label], "a", "b")',
+        "[amount] ^ 2",
+    ):
+        bad_resp = dax_client.evaluate(invalid_col_fn, "duckdb")
+        assert bad_resp["status"] == "failed_closed", invalid_col_fn
+        assert bad_resp["reason_code"] == "unsupported_construct", (
+            invalid_col_fn,
+            bad_resp,
+        )
 
     secret_resp = dax_client.evaluate(
         '"key=" & [SecretToken]',
@@ -765,7 +1005,7 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
         else:
             assert response["reason_code"] != ""
 
-    assert file_compiled >= 59, f"dax file compiled ratchet dropped to {file_compiled}"
+    assert file_compiled >= 79, f"dax file compiled ratchet dropped to {file_compiled}"
     assert file_needs_stage >= 21, (
         f"dax file needs_stage ratchet dropped to {file_needs_stage}"
     )
@@ -809,9 +1049,9 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
             assert target_resp["status"] == response["status"]
             assert sqlglot.parse_one(target_resp["sql"], read=dialect) is not None
 
-    assert rec_compiled >= 239, (
+    assert rec_compiled >= 298, (
         f"extracted DAX compiled ratchet dropped to {rec_compiled}"
     )
-    assert rec_needs_stage >= 118, (
+    assert rec_needs_stage >= 119, (
         f"extracted DAX needs_stage ratchet dropped to {rec_needs_stage}"
     )

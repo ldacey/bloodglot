@@ -22,18 +22,58 @@ priv struct LetScope {
     pub slot_count: u64
 }
 
-/// Mutable parser state tracking cursor, budgets, let-scopes, and diagnostics.
+/// Mutable parser state tracking cursor, budgets, subtree weights, let-scopes, and diagnostics.
 priv struct Parser {
     pub cursor: u64
     pub steps: u64
     pub max_steps: u64
     pub max_depth: u32
+    pub max_output_nodes: u64
     pub in_each: bool
+    pub weights: Vec<u64>
     pub let_slots: Vec<LetSlot>
     pub let_scopes: Vec<LetScope>
     pub current_scope: u64
     pub expansion: bloodglot.ir.OutputBudget
     pub diagnostics: Vec<bloodglot.ir.Diagnostic>
+}
+
+/// Adds two expression weights with saturation at 1e9.
+priv fn add_weight(a: u64, b: u64) -> u64 {
+    if a > 1_000_000_000 || b > 1_000_000_000 { return 1_000_000_000 }
+    a + b
+}
+
+/// Multiplies an expression weight by factor with saturation at 1e9.
+priv fn mul_weight(a: u64, factor: u64) -> u64 {
+    if factor == 0 { return 0 }
+    if a > 1_000_000_000 / factor { return 1_000_000_000 }
+    a * factor
+}
+
+/// Returns the recorded output-node weight of an expression handle.
+priv fn weight_of(parser: Parser, id: bloodglot.ir.ExprId) -> u64 {
+    if id.is_none() { return 0 }
+    parser.weights.get_cloned(id.index()) ?? 1
+}
+
+/// Records the expanded subtree weight for id and fails closed if it exceeds the output node budget.
+priv fn record_weight(mut parser: Parser, id: bloodglot.ir.ExprId, span: bloodglot.ir.Span, weight: u64) -> Option<bloodglot.ir.ExprId> {
+    if weight > parser.max_output_nodes {
+        parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.LimitOutputNodes, span, "expanded M expression exceeds the output node budget"))
+        return .None
+    }
+    while parser.weights.len() <= id.index() {
+        parser.weights.push(1)
+    }
+    parser.weights[id.index()] = weight
+    .Some(id)
+}
+
+/// Pushes an expression node into the store and records its subtree weight.
+priv fn push_node(mut parser: Parser, mut store: bloodglot.ir.Store, node: bloodglot.ir.ExprNode, span: bloodglot.ir.Span, weight: u64) -> Option<bloodglot.ir.ExprId> {
+    let id = store.push_expr(node, span)
+    record_weight(mut parser, id, span, weight)
 }
 
 /// Peeks at the current token without advancing the cursor.
@@ -82,7 +122,7 @@ priv fn resolve_let_slot(
 
     let value = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1)
     let value_end = parser.cursor
-    let weight = parser.expansion.allocated
+    let alloc_weight = parser.expansion.allocated
     parser.cursor = saved_cursor
     parser.current_scope = saved_scope
     parser.in_each = saved_each
@@ -93,6 +133,8 @@ priv fn resolve_let_slot(
         parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseIncomplete, reference, "unexpected trailing tokens inside M let binding"))
         return false
     }
+    let tree_weight = weight_of(parser, value_expr)
+    let weight = if tree_weight > alloc_weight { tree_weight } else { alloc_weight }
     parser.let_slots[slot_idx].value = value_expr
     parser.let_slots[slot_idx].weight = weight
     parser.let_slots[slot_idx].state = 2
@@ -234,11 +276,14 @@ priv fn parse_if_expr(
     parser.cursor += 1
     let .Some(else_e) = parse_expr(mut parser, mut store, source, tokens, 0, depth + 1) else { return .None }
     let end_span = store.expr_span_at(else_e) ?? span
+    let full_span = bloodglot.ir.Span.new(span.start, end_span.end)
+    let total_w = add_weight(2, add_weight(weight_of(parser, cond), add_weight(weight_of(parser, then_e), weight_of(parser, else_e))))
     let branches = store.push_case_branches([bloodglot.ir.CaseBranch { when_expr: cond, then_expr: then_e }])
-    .Some(store.push_case(
+    let id = store.push_case(
         bloodglot.ir.CaseSpec { operand: bloodglot.ir.EXPR_NONE, branches, else_expr: else_e },
-        bloodglot.ir.Span.new(span.start, end_span.end)
-    ))
+        full_span
+    )
+    record_weight(mut parser, id, full_span, total_w)
 }
 
 /// Parses a keyword, field access, function call, or identifier reference starting at tok.
@@ -268,7 +313,8 @@ priv fn parse_ident_expr(
         parser.cursor += 1
         let .Some(op) = parse_expr(mut parser, mut store, source, tokens, 70, depth + 1) else { return .None }
         let op_span = store.expr_span_at(op) ?? span
-        return .Some(store.push_expr(.Unary { op: .Not, operand: op }, bloodglot.ir.Span.new(span.start, op_span.end)))
+        let full_span = bloodglot.ir.Span.new(span.start, op_span.end)
+        return push_node(mut parser, mut store, .Unary { op: .Not, operand: op }, full_span, add_weight(1, weight_of(parser, op)))
     }
     if keyword == "let" { return parse_let_expr(mut parser, mut store, source, tokens, span, depth) }
     if keyword == "if" { return parse_if_expr(mut parser, mut store, source, tokens, span, depth) }
@@ -414,7 +460,8 @@ priv fn parse_primary(
             parser.cursor += 1
             let .Some(operand) = parse_expr(mut parser, mut store, source, tokens, 70, depth + 1) else { return .None }
             let op_span = store.expr_span_at(operand) ?? span
-            .Some(store.push_expr(.Unary { op, operand }, bloodglot.ir.Span.new(span.start, op_span.end)))
+            let full_span = bloodglot.ir.Span.new(span.start, op_span.end)
+            push_node(mut parser, mut store, .Unary { op, operand }, full_span, add_weight(1, weight_of(parser, operand)))
         },
         .LParen => {
             parser.cursor += 1
@@ -426,7 +473,19 @@ priv fn parse_primary(
                 return .None
             }
             parser.cursor += 1
-            .Some(store.push_expr(.Group { inner }, bloodglot.ir.Span.new(tok.start, close.start + close.len)))
+            let full_span = bloodglot.ir.Span.new(tok.start, close.start + close.len)
+            push_node(mut parser, mut store, .Group { inner }, full_span, add_weight(1, weight_of(parser, inner)))
+        },
+        .HashKeyword => {
+            let kw = tok_text(source, tok)
+            parser.cursor += 1
+            let lparen = peek(parser, tokens)
+            if lparen.kind != .LParen {
+                let err_span = bloodglot.ir.Span.new(lparen.start, lparen.start + lparen.len)
+                parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, err_span, "expected '(' after M intrinsic $kw"))
+                return .None
+            }
+            parse_call_expr(mut parser, mut store, source, tokens, tok, kw, depth)
         },
         .Ident | .QuotedIdent => parse_ident_expr(mut parser, mut store, source, tokens, tok, span, depth),
         _ => {
@@ -493,9 +552,12 @@ priv fn parse_expr(
             let .Some(rhs) = parse_expr(mut parser, mut store, source, tokens, 31, depth + 1) else { break .None }
             let ls = store.expr_span_at(acc) ?? bloodglot.ir.Span.new(0, 0)
             let rs = store.expr_span_at(rhs) ?? ls
+            let full_span = bloodglot.ir.Span.new(ls.start, rs.end)
             let range = store.push_expr_list([acc, rhs])
             let vop: bloodglot.ir.VendorOp = if look.kind == .Eq { .MEq } else { .MNeq }
-            continue(store.push_vendor(vop, range, bloodglot.ir.Span.new(ls.start, rs.end)))
+            let total_w = add_weight(1, add_weight(weight_of(parser, acc), weight_of(parser, rhs)))
+            let .Some(next_acc) = record_weight(mut parser, store.push_vendor(vop, range, full_span), full_span, total_w) else { break .None }
+            continue(next_acc)
         }
         let .Some((lbp, rbp, op)) = infix_binding(source, look) else { break .Some(acc) }
         if lbp < min_bp { break .Some(acc) }
@@ -503,6 +565,9 @@ priv fn parse_expr(
         let .Some(rhs) = parse_expr(mut parser, mut store, source, tokens, rbp, depth + 1) else { break .None }
         let ls = store.expr_span_at(acc) ?? bloodglot.ir.Span.new(0, 0)
         let rs = store.expr_span_at(rhs) ?? ls
-        continue(store.push_expr(.Binary { op, left: acc, right: rhs }, bloodglot.ir.Span.new(ls.start, rs.end)))
+        let full_span = bloodglot.ir.Span.new(ls.start, rs.end)
+        let total_w = add_weight(1, add_weight(weight_of(parser, acc), weight_of(parser, rhs)))
+        let .Some(next_acc) = push_node(mut parser, mut store, .Binary { op, left: acc, right: rhs }, full_span, total_w) else { break .None }
+        continue(next_acc)
     }
 }
