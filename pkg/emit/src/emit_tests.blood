@@ -189,6 +189,11 @@ test "emitter formats clickhouse, sqlite, and netezza native types, operators, a
     let dist_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: distinct_expr }, span)
     assert emit_stmt(store, dist_stmt, bloodglot.dialect.spec_for(.Oracle)) == .Ok("DECODE(a, b, 1, 0) = 0")
     assert emit_stmt(store, dist_stmt, bloodglot.dialect.spec_for(.Netezza)) == .Ok("DECODE(a, b, 1, 0) = 0")
+
+    let year_part: bloodglot.ir.ExprId = store.push_expr(.DatePartLit { part: .Year }, span)
+    let pg_year_diff: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .DateDiff, distinct: false, args: store.push_expr_list([year_part, a_expr, b_expr]) }, span)
+    let pg_year_stmt: bloodglot.ir.StmtId = store.push_stmt(.ExprFragment { expr: pg_year_diff }, span)
+    assert emit_stmt(store, pg_year_stmt, bloodglot.dialect.spec_for(.Postgres)) == .Ok("(CAST(EXTRACT(YEAR FROM b) AS BIGINT) - CAST(EXTRACT(YEAR FROM a) AS BIGINT))")
 }
 
 test "emitter renders window frames and filters" {

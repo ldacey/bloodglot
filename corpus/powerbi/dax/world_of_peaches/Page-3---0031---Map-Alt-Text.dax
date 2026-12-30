@@ -1,0 +1,14 @@
+-- Measure: Page 3 - 003.1 - Map Alt Text
+-- From: The World of Peaches (_Measures table)
+
+
+VAR _HasExport = "Export" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _HasImport = "Import" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _Flow = IF(_HasExport && _HasImport, "trade", IF(_HasExport, "export", "import"))
+VAR _Y = MAX('Peach Trade'[Year])
+VAR _Exp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Export value", 'Peach Trade'[Year]=_Y) * 1000
+VAR _Imp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Import value", 'Peach Trade'[Year]=_Y) * 1000
+VAR _Val = IF(_HasImport && NOT _HasExport, _Imp, _Exp)
+VAR _Bal = _Exp - _Imp
+RETURN
+"Map header + KPI: Top " & _Flow & " countries. " & IF(_HasImport && NOT _HasExport, "Import", "Export") & " $" & FORMAT(_Val/1E9,"0.0") & "B, Balance " & IF(_Bal>=0,"+","-") & "$" & FORMAT(ABS(_Bal)/1E6,"0") & "M. Year " & FORMAT(_Y,"0") & "."

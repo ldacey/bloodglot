@@ -1,0 +1,104 @@
+-- Measure: Page 4 - Tutorial Guide
+-- From: The World of Peaches (_Measures table)
+
+
+VAR _Ink = "#3D2F28"
+VAR _Sub = "#6B5D52"
+VAR _Muted = "#B8ADA2"
+VAR _Border = "#EDEBE8"
+VAR _Accent = "#C96A3A"
+VAR _Green = "#4A7A3B"
+VAR _Amber = "#E6A23C"
+VAR _Red = "#C62828"
+VAR _BgCard = "#FFFFFF"
+VAR _BgCanvas = "#F5F5F4"
+VAR _BgWarm = "#FAF6F0"
+
+RETURN
+"<!DOCTYPE html><html><head><meta charset='utf-8'>
+<link href='https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@700&family=Jost:wght@300;400;500;600&display=swap' rel='stylesheet'>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow:hidden!important;height:100vh;width:100%;background:" & _BgCanvas & "!important;font-family:'Jost',system-ui,sans-serif}
+.card{width:100%;height:100vh;background:" & _BgCard & ";border-radius:16px;display:flex;flex-direction:column;overflow:hidden}
+.hdr{padding:20px 32px 14px;flex-shrink:0;border-bottom:2px solid " & _Border & ";background:" & _BgCard & "}
+.badge{display:inline-flex;align-items:center;gap:5px;background:rgba(201,106,58,0.1);padding:3px 10px;border-radius:999px;margin-bottom:6px}
+.badge span{font-size:9px;font-weight:500;letter-spacing:2px;color:" & _Accent & "}
+.h1{font-family:'Cormorant Garamond',Georgia,serif;font-size:22px;font-weight:700;color:" & _Ink & "}
+.h-sub{font-size:11px;font-weight:300;color:" & _Sub & ";margin-top:2px}
+.body{flex:1;overflow-y:auto;padding:16px 32px 24px;scroll-behavior:smooth;scrollbar-width:thin;scrollbar-color:" & _Border & " transparent}
+.body::-webkit-scrollbar{width:4px}
+.body::-webkit-scrollbar-thumb{background:" & _Border & ";border-radius:4px}
+.section{margin-bottom:20px}
+.s-title{font-size:11px;font-weight:600;letter-spacing:1.5px;text-transform:uppercase;color:" & _Accent & ";margin-bottom:8px;display:flex;align-items:center;gap:6px}
+.s-title svg{flex-shrink:0}
+.item{display:flex;gap:10px;margin-bottom:10px;align-items:flex-start}
+.item-icon{flex-shrink:0;width:24px;height:24px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600}
+.item-text{flex:1}
+.item-label{font-size:11.5px;font-weight:500;color:" & _Ink & ";margin-bottom:1px}
+.item-desc{font-size:10.5px;font-weight:300;color:" & _Sub & ";line-height:1.5}
+.pill-demo{display:inline-flex;padding:2px 6px;border-radius:4px;font-size:8px;font-weight:500;letter-spacing:0.5px;margin:0 2px;vertical-align:middle}
+.rag-dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+.divider{height:1px;background:" & _Border & ";margin:16px 0}
+.tip{background:" & _BgWarm & ";border-radius:8px;padding:12px 14px;display:flex;gap:8px;align-items:flex-start}
+.tip-icon{font-size:14px;flex-shrink:0;margin-top:1px}
+.tip-text{font-size:10.5px;font-weight:400;color:" & _Sub & ";line-height:1.5}
+.tip-text b{font-weight:600;color:" & _Ink & "}
+</style></head><body>
+<div class='card'>
+<div class='hdr'>
+ <div class='badge'>
+  <svg width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z'/><path d='M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z'/></svg>
+  <span>HOW TO READ</span>
+ </div>
+ <div class='h1'>Tabular View Guide</div>
+ <div class='h-sub'>Interactive data explorer for peach production and trade</div>
+</div>
+<div class='body'>
+
+ <div class='section'><div class='s-title'><svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2'><rect x='3' y='3' width='7' height='7'/><rect x='14' y='3' width='7' height='7'/><rect x='3' y='14' width='7' height='7'/><rect x='14' y='14' width='7' height='7'/></svg>What this table shows</div><div class='item'><div class='item-text'><div class='item-desc'>A comprehensive view of peach data across 80+ countries. Countries are grouped into expandable sections. Click any group row to expand or collapse its countries. All data comes from FAOSTAT and updates with the selected year.</div></div></div></div>
+
+ <div class='divider'></div>
+
+ <div class='section'><div class='s-title'><svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>Toolbar controls</div>
+  <div class='item'><div class='item-icon' style='background:" & _BgWarm & ";color:" & _Sub & "'>Q</div><div class='item-text'><div class='item-label'>Search</div><div class='item-desc'>Type any country, continent, or sub-region name to instantly filter the table.</div></div></div>
+  <div class='item'><div class='item-icon' style='background:rgba(201,106,58,0.15);color:" & _Accent & "'>G</div><div class='item-text'><div class='item-label'>Group by</div><div class='item-desc'><span class='pill-demo' style='background:" & _Accent & ";color:#fff'>Continent</span> groups by 5 world regions. <span class='pill-demo' style='background:" & _BgWarm & ";color:" & _Sub & "'>Sub-region</span> breaks into finer areas. <span class='pill-demo' style='background:" & _BgWarm & ";color:" & _Sub & "'>Year</span> shows top 15 producers across 5 years.</div></div></div>
+  <div class='item'><div class='item-icon' style='background:" & _BgWarm & ";color:" & _Sub & "'>F</div><div class='item-text'><div class='item-label'>Show filter</div><div class='item-desc'><span class='pill-demo' style='background:" & _Ink & ";color:#fff'>All</span> shows every country. <span class='pill-demo' style='background:" & _BgWarm & ";color:" & _Sub & "'>Top 5</span> / <span class='pill-demo' style='background:" & _BgWarm & ";color:" & _Sub & "'>Top 10</span> shows leaders. Ranking is based on the active sort column.</div></div></div>
+  <div class='item'><div class='item-icon' style='background:" & _BgWarm & ";color:" & _Sub & "'>M</div><div class='item-text'><div class='item-label'>Metrics toggle</div><div class='item-desc'>Show or hide any column. Build your own view by selecting only the metrics you care about.</div></div></div>
+ </div>
+
+ <div class='divider'></div>
+
+ <div class='section'><div class='s-title'><svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round'><polyline points='6 9 12 15 18 9'/></svg>Column headers &amp; sorting</div><div class='item'><div class='item-text'><div class='item-desc'>Click any column header to sort by that metric. The active sort column shows a <span style='color:" & _Accent & ";font-weight:600'>terracotta &#9660;</span> indicator. Top/Bottom filters will use the active sort column for ranking.</div></div></div></div>
+
+ <div class='divider'></div>
+
+ <div class='section'><div class='s-title'><svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round'><rect x='3' y='3' width='18' height='18' rx='2'/><line x1='3' y1='9' x2='21' y2='9'/></svg>Understanding the columns</div>
+  <div class='item'><div class='item-icon' style='background:rgba(201,106,58,0.1);color:" & _Accent & "'>P</div><div class='item-text'><div class='item-label'>Production</div><div class='item-desc'>Total peach production in tonnes. Heatmap intensity shows relative volume.</div></div></div>
+  <div class='item'><div class='item-icon' style='background:rgba(201,106,58,0.1);color:" & _Accent & "'>A</div><div class='item-text'><div class='item-label'>Area</div><div class='item-desc'>Harvested area in hectares (ha).</div></div></div>
+  <div class='item'><div class='item-icon' style='background:rgba(201,106,58,0.1);color:" & _Accent & "'>Y</div><div class='item-text'><div class='item-label'>Yield</div><div class='item-desc'>Efficiency: tonnes per hectare (t/ha).</div></div></div>
+  <div class='item'><div class='item-icon' style='background:rgba(201,106,58,0.1);color:" & _Accent & "'>E/I</div><div class='item-text'><div class='item-label'>Export $ / Import $</div><div class='item-desc'>Trade values in USD thousands.</div></div></div>
+  <div class='item'><div class='item-icon' style='background:rgba(74,122,59,0.1);color:" & _Green & "'>B</div><div class='item-text'><div class='item-label'>Balance</div><div class='item-desc'>Export minus Import. <span style='color:" & _Green & ";font-weight:500'>Green (+)</span> = net exporter. <span style='color:" & _Red & ";font-weight:500'>Red (-)</span> = net importer.</div></div></div>
+  <div class='item'><div class='item-icon' style='background:rgba(201,106,58,0.1);color:" & _Accent & "'>%</div><div class='item-text'><div class='item-label'>Global Share</div><div class='item-desc'>Country production as % of world total with mini progress bar.</div></div></div>
+ </div>
+
+ <div class='divider'></div>
+
+ <div class='section'><div class='s-title'><svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round'><circle cx='12' cy='12' r='10'/><line x1='12' y1='8' x2='12' y2='12'/><line x1='12' y1='16' x2='12.01' y2='16'/></svg>Status indicator (RAG)</div>
+  <div class='item'><div class='item-text'><div class='item-desc'>Traffic-light system based on YoY production change and trade balance:</div></div></div>
+  <div class='item'><div class='item-text' style='display:flex;flex-direction:column;gap:6px'>
+    <div style='display:flex;align-items:center;gap:8px'><span class='rag-dot' style='background:" & _Green & "'></span><span style='font-size:11px;font-weight:500;color:" & _Green & "'>Healthy</span><span style='font-size:10px;color:" & _Sub & "'>● Production grew YoY + positive balance</span></div>
+    <div style='display:flex;align-items:center;gap:8px'><span class='rag-dot' style='background:" & _Amber & "'></span><span style='font-size:11px;font-weight:500;color:" & _Amber & "'>Watch</span><span style='font-size:10px;color:" & _Sub & "'>● Slight decline or negative balance</span></div>
+    <div style='display:flex;align-items:center;gap:8px'><span class='rag-dot' style='background:" & _Red & "'></span><span style='font-size:11px;font-weight:500;color:" & _Red & "'>At Risk</span><span style='font-size:10px;color:" & _Sub & "'>● Dropped &gt;10% YoY or large deficit</span></div>
+  </div></div>
+ </div>
+
+ <div class='divider'></div>
+
+ <div class='tip'>
+  <div class='tip-icon'>&#128161;</div>
+  <div class='tip-text'><b>Pro tip:</b> Sort by <b>Import $</b> + <b>Top 5</b> to find biggest importers, or group by <b>Sub-region</b> + sort by <b>Yield</b> to discover efficient growing regions.</div>
+ </div>
+
+</div>
+</div></body></html>"

@@ -1,0 +1,6 @@
+-- Measure: Page 2 - 002.1 - Volume Efficiency Alt Text
+-- From: The World of Peaches (_Measures table)
+
+VAR _SelMetric = SELECTEDVALUE('Page 2 - Production Slicer'[Metric], "Production")
+RETURN
+"Volume efficiency scatter chart for " & _SelMetric & ". Plots countries by production volume vs yield efficiency. Bubble size indicates harvested area. Top performers highlighted."

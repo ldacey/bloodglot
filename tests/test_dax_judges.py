@@ -973,7 +973,7 @@ def test_dax_related_calculate_secrets_and_safety_budgets(
 def test_dax_full_real_corpus_sweep_and_ratchet(
     dax_client: DaxBatchClient,
 ) -> None:
-    """Sweeps all 223 .dax files and all extracted DAX records with sqlglot and budget checks.
+    """Sweeps all 441 .dax files and all extracted DAX records with sqlglot and budget checks.
 
     Args:
         dax_client: Persistent bloodglot batch client.
@@ -984,7 +984,7 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
     import sqlglot
 
     dax_files = sorted(DAX_CORPUS_ROOT.rglob("*.dax"))
-    assert len(dax_files) == 223
+    assert len(dax_files) == 441
 
     file_compiled = 0
     file_needs_stage = 0
@@ -1005,8 +1005,8 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
         else:
             assert response["reason_code"] != ""
 
-    assert file_compiled >= 79, f"dax file compiled ratchet dropped to {file_compiled}"
-    assert file_needs_stage >= 21, (
+    assert file_compiled >= 99, f"dax file compiled ratchet dropped to {file_compiled}"
+    assert file_needs_stage >= 22, (
         f"dax file needs_stage ratchet dropped to {file_needs_stage}"
     )
 
@@ -1019,7 +1019,7 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
         )
         if record["language"] == "dax"
     ]
-    assert len(extracted_dax) == 811
+    assert len(extracted_dax) == 5502
 
     rec_compiled = 0
     rec_needs_stage = 0
@@ -1049,9 +1049,9 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
             assert target_resp["status"] == response["status"]
             assert sqlglot.parse_one(target_resp["sql"], read=dialect) is not None
 
-    assert rec_compiled >= 298, (
+    assert rec_compiled >= 2511, (
         f"extracted DAX compiled ratchet dropped to {rec_compiled}"
     )
-    assert rec_needs_stage >= 119, (
+    assert rec_needs_stage >= 301, (
         f"extracted DAX needs_stage ratchet dropped to {rec_needs_stage}"
     )

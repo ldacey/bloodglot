@@ -1,0 +1,22 @@
+﻿table 'Page 3 - Trade Flow Slicer'
+
+	column 'Trade Flow'
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Trade Flow
+
+		annotation SummarizationSetBy = Automatic
+
+	partition 'Page 3 - Trade Flow Slicer' = m
+		mode: import
+		source =
+				let
+				    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("i45W8swtyC8qUYrViVZyrYAwYwE=", BinaryEncoding.Base64), Compression.Deflate)), let _t = ((type nullable text) meta [Serialized.Text = true]) in type table [#"Trade Flow" = _t]),
+				    #"Changed Type" = Table.TransformColumnTypes(Source,{{"Trade Flow", type text}})
+				in
+				    #"Changed Type"
+
+	changedProperty = Name
+
+	annotation PBI_ResultType = Table
+

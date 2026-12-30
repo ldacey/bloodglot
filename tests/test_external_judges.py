@@ -245,7 +245,14 @@ SELF_NAMES_BY_DIALECT = {
 }
 MIN_SQL_FILES_COMPILED_BY_SOURCE = {
     "analysis_services_tsql": 2,
+    "bigquery_utils": 19,
+    "clickhouse_examples/clickhouse": 26,
+    "clickhouse_examples/postgres": 1,
     "datafusion_sqlparser": 115,
+    "duckdb_benchmarks": 161,
+    "redshift_utils": 37,
+    "snowflake_quickstarts": 1,
+    "spark_sql_tests": 2,
     "sqlfluff/ansi": 101,
     "sqlfluff/bigquery": 32,
     "sqlfluff/clickhouse": 9,
@@ -264,6 +271,7 @@ MIN_SQL_FILES_COMPILED_BY_SOURCE = {
     "sqlfluff/trino": 12,
     "sqlfluff/tsql": 15,
     "sqlglot": 1,
+    "trino_sql_tests": 23,
 }
 MIN_SQLGLOT_SELF_COMPILED_BY_DIALECT = {
     "athena": 22,
@@ -305,16 +313,16 @@ MIN_SQLGLOT_TARGET_COMPILED_BY_DIALECT = {
     "tsql": 34,
 }
 MIN_EXTRACTED_COMPILED_BY_LANGUAGE = {
-    "abap": 9,
+    "abap": 11,
     "atl": 22,
     "datastage": 153,
-    "dax": 298,
-    "informatica": 546,
+    "dax": 2511,
+    "informatica": 742,
     "sapopensql": 162,
-    "ssis": 5,
+    "ssis": 596,
 }
-MIN_EXTRACTED_STAGED_BY_LANGUAGE = {"abap": 1, "atl": 2, "dax": 119}
-MIN_POWERQUERY_COMPILED = 73
+MIN_EXTRACTED_STAGED_BY_LANGUAGE = {"abap": 1, "atl": 2, "dax": 301}
+MIN_POWERQUERY_COMPILED = 120
 MIN_TPC_COMPILED_BY_TARGET = {
     "tpc-ds/bigquery": 99,
     "tpc-ds/databricks": 99,
@@ -363,7 +371,13 @@ INTERVAL_UNIT_SPELLINGS = {
     "YRS": "YEAR",
 }
 CLICKHOUSE_CONVERSIONS = {
+    "toDate": exp.DType.DATE,
+    "toFloat32": exp.DType.FLOAT,
     "toFloat64": exp.DType.DOUBLE,
+    "toInt8": exp.DType.TINYINT,
+    "toInt16": exp.DType.SMALLINT,
+    "toInt32": exp.DType.INT,
+    "toInt64": exp.DType.BIGINT,
     "toString": exp.DType.VARCHAR,
 }
 EXTRACT_UNIT_SYNONYMS = {
@@ -3990,11 +4004,28 @@ def _canonical_node(node: exp.Expr, dialect: str) -> exp.Expr:
         "NOW",
     }:
         return exp.CurrentTimestamp()
-    if isinstance(node, exp.Anonymous) and node.name in CLICKHOUSE_CONVERSIONS:
+    if (
+        dialect == "clickhouse"
+        and isinstance(node, exp.Anonymous)
+        and node.name in CLICKHOUSE_CONVERSIONS
+        and len(node.expressions) == 1
+    ):
         return exp.Cast(
             this=node.expressions[0],
             to=exp.DataType(this=CLICKHOUSE_CONVERSIONS[node.name]),
         )
+    if (
+        dialect == "clickhouse"
+        and isinstance(node, exp.Anonymous)
+        and node.name.upper() == "MULTIIF"
+        and len(node.expressions) >= 3
+        and len(node.expressions) % 2 == 1
+    ):
+        branches = [
+            (node.expressions[index], node.expressions[index + 1])
+            for index in range(0, len(node.expressions) - 1, 2)
+        ]
+        return _case_expression(branches, node.expressions[-1])
     if isinstance(node, exp.Anonymous) and node.name.upper() == "DATEADD":
         unit, amount, base = node.expressions
         return exp.DateAdd(
@@ -4238,8 +4269,22 @@ def _sql_file_dialect(sql_path: Path) -> tuple[str, str]:
     parts = sql_path.relative_to(CORPUS_DIR / "sql").parts
     if parts[0] == "sqlfluff":
         return f"sqlfluff/{parts[1]}", SQLFLUFF_TO_BLOODGLOT_DIALECT[parts[1]]
+    if parts[0] in {"sqlc", "clickhouse_examples", "hive_metastore", "ibis_schemas"}:
+        return f"{parts[0]}/{parts[1]}", parts[1]
     if parts[0] in {"analysis_services_tsql", "fabric_samples"}:
         return parts[0], "tsql"
+    if parts[0] == "redshift_utils":
+        return parts[0], "redshift"
+    if parts[0] == "bigquery_utils":
+        return parts[0], "bigquery"
+    if parts[0] == "spark_sql_tests":
+        return parts[0], "spark"
+    if parts[0] == "trino_sql_tests":
+        return parts[0], "trino"
+    if parts[0] == "duckdb_benchmarks":
+        return parts[0], "duckdb"
+    if parts[0] == "snowflake_quickstarts":
+        return parts[0], "snowflake"
     if parts[0] == "datafusion_sqlparser":
         prefix = sql_path.stem.removeprefix("bench_").split("_")[0]
         return parts[0], SQL_FILE_PREFIX_DIALECTS.get(prefix, "duckdb")
@@ -4586,7 +4631,7 @@ def _expression_payload(
 def _sweep_powerquery() -> SweepCounts:
     """Compiles every Power Query file and its row expressions and counts successes."""
     powerquery_paths = sorted((CORPUS_DIR / "powerbi" / "powerquery_m").rglob("*.pq"))
-    assert len(powerquery_paths) == 324
+    assert len(powerquery_paths) == 459
     texts = [
         path.read_text(encoding="utf-8", errors="replace") for path in powerquery_paths
     ]
@@ -4725,7 +4770,7 @@ def _assert_ratchet(compiled: Counter[str], minimums: dict[str, int]) -> None:
 def test_real_open_source_corpus_sweep_keeps_compiled_counts_and_meaning() -> None:
     """Sweeps the whole corpus with sqlglot parity checks and per-source minimums."""
     licenses = list((CORPUS_DIR / "licenses").glob("*.LICENSE"))
-    assert len(licenses) == 20
+    assert len(licenses) == 49
     started = time.perf_counter()
 
     own_files, _ = _sweep_sql_files()
@@ -4798,6 +4843,30 @@ def test_real_open_source_corpus_sweep_keeps_compiled_counts_and_meaning() -> No
             "SELECT * FROM a, b RIGHT JOIN c ON b.y = c.z",
             "SELECT * FROM a CROSS JOIN (b RIGHT JOIN c ON b.y = c.z)",
             True,
+        ),
+        (
+            "clickhouse",
+            "SELECT toInt64(a), toDate(b)",
+            "SELECT CAST(a AS Nullable(Int64)), CAST(b AS Nullable(DATE))",
+            True,
+        ),
+        (
+            "postgres",
+            "SELECT toDate(a)",
+            "SELECT CAST(a AS DATE)",
+            False,
+        ),
+        (
+            "clickhouse",
+            "SELECT multiIf(a = 1, 10, a = 2, 20, 30)",
+            "SELECT CASE WHEN a = 1 THEN 10 WHEN a = 2 THEN 20 ELSE 30 END",
+            True,
+        ),
+        (
+            "clickhouse",
+            "SELECT multiIf(a = 1, 10, a = 2, 20, 30)",
+            "SELECT CASE WHEN a = 1 THEN 10 WHEN a = 2 THEN 20 ELSE 40 END",
+            False,
         ),
     ],
 )

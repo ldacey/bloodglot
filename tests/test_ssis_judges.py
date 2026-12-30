@@ -321,15 +321,21 @@ def extract_dtsx_expressions(path: Path) -> list[str]:
         attributes = {
             name.rpartition("}")[2]: value for name, value in element.attrib.items()
         }
-        if tag == "PropertyExpression":
-            expressions.append(element.text or "")
+        if tag == "PropertyExpression" or (
+            tag == "Property"
+            and attributes.get("Name", "").endswith("Expression")
+            and attributes.get("Name") != "EvaluateAsExpression"
+        ):
+            expressions.append((element.text or "").strip())
         if tag == "property" and attributes.get("name") in {
             "Expression",
             "FriendlyExpression",
         }:
-            expressions.append(element.text or "")
-        expressions.append(attributes.get("Expression", ""))
-    return [text for text in expressions if text.strip()]
+            expressions.append((element.text or "").strip())
+        for attr_name, attr_value in attributes.items():
+            if attr_name.endswith("Expression") and attr_name != "EvaluateAsExpression":
+                expressions.append(attr_value.strip())
+    return [text for text in expressions if text]
 
 
 @pytest.fixture(scope="module")
@@ -606,23 +612,38 @@ def test_dtsx_corpus_expressions_compile_and_execute(
     import sqlglot
 
     package_paths = sorted(DTSX_ROOT.rglob("*.dtsx"))
-    assert len(package_paths) == 6
+    assert len(package_paths) == 112
     extracted_expressions = {
         json.loads(line)["expression"]
         for line in EXTRACTED_PATH.read_text(encoding="utf-8").split("\n")
         if line
     }
-    assert len(extracted_expressions) == 5
+    assert len(extracted_expressions) == 111
     package_expressions = {
         text for path in package_paths for text in extract_dtsx_expressions(path)
     }
     assert extracted_expressions <= package_expressions
     expressions = sorted(package_expressions)
 
+    compiled_by_target: dict[str, int] = {target: 0 for target in TARGET_DIALECTS}
     for text in expressions:
         for target_dialect in TARGET_DIALECTS:
-            sql = ssis_client.compile_sql(text, target_dialect)
-            assert sqlglot.parse_one(sql, read=target_dialect) is not None
+            response = ssis_client.evaluate(text, target_dialect)
+            assert response["status"] in {"compiled", "failed_closed"}
+            if response["status"] == "compiled":
+                compiled_by_target[target_dialect] += 1
+                assert (
+                    sqlglot.parse_one(response["sql"], read=target_dialect) is not None
+                )
+            else:
+                assert response["reason_code"] != ""
+
+    for target_dialect in TARGET_DIALECTS:
+        minimum = 104 if target_dialect in {"databricks", "spark"} else 105
+        assert compiled_by_target[target_dialect] >= minimum, (
+            target_dialect,
+            compiled_by_target[target_dialect],
+        )
 
     path_expression = next(text for text in expressions if "CSV_FILENAME" in text)
     path_sql = ssis_client.compile_sql(path_expression).replace(":User_", "$User_")

@@ -1,0 +1,7 @@
+-- Measure: Page 1 - 003.1 - Continental Share Alt Text
+-- From: The World of Peaches (_Measures table)
+
+VAR _SelMetric = SELECTEDVALUE('Page 1 - Metrics Slicer'[Metric], "Production")
+VAR _LatestYear = IF(_SelMetric = "Production", MAX('Peach Production'[Year]), MAX('Peach Trade'[Year]))
+RETURN
+"Continental share chart: Breakdown of global peach " & _SelMetric & " by continent in " & FORMAT(_LatestYear, "0") & ". Shows proportional share with horizontal bars per region."

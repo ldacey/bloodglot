@@ -1,0 +1,9 @@
+-- Measure: Page 3 - 001.1 - Trade Insight Alt Text
+-- From: The World of Peaches (_Measures table)
+
+VAR _HasExport = "Export" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _HasImport = "Import" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _Flow = IF(_HasExport && _HasImport, "Export & Import", IF(_HasExport, "Export", "Import"))
+VAR _LatestYear = MAX('Peach Trade'[Year])
+RETURN
+"Trade insight card: Key summary statistics for peach " & _Flow & " in " & FORMAT(_LatestYear, "0") & ". Shows total value, top trading country, and year-over-year change."

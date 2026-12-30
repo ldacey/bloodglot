@@ -1,0 +1,117 @@
+-- Measure: Page 2 - 000 - KPI Row
+-- From: The World of Peaches (_Measures table)
+
+
+// 5 KPI Cards in one row with individual hover tooltips
+VAR _SelMetric = SELECTEDVALUE('Page 2 - Production Slicer'[Metric], "Production")
+VAR _IsProd = _SelMetric = "Production"
+VAR _IsArea = _SelMetric = "Harvested"
+VAR _IsYield = _SelMetric = "Yield"
+VAR _LatestYear = MAX('Peach Production'[Year])
+VAR _PrevYear = _LatestYear - 1
+VAR _MinYear = CALCULATE(MIN('Peach Production'[Year]), ALL('Year'))
+VAR _N = _LatestYear - _MinYear
+
+VAR _CTbl = ADDCOLUMNS(FILTER(VALUES('Countries'[Country]), NOT(ISBLANK('Countries'[Country]))), "@V", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear))
+VAR _Top1 = TOPN(1, _CTbl, [@V], DESC)
+VAR _C1Name = MAXX(_Top1, 'Countries'[Country])
+VAR _TopVal = MAXX(_Top1, [@V])
+VAR _C1Sub = IF(_TopVal >= 1E6, FORMAT(_TopVal / 1E6, "0.#") & "M tonnes", FORMAT(_TopVal / 1E3, "0.#") & "K tonnes")
+VAR _C1Tip = "The country with the highest peach production volume in " & FORMAT(_LatestYear, "0") & "."
+
+VAR _ProdVal = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear)
+VAR _ProdPrev = CALCULATE(SUM('Peach Production'[Value]), ALL('Year'), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _PrevYear)
+VAR _ProdDelta = DIVIDE(_ProdVal - _ProdPrev, _ProdPrev, 0)
+VAR _C2Val = IF(_ProdVal >= 1E6, FORMAT(_ProdVal / 1E6, "0.#") & "M t", FORMAT(_ProdVal / 1E3, "0.#") & "K t")
+VAR _C2Sub = IF(_ProdDelta >= 0, "+", "") & FORMAT(_ProdDelta * 100, "0.#") & "% vs " & FORMAT(_PrevYear, "0")
+VAR _C2Tip = "Total global peach production in " & FORMAT(_LatestYear, "0") & ". " & IF(_ProdDelta >= 0, "Growth", "Decline") & " of " & FORMAT(ABS(_ProdDelta) * 100, "0.#") & "% vs " & FORMAT(_PrevYear, "0") & "."
+
+VAR _AreaVal = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Area harvested", 'Peach Production'[Unit] = "ha", 'Peach Production'[Year] = _LatestYear)
+VAR _AreaPrev = CALCULATE(SUM('Peach Production'[Value]), ALL('Year'), 'Peach Production'[Element] = "Area harvested", 'Peach Production'[Unit] = "ha", 'Peach Production'[Year] = _PrevYear)
+VAR _AreaDelta = DIVIDE(_AreaVal - _AreaPrev, _AreaPrev, 0)
+VAR _C3Val = IF(_AreaVal >= 1E6, FORMAT(_AreaVal / 1E6, "0.#") & "M ha", FORMAT(_AreaVal / 1E3, "0.#") & "K ha")
+VAR _C3Sub = IF(_AreaDelta >= 0, "+", "") & FORMAT(_AreaDelta * 100, "0.#") & "% vs " & FORMAT(_PrevYear, "0")
+VAR _C3Tip = "Total hectares of peach orchards harvested globally in " & FORMAT(_LatestYear, "0") & "."
+
+VAR _YieldVal = DIVIDE(_ProdVal, _AreaVal, 0)
+VAR _YieldPrev = DIVIDE(_ProdPrev, _AreaPrev, 0)
+VAR _YieldDelta = DIVIDE(_YieldVal - _YieldPrev, _YieldPrev, 0)
+VAR _C4Val = FORMAT(_YieldVal, "0.#") & " t/ha"
+VAR _C4Sub = IF(_YieldDelta >= 0, "+", "") & FORMAT(_YieldDelta * 100, "0.#") & "% vs " & FORMAT(_PrevYear, "0")
+VAR _C4Tip = "Average tonnes per hectare. " & IF(_YieldDelta >= 0, "Improvement", "Decline") & " signals " & IF(_YieldDelta >= 0, "better farming techniques.", "possible weather challenges.")
+
+VAR _StartVal = CALCULATE(SUM('Peach Production'[Value]), ALL('Year'), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _MinYear)
+VAR _CAGR = IF(_N > 0 && _StartVal > 0, POWER(DIVIDE(_ProdVal, _StartVal, 0), DIVIDE(1, _N, 0)) - 1, 0)
+VAR _C5Val = FORMAT(ABS(_CAGR) * 100, "0.#") & "%"
+VAR _C5Sub = FORMAT(_N, "0") & "-year growth"
+VAR _C5Tip = "Compound Annual Growth Rate over " & FORMAT(_N, "0") & " years, averaging " & FORMAT(_CAGR * 100, "0.#") & "% per year."
+
+VAR _Ink = "#3D2F28"
+VAR _Sub2 = "#6B5D52"
+VAR _Accent = "#C96A3A"
+VAR _Green = "#4A7A3B"
+VAR _Red = "#C62828"
+VAR _GreenBg = "#2E7D32"
+VAR _BrownBg = "#5D4037"
+VAR _TealBg = "#00796B"
+VAR _ActiveBg = IF(_IsProd, _GreenBg, IF(_IsArea, _BrownBg, _TealBg))
+
+VAR _Up = "<svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='22 7 13.5 15.5 8.5 10.5 2 17'/><polyline points='16 7 22 7 22 13'/></svg>"
+VAR _Dn = "<svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='22 17 13.5 8.5 8.5 13.5 2 7'/><polyline points='16 17 22 17 22 11'/></svg>"
+VAR _Flag = "<svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z'/><line x1='4' y1='22' x2='4' y2='15'/></svg>"
+
+RETURN
+"<!DOCTYPE html><html><head><meta charset='utf-8'>
+<link href='https://fonts.googleapis.com/css2?family=Jost:wght@300;400;500;600&display=swap' rel='stylesheet'>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow:hidden!important;height:100vh;width:100%;background:transparent!important;font-family:'Jost',system-ui,sans-serif}
+.row{display:flex;gap:16px;height:100vh;width:100%;padding:0}
+.card{flex:1;background:#fff;border-radius:12px;display:flex;flex-direction:column;justify-content:center;padding:20px;position:relative;overflow:hidden;cursor:pointer}
+.lbl{font-size:11px;font-weight:500;letter-spacing:2px;text-transform:uppercase;margin-bottom:8px}
+.val{font-size:36px;font-weight:300;line-height:1;letter-spacing:-1px;margin-bottom:8px}
+.sub{display:flex;align-items:center;gap:4px;font-size:12px;font-weight:500}
+.ov{position:absolute;top:0;left:0;width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;padding:20px;box-sizing:border-box;opacity:0;transition:opacity 0.3s ease;pointer-events:none}
+.card:hover .ov{opacity:1;pointer-events:auto}
+.ov-lbl{font-size:9px;font-weight:500;letter-spacing:2px;text-transform:uppercase;color:rgba(255,255,255,0.5);margin-bottom:8px}
+.ov-txt{font-size:11px;font-weight:300;line-height:1.7;color:rgba(255,255,255,0.8)}
+</style></head><body>
+<div class='row'>
+
+<div class='card'>
+ <div class='lbl' style='color:" & _Sub2 & "'>TOP PRODUCER</div>
+ <div class='val' style='color:" & _Ink & "'>" & _C1Name & "</div>
+ <div class='sub' style='color:" & _Accent & "'>" & _Flag & " " & _C1Sub & "</div>
+ <div class='ov' style='background:" & _Ink & "'><div class='ov-lbl'>TOP PRODUCER</div><div class='ov-txt'>" & _C1Tip & "</div></div>
+</div>
+
+<div class='card' style='" & IF(_IsProd, "background:" & _ActiveBg, "") & "'>
+ <div class='lbl' style='color:" & IF(_IsProd, "rgba(255,255,255,0.7)", _Sub2) & "'>TOTAL PRODUCED</div>
+ <div class='val' style='color:" & IF(_IsProd, "#fff", _Ink) & "'>" & _C2Val & "</div>
+ <div class='sub' style='color:" & IF(_IsProd, "rgba(255,255,255,0.9)", IF(_ProdDelta >= 0, _Green, _Red)) & "'>" & IF(_ProdDelta >= 0, _Up, _Dn) & " " & _C2Sub & "</div>
+ <div class='ov' style='background:" & IF(_IsProd, "#256B29", _Ink) & "'><div class='ov-lbl'>TOTAL PRODUCED</div><div class='ov-txt'>" & _C2Tip & "</div></div>
+</div>
+
+<div class='card' style='" & IF(_IsArea, "background:" & _ActiveBg, "") & "'>
+ <div class='lbl' style='color:" & IF(_IsArea, "rgba(255,255,255,0.7)", _Sub2) & "'>AREA HARVESTED</div>
+ <div class='val' style='color:" & IF(_IsArea, "#fff", _Ink) & "'>" & _C3Val & "</div>
+ <div class='sub' style='color:" & IF(_IsArea, "rgba(255,255,255,0.9)", IF(_AreaDelta >= 0, _Green, _Red)) & "'>" & IF(_AreaDelta >= 0, _Up, _Dn) & " " & _C3Sub & "</div>
+ <div class='ov' style='background:" & IF(_IsArea, "#4E342E", _Ink) & "'><div class='ov-lbl'>AREA HARVESTED</div><div class='ov-txt'>" & _C3Tip & "</div></div>
+</div>
+
+<div class='card' style='" & IF(_IsYield, "background:" & _ActiveBg, "") & "'>
+ <div class='lbl' style='color:" & IF(_IsYield, "rgba(255,255,255,0.7)", _Sub2) & "'>AVG YIELD</div>
+ <div class='val' style='color:" & IF(_IsYield, "#fff", _Ink) & "'>" & _C4Val & "</div>
+ <div class='sub' style='color:" & IF(_IsYield, "rgba(255,255,255,0.9)", IF(_YieldDelta >= 0, _Green, _Red)) & "'>" & IF(_YieldDelta >= 0, _Up, _Dn) & " " & _C4Sub & "</div>
+ <div class='ov' style='background:" & IF(_IsYield, "#00574B", _Ink) & "'><div class='ov-lbl'>AVG YIELD</div><div class='ov-txt'>" & _C4Tip & "</div></div>
+</div>
+
+<div class='card'>
+ <div class='lbl' style='color:" & _Sub2 & "'>CAGR " & FORMAT(_MinYear, "0") & "—" & FORMAT(_LatestYear, "0") & "</div>
+ <div class='val' style='color:" & _Ink & "'>" & _C5Val & "</div>
+ <div class='sub' style='color:" & _Green & "'>" & IF(_CAGR >= 0, _Up, _Dn) & " " & _C5Sub & "</div>
+ <div class='ov' style='background:" & _Ink & "'><div class='ov-lbl'>CAGR</div><div class='ov-txt'>" & _C5Tip & "</div></div>
+</div>
+
+</div>
+</body></html>"

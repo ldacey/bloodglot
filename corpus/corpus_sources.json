@@ -701,6 +701,1911 @@
           ]
         }
       ]
+    },
+    {
+      "id": "sqlc_examples",
+      "repo": "sqlc-dev/sqlc",
+      "url": "https://github.com/sqlc-dev/sqlc",
+      "default_branch": "main",
+      "commit_sha": "ff886c8522517800ed323c955571a7891e78c5c3",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Riza, Inc.",
+      "domain": "sql",
+      "formats": [
+        "postgres",
+        "mysql",
+        "sqlite",
+        "duckdb",
+        "clickhouse",
+        "bigquery",
+        "tsql"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "examples/authors",
+        "examples/batch",
+        "examples/booktest",
+        "examples/jets",
+        "examples/ondeck"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "examples/authors/postgresql",
+          "dst_dir": "sql/sqlc/postgres/authors",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/batch/postgresql",
+          "dst_dir": "sql/sqlc/postgres/batch",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/booktest/postgresql",
+          "dst_dir": "sql/sqlc/postgres/booktest",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/jets/postgresql",
+          "dst_dir": "sql/sqlc/postgres/jets",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/ondeck/postgresql",
+          "dst_dir": "sql/sqlc/postgres/ondeck",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/authors/mysql",
+          "dst_dir": "sql/sqlc/mysql/authors",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/booktest/mysql",
+          "dst_dir": "sql/sqlc/mysql/booktest",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/ondeck/mysql",
+          "dst_dir": "sql/sqlc/mysql/ondeck",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/authors/sqlite",
+          "dst_dir": "sql/sqlc/sqlite/authors",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/booktest/sqlite",
+          "dst_dir": "sql/sqlc/sqlite/booktest",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/ondeck/sqlite",
+          "dst_dir": "sql/sqlc/sqlite/ondeck",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/authors/duckdb",
+          "dst_dir": "sql/sqlc/duckdb/authors",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/booktest/duckdb",
+          "dst_dir": "sql/sqlc/duckdb/booktest",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/authors/clickhouse",
+          "dst_dir": "sql/sqlc/clickhouse/authors",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/authors/googlesql",
+          "dst_dir": "sql/sqlc/bigquery/authors",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "examples/authors/mssql",
+          "dst_dir": "sql/sqlc/tsql/authors",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "redshift_utils",
+      "repo": "awslabs/amazon-redshift-utils",
+      "url": "https://github.com/awslabs/amazon-redshift-utils",
+      "default_branch": "master",
+      "commit_sha": "a0624a18956c6f75be3ce9d8ed0b2804fcc315be",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE.txt",
+      "copyright_holder": "Amazon Web Services, Inc.",
+      "domain": "sql",
+      "formats": [
+        "redshift"
+      ],
+      "sparse_paths": [
+        "LICENSE.txt",
+        "src/AdminViews",
+        "src/AdminScripts",
+        "src/StoredProcedures"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "src/AdminViews",
+          "dst_dir": "sql/redshift_utils/admin_views",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "src/AdminScripts",
+          "dst_dir": "sql/redshift_utils/admin_scripts",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "src/StoredProcedures",
+          "dst_dir": "sql/redshift_utils/stored_procedures",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bigquery_utils",
+      "repo": "GoogleCloudPlatform/bigquery-utils",
+      "url": "https://github.com/GoogleCloudPlatform/bigquery-utils",
+      "default_branch": "master",
+      "commit_sha": "d5bde4fb0d2dbfa0477f1f2a6d87edda65bb7907",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "Google LLC",
+      "domain": "sql",
+      "formats": [
+        "bigquery"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "scripts/optimization",
+        "scripts/billing/sql",
+        "dashboards/system_tables/sql",
+        "views/audit",
+        "views/migration/teradata"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "scripts/optimization",
+          "dst_dir": "sql/bigquery_utils/optimization",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "scripts/billing/sql",
+          "dst_dir": "sql/bigquery_utils/billing",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "dashboards/system_tables/sql",
+          "dst_dir": "sql/bigquery_utils/system_tables",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "views/audit",
+          "dst_dir": "sql/bigquery_utils/audit_views",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "views/migration/teradata",
+          "dst_dir": "sql/bigquery_utils/migration_views",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "spark_sql_tests",
+      "repo": "apache/spark",
+      "url": "https://github.com/apache/spark",
+      "default_branch": "master",
+      "commit_sha": "603e4a64c10158637af9804d1814beeda3919eed",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "Apache Software Foundation",
+      "domain": "sql",
+      "formats": [
+        "spark"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "sql/core/src/test/resources/sql-tests/inputs/subquery/exists-subquery",
+        "sql/core/src/test/resources/sql-tests/inputs/subquery/in-subquery",
+        "sql/core/src/test/resources/sql-tests/inputs/subquery/scalar-subquery",
+        "sql/core/src/test/resources/sql-tests/inputs/udaf",
+        "sql/core/src/test/resources/sql-tests/inputs/variant"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "sql/core/src/test/resources/sql-tests/inputs/subquery/exists-subquery",
+          "dst_dir": "sql/spark_sql_tests/exists_subquery",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "sql/core/src/test/resources/sql-tests/inputs/subquery/in-subquery",
+          "dst_dir": "sql/spark_sql_tests/in_subquery",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "sql/core/src/test/resources/sql-tests/inputs/subquery/scalar-subquery",
+          "dst_dir": "sql/spark_sql_tests/scalar_subquery",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "sql/core/src/test/resources/sql-tests/inputs/udaf",
+          "dst_dir": "sql/spark_sql_tests/udaf",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "sql/core/src/test/resources/sql-tests/inputs/variant",
+          "dst_dir": "sql/spark_sql_tests/variant",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "trino_sql_tests",
+      "repo": "trinodb/trino",
+      "url": "https://github.com/trinodb/trino",
+      "default_branch": "master",
+      "commit_sha": "99381fbecab061874364d5c03c29d8a7c9f3c461",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "Trino Software Foundation",
+      "domain": "sql",
+      "formats": [
+        "trino"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "testing/trino-tests/src/test/resources/sql-tests/testcases/hive_tpch",
+        "testing/trino-tests/src/test/resources/sql-tests/testcases/tpcds"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "testing/trino-tests/src/test/resources/sql-tests/testcases/hive_tpch",
+          "dst_dir": "sql/trino_sql_tests/hive_tpch",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "testing/trino-tests/src/test/resources/sql-tests/testcases/tpcds",
+          "dst_dir": "sql/trino_sql_tests/tpcds",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "duckdb_benchmarks",
+      "repo": "duckdb/duckdb",
+      "url": "https://github.com/duckdb/duckdb",
+      "default_branch": "main",
+      "commit_sha": "dcb7f0c7bbab3f71f5e589a5cc7b2313efc31695",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Stichting DuckDB Foundation",
+      "domain": "sql",
+      "formats": [
+        "duckdb"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "benchmark/ldbc",
+        "benchmark/trainbenchmark",
+        "benchmark/imdb_plan_cost",
+        "benchmark/appian_benchmarks/queries",
+        "benchmark/jsonbench/queries"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "benchmark/ldbc",
+          "dst_dir": "sql/duckdb_benchmarks/ldbc",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "benchmark/trainbenchmark",
+          "dst_dir": "sql/duckdb_benchmarks/trainbenchmark",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "benchmark/imdb_plan_cost",
+          "dst_dir": "sql/duckdb_benchmarks/imdb_plan_cost",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "benchmark/appian_benchmarks/queries",
+          "dst_dir": "sql/duckdb_benchmarks/appian",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "benchmark/jsonbench/queries",
+          "dst_dir": "sql/duckdb_benchmarks/jsonbench",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "clickhouse_examples",
+      "repo": "ClickHouse/examples",
+      "url": "https://github.com/ClickHouse/examples",
+      "default_branch": "main",
+      "commit_sha": "5388b9f7f743d9d4cb5c6f1c3a43b02317f5547f",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "ClickHouse, Inc.",
+      "domain": "sql",
+      "formats": [
+        "clickhouse",
+        "postgres"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "applications/report-history/sql",
+        "ethereum/queries",
+        "ethereum/batch/schemas",
+        "ethereum/batch/inserts",
+        "blog-examples/clickhouse-fast-updates/single-row-updates",
+        "blog-examples/clickhouse-fast-updates/multi-row-updates",
+        "blog-examples/FastFormatReads/clickhouse",
+        "blog-examples/UPDATEBench/clickhouse",
+        "blog-examples/log_clustering",
+        "blog-examples/UPDATEBench/postgresql"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "applications/report-history/sql",
+          "dst_dir": "sql/clickhouse_examples/clickhouse/report_history",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "ethereum/queries",
+          "dst_dir": "sql/clickhouse_examples/clickhouse/ethereum_queries",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "ethereum/batch/schemas",
+          "dst_dir": "sql/clickhouse_examples/clickhouse/ethereum_schemas",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "ethereum/batch/inserts",
+          "dst_dir": "sql/clickhouse_examples/clickhouse/ethereum_inserts",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "blog-examples/clickhouse-fast-updates/single-row-updates",
+          "dst_dir": "sql/clickhouse_examples/clickhouse/fast_updates_single",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "blog-examples/clickhouse-fast-updates/multi-row-updates",
+          "dst_dir": "sql/clickhouse_examples/clickhouse/fast_updates_multi",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "blog-examples/FastFormatReads/clickhouse",
+          "dst_dir": "sql/clickhouse_examples/clickhouse/fast_format_reads",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "blog-examples/UPDATEBench/clickhouse",
+          "dst_dir": "sql/clickhouse_examples/clickhouse/update_bench",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "blog-examples/log_clustering",
+          "dst_dir": "sql/clickhouse_examples/clickhouse/log_clustering",
+          "extensions": [
+            ".sql"
+          ]
+        },
+        {
+          "src_dir": "blog-examples/UPDATEBench/postgresql",
+          "dst_dir": "sql/clickhouse_examples/postgres/update_bench",
+          "extensions": [
+            ".sql"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "snowflake_quickstarts",
+      "repo": "Snowflake-Labs/sfquickstarts",
+      "url": "https://github.com/Snowflake-Labs/sfquickstarts",
+      "default_branch": "master",
+      "commit_sha": "846a603057575cf36d431ee53cea8ae337bdc10c",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "Snowflake Inc.",
+      "domain": "sql",
+      "formats": [
+        "snowflake"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "site/sfguides/src/cortex-code-foundations/assets/00_sample_data.sql",
+        "site/sfguides/src/cortex-code-foundations/assets/01_admin_lab_reset.sql",
+        "site/sfguides/src/database-modeling-with-sqldbm/assets/sample_schema.sql",
+        "site/sfguides/src/data-modeling-with-sqldbm/assets/sample_schema.sql",
+        "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/01_database_and_schemas.sql",
+        "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/04_processing_tables.sql",
+        "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/06_proc_txt.sql",
+        "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/07_proc_audio.sql",
+        "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/09_structured_data.sql",
+        "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/10_analytics_views.sql",
+        "site/sfguides/src/advanced-data-governance-summit-hol/assets/3-ai-redact.sql",
+        "site/sfguides/src/cortex-code-control-hub-chargeback/assets/code/chargeback_tier1.sql",
+        "site/sfguides/src/sfguide-iceberg-zero-tax-analytics/assets/01_create_tables.sql",
+        "site/sfguides/src/visual-analytics-powered-by-snowflake-and-tableau/assets/tb_collaboration_vhol.sql",
+        "site/sfguides/src/visual-analytics-powered-by-snowflake-and-tableau/assets/tb_geospatial_vhol.sql",
+        "site/sfguides/src/getting-started-with-relational-ai-for-supply-chain-analysis/assets/scripts/load_data.sql",
+        "site/sfguides/src/power-your-uipath-agentic-workflows-with-snowflake-mcp/assets/setup_ddl.sql",
+        "site/sfguides/src/mango-hpo-modernbert-text-classification/src/setup.sql",
+        "site/sfguides/src/create-declarative-data-pipelines-with-dynamic-tables/assets/setup.sql",
+        "site/sfguides/src/build-and-activate-audiences-with-zeotap/assets/setup.sql",
+        "site/sfguides/src/a-guide-to-implementing-a-pipeline-for-database-change-management/assets/ddl.sql",
+        "site/sfguides/src/multi-agent-orchestration-with-snowflake-cortex-mcp-and-amazon-quick-suite/assets/02_create_tables.sql",
+        "site/sfguides/src/snowflake-raco-rlm-demo/assets/setup.sql",
+        "site/sfguides/src/getting-started-with-apache-osi/assets/interface-views.sql",
+        "site/sfguides/src/optimized-batch-ml-inference-with-snowpark/scripts/customer_profiles.sql"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "site/sfguides/src/cortex-code-foundations/assets/00_sample_data.sql",
+          "dst": "sql/snowflake_quickstarts/cortex_code_00_sample_data.sql"
+        },
+        {
+          "src": "site/sfguides/src/cortex-code-foundations/assets/01_admin_lab_reset.sql",
+          "dst": "sql/snowflake_quickstarts/cortex_code_01_admin_lab_reset.sql"
+        },
+        {
+          "src": "site/sfguides/src/database-modeling-with-sqldbm/assets/sample_schema.sql",
+          "dst": "sql/snowflake_quickstarts/database_modeling_sqldbm_schema.sql"
+        },
+        {
+          "src": "site/sfguides/src/data-modeling-with-sqldbm/assets/sample_schema.sql",
+          "dst": "sql/snowflake_quickstarts/data_modeling_sqldbm_schema.sql"
+        },
+        {
+          "src": "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/01_database_and_schemas.sql",
+          "dst": "sql/snowflake_quickstarts/s3_data_intel_01_database_and_schemas.sql"
+        },
+        {
+          "src": "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/04_processing_tables.sql",
+          "dst": "sql/snowflake_quickstarts/s3_data_intel_04_processing_tables.sql"
+        },
+        {
+          "src": "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/06_proc_txt.sql",
+          "dst": "sql/snowflake_quickstarts/s3_data_intel_06_proc_txt.sql"
+        },
+        {
+          "src": "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/07_proc_audio.sql",
+          "dst": "sql/snowflake_quickstarts/s3_data_intel_07_proc_audio.sql"
+        },
+        {
+          "src": "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/09_structured_data.sql",
+          "dst": "sql/snowflake_quickstarts/s3_data_intel_09_structured_data.sql"
+        },
+        {
+          "src": "site/sfguides/src/aws-s3-data-intelligence-with-cortex-ai-functions-search-analyst-and-agents/assets/10_analytics_views.sql",
+          "dst": "sql/snowflake_quickstarts/s3_data_intel_10_analytics_views.sql"
+        },
+        {
+          "src": "site/sfguides/src/advanced-data-governance-summit-hol/assets/3-ai-redact.sql",
+          "dst": "sql/snowflake_quickstarts/data_governance_ai_redact.sql"
+        },
+        {
+          "src": "site/sfguides/src/cortex-code-control-hub-chargeback/assets/code/chargeback_tier1.sql",
+          "dst": "sql/snowflake_quickstarts/chargeback_tier1.sql"
+        },
+        {
+          "src": "site/sfguides/src/sfguide-iceberg-zero-tax-analytics/assets/01_create_tables.sql",
+          "dst": "sql/snowflake_quickstarts/iceberg_01_create_tables.sql"
+        },
+        {
+          "src": "site/sfguides/src/visual-analytics-powered-by-snowflake-and-tableau/assets/tb_collaboration_vhol.sql",
+          "dst": "sql/snowflake_quickstarts/visual_analytics_collaboration.sql"
+        },
+        {
+          "src": "site/sfguides/src/visual-analytics-powered-by-snowflake-and-tableau/assets/tb_geospatial_vhol.sql",
+          "dst": "sql/snowflake_quickstarts/visual_analytics_geospatial.sql"
+        },
+        {
+          "src": "site/sfguides/src/getting-started-with-relational-ai-for-supply-chain-analysis/assets/scripts/load_data.sql",
+          "dst": "sql/snowflake_quickstarts/supply_chain_load_data.sql"
+        },
+        {
+          "src": "site/sfguides/src/power-your-uipath-agentic-workflows-with-snowflake-mcp/assets/setup_ddl.sql",
+          "dst": "sql/snowflake_quickstarts/agentic_mcp_setup_ddl.sql"
+        },
+        {
+          "src": "site/sfguides/src/mango-hpo-modernbert-text-classification/src/setup.sql",
+          "dst": "sql/snowflake_quickstarts/modernbert_setup.sql"
+        },
+        {
+          "src": "site/sfguides/src/create-declarative-data-pipelines-with-dynamic-tables/assets/setup.sql",
+          "dst": "sql/snowflake_quickstarts/dynamic_tables_setup.sql"
+        },
+        {
+          "src": "site/sfguides/src/build-and-activate-audiences-with-zeotap/assets/setup.sql",
+          "dst": "sql/snowflake_quickstarts/audiences_setup.sql"
+        },
+        {
+          "src": "site/sfguides/src/a-guide-to-implementing-a-pipeline-for-database-change-management/assets/ddl.sql",
+          "dst": "sql/snowflake_quickstarts/db_change_mgmt_ddl.sql"
+        },
+        {
+          "src": "site/sfguides/src/multi-agent-orchestration-with-snowflake-cortex-mcp-and-amazon-quick-suite/assets/02_create_tables.sql",
+          "dst": "sql/snowflake_quickstarts/multi_agent_02_create_tables.sql"
+        },
+        {
+          "src": "site/sfguides/src/snowflake-raco-rlm-demo/assets/setup.sql",
+          "dst": "sql/snowflake_quickstarts/raco_rlm_setup.sql"
+        },
+        {
+          "src": "site/sfguides/src/getting-started-with-apache-osi/assets/interface-views.sql",
+          "dst": "sql/snowflake_quickstarts/apache_osi_interface_views.sql"
+        },
+        {
+          "src": "site/sfguides/src/optimized-batch-ml-inference-with-snowpark/scripts/customer_profiles.sql",
+          "dst": "sql/snowflake_quickstarts/snowpark_customer_profiles.sql"
+        }
+      ]
+    },
+    {
+      "id": "hive_metastore_ddl",
+      "repo": "apache/hive",
+      "url": "https://github.com/apache/hive",
+      "default_branch": "master",
+      "commit_sha": "3f03da8b5c23043017a523d6ce9ebcee662416dd",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "Apache Software Foundation",
+      "domain": "sql",
+      "formats": [
+        "hive",
+        "tsql",
+        "mysql",
+        "oracle",
+        "postgres"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "standalone-metastore/metastore-server/src/main/sql/hive/hive-schema-4.3.0.hive.sql",
+        "standalone-metastore/metastore-server/src/main/sql/hive/upgrade-4.0.0-to-4.1.0.hive.sql",
+        "standalone-metastore/metastore-server/src/main/sql/hive/upgrade-4.1.0-to-4.2.0.hive.sql",
+        "standalone-metastore/metastore-server/src/main/sql/hive/upgrade-4.2.0-to-4.3.0.hive.sql",
+        "standalone-metastore/metastore-server/src/main/sql/mssql/hive-schema-4.3.0.mssql.sql",
+        "standalone-metastore/metastore-server/src/main/sql/mssql/upgrade-4.0.0-to-4.1.0.mssql.sql",
+        "standalone-metastore/metastore-server/src/main/sql/mssql/upgrade-4.1.0-to-4.2.0.mssql.sql",
+        "standalone-metastore/metastore-server/src/main/sql/mssql/upgrade-4.2.0-to-4.3.0.mssql.sql",
+        "standalone-metastore/metastore-server/src/main/sql/mysql/hive-schema-4.3.0.mysql.sql",
+        "standalone-metastore/metastore-server/src/main/sql/mysql/upgrade-4.0.0-to-4.1.0.mysql.sql",
+        "standalone-metastore/metastore-server/src/main/sql/mysql/upgrade-4.1.0-to-4.2.0.mysql.sql",
+        "standalone-metastore/metastore-server/src/main/sql/mysql/upgrade-4.2.0-to-4.3.0.mysql.sql",
+        "standalone-metastore/metastore-server/src/main/sql/oracle/hive-schema-4.3.0.oracle.sql",
+        "standalone-metastore/metastore-server/src/main/sql/oracle/upgrade-4.0.0-to-4.1.0.oracle.sql",
+        "standalone-metastore/metastore-server/src/main/sql/oracle/upgrade-4.1.0-to-4.2.0.oracle.sql",
+        "standalone-metastore/metastore-server/src/main/sql/oracle/upgrade-4.2.0-to-4.3.0.oracle.sql",
+        "standalone-metastore/metastore-server/src/main/sql/postgres/hive-schema-4.3.0.postgres.sql",
+        "standalone-metastore/metastore-server/src/main/sql/postgres/upgrade-4.0.0-to-4.1.0.postgres.sql",
+        "standalone-metastore/metastore-server/src/main/sql/postgres/upgrade-4.1.0-to-4.2.0.postgres.sql",
+        "standalone-metastore/metastore-server/src/main/sql/postgres/upgrade-4.2.0-to-4.3.0.postgres.sql"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/hive/hive-schema-4.3.0.hive.sql",
+          "dst": "sql/hive_metastore/hive/hive-schema-4.3.0.hive.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/hive/upgrade-4.0.0-to-4.1.0.hive.sql",
+          "dst": "sql/hive_metastore/hive/upgrade-4.0.0-to-4.1.0.hive.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/hive/upgrade-4.1.0-to-4.2.0.hive.sql",
+          "dst": "sql/hive_metastore/hive/upgrade-4.1.0-to-4.2.0.hive.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/hive/upgrade-4.2.0-to-4.3.0.hive.sql",
+          "dst": "sql/hive_metastore/hive/upgrade-4.2.0-to-4.3.0.hive.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/mssql/hive-schema-4.3.0.mssql.sql",
+          "dst": "sql/hive_metastore/tsql/hive-schema-4.3.0.mssql.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/mssql/upgrade-4.0.0-to-4.1.0.mssql.sql",
+          "dst": "sql/hive_metastore/tsql/upgrade-4.0.0-to-4.1.0.mssql.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/mssql/upgrade-4.1.0-to-4.2.0.mssql.sql",
+          "dst": "sql/hive_metastore/tsql/upgrade-4.1.0-to-4.2.0.mssql.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/mssql/upgrade-4.2.0-to-4.3.0.mssql.sql",
+          "dst": "sql/hive_metastore/tsql/upgrade-4.2.0-to-4.3.0.mssql.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/mysql/hive-schema-4.3.0.mysql.sql",
+          "dst": "sql/hive_metastore/mysql/hive-schema-4.3.0.mysql.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/mysql/upgrade-4.0.0-to-4.1.0.mysql.sql",
+          "dst": "sql/hive_metastore/mysql/upgrade-4.0.0-to-4.1.0.mysql.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/mysql/upgrade-4.1.0-to-4.2.0.mysql.sql",
+          "dst": "sql/hive_metastore/mysql/upgrade-4.1.0-to-4.2.0.mysql.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/mysql/upgrade-4.2.0-to-4.3.0.mysql.sql",
+          "dst": "sql/hive_metastore/mysql/upgrade-4.2.0-to-4.3.0.mysql.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/oracle/hive-schema-4.3.0.oracle.sql",
+          "dst": "sql/hive_metastore/oracle/hive-schema-4.3.0.oracle.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/oracle/upgrade-4.0.0-to-4.1.0.oracle.sql",
+          "dst": "sql/hive_metastore/oracle/upgrade-4.0.0-to-4.1.0.oracle.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/oracle/upgrade-4.1.0-to-4.2.0.oracle.sql",
+          "dst": "sql/hive_metastore/oracle/upgrade-4.1.0-to-4.2.0.oracle.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/oracle/upgrade-4.2.0-to-4.3.0.oracle.sql",
+          "dst": "sql/hive_metastore/oracle/upgrade-4.2.0-to-4.3.0.oracle.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/postgres/hive-schema-4.3.0.postgres.sql",
+          "dst": "sql/hive_metastore/postgres/hive-schema-4.3.0.postgres.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/postgres/upgrade-4.0.0-to-4.1.0.postgres.sql",
+          "dst": "sql/hive_metastore/postgres/upgrade-4.0.0-to-4.1.0.postgres.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/postgres/upgrade-4.1.0-to-4.2.0.postgres.sql",
+          "dst": "sql/hive_metastore/postgres/upgrade-4.1.0-to-4.2.0.postgres.sql"
+        },
+        {
+          "src": "standalone-metastore/metastore-server/src/main/sql/postgres/upgrade-4.2.0-to-4.3.0.postgres.sql",
+          "dst": "sql/hive_metastore/postgres/upgrade-4.2.0-to-4.3.0.postgres.sql"
+        }
+      ]
+    },
+    {
+      "id": "ibis_schemas",
+      "repo": "ibis-project/ibis",
+      "url": "https://github.com/ibis-project/ibis",
+      "default_branch": "main",
+      "commit_sha": "e10e0701d85915d6eea419b0309a7e1f8235f5f4",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE.txt",
+      "copyright_holder": "Ibis Contributors",
+      "domain": "sql",
+      "formats": [
+        "clickhouse",
+        "duckdb",
+        "tsql",
+        "mysql",
+        "oracle",
+        "postgres",
+        "snowflake",
+        "sqlite",
+        "trino"
+      ],
+      "sparse_paths": [
+        "LICENSE.txt",
+        "ci/schema/clickhouse.sql",
+        "ci/schema/duckdb.sql",
+        "ci/schema/mssql.sql",
+        "ci/schema/mysql.sql",
+        "ci/schema/oracle.sql",
+        "ci/schema/postgres.sql",
+        "ci/schema/snowflake.sql",
+        "ci/schema/sqlite.sql",
+        "ci/schema/trino.sql"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "ci/schema/clickhouse.sql",
+          "dst": "sql/ibis_schemas/clickhouse/schema.sql"
+        },
+        {
+          "src": "ci/schema/duckdb.sql",
+          "dst": "sql/ibis_schemas/duckdb/schema.sql"
+        },
+        {
+          "src": "ci/schema/mssql.sql",
+          "dst": "sql/ibis_schemas/tsql/schema.sql"
+        },
+        {
+          "src": "ci/schema/mysql.sql",
+          "dst": "sql/ibis_schemas/mysql/schema.sql"
+        },
+        {
+          "src": "ci/schema/oracle.sql",
+          "dst": "sql/ibis_schemas/oracle/schema.sql"
+        },
+        {
+          "src": "ci/schema/postgres.sql",
+          "dst": "sql/ibis_schemas/postgres/schema.sql"
+        },
+        {
+          "src": "ci/schema/snowflake.sql",
+          "dst": "sql/ibis_schemas/snowflake/schema.sql"
+        },
+        {
+          "src": "ci/schema/sqlite.sql",
+          "dst": "sql/ibis_schemas/sqlite/schema.sql"
+        },
+        {
+          "src": "ci/schema/trino.sql",
+          "dst": "sql/ibis_schemas/trino/schema.sql"
+        }
+      ]
+    },
+    {
+      "id": "yuhod_banking_dwh_ssis",
+      "repo": "Yuhod/banking-dwh-ssis-powerbi",
+      "url": "https://github.com/Yuhod/banking-dwh-ssis-powerbi",
+      "default_branch": "main",
+      "commit_sha": "c5d52ccca4691ed82b8921789ad7d96e4f90b5d0",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Yuhod",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx",
+        "dax",
+        "power_query_m"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "ssis/ETL_BANK",
+        "powerbi"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "ssis/ETL_BANK",
+          "dst_dir": "etl/ssis_dtsx/yuhod_banking_dwh",
+          "extensions": [
+            ".dtsx"
+          ]
+        },
+        {
+          "src_dir": "powerbi",
+          "dst_dir": "powerbi/dax/yuhod_banking_dwh",
+          "extensions": [
+            ".dax"
+          ]
+        },
+        {
+          "src_dir": "powerbi",
+          "dst_dir": "powerbi/powerquery_m/yuhod_banking_dwh",
+          "extensions": [
+            ".pq"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "packt_ssis_2017_cookbook",
+      "repo": "PacktPublishing/SQL-Server-2017-Integration-Services-Cookbook",
+      "url": "https://github.com/PacktPublishing/SQL-Server-2017-Integration-Services-Cookbook",
+      "default_branch": "master",
+      "commit_sha": "de3ca78b4c3078068afba192020b5841b974daa3",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Packt Publishing",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "Chapter05/Chapter05/DataMatching.dtsx",
+        "Chapter05/Chapter05/DataProfiling.dtsx",
+        "Chapter06/Solution/AdventureWorksETL/CascadingLookup.dtsx",
+        "Chapter06/Solution/AdventureWorksETL/ExecutionTrees.dtsx",
+        "Chapter06/Solution/AdventureWorksETL/LookupCache.dtsx",
+        "Chapter06/Solution/AdventureWorksETL/LookupExpression.dtsx",
+        "Chapter06/Solution/SSISCookbook/EP_Staging.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgAddress.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgAggregatedSalesFromCloudDW.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgCustomer.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgCustomerAddress.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgOrderProvenance.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgProduct.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgProductCategory.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgProductDescription.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgProductModel.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgProductModelProductDescription.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgSalesOrderDetail.dtsx",
+        "Chapter06/Solution/SSISCookbook/StgSalesOrderHeader.dtsx",
+        "Chapter07/Solution/AdventureWorksETL/CustomWebServiceSource.dtsx",
+        "Chapter07/Solution/AdventureWorksETL/FileSizes.dtsx",
+        "Chapter07/Solution/AdventureWorksETL/ProcessingExcel.dtsx",
+        "Chapter07/Solution/AdventureWorksETL/RegExValidation.dtsx",
+        "Chapter07/Solution/AdventureWorksETL/UsingVariables.dtsx",
+        "Chapter08/Chapter08/DataMining.dtsx",
+        "Chapter08/Chapter08/SplitData.dtsx",
+        "Chapter08/Chapter08/TermExtractionLookup.dtsx",
+        "Chapter10/Solution/AdventureWorksETL/RegExValidation.dtsx",
+        "Chapter10/Solution/AdventureWorksETL/SecureFtpTask.dtsx"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "Chapter05/Chapter05/DataMatching.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter05__Chapter05__DataMatching.dtsx"
+        },
+        {
+          "src": "Chapter05/Chapter05/DataProfiling.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter05__Chapter05__DataProfiling.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/AdventureWorksETL/CascadingLookup.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__AdventureWorksETL__CascadingLookup.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/AdventureWorksETL/ExecutionTrees.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__AdventureWorksETL__ExecutionTrees.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/AdventureWorksETL/LookupCache.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__AdventureWorksETL__LookupCache.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/AdventureWorksETL/LookupExpression.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__AdventureWorksETL__LookupExpression.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/EP_Staging.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__EP_Staging.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgAddress.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgAddress.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgAggregatedSalesFromCloudDW.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgAggregatedSalesFromCloudDW.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgCustomer.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgCustomer.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgCustomerAddress.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgCustomerAddress.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgOrderProvenance.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgOrderProvenance.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgProduct.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgProduct.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgProductCategory.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgProductCategory.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgProductDescription.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgProductDescription.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgProductModel.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgProductModel.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgProductModelProductDescription.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgProductModelProductDescription.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgSalesOrderDetail.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgSalesOrderDetail.dtsx"
+        },
+        {
+          "src": "Chapter06/Solution/SSISCookbook/StgSalesOrderHeader.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter06__Solution__SSISCookbook__StgSalesOrderHeader.dtsx"
+        },
+        {
+          "src": "Chapter07/Solution/AdventureWorksETL/CustomWebServiceSource.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter07__Solution__AdventureWorksETL__CustomWebServiceSource.dtsx"
+        },
+        {
+          "src": "Chapter07/Solution/AdventureWorksETL/FileSizes.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter07__Solution__AdventureWorksETL__FileSizes.dtsx"
+        },
+        {
+          "src": "Chapter07/Solution/AdventureWorksETL/ProcessingExcel.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter07__Solution__AdventureWorksETL__ProcessingExcel.dtsx"
+        },
+        {
+          "src": "Chapter07/Solution/AdventureWorksETL/RegExValidation.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter07__Solution__AdventureWorksETL__RegExValidation.dtsx"
+        },
+        {
+          "src": "Chapter07/Solution/AdventureWorksETL/UsingVariables.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter07__Solution__AdventureWorksETL__UsingVariables.dtsx"
+        },
+        {
+          "src": "Chapter08/Chapter08/DataMining.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter08__Chapter08__DataMining.dtsx"
+        },
+        {
+          "src": "Chapter08/Chapter08/SplitData.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter08__Chapter08__SplitData.dtsx"
+        },
+        {
+          "src": "Chapter08/Chapter08/TermExtractionLookup.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter08__Chapter08__TermExtractionLookup.dtsx"
+        },
+        {
+          "src": "Chapter10/Solution/AdventureWorksETL/RegExValidation.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter10__Solution__AdventureWorksETL__RegExValidation.dtsx"
+        },
+        {
+          "src": "Chapter10/Solution/AdventureWorksETL/SecureFtpTask.dtsx",
+          "dst": "etl/ssis_dtsx/packt_ssis_2017/Chapter10__Solution__AdventureWorksETL__SecureFtpTask.dtsx"
+        }
+      ]
+    },
+    {
+      "id": "amitpnk_msbi_ssis",
+      "repo": "Amitpnk/MSBI-Project",
+      "url": "https://github.com/Amitpnk/MSBI-Project",
+      "default_branch": "master",
+      "commit_sha": "9efce348fa93f58f680d92372d747f8999a8865f",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Amit P Naik",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "SSIS_Project"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "SSIS_Project",
+          "dst_dir": "etl/ssis_dtsx/amitpnk_msbi",
+          "extensions": [
+            ".dtsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bartekr_ssis_unit_learning",
+      "repo": "BartekR/ssisUnitLearning",
+      "url": "https://github.com/BartekR/ssisUnitLearning",
+      "default_branch": "master",
+      "commit_sha": "26225761f8d73516972d23aa522af673636b745d",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Bartosz Ratajczyk",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "ssisUnitLearning"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "ssisUnitLearning",
+          "dst_dir": "etl/ssis_dtsx/bartekr_ssis_unit_learning",
+          "extensions": [
+            ".dtsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pannoncode_ssis",
+      "repo": "Smart123s/PannonCode",
+      "url": "https://github.com/Smart123s/PannonCode",
+      "default_branch": "master",
+      "commit_sha": "8f0f27861a4696c951d4f0156811786b1df6ca60",
+      "spdx_license": "BSD-3-Clause",
+      "license_file": "license.md",
+      "copyright_holder": "Péter Tombor",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx"
+      ],
+      "sparse_paths": [
+        "license.md",
+        "adattarhaz"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "adattarhaz",
+          "dst_dir": "etl/ssis_dtsx/pannoncode",
+          "extensions": [
+            ".dtsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dtsx_go_examples",
+      "repo": "7045kHz/dtsx",
+      "url": "https://github.com/7045kHz/dtsx",
+      "default_branch": "main",
+      "commit_sha": "432db21085bdcb3c9d42cdba65c911c2ea865067",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "7045kHz",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "SSIS_EXAMPLES/ConfigFile.dtsx",
+        "SSIS_EXAMPLES/ConfigTables.dtsx",
+        "SSIS_EXAMPLES/DupeAlertFail.dtsx",
+        "SSIS_EXAMPLES/EXECProcess.dtsx",
+        "SSIS_EXAMPLES/ExportColumn.dtsx",
+        "SSIS_EXAMPLES/Expressions.dtsx",
+        "SSIS_EXAMPLES/Loader.dtsx",
+        "SSIS_EXAMPLES/MSMQRec.dtsx",
+        "SSIS_EXAMPLES/MSMQSender.dtsx",
+        "SSIS_EXAMPLES/Package2.dtsx",
+        "SSIS_EXAMPLES/RunMultu.dtsx",
+        "SSIS_EXAMPLES/Scanner.dtsx",
+        "SSIS_EXAMPLES/WMIDataReader.dtsx"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "SSIS_EXAMPLES/ConfigFile.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__ConfigFile.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/ConfigTables.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__ConfigTables.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/DupeAlertFail.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__DupeAlertFail.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/EXECProcess.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__EXECProcess.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/ExportColumn.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__ExportColumn.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/Expressions.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__Expressions.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/Loader.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__Loader.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/MSMQRec.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__MSMQRec.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/MSMQSender.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__MSMQSender.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/Package2.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__Package2.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/RunMultu.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__RunMultu.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/Scanner.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__Scanner.dtsx"
+        },
+        {
+          "src": "SSIS_EXAMPLES/WMIDataReader.dtsx",
+          "dst": "etl/ssis_dtsx/dtsx_go_examples/SSIS_EXAMPLES__WMIDataReader.dtsx"
+        }
+      ]
+    },
+    {
+      "id": "ssis_catalog_archive",
+      "repo": "aleonard763/SSIS-Catalog-Archive",
+      "url": "https://github.com/aleonard763/SSIS-Catalog-Archive",
+      "default_branch": "main",
+      "commit_sha": "c43a1f1c8212d9df7ac3de3b41b2634dca7b3b24",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Andy Leonard",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "Archive_SSISDB"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "Archive_SSISDB",
+          "dst_dir": "etl/ssis_dtsx/ssis_catalog_archive",
+          "extensions": [
+            ".dtsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "iti_exam_ssis",
+      "repo": "Moataz-Elmesmary/ITI-Examination-System-Graduation-Project",
+      "url": "https://github.com/Moataz-Elmesmary/ITI-Examination-System-Graduation-Project",
+      "default_branch": "main",
+      "commit_sha": "8f8a080166e34ad71422b83e758db44ce4e65477",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "Moataz Elmesmary",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "SSIS"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "SSIS",
+          "dst_dir": "etl/ssis_dtsx/iti_exam_ssis",
+          "extensions": [
+            ".dtsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rtumaykin_ssis_build",
+      "repo": "rtumaykin/ssis-build",
+      "url": "https://github.com/rtumaykin/ssis-build",
+      "default_branch": "develop",
+      "commit_sha": "5a0187b788934ed919daa7ed929605582dcca29e",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "copyright_holder": "Roman Tumaykin",
+      "domain": "etl",
+      "formats": [
+        "ssis_dtsx"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "example"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "example",
+          "dst_dir": "etl/ssis_dtsx/rtumaykin_ssis_build",
+          "extensions": [
+            ".dtsx"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "informatica_advanced",
+      "repo": "Virajit-Dutt/Informatica_Advanced",
+      "url": "https://github.com/Virajit-Dutt/Informatica_Advanced",
+      "default_branch": "main",
+      "commit_sha": "a7388b3382bc4ad95ccd3bd3f774356d0e133830",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Virajit-Dutt",
+      "domain": "etl",
+      "formats": [
+        "informatica_xml"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "mappings"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "mappings",
+          "dst_dir": "etl/informatica_xml/informatica_advanced",
+          "extensions": [
+            ".xml"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "microsoft_bcapps_pbi",
+      "repo": "microsoft/BCApps",
+      "url": "https://github.com/microsoft/BCApps",
+      "default_branch": "main",
+      "commit_sha": "c550b847f72a7b0c5feba70d43eb2348adb85d90",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Microsoft Corporation",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "dax",
+        "power_query_m"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/tables",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/database.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/expressions.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/model.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/relationships.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/tables",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/database.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/expressions.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/model.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/relationships.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/tables",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/database.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/expressions.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/model.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/relationships.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/tables",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/database.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/expressions.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/model.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/relationships.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/tables",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/database.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/expressions.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/model.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/relationships.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/tables",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/database.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/expressions.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/model.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/relationships.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/tables",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/database.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/expressions.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/model.tmdl",
+        "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/relationships.tmdl"
+      ],
+      "strategy": "files_and_directories",
+      "files": [
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/database.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_finance/definition/database.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/expressions.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_finance/definition/expressions.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/model.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_finance/definition/model.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/relationships.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_finance/definition/relationships.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/database.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_inventory/definition/database.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/expressions.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_inventory/definition/expressions.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/model.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_inventory/definition/model.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/relationships.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_inventory/definition/relationships.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/database.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_inventory_valuation/definition/database.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/expressions.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_inventory_valuation/definition/expressions.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/model.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_inventory_valuation/definition/model.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/relationships.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_inventory_valuation/definition/relationships.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/database.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_manufacturing/definition/database.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/expressions.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_manufacturing/definition/expressions.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/model.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_manufacturing/definition/model.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/relationships.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_manufacturing/definition/relationships.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/database.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_projects/definition/database.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/expressions.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_projects/definition/expressions.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/model.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_projects/definition/model.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/relationships.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_projects/definition/relationships.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/database.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_purchase/definition/database.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/expressions.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_purchase/definition/expressions.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/model.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_purchase/definition/model.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/relationships.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_purchase/definition/relationships.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/database.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_sales/definition/database.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/expressions.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_sales/definition/expressions.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/model.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_sales/definition/model.tmdl"
+        },
+        {
+          "src": "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/relationships.tmdl",
+          "dst": "powerbi/tmdl/microsoft_bcapps_sales/definition/relationships.tmdl"
+        }
+      ],
+      "directories": [
+        {
+          "src_dir": "src/Apps/W1/PowerBIReports/Power BI Files/Finance app/Finance app.SemanticModel/definition/tables",
+          "dst_dir": "powerbi/tmdl/microsoft_bcapps_finance/definition/tables",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory app/Inventory app.SemanticModel/definition/tables",
+          "dst_dir": "powerbi/tmdl/microsoft_bcapps_inventory/definition/tables",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "src/Apps/W1/PowerBIReports/Power BI Files/Inventory Valuation app/Inventory Valuation app.SemanticModel/definition/tables",
+          "dst_dir": "powerbi/tmdl/microsoft_bcapps_inventory_valuation/definition/tables",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "src/Apps/W1/PowerBIReports/Power BI Files/Manufacturing app/Manufacturing app.SemanticModel/definition/tables",
+          "dst_dir": "powerbi/tmdl/microsoft_bcapps_manufacturing/definition/tables",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "src/Apps/W1/PowerBIReports/Power BI Files/Projects app/Projects app.SemanticModel/definition/tables",
+          "dst_dir": "powerbi/tmdl/microsoft_bcapps_projects/definition/tables",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "src/Apps/W1/PowerBIReports/Power BI Files/Purchase app/Purchase app.SemanticModel/definition/tables",
+          "dst_dir": "powerbi/tmdl/microsoft_bcapps_purchase/definition/tables",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "src/Apps/W1/PowerBIReports/Power BI Files/Sales app/Sales app.SemanticModel/definition/tables",
+          "dst_dir": "powerbi/tmdl/microsoft_bcapps_sales/definition/tables",
+          "extensions": [
+            ".tmdl"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tabular_editor_bim",
+      "repo": "TabularEditor/TabularEditor",
+      "url": "https://github.com/TabularEditor/TabularEditor",
+      "default_branch": "master",
+      "commit_sha": "4e050d23b5b203aa7805ca9a06c4a2823af6968f",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Tabular Editor ApS",
+      "domain": "powerbi",
+      "formats": [
+        "tmsl_bim",
+        "dax",
+        "rls"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "TOMWrapperTest/TestData"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "TOMWrapperTest/TestData",
+          "dst_dir": "powerbi/tmsl_bim/tabular_editor",
+          "extensions": [
+            ".bim"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "microsoft_awesome_rayfin",
+      "repo": "microsoft/awesome-rayfin",
+      "url": "https://github.com/microsoft/awesome-rayfin",
+      "default_branch": "main",
+      "commit_sha": "ffc63a3d57012d321f081ef86196e6761953aab0",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Microsoft Corporation",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "dax",
+        "rls"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "templates"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "templates",
+          "dst_dir": "powerbi/tmdl/microsoft_awesome_rayfin",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "templates",
+          "dst_dir": "powerbi/dax/microsoft_awesome_rayfin",
+          "extensions": [
+            ".dax"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "microsoft_valuelens_copilot",
+      "repo": "microsoft/ValueLens-for-Microsoft-Copilot",
+      "url": "https://github.com/microsoft/ValueLens-for-Microsoft-Copilot",
+      "default_branch": "main",
+      "commit_sha": "148b3c4d679c42c62ca440e50833aef0c54f6724",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Microsoft Corporation",
+      "domain": "powerbi",
+      "formats": [
+        "dax",
+        "power_query_m"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "1. Fabric/Fabric App/src/queries",
+        "scripts/onelake"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "1. Fabric/Fabric App/src/queries",
+          "dst_dir": "powerbi/dax/microsoft_valuelens_copilot",
+          "extensions": [
+            ".dax"
+          ]
+        },
+        {
+          "src_dir": "scripts/onelake",
+          "dst_dir": "powerbi/powerquery_m/microsoft_valuelens_copilot",
+          "extensions": [
+            ".pq"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "fabric_cli_cicd_sample",
+      "repo": "RuiRomano/fabric-cli-powerbi-cicd-sample",
+      "url": "https://github.com/RuiRomano/fabric-cli-powerbi-cicd-sample",
+      "default_branch": "main",
+      "commit_sha": "1df48c9cf7b56eccb6a646d49d95d8283d81dbbf",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Rui Romano",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "dax",
+        "rls"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "src/SM_SalesSense.SemanticModel/definition"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "src/SM_SalesSense.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/fabric_cli_salessense/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workshops_pbinextstep2025",
+      "repo": "RuiRomano/workshops-pbinextstep2025",
+      "url": "https://github.com/RuiRomano/workshops-pbinextstep2025",
+      "default_branch": "main",
+      "commit_sha": "411b7061f9d6984dd1f0a497b44a04253ac25204",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Rui Romano",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "dax",
+        "rls"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "src/Sales.SemanticModel/definition"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "src/Sales.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/pbinextstep2025_sales/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "world_of_peaches",
+      "repo": "gusbavia/the-world-of-peaches",
+      "url": "https://github.com/gusbavia/the-world-of-peaches",
+      "default_branch": "main",
+      "commit_sha": "0692068e53acf75550c0290824f0fc0aa6090a8a",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Gus Bavia",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "dax"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "src/Model",
+        "dax"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "src/Model",
+          "dst_dir": "powerbi/tmdl/world_of_peaches/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "dax",
+          "dst_dir": "powerbi/dax/world_of_peaches",
+          "extensions": [
+            ".dax"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ripbi_samples",
+      "repo": "bgarcevic/ripbi",
+      "url": "https://github.com/bgarcevic/ripbi",
+      "default_branch": "main",
+      "commit_sha": "265026f6ff4214d4aebe0c53876abf08b898036a",
+      "spdx_license": "Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "copyright_holder": "Boris Garcevic",
+      "domain": "powerbi",
+      "formats": [
+        "tmdl",
+        "tmsl_bim",
+        "dax",
+        "rls"
+      ],
+      "sparse_paths": [
+        "LICENSE-APACHE",
+        "crates/ripbi-cli/tests/fixtures",
+        "samples/AdventureWorks Sales.SemanticModel/definition",
+        "samples/Artificial Intelligence Sample.SemanticModel/definition",
+        "samples/Competitive Marketing Analysis.SemanticModel/definition",
+        "samples/Corporate Spend.SemanticModel/definition",
+        "samples/Employee Hiring and History.SemanticModel/definition",
+        "samples/Regional Sales Sample.SemanticModel/definition",
+        "samples/Revenue Opportunities.SemanticModel/definition",
+        "samples/Revenue Opportunities Features.SemanticModel/definition",
+        "samples/Store Sales.SemanticModel/definition"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "crates/ripbi-cli/tests/fixtures",
+          "dst_dir": "powerbi/tmsl_bim/ripbi_fixtures",
+          "extensions": [
+            ".bim"
+          ]
+        },
+        {
+          "src_dir": "samples/AdventureWorks Sales.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/ripbi_adventureworks_sales/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "samples/Artificial Intelligence Sample.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/ripbi_artificial_intelligence/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "samples/Competitive Marketing Analysis.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/ripbi_competitive_marketing/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "samples/Corporate Spend.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/ripbi_corporate_spend/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "samples/Employee Hiring and History.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/ripbi_employee_hiring/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "samples/Regional Sales Sample.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/ripbi_regional_sales/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "samples/Revenue Opportunities.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/ripbi_revenue_opportunities/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "samples/Revenue Opportunities Features.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/ripbi_revenue_opportunities_features/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        },
+        {
+          "src_dir": "samples/Store Sales.SemanticModel/definition",
+          "dst_dir": "powerbi/tmdl/ripbi_store_sales/definition",
+          "extensions": [
+            ".tmdl"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ninmonkey_powerquerylib",
+      "repo": "ninmonkey/Ninmonkey.PowerQueryLib",
+      "url": "https://github.com/ninmonkey/Ninmonkey.PowerQueryLib",
+      "default_branch": "main",
+      "commit_sha": "19521cd2c5386534999b6cf18fb3696e8ec44bc3",
+      "spdx_license": "MIT",
+      "license_file": "LICENSE",
+      "copyright_holder": "Jake Bolton",
+      "domain": "powerbi",
+      "formats": [
+        "power_query_m"
+      ],
+      "sparse_paths": [
+        "LICENSE",
+        "source",
+        "source-modules",
+        "Examples"
+      ],
+      "strategy": "files_and_directories",
+      "directories": [
+        {
+          "src_dir": "source",
+          "dst_dir": "powerbi/powerquery_m/ninmonkey_source",
+          "extensions": [
+            ".pq"
+          ]
+        },
+        {
+          "src_dir": "source-modules",
+          "dst_dir": "powerbi/powerquery_m/ninmonkey_source_modules",
+          "extensions": [
+            ".pq"
+          ]
+        },
+        {
+          "src_dir": "Examples",
+          "dst_dir": "powerbi/powerquery_m/ninmonkey_examples",
+          "extensions": [
+            ".pq"
+          ]
+        }
+      ]
     }
   ]
 }

@@ -303,11 +303,19 @@ priv fn push_date_diff(
             work.push(.Text { text: "DATEDIFF(" })
         },
         .Postgres => {
-            work.push(.Text { text: " AS DATE))" })
-            work.push(.Expr { id: earlier, parent_prec: 0 })
-            work.push(.Text { text: " AS DATE) - CAST(" })
-            work.push(.Expr { id: later, parent_prec: 0 })
-            work.push(.Text { text: "(CAST(" })
+            if part == .Year {
+                work.push(.Text { text: ") AS BIGINT))" })
+                work.push(.Expr { id: earlier, parent_prec: 0 })
+                work.push(.Text { text: ") AS BIGINT) - CAST(EXTRACT(YEAR FROM " })
+                work.push(.Expr { id: later, parent_prec: 0 })
+                work.push(.Text { text: "(CAST(EXTRACT(YEAR FROM " })
+            } else {
+                work.push(.Text { text: " AS DATE))" })
+                work.push(.Expr { id: earlier, parent_prec: 0 })
+                work.push(.Text { text: " AS DATE) - CAST(" })
+                work.push(.Expr { id: later, parent_prec: 0 })
+                work.push(.Text { text: "(CAST(" })
+            }
         },
         .Db2 => {
             work.push(.Text { text: "))" })

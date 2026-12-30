@@ -1,0 +1,157 @@
+-- Measure: Page 4 - 001 - Tabular View
+-- From: The World of Peaches (_Measures table)
+
+
+// Page 4 — Tabular View
+VAR _Year = MAX('Peach Production'[Year])
+VAR _AllNamed = FILTER(ALL('Countries'), NOT(ISBLANK('Countries'[name])) && 'Countries'[Continent] <> "Antarctica" && 'Countries'[Continent] <> "")
+VAR _GrandProd = SUMX(_AllNamed, CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _Year))
+VAR _PrevYear = _Year - 1
+VAR _CountryData = ADDCOLUMNS(_AllNamed, "@Cont", 'Countries'[Continent], "@Sub", 'Countries'[sub-region], "@Nm", 'Countries'[Country], "@P", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _Year), "@PP", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _PrevYear), "@A", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Area harvested", 'Peach Production'[Unit] = "ha", 'Peach Production'[Year] = _Year), "@EV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Year] = _Year), "@IV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Year] = _Year))
+VAR _CountryValid = FILTER(_CountryData, [@P] > 0 || [@EV] > 0 || [@IV] > 0)
+VAR _Top15 = TOPN(15, _CountryValid, [@P], DESC)
+VAR _CountryJSON = CONCATENATEX(TOPN(80, _CountryValid, [@P], DESC), "{c:'" & [@Cont] & "',s:'" & SUBSTITUTE([@Sub],"'","\'") & "',n:'" & SUBSTITUTE([@Nm],"'","\'") & "',p:" & FORMAT(IF(ISBLANK([@P]),0,ROUND([@P],0)),"0") & ",pp:" & FORMAT(IF(ISBLANK([@PP]),0,ROUND([@PP],0)),"0") & ",a:" & FORMAT(IF(ISBLANK([@A]),0,ROUND([@A],0)),"0") & ",ev:" & FORMAT(IF(ISBLANK([@EV]),0,ROUND([@EV],0)),"0") & ",iv:" & FORMAT(IF(ISBLANK([@IV]),0,ROUND([@IV],0)),"0") & "}", ",", [@P], DESC)
+VAR _YrFn = ADDCOLUMNS(_Top15, "@Y0P", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_Year), "@Y0A", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Area harvested", 'Peach Production'[Unit]="ha", 'Peach Production'[Year]=_Year), "@Y0EV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Export value", 'Peach Trade'[Year]=_Year), "@Y0IV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Import value", 'Peach Trade'[Year]=_Year), "@Y1P", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_Year-1), "@Y1A", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Area harvested", 'Peach Production'[Unit]="ha", 'Peach Production'[Year]=_Year-1), "@Y1EV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Export value", 'Peach Trade'[Year]=_Year-1), "@Y1IV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Import value", 'Peach Trade'[Year]=_Year-1), "@Y2P", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_Year-2), "@Y2A", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Area harvested", 'Peach Production'[Unit]="ha", 'Peach Production'[Year]=_Year-2), "@Y2EV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Export value", 'Peach Trade'[Year]=_Year-2), "@Y2IV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Import value", 'Peach Trade'[Year]=_Year-2), "@Y3P", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_Year-3), "@Y3A", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Area harvested", 'Peach Production'[Unit]="ha", 'Peach Production'[Year]=_Year-3), "@Y3EV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Export value", 'Peach Trade'[Year]=_Year-3), "@Y3IV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Import value", 'Peach Trade'[Year]=_Year-3), "@Y4P", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_Year-4), "@Y4A", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Area harvested", 'Peach Production'[Unit]="ha", 'Peach Production'[Year]=_Year-4), "@Y4EV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Export value", 'Peach Trade'[Year]=_Year-4), "@Y4IV", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Import value", 'Peach Trade'[Year]=_Year-4))
+VAR _Yr0 = FORMAT(_Year,"0") VAR _Yr1 = FORMAT(_Year-1,"0") VAR _Yr2 = FORMAT(_Year-2,"0") VAR _Yr3 = FORMAT(_Year-3,"0") VAR _Yr4 = FORMAT(_Year-4,"0")
+VAR _F0 = "0"
+VAR _FV = CONCATENATEX(_YrFn, VAR _nm = SUBSTITUTE([@Nm],"'","\'") VAR _r0 = "{yr:'" & _Yr0 & "',n:'" & _nm & "',p:" & FORMAT(IF(ISBLANK([@Y0P]),0,ROUND([@Y0P],0)),_F0) & ",a:" & FORMAT(IF(ISBLANK([@Y0A]),0,ROUND([@Y0A],0)),_F0) & ",ev:" & FORMAT(IF(ISBLANK([@Y0EV]),0,ROUND([@Y0EV],0)),_F0) & ",iv:" & FORMAT(IF(ISBLANK([@Y0IV]),0,ROUND([@Y0IV],0)),_F0) & "}" VAR _r1 = "{yr:'" & _Yr1 & "',n:'" & _nm & "',p:" & FORMAT(IF(ISBLANK([@Y1P]),0,ROUND([@Y1P],0)),_F0) & ",a:" & FORMAT(IF(ISBLANK([@Y1A]),0,ROUND([@Y1A],0)),_F0) & ",ev:" & FORMAT(IF(ISBLANK([@Y1EV]),0,ROUND([@Y1EV],0)),_F0) & ",iv:" & FORMAT(IF(ISBLANK([@Y1IV]),0,ROUND([@Y1IV],0)),_F0) & "}" VAR _r2 = "{yr:'" & _Yr2 & "',n:'" & _nm & "',p:" & FORMAT(IF(ISBLANK([@Y2P]),0,ROUND([@Y2P],0)),_F0) & ",a:" & FORMAT(IF(ISBLANK([@Y2A]),0,ROUND([@Y2A],0)),_F0) & ",ev:" & FORMAT(IF(ISBLANK([@Y2EV]),0,ROUND([@Y2EV],0)),_F0) & ",iv:" & FORMAT(IF(ISBLANK([@Y2IV]),0,ROUND([@Y2IV],0)),_F0) & "}" VAR _r3 = "{yr:'" & _Yr3 & "',n:'" & _nm & "',p:" & FORMAT(IF(ISBLANK([@Y3P]),0,ROUND([@Y3P],0)),_F0) & ",a:" & FORMAT(IF(ISBLANK([@Y3A]),0,ROUND([@Y3A],0)),_F0) & ",ev:" & FORMAT(IF(ISBLANK([@Y3EV]),0,ROUND([@Y3EV],0)),_F0) & ",iv:" & FORMAT(IF(ISBLANK([@Y3IV]),0,ROUND([@Y3IV],0)),_F0) & "}" VAR _r4 = "{yr:'" & _Yr4 & "',n:'" & _nm & "',p:" & FORMAT(IF(ISBLANK([@Y4P]),0,ROUND([@Y4P],0)),_F0) & ",a:" & FORMAT(IF(ISBLANK([@Y4A]),0,ROUND([@Y4A],0)),_F0) & ",ev:" & FORMAT(IF(ISBLANK([@Y4EV]),0,ROUND([@Y4EV],0)),_F0) & ",iv:" & FORMAT(IF(ISBLANK([@Y4IV]),0,ROUND([@Y4IV],0)),_F0) & "}" RETURN _r0 & "," & _r1 & "," & _r2 & "," & _r3 & "," & _r4, ",", [@P], DESC)
+VAR _Ink = "#3D2F28" VAR _Sub2 = "#6B5D52" VAR _Muted = "#B8ADA2" VAR _Border = "#EDEBE8"
+VAR _Accent = "#C96A3A" VAR _BgCard = "#FFFFFF" VAR _BgCanvas = "#F5F5F4" VAR _BgWarm = "#FAF6F0"
+VAR _TotalCountries = COUNTROWS(_CountryValid)
+
+RETURN
+"<!DOCTYPE html><html><head><meta charset='utf-8'>
+<link href='https://fonts.googleapis.com/css2?family=Jost:wght@300;400;500;600&display=swap' rel='stylesheet'>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow:hidden;height:100vh;width:100%;background:" & _BgCanvas & "!important;font-family:'Jost',system-ui,sans-serif}
+.card{width:100%;height:100vh;background:" & _BgCard & ";border-radius:16px;display:flex;flex-direction:column;overflow:hidden}
+.hdr{padding:16px 28px 10px;flex-shrink:0;display:flex;justify-content:space-between;align-items:flex-start}
+.hdr-left{display:flex;flex-direction:column;gap:2px}
+.badge{display:inline-flex;align-items:center;gap:5px;background:rgba(201,106,58,0.1);padding:3px 10px;border-radius:999px;margin-bottom:4px;width:fit-content}
+.badge span{font-size:9px;font-weight:500;letter-spacing:2px;color:" & _Accent & "}
+.h1{font-size:16px;font-weight:500;color:" & _Ink & "}
+.h-sub{font-size:11px;font-weight:300;color:" & _Sub2 & "}
+.lgd{display:flex;align-items:center;gap:8px;margin-top:4px}
+.lgd-bar{width:48px;height:6px;border-radius:3px;background:linear-gradient(90deg,rgba(232,228,222,0.5)," & _Accent & ")}
+.lgd-lbl{font-size:8px;font-weight:500;color:" & _Muted & ";letter-spacing:0.5px}
+.lgd-pos{width:6px;height:6px;border-radius:50%;background:#4A7A3B}
+.lgd-neg{width:6px;height:6px;border-radius:50%;background:#C62828}
+.yr-tag{font-size:10px;font-weight:500;color:" & _Muted & ";letter-spacing:1.5px;background:" & _BgWarm & ";padding:4px 10px;border-radius:6px}
+.tb{display:flex;align-items:center;gap:6px;padding:0 28px 8px;flex-shrink:0;flex-wrap:wrap}
+.tb-label{font-size:7.5px;font-weight:600;letter-spacing:1.5px;text-transform:uppercase;color:" & _Muted & "}
+.sep{width:1px;height:16px;background:" & _Border & ";flex-shrink:0}
+.s-wrap{position:relative;display:flex;align-items:center}
+.s-icon{position:absolute;left:7px;pointer-events:none;color:" & _Muted & "}
+.search{border:1px solid " & _Border & ";border-radius:6px;padding:4px 8px 4px 24px;font-family:'Jost',sans-serif;font-size:10px;color:" & _Ink & ";outline:none;width:120px;transition:border 0.2s}
+.search:focus{border-color:" & _Accent & "}
+.search::placeholder{color:" & _Muted & "}
+.pg{display:flex;gap:3px}
+.p{font-size:7.5px;font-weight:500;letter-spacing:0.8px;padding:3px 7px;border-radius:5px;border:1px solid " & _Border & ";cursor:pointer;transition:all 0.15s;color:" & _Muted & ";background:transparent;text-transform:uppercase}
+.p.on{background:" & _Ink & ";color:#fff;border-color:" & _Ink & "}
+.p:hover:not(.on){background:" & _BgWarm & "}
+.dg{display:flex;gap:2px}
+.d{font-size:8px;font-weight:500;letter-spacing:0.3px;padding:3px 8px;border-radius:5px;border:none;cursor:pointer;transition:all 0.15s;color:" & _Sub2 & ";background:" & _BgWarm & "}
+.d.on{background:" & _Accent & ";color:#fff}
+.tbl-wrap{flex:1;overflow-y:auto;padding:0 28px 8px;scrollbar-width:thin;scrollbar-color:" & _Border & " transparent}
+.tbl-wrap::-webkit-scrollbar{width:4px}
+.tbl-wrap::-webkit-scrollbar-thumb{background:" & _Border & ";border-radius:4px}
+table{width:100%;border-collapse:separate;border-spacing:3px 2px;table-layout:fixed}
+thead th{font-size:8px;font-weight:500;letter-spacing:1.5px;text-transform:uppercase;color:" & _Muted & ";padding:7px 6px;text-align:right;position:sticky;top:0;background:" & _BgCard & ";z-index:2;cursor:default}
+thead th:nth-child(1){text-align:center;width:28px}
+thead th:nth-child(2){text-align:left}
+thead th.so{cursor:pointer;transition:color 0.15s}
+thead th.so:hover{color:" & _Accent & "}
+thead th.sa{color:" & _Accent & "}
+.cr{cursor:pointer}
+.cr:hover td{filter:brightness(0.93)!important}
+.cr td{padding:7px 6px;font-weight:600;font-size:11px;color:" & _Ink & ";border-radius:4px;background:" & _BgWarm & ";transition:filter 0.15s,box-shadow 0.15s}
+.cr td:first-child{text-align:center;color:" & _Accent & ";background:transparent}
+.cr td:nth-child(2){font-weight:700;font-size:12px}
+.cr td:nth-child(n+3){text-align:right;font-variant-numeric:tabular-nums}
+.ch{transition:transform 0.25s;display:inline-block;font-size:9px}
+.ch.o{transform:rotate(90deg)}
+.rw td{padding:7px 6px;color:" & _Ink & ";font-size:10.5px;font-weight:400;border-radius:4px;transition:filter 0.15s,box-shadow 0.15s}
+.rw td:first-child{text-align:center;color:" & _Muted & ";font-size:9px;font-weight:500;background:transparent}
+.rw td:nth-child(2){padding-left:20px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:transparent}
+.rw td:nth-child(n+3){text-align:right;font-variant-numeric:tabular-nums}
+.rw td:nth-child(n+3):hover,.cr td:nth-child(n+3):hover{filter:brightness(0.82) contrast(1.15)!important;box-shadow:inset 0 0 0 1.5px rgba(201,106,58,0.3)}
+.rag{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;vertical-align:middle}
+.st-label{font-size:10px;font-weight:500;vertical-align:middle}
+.sw{display:flex;align-items:center;gap:5px;justify-content:flex-end}
+.sb{width:36px;height:3px;border-radius:2px;background:" & _Border & ";overflow:hidden;flex-shrink:0}
+.sf{height:100%;border-radius:2px;background:" & _Accent & "}
+.ft{padding:12px 28px 16px;flex-shrink:0;display:flex;justify-content:space-between;align-items:center;border-top:1px solid " & _Border & "}
+.ft-l{font-size:9px;color:" & _Muted & "}
+.ft-r{display:flex;gap:5px}
+.fb{font-size:8px;font-weight:500;letter-spacing:0.8px;color:" & _Sub2 & ";background:" & _BgWarm & ";padding:3px 8px;border-radius:5px;border:none;cursor:pointer;transition:all 0.15s}
+.fb:hover{background:" & _Border & "}
+.fb.on{background:" & _Ink & ";color:#fff}
+.nr{text-align:center;padding:40px;color:" & _Muted & ";font-size:11px}
+</style></head><body>
+<div class='card'>
+<div class='hdr'>
+ <div class='hdr-left'>
+  <div class='badge'><svg width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='3' width='7' height='7'/><rect x='14' y='3' width='7' height='7'/><rect x='3' y='14' width='7' height='7'/><rect x='14' y='14' width='7' height='7'/></svg><span>TABULAR VIEW</span></div>
+  <div class='h1' id='h1'>Peach Data by Continent</div>
+  <div class='h-sub' id='hsub'>Explore " & FORMAT(_TotalCountries, "0") & " countries · Search, group and sort freely</div>
+  <div class='lgd'>
+   <span class='lgd-lbl'>Heatmap</span><div class='lgd-bar'></div><span class='lgd-lbl'>Low</span><span class='lgd-lbl' style='margin-left:-4px'>→ High</span>
+   <span style='margin-left:6px' class='lgd-lbl'>Balance</span><div class='lgd-pos'></div><span class='lgd-lbl'>Surplus</span><div class='lgd-neg'></div><span class='lgd-lbl'>Deficit</span>
+  </div>
+ </div>
+ <div class='yr-tag'>" & FORMAT(_Year, "0") & "</div>
+</div>
+<div class='tb'>
+ <div class='s-wrap'><svg class='s-icon' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg><input class='search' type='text' placeholder='Search...' id='sq' oninput='dr()'/></div>
+ <div class='sep'></div><span class='tb-label'>Group</span><div class='dg' id='dg'></div>
+ <div class='sep'></div><span class='tb-label'>Show</span><div class='pg' id='fg'></div>
+ <div class='sep'></div><span class='tb-label'>Columns</span><div class='pg' id='pg'></div>
+</div>
+<div class='tbl-wrap'><table><thead><tr id='th'></tr></thead><tbody id='tb'></tbody></table></div>
+<div class='ft'>
+ <div class='ft-l'>Click header to sort · Global Share = % of world production</div>
+ <div class='ft-r'><button class='fb on' onclick='tgl(true)'>Expand All</button><button class='fb' onclick='tgl(false)'>Collapse All</button></div>
+</div>
+</div>
+<script>
+var R=[" & _CountryJSON & "];
+var YR=[" & _FV & "];
+var gp=" & FORMAT(ROUND(_GrandProd, 0), "0") & ";
+var tc=" & FORMAT(_TotalCountries, "0") & ";
+var dq=String.fromCharCode(34);
+var cols=[{k:'p',h:'Production',on:true,so:true},{k:'a',h:'Area',on:true,so:true},{k:'y',h:'Yield',on:true,so:true},{k:'ev',h:'Export $',on:true,so:true},{k:'iv',h:'Import $',on:true,so:true},{k:'bal',h:'Balance',on:true,so:true},{k:'sh',h:'Global Share',on:true},{k:'st',h:'Status',on:true}];
+var dims=[{k:'flat',h:'Country'},{k:'c',h:'Continent'},{k:'s',h:'Sub-region'},{k:'yr',h:'Year'}];
+var flts=[{k:'all',h:'All'},{k:'t5',h:'Top 5'},{k:'t10',h:'Top 10'},{k:'b5',h:'Bot 5'}];
+var curDim='c';var curFlt='all';var curSort='p';var op={};
+function fm(v){if(v>=1e6)return(v/1e6).toFixed(1)+'M';if(v>=1e3)return(v/1e3).toFixed(1)+'K';return v.toFixed(0)}
+function fd(v){return(v>=0?'+':'-')+'$'+fm(Math.abs(v))}
+function hm(v,lmx,lmn){if(!v||v<=0)return'background:rgba(232,228,222,0.4)';var lv=Math.log(v+1);var norm=lmn>=lmx?0:(lv-lmn)/(lmx-lmn);var i=0.06+norm*0.18;return'background:rgba(201,106,58,'+i.toFixed(3)+')'}
+function bh(v,lmx){if(!v)return'background:rgba(232,228,222,0.4)';var lv=Math.log(Math.abs(v)+1);var norm=lmx>0?lv/lmx:0;var i=0.06+norm*0.18;return v>=0?'background:rgba(74,122,59,'+i.toFixed(3)+')':'background:rgba(198,40,40,'+i.toFixed(3)+')'}
+function btx(v){return v>=0?'color:#4A7A3B':'color:#C62828'}
+function rag(r){var yoy=r.pp>0?((r.p-r.pp)/r.pp*100):0;var bal=r.ev-r.iv;if(yoy<-10||bal<-500000)return{color:'#C62828',label:'At Risk'};if(yoy<0||bal<0)return{color:'#E6A23C',label:'Watch'};return{color:'#4A7A3B',label:'Healthy'}}
+function sv(r){var k=curSort;if(k==='y')return r.a>0?r.p/r.a:0;if(k==='bal')return r.ev-r.iv;return r[k]||0}
+function uT(){var dl=dims.filter(function(d){return d.k===curDim})[0].h;var fl=flts.filter(function(f){return f.k===curFlt})[0];var prefix=curFlt==='all'?'':fl.h+' ';document.getElementById('h1').textContent=prefix+'Peach Data by '+dl}
+function getData(){if(curDim==='yr')return YR.map(function(r){return{c:r.yr,s:r.yr,n:r.n,p:r.p,pp:0,a:r.a,ev:r.ev,iv:r.iv,yr:r.yr}});return R}
+function getGroups(data,dim){if(dim==='flat'){var sorted=data.slice().sort(function(a,b){return sv(b)-sv(a)});return[{c:'All Countries',p:0,a:0,ev:0,iv:0,pp:0,rows:sorted}]}var dk=dim==='yr'?'yr':dim;var g={};data.forEach(function(r){var k=r[dk]||'Other';if(!g[k])g[k]={c:k,p:0,a:0,ev:0,iv:0,pp:0,rows:[]};g[k].p+=r.p;g[k].a+=r.a;g[k].ev+=r.ev;g[k].iv+=r.iv;g[k].pp+=(r.pp||0);g[k].rows.push(r)});var arr=[];for(var k in g)arr.push(g[k]);if(dim==='yr')arr.sort(function(a,b){return b.c-a.c});else arr.sort(function(a,b){return sv(b)-sv(a)});return arr}
+function applyFilter(data){if(curFlt==='all')return data;var sorted=data.slice().sort(function(a,b){return sv(b)-sv(a)});if(curFlt==='t5')return sorted.slice(0,5);if(curFlt==='t10')return sorted.slice(0,10);if(curFlt==='b5'){var valid=sorted.filter(function(r){return sv(r)>0});return valid.slice(-5).reverse()}return data}
+function cmx(groups){var m={p:0,a:0,y:0,ev:0,iv:0,bal:0,pn:1e15,an:1e15,yn:1e15,evn:1e15,ivn:1e15};var all=[];groups.forEach(function(g){if(curDim!=='flat')all.push(g);g.rows.forEach(function(r){all.push(r)})});all.forEach(function(r){if(r.p>0){var lp=Math.log(r.p+1);if(lp>m.p)m.p=lp;if(lp<m.pn)m.pn=lp}if(r.a>0){var la=Math.log(r.a+1);if(la>m.a)m.a=la;if(la<m.an)m.an=la}var yv=r.a>0?r.p/r.a:0;if(yv>0){var ly=Math.log(yv+1);if(ly>m.y)m.y=ly;if(ly<m.yn)m.yn=ly}if(r.ev>0){var le=Math.log(r.ev+1);if(le>m.ev)m.ev=le;if(le<m.evn)m.evn=le}if(r.iv>0){var li=Math.log(r.iv+1);if(li>m.iv)m.iv=li;if(li<m.ivn)m.ivn=li}var b=Math.abs(r.ev-r.iv);if(b>0){var lb=Math.log(b+1);if(lb>m.bal)m.bal=lb}});if(m.pn>m.p)m.pn=0;if(m.an>m.a)m.an=0;if(m.yn>m.y)m.yn=0;if(m.evn>m.ev)m.evn=0;if(m.ivn>m.iv)m.ivn=0;return m}
+function vc(k){return cols.filter(function(c){return c.k===k})[0].on}
+function bH(){var th=document.getElementById('th');th.innerHTML='';var h1=document.createElement('th');h1.textContent='';th.appendChild(h1);var h2=document.createElement('th');h2.textContent='Country';th.appendChild(h2);cols.forEach(function(c){if(c.on){var h=document.createElement('th');h.textContent=c.k===curSort?c.h+' ▼':c.h;if(c.so){h.className='so'+(c.k===curSort?' sa':'');h.onclick=function(){curSort=c.k;dr()}}th.appendChild(h)}})}
+function rc(r,M){var b=r.ev-r.iv,sh=gp>0?(r.p/gp*100):0,y=r.a>0?(r.p/r.a).toFixed(1):'—',yv=r.a>0?r.p/r.a:0;var h='';
+ if(vc('p'))h+='<td style='+dq+hm(r.p,M.p,M.pn)+dq+'>'+fm(r.p)+' t</td>';
+ if(vc('a'))h+='<td style='+dq+hm(r.a,M.a,M.an)+dq+'>'+fm(r.a)+' ha</td>';
+ if(vc('y'))h+='<td style='+dq+hm(yv,M.y,M.yn)+dq+'>'+y+' t/ha</td>';
+ if(vc('ev'))h+='<td style='+dq+hm(r.ev,M.ev,M.evn)+dq+'>$'+fm(r.ev)+'</td>';
+ if(vc('iv'))h+='<td style='+dq+hm(r.iv,M.iv,M.ivn)+dq+'>$'+fm(r.iv)+'</td>';
+ if(vc('bal'))h+='<td style='+dq+bh(b,M.bal)+';'+btx(b)+dq+'>'+fd(b)+'</td>';
+ if(vc('sh')){var pw=Math.min(sh,100);h+='<td style='+dq+'background:rgba(232,228,222,0.4)'+dq+'><div class='+dq+'sw'+dq+'><span>'+sh.toFixed(1)+'%</span><div class='+dq+'sb'+dq+'><div class='+dq+'sf'+dq+' style='+dq+'width:'+pw.toFixed(1)+'%'+dq+'></div></div></div></td>'}
+ if(vc('st')){var st=rag(r);h+='<td style='+dq+'background:rgba(232,228,222,0.4)'+dq+'><span class='+dq+'rag'+dq+' style='+dq+'background:'+st.color+dq+'></span><span class='+dq+'st-label'+dq+' style='+dq+'color:'+st.color+dq+'>'+st.label+'</span></td>'}
+ return h}
+function dr(){uT();var q=(document.getElementById('sq').value||'').toLowerCase();var src=getData();var base=q?src.filter(function(r){return r.n.toLowerCase().indexOf(q)>-1||(r.c&&r.c.toLowerCase().indexOf(q)>-1)||(r.s&&r.s.toLowerCase().indexOf(q)>-1)}):src;var filtered=applyFilter(base);var groups=getGroups(filtered,curDim);var M=cmx(groups);groups.forEach(function(g){if(!(g.c in op))op[g.c]=true});bH();var tb=document.getElementById('tb');tb.innerHTML='';if(!groups.length){tb.innerHTML='<tr><td colspan='+dq+(2+cols.filter(function(c){return c.on}).length)+dq+' class='+dq+'nr'+dq+'>No results</td></tr>';return}if(curDim==='flat'){var g=groups[0];op[g.c]=true;g.rows.sort(function(a,b){return sv(b)-sv(a)}).forEach(function(r,i){var t=document.createElement('tr');t.className='rw';t.innerHTML='<td>'+(i+1)+'</td><td>'+r.n+'</td>'+rc(r,M);tb.appendChild(t)});return}groups.forEach(function(g){var o=op[g.c];var tr=document.createElement('tr');tr.className='cr';tr.onclick=function(){op[g.c]=!op[g.c];dr()};tr.innerHTML='<td><span class='+dq+'ch '+(o?'o':'')+dq+'>&#9654;</span></td><td>'+g.c+'</td>'+rc(g,M);tb.appendChild(tr);if(o){g.rows.sort(function(a,b){return sv(b)-sv(a)}).forEach(function(r,i){var t=document.createElement('tr');t.className='rw';t.innerHTML='<td>'+(i+1)+'</td><td>'+r.n+'</td>'+rc(r,M);tb.appendChild(t)})}})}
+function tgl(s){for(var k in op)op[k]=s;dr();document.querySelectorAll('.fb').forEach(function(b,i){b.classList.toggle('on',i===(s?0:1))})}
+var dg=document.getElementById('dg');dims.forEach(function(d){var b=document.createElement('button');b.className='d'+(d.k===curDim?' on':'');b.textContent=d.h;b.onclick=function(){curDim=d.k;op={};dg.querySelectorAll('.d').forEach(function(x){x.classList.remove('on')});b.classList.add('on');dr()};dg.appendChild(b)});
+var fg=document.getElementById('fg');flts.forEach(function(f){var b=document.createElement('button');b.className='p'+(f.k===curFlt?' on':'');b.textContent=f.h;b.onclick=function(){curFlt=f.k;fg.querySelectorAll('.p').forEach(function(x){x.classList.remove('on')});b.classList.add('on');op={};dr()};fg.appendChild(b)});
+var pg=document.getElementById('pg');cols.forEach(function(c){var b=document.createElement('button');b.className='p'+(c.on?' on':'');b.textContent=c.h;b.onclick=function(){c.on=!c.on;b.classList.toggle('on');dr()};pg.appendChild(b)});
+dr();
+</script></body></html>"

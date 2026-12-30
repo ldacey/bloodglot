@@ -1,0 +1,353 @@
+-- Measure: Page 2 - 001 - Production Waffle
+-- From: The World of Peaches (_Measures table)
+
+-- Detect which metric is selected
+VAR _SelMetric = SELECTEDVALUE('Page 2 - Production Slicer'[Metric], "Production")
+VAR _IsProduction = _SelMetric = "Production"
+VAR _IsArea = _SelMetric = "Harvested"
+VAR _IsYield = _SelMetric = "Yield"
+
+-- Detect view mode (Waffle or Table)
+VAR _ViewMode = SELECTEDVALUE('Page 2 - View Mode Slicer'[View], "Waffle")
+VAR _IsTableView = _ViewMode = "Table"
+
+VAR _LatestYear = MAX('Peach Production'[Year])
+
+-- Design tokens
+VAR _BgCard = "transparent"
+VAR _BgCanvas = "transparent"
+VAR _DotEmpty = "#EDEBE8"
+VAR _TextHeading = "#3D2F28"
+VAR _TextSub = "#6B5D52"
+VAR _AccentGreen = IF(_IsProduction, "#2E7D32", IF(_IsArea, "#5D4037", "#00796B"))
+VAR _AccentRgb = IF(_IsProduction, "30,125,50", IF(_IsArea, "93,64,55", "0,105,92"))
+
+-- Grand totals
+VAR _GrandProd = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear)
+VAR _GrandArea = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Area harvested", 'Peach Production'[Unit] = "ha", 'Peach Production'[Year] = _LatestYear)
+
+-- Build country data table
+VAR _Base = FILTER(VALUES('Countries'[Country]), NOT(ISBLANK('Countries'[Country])) && 'Countries'[Country] <> "(Unmatched)")
+VAR _AllData = ADDCOLUMNS(_Base,
+    "@Prod", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear),
+    "@Area", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Area harvested", 'Peach Production'[Unit] = "ha", 'Peach Production'[Year] = _LatestYear),
+    "@Yield", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Yield", 'Peach Production'[Unit] = "kg/ha", 'Peach Production'[Year] = _LatestYear)
+)
+VAR _AllValid = FILTER(_AllData, [@Prod] > 0)
+VAR _AllEnriched = ADDCOLUMNS(_AllValid, "@CalcYield", IF([@Area] > 0, [@Prod] / [@Area], 0))
+VAR _RankPool = FILTER(_AllEnriched, IF(_IsYield, [@Area] > 1000, TRUE()))
+
+-- Top 5 by active metric (waffle)
+VAR _Top5 = TOPN(5, _RankPool, IF(_IsProduction, [@Prod], IF(_IsArea, [@Area], [@CalcYield])), DESC)
+
+-- Yield total & scaled totals
+VAR _AllYieldScaled = ROUND(SUMX(_RankPool, [@CalcYield] * 10), 0)
+VAR _TotalScaled = ROUND(IF(_IsProduction, _GrandProd / 1000, IF(_IsArea, _GrandArea / 1000, _AllYieldScaled)), 0)
+
+-- Waffle JS array (top 5)
+VAR _ItemsStr = CONCATENATEX(_Top5,
+    "{name:'" & SUBSTITUTE('Countries'[Country], "'", "\'") & "',val:" &
+    FORMAT(ROUND(IF(_IsProduction, [@Prod] / 1000, IF(_IsArea, [@Area] / 1000, [@CalcYield] * 10)), 0), "0") & "}",
+    ",", IF(_IsProduction, [@Prod], IF(_IsArea, [@Area], [@CalcYield])), DESC)
+
+-- Yield waffle JS array (top 5 above average)
+VAR _GlobalAvgYield = DIVIDE(_GrandProd, _GrandArea, 0)
+VAR _AboveAvgPool = FILTER(_RankPool, [@CalcYield] >= _GlobalAvgYield)
+VAR _Top5Yield = TOPN(5, _AboveAvgPool, [@CalcYield], DESC)
+VAR _YieldWaffleStr = CONCATENATEX(_Top5Yield,
+    "{n:'" & SUBSTITUTE('Countries'[Country], "'", "\'") &
+    "',y:" & FORMAT(ROUND([@CalcYield] * 100, 0), "0") & "}",
+    ",", [@CalcYield], DESC)
+
+-- Table JS array (top 20)
+VAR _Top20 = TOPN(20, _RankPool, IF(_IsProduction, [@Prod], IF(_IsArea, [@Area], [@CalcYield])), DESC)
+VAR _TableStr = CONCATENATEX(_Top20,
+    "{n:'" & SUBSTITUTE('Countries'[Country], "'", "\'") &
+    "',p:" & FORMAT(ROUND([@Prod], 0), "0") &
+    ",a:" & FORMAT(ROUND([@Area], 0), "0") &
+    ",y:" & FORMAT(ROUND([@CalcYield] * 100, 0), "0") & "}",
+    ",", IF(_IsProduction, [@Prod], IF(_IsArea, [@Area], [@CalcYield])), DESC)
+
+-- Dynamic labels
+VAR _MetricTitle = IF(_IsProduction, "Global Production Share", IF(_IsArea, "Global Land Harvested", "Global Yield Efficiency"))
+VAR _MetricSub = IF(_IsProduction, "Each dot = 1% of world output", IF(_IsArea, "Each dot = 1% of world harvested area", "Top 5 yields above global avg of " & FORMAT(_GlobalAvgYield, "0.#") & " t/ha"))
+VAR _UnitLabel = IF(_IsProduction, "tonnes", IF(_IsArea, "ha", "t/ha"))
+VAR _UnitLabelOv = IF(_IsProduction, "tonnes produced", IF(_IsArea, "hectares harvested", "t/ha avg yield"))
+VAR _BadgeLabel = IF(_IsTableView,
+    "TOP 20 · " & IF(_IsProduction, "PRODUCTION", IF(_IsArea, "LAND", "EFFICIENCY")),
+    "TOP 5 · " & IF(_IsProduction, "PRODUCTION", IF(_IsArea, "LAND", "EFFICIENCY"))
+)
+VAR _RoleLabel = IF(_IsProduction, "PRODUCER", IF(_IsArea, "HARVESTER", "YIELD"))
+
+VAR _BadgeIcon = IF(_IsProduction,
+    "<svg width='10' height='10' viewBox='0 0 10 10' fill='" & _AccentGreen & "' stroke='none'><rect x='1' y='6' width='2' height='4' rx='0.5'/><rect x='4' y='3' width='2' height='7' rx='0.5'/><rect x='7' y='1' width='2' height='9' rx='0.5'/></svg>",
+    IF(_IsArea,
+    "<svg width='10' height='10' viewBox='0 0 10 10' fill='none' stroke='" & _AccentGreen & "' stroke-width='1.2'><rect x='1' y='1' width='8' height='8' rx='1.5'/><line x1='1' y1='5' x2='9' y2='5'/><line x1='5' y1='1' x2='5' y2='9'/></svg>",
+    "<svg width='10' height='10' viewBox='0 0 10 10' fill='none' stroke='" & _AccentGreen & "' stroke-width='1.3' stroke-linecap='round'><polyline points='1,8 4,4 6,6 9,2'/><polyline points='7,2 9,2 9,4'/></svg>"
+    ))
+
+VAR _HighlightMetric = IF(_IsProduction, "p", IF(_IsArea, "a", "y"))
+
+RETURN
+"<!DOCTYPE html>
+<html>
+<head>
+<meta charset='utf-8'>
+<link href='https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@700&family=Jost:wght@300;400;500;600&display=swap' rel='stylesheet'>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow:hidden;height:100vh;width:100%;background:" & _BgCanvas & "!important;font-family:'Jost',system-ui,sans-serif}
+.wf-card{width:100%;height:100vh;background:" & _BgCard & ";overflow:hidden;display:flex;flex-direction:column}
+
+.wf-header{padding:16px 20px 6px;flex-shrink:0}
+.wf-top{display:flex;justify-content:space-between;align-items:flex-start;position:relative}
+.wf-badge{display:inline-flex;align-items:center;gap:5px;background:rgba(" & _AccentRgb & ",0.1);padding:3px 10px;border-radius:999px;margin-bottom:4px}
+.wf-badge span{font-size:9px;font-weight:500;letter-spacing:2px;color:" & _AccentGreen & "}
+.wf-h1{font-size:16px;font-weight:500;color:" & _TextHeading & "}
+.wf-sub{font-size:11px;font-weight:400;color:#5D4E43;margin-top:1px}
+
+.sl-labels{display:flex;gap:16px;position:absolute;left:50%;transform:translateX(-50%);top:4px}
+.sl-label{display:flex;align-items:center;gap:4px}
+.sl-label svg{flex-shrink:0}
+.sl-label span{font-size:8px;font-weight:500;letter-spacing:1.5px;text-transform:uppercase;color:#98989D}
+
+.wf-carousel{flex:1;position:relative;overflow:hidden;min-height:0}
+.wf-slide{position:absolute;inset:0;display:flex;gap:2px;padding:4px 14px 6px;opacity:0;pointer-events:none}
+.wf-slide.fade{transition:opacity 0.5s ease}
+.wf-slide.active{opacity:1;pointer-events:auto}
+
+.wf-mini{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:8px 4px;border-radius:12px;cursor:pointer;transition:background 0.3s ease,transform 0.3s ease;position:relative}
+.wf-mini:hover{background:rgba(" & _AccentRgb & ",0.04);transform:translateY(-2px)}
+
+.wf-label{display:flex;align-items:baseline;gap:6px;justify-content:center}
+.wf-rank{font-size:12px;font-weight:500;letter-spacing:1px;color:" & _AccentGreen & "}
+.wf-name{font-family:'Cormorant Garamond',Georgia,serif;font-size:20px;font-weight:700;color:" & _TextHeading & ";line-height:1.1}
+
+.mini-grid{display:grid;grid-template-columns:repeat(10,1fr);gap:3px;width:fit-content;position:relative}
+.md{width:9px;height:9px;border-radius:50%}
+.md.on{opacity:1}
+.md.anim{opacity:0;animation:mdIn 0.3s ease forwards}
+.md.off{background:" & _DotEmpty & "}
+@keyframes mdIn{to{opacity:1}}
+.avg-line{position:absolute;left:-2px;right:-2px;height:1.5px;background:rgba(61,47,40,0.4);z-index:5;pointer-events:none}
+
+.wf-pct{font-size:30px;font-weight:300;letter-spacing:-1px;color:" & _TextHeading & ";line-height:1}
+.wf-vol{font-size:11px;font-weight:400;color:" & _TextSub & ";text-align:center}
+.wf-vol b{font-weight:600;color:" & _TextHeading & "}
+.wf-div{width:1px;background:" & _DotEmpty & ";align-self:stretch;margin:16px 0;flex-shrink:0}
+
+.wf-pager{display:flex;justify-content:center;gap:6px;padding:4px 0 14px;flex-shrink:0}
+.pg-dot{width:6px;height:6px;border-radius:50%;background:" & _DotEmpty & ";cursor:pointer;transition:all 0.3s}
+.pg-dot.on{background:" & _AccentGreen & ";width:18px;border-radius:3px}
+
+.wf-over{position:absolute;top:0;left:0;right:0;bottom:0;border-radius:12px;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:6px;opacity:0;transition:opacity 0.3s ease;pointer-events:none;padding:16px;text-align:center;z-index:10}
+.wf-mini:hover .wf-over{opacity:1;pointer-events:auto}
+.ov-rank{font-size:11px;font-weight:500;letter-spacing:2px;text-transform:uppercase;opacity:0.8}
+.ov-name{font-family:'Cormorant Garamond',Georgia,serif;font-size:22px;font-weight:700;line-height:1.1}
+.ov-pct{font-size:38px;font-weight:300;letter-spacing:-1px;line-height:1}
+.ov-vol{font-size:12px;font-weight:300;opacity:0.8}
+.ov-bar{width:60px;height:2px;border-radius:999px;background:rgba(255,255,255,0.25);overflow:hidden;margin-top:4px}
+.ov-bar-in{height:100%;border-radius:999px;background:rgba(255,255,255,0.65)}
+
+.tbl-wrap{flex:1;overflow:hidden;padding:0 16px 0;display:flex;flex-direction:column}
+.tbl-body{flex:1;position:relative;overflow:hidden}
+.tbl-page{position:absolute;inset:0;opacity:0;transition:opacity 0.5s ease;pointer-events:none}
+.tbl-page.active{opacity:1;pointer-events:auto}
+.tbl{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed}
+.tbl colgroup .c1{width:22px}
+.tbl colgroup .c2{width:auto}
+.tbl colgroup .c3{width:68px}
+.tbl colgroup .c4{width:58px}
+.tbl colgroup .c5{width:58px}
+.tbl colgroup .c6{width:42px}
+.tbl colgroup .c7{width:100px}
+.tbl th{font-size:8.5px;font-weight:500;letter-spacing:1.5px;text-transform:uppercase;color:" & _TextSub & ";padding:6px 4px;border-bottom:2px solid " & _DotEmpty & ";text-align:right;background:transparent}
+.tbl th:first-child{text-align:center}
+.tbl th:nth-child(2){text-align:left}
+.tbl th:last-child{text-align:center}
+.tbl td{padding:5px 4px;border-bottom:1px solid #F5F3F0;color:" & _TextHeading & ";font-size:11.5px;font-weight:400}
+.tbl td:first-child{color:" & _TextSub & ";font-size:10px;text-align:center;font-weight:500}
+.tbl td:nth-child(2){font-weight:500;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tbl td:nth-child(n+3){text-align:right;font-variant-numeric:tabular-nums;font-size:11px}
+.tbl td:nth-child(6){font-weight:500}
+.tbl td:last-child{text-align:center}
+.tbl tr:hover td{background:rgba(" & _AccentRgb & ",0.03)}
+.row-top td{background:rgba(" & _AccentRgb & ",0.06)!important;border-bottom-color:rgba(" & _AccentRgb & ",0.12)}
+.row-top td:first-child{border-left:2px solid " & _AccentGreen & "}
+.row-top td:nth-child(2){font-weight:600;color:" & _AccentGreen & "}
+.dots{display:flex;gap:2px;justify-content:center}
+.dot{width:7px;height:7px;border-radius:50%;background:#E0DCD8}
+.dot.on{background:" & _AccentGreen & ";box-shadow:0 0 3px rgba(" & _AccentRgb & ",0.4)}
+.tbl-pager{display:flex;justify-content:center;gap:6px;padding:6px 0 8px;flex-shrink:0}
+@keyframes dotFill{from{background:#E0DCD8;box-shadow:none}to{background:" & _AccentGreen & ";box-shadow:0 0 3px rgba(" & _AccentRgb & ",0.4)}}
+</style>
+</head>
+<body>
+<div class='wf-card'>
+
+    <div class='wf-header'>
+        <div class='wf-top'>
+            <div>
+                <div class='wf-badge'>
+                    " & _BadgeIcon & "
+                    <span>" & _BadgeLabel & "</span>
+                </div>
+                <div class='wf-h1'>" & _MetricTitle & "</div>
+                <div class='wf-sub'>" & _MetricSub & "</div>
+            </div>
+            <div class='sl-labels'>
+                <div class='sl-label'>
+                    <svg width='9' height='9' viewBox='0 0 24 24' fill='none' stroke='#98989D' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>
+                    <span>Visual</span>
+                </div>
+                <div class='sl-label'>
+                    <svg width='9' height='9' viewBox='0 0 24 24' fill='none' stroke='#98989D' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>
+                    <span>Metric</span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    " & IF(_IsTableView,
+    "<div class='tbl-wrap' id='tblWrap'></div>",
+    "<div class='wf-carousel' id='wfCarousel'></div>
+    <div class='wf-pager' id='wfPager'></div>"
+    ) & "
+
+</div>
+
+<script>
+(function(){
+    var isTable=" & IF(_IsTableView, "true", "false") & ";
+    var total=" & FORMAT(_TotalScaled, "0") & ";
+    var isYield=" & IF(_IsYield, "true", "false") & ";
+    var isProd=" & IF(_IsProduction, "true", "false") & ";
+    var isArea=" & IF(_IsArea, "true", "false") & ";
+    var unitLabel='" & _UnitLabel & "';
+    var unitLabelOv='" & _UnitLabelOv & "';
+    var roleLabel='" & _RoleLabel & "';
+    var gp=" & FORMAT(ROUND(_GrandProd, 0), "0") & ";
+    var ga=" & FORMAT(ROUND(_GrandArea, 0), "0") & ";
+    var hlMetric='" & _HighlightMetric & "';
+    var br=[" & _AccentRgb & "];
+    var accentColor='rgba('+br[0]+','+br[1]+','+br[2]+',0.70)';
+    var solidColor='rgb('+Math.round(br[0]+(255-br[0])*0.3)+','+Math.round(br[1]+(255-br[1])*0.3)+','+Math.round(br[2]+(255-br[2])*0.3)+')';
+    var tdata=[" & _TableStr & "];
+    var ydata=[" & _YieldWaffleStr & "];
+    var avgY=gp/ga;
+
+    function fmtVal(v){
+        if(isYield) return (v/10).toFixed(1);
+        return v>=1000?(v/1000).toFixed(1)+'M':v+'K';
+    }
+    function fmtNum(v){
+        if(v>=1e6) return (v/1e6).toFixed(1)+'M';
+        if(v>=1e3) return (v/1e3).toFixed(1)+'K';
+        return v.toFixed(0);
+    }
+    var totalFmt=fmtVal(total);
+
+    if(isTable){
+        var tblWrap=document.getElementById('tblWrap');
+        var PG=6;var totalPg=Math.ceil(tdata.length/PG);
+        var topIdx=0;var topVal=0;
+        tdata.forEach(function(r,i){var v=hlMetric==='p'?r.p:hlMetric==='a'?r.a:r.y;if(v>topVal){topVal=v;topIdx=i}});
+        var hdrTbl=document.createElement('table');hdrTbl.className='tbl';
+        var cg0=document.createElement('colgroup');
+        ['c1','c2','c3','c4','c5','c6','c7'].forEach(function(c){var col=document.createElement('col');col.className=c;cg0.appendChild(col)});
+        hdrTbl.appendChild(cg0);
+        var thead=document.createElement('thead');var hrow=document.createElement('tr');
+        var headers=isYield?['#','Country','Prod.','Area','Yield','vs Avg','']:['#','Country','Prod.','Area','Yield','Share',''];
+        headers.forEach(function(h){var th=document.createElement('th');th.textContent=h;hrow.appendChild(th)});
+        thead.appendChild(hrow);hdrTbl.appendChild(thead);
+        tblWrap.appendChild(hdrTbl);
+        var body=document.createElement('div');body.className='tbl-body';
+        var pages=[];
+        for(var pg=0;pg<totalPg;pg++){
+            var pageDiv=document.createElement('div');pageDiv.className='tbl-page'+(pg===0?' active':'');
+            var tbl=document.createElement('table');tbl.className='tbl';
+            var cg=document.createElement('colgroup');
+            ['c1','c2','c3','c4','c5','c6','c7'].forEach(function(c){var col=document.createElement('col');col.className=c;cg.appendChild(col)});
+            tbl.appendChild(cg);
+            var tbody=document.createElement('tbody');
+            var start=pg*PG;var end=Math.min(start+PG,tdata.length);
+            for(var i=start;i<end;i++){
+                var r=tdata[i];
+                var tr=document.createElement('tr');
+                if(i===topIdx) tr.className='row-top';
+                var td1=document.createElement('td');td1.textContent=i+1;
+                var td2=document.createElement('td');td2.textContent=r.n;
+                var td3=document.createElement('td');td3.textContent=fmtNum(r.p)+' t';
+                var td4=document.createElement('td');td4.textContent=fmtNum(r.a)+' ha';
+                var td5=document.createElement('td');td5.textContent=(r.y/100).toFixed(1)+' t/ha';
+                var td6=document.createElement('td');
+                var share,filled;
+                if(isYield){
+                    var vari=((r.y/100)-avgY)/avgY*100;
+                    td6.textContent=(vari>=0?'+':'')+vari.toFixed(0)+'%';
+                    td6.style.color=vari>=0?'#00796B':'#C62828';
+                    filled=Math.max(0,Math.min(10,Math.round(vari/10)));
+                }else{
+                    share=isProd?(r.p/gp*100):(r.a/ga*100);
+                    td6.textContent=share.toFixed(1)+'%';
+                    td6.style.color='" & _AccentGreen & "';
+                    filled=share>0?Math.max(1,Math.round(share/10)):0;
+                }
+                var td7=document.createElement('td');
+                var dotsSpan=document.createElement('span');dotsSpan.className='dots';
+                for(var d=0;d<10;d++){
+                    var dot=document.createElement('span');dot.className='dot';
+                    if(d<filled){dot.dataset.row=i-start;dot.dataset.dot=d}
+                    dotsSpan.appendChild(dot);
+                }
+                td7.appendChild(dotsSpan);
+                tr.appendChild(td1);tr.appendChild(td2);tr.appendChild(td3);tr.appendChild(td4);tr.appendChild(td5);tr.appendChild(td6);tr.appendChild(td7);
+                tbody.appendChild(tr);
+            }
+            tbl.appendChild(tbody);pageDiv.appendChild(tbl);
+            body.appendChild(pageDiv);pages.push(pageDiv);
+        }
+        tblWrap.appendChild(body);
+        var pager=document.createElement('div');pager.className='tbl-pager';
+        var pgDots=[];
+        for(var p=0;p<totalPg;p++){
+            var dot=document.createElement('div');dot.className='pg-dot'+(p===0?' on':'');
+            pager.appendChild(dot);pgDots.push(dot);
+        }
+        tblWrap.appendChild(pager);
+        var curPg=0;var autoTimer;
+        function animateDots(page){page.querySelectorAll('.dot[data-row]').forEach(function(d){d.style.animation='dotFill 0.3s ease '+((+d.dataset.row)*80+(+d.dataset.dot)*30)+'ms forwards'})}
+        function goTo(idx){pages[curPg].classList.remove('active');pgDots[curPg].classList.remove('on');curPg=idx;pages[curPg].classList.add('active');pgDots[curPg].classList.add('on');animateDots(pages[curPg])}
+        function resetAuto(){clearInterval(autoTimer);autoTimer=setInterval(function(){goTo((curPg+1)%totalPg)},5000)}
+        animateDots(pages[0]);resetAuto();
+    } else if(isYield){
+        var maxYv=0;ydata.forEach(function(r){var yv=r.y/100;if(yv>maxYv)maxYv=yv});
+        var avgMark=Math.round(avgY/maxYv*100);var avgRow=Math.floor(avgMark/10);
+        var yAll=[];ydata.forEach(function(r,i){var yv=r.y/100;var vr=((yv-avgY)/avgY*100);yAll.push({name:r.n,rank:i+1,yv:yv,vr:vr,isAb:yv>=avgY,dots:Math.round(yv/maxYv*100)})});
+        var pages=[];for(var p=0;p<yAll.length;p+=3) pages.push(yAll.slice(p,p+3));
+        var carousel=document.getElementById('wfCarousel');var pager=document.getElementById('wfPager');var slides=[];var curPage=0;var autoTimer;
+        pages.forEach(function(pg,pi){var slide=document.createElement('div');slide.className='wf-slide'+(pi===0?' active':'');pg.forEach(function(c,ci){if(ci>0){var dv=document.createElement('div');dv.className='wf-div';slide.appendChild(dv)}var mini=document.createElement('div');mini.className='wf-mini';var lb=document.createElement('div');lb.className='wf-label';var rk=document.createElement('span');rk.className='wf-rank';rk.textContent='#'+c.rank;var nm=document.createElement('span');nm.className='wf-name';nm.textContent=c.name;lb.appendChild(rk);lb.appendChild(nm);mini.appendChild(lb);var grid=document.createElement('div');grid.className='mini-grid';var dotColor=c.isAb?'rgba(0,121,107,0.7)':'rgba(198,40,40,0.6)';for(var i=0;i<100;i++){var dot=document.createElement('div');dot.className='md '+(i<c.dots?'on':'off');if(i<c.dots){dot.style.background=dotColor;dot.dataset.delay=(ci*150+i*6)+'ms'}grid.appendChild(dot)}var aLine=document.createElement('div');aLine.className='avg-line';aLine.style.top=((avgRow+1)*12-1.5)+'px';grid.appendChild(aLine);mini.appendChild(grid);var pt=document.createElement('div');pt.className='wf-pct';pt.style.color=c.isAb?'#00796B':'#C62828';pt.textContent=(c.vr>=0?'+':'')+c.vr.toFixed(0)+'%';mini.appendChild(pt);var vl=document.createElement('div');vl.className='wf-vol';vl.textContent=c.yv.toFixed(1)+' t/ha vs avg '+avgY.toFixed(1);mini.appendChild(vl);var ov=document.createElement('div');ov.className='wf-over';ov.style.background=c.isAb?'rgb(0,121,107)':'rgb(176,50,50)';ov.style.color='#fff';var or1=document.createElement('div');or1.className='ov-rank';or1.textContent='#'+c.rank+' YIELD';var on1=document.createElement('div');on1.className='ov-name';on1.textContent=c.name;var op1=document.createElement('div');op1.className='ov-pct';op1.textContent=(c.vr>=0?'+':'')+c.vr.toFixed(0)+'%';var ov1=document.createElement('div');ov1.className='ov-vol';ov1.textContent=c.yv.toFixed(1)+' t/ha yield';var ob=document.createElement('div');ob.className='ov-bar';var obi=document.createElement('div');obi.className='ov-bar-in';obi.style.width=c.dots+'%';ob.appendChild(obi);ov.appendChild(or1);ov.appendChild(on1);ov.appendChild(op1);ov.appendChild(ov1);ov.appendChild(ob);mini.appendChild(ov);slide.appendChild(mini)});carousel.appendChild(slide);slides.push(slide)});
+        var pgDots=[];pages.forEach(function(_,i){var d=document.createElement('div');d.className='pg-dot'+(i===0?' on':'');d.addEventListener('click',function(){goTo(i);resetAuto()});pager.appendChild(d);pgDots.push(d)});
+        function goTo(idx){slides[curPage].querySelectorAll('.md.anim').forEach(function(d){d.classList.remove('anim')});slides[curPage].classList.remove('active');pgDots[curPage].classList.remove('on');curPage=idx;slides[curPage].classList.add('active');pgDots[curPage].classList.add('on');slides[curPage].querySelectorAll('.md.on').forEach(function(d){d.classList.add('anim');d.style.animationDelay=d.dataset.delay})}
+        function resetAuto(){clearInterval(autoTimer);autoTimer=setInterval(function(){goTo((curPage+1)%pages.length)},5000)}
+        requestAnimationFrame(function(){requestAnimationFrame(function(){slides.forEach(function(s){s.classList.add('fade')})})});
+        autoTimer=setInterval(function(){goTo((curPage+1)%pages.length)},5000);
+        carousel.addEventListener('mouseenter',function(){clearInterval(autoTimer)});carousel.addEventListener('mouseleave',function(){resetAuto()});
+    } else {
+        var all=[" & _ItemsStr & "];
+        all.sort(function(a,b){return b.val-a.val});
+        all.forEach(function(c,i){c.rank=i+1;c.pct=c.val/total*100;c.dots=Math.round(c.pct);c.color=accentColor;c.solid=solidColor});
+        var pages=[];for(var p=0;p<all.length;p+=3) pages.push(all.slice(p,p+3));
+        var carousel=document.getElementById('wfCarousel');var pager=document.getElementById('wfPager');var slides=[];var curPage=0;var autoTimer;
+        pages.forEach(function(pg,pi){var slide=document.createElement('div');slide.className='wf-slide'+(pi===0?' active':'');pg.forEach(function(c,ci){if(ci>0){var dv=document.createElement('div');dv.className='wf-div';slide.appendChild(dv)}var mini=document.createElement('div');mini.className='wf-mini';var lb=document.createElement('div');lb.className='wf-label';var rk=document.createElement('span');rk.className='wf-rank';rk.textContent='#'+c.rank;var nm=document.createElement('span');nm.className='wf-name';nm.textContent=c.name;lb.appendChild(rk);lb.appendChild(nm);mini.appendChild(lb);var grid=document.createElement('div');grid.className='mini-grid';for(var i=0;i<100;i++){var dot=document.createElement('div');dot.className='md '+(i<c.dots?'on':'off');if(i<c.dots){dot.style.background=c.color;dot.dataset.delay=(ci*150+i*6)+'ms'}grid.appendChild(dot)}mini.appendChild(grid);var pt=document.createElement('div');pt.className='wf-pct';pt.textContent=c.pct.toFixed(1)+'%';mini.appendChild(pt);var vl=document.createElement('div');vl.className='wf-vol';vl.innerHTML='<b>'+fmtVal(c.val)+'</b> of '+totalFmt+' '+unitLabel;mini.appendChild(vl);var ov=document.createElement('div');ov.className='wf-over';ov.style.background=c.solid;ov.style.color='#fff';var or1=document.createElement('div');or1.className='ov-rank';or1.textContent='#'+c.rank+' '+roleLabel;var on1=document.createElement('div');on1.className='ov-name';on1.textContent=c.name;var op1=document.createElement('div');op1.className='ov-pct';op1.textContent=c.pct.toFixed(1)+'%';var ov1=document.createElement('div');ov1.className='ov-vol';ov1.innerHTML='<b>'+fmtVal(c.val)+'</b> of '+totalFmt+' '+unitLabelOv;var ob=document.createElement('div');ob.className='ov-bar';var obi=document.createElement('div');obi.className='ov-bar-in';obi.style.width=Math.min(c.pct,100)+'%';ob.appendChild(obi);ov.appendChild(or1);ov.appendChild(on1);ov.appendChild(op1);ov.appendChild(ov1);ov.appendChild(ob);mini.appendChild(ov);slide.appendChild(mini)});carousel.appendChild(slide);slides.push(slide)});
+        var pgDots=[];pages.forEach(function(_,i){var d=document.createElement('div');d.className='pg-dot'+(i===0?' on':'');d.addEventListener('click',function(){goTo(i);resetAuto()});pager.appendChild(d);pgDots.push(d)});
+        function goTo(idx){slides[curPage].querySelectorAll('.md.anim').forEach(function(d){d.classList.remove('anim')});slides[curPage].classList.remove('active');pgDots[curPage].classList.remove('on');curPage=idx;slides[curPage].classList.add('active');pgDots[curPage].classList.add('on');slides[curPage].querySelectorAll('.md.on').forEach(function(d){d.classList.add('anim');d.style.animationDelay=d.dataset.delay})}
+        function resetAuto(){clearInterval(autoTimer);autoTimer=setInterval(function(){goTo((curPage+1)%pages.length)},5000)}
+        requestAnimationFrame(function(){requestAnimationFrame(function(){slides.forEach(function(s){s.classList.add('fade')})})});
+        autoTimer=setInterval(function(){goTo((curPage+1)%pages.length)},5000);
+        carousel.addEventListener('mouseenter',function(){clearInterval(autoTimer)});carousel.addEventListener('mouseleave',function(){resetAuto()});
+    }
+})();
+</script>
+</body>
+</html>"

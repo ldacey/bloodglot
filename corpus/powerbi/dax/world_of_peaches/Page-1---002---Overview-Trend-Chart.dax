@@ -1,0 +1,127 @@
+-- Measure: Page 1 - 002 - Overview Trend Chart
+-- From: The World of Peaches (_Measures table)
+
+
+
+-- Detect metric selection
+VAR _SelMetric = SELECTEDVALUE('Page 1 - Metrics Slicer'[Metric], "Production")
+VAR _IsProd = _SelMetric = "Production"
+VAR _IsExport = _SelMetric = "Export Value"
+VAR _IsImport = _SelMetric = "Import Value"
+VAR _IsBalance = NOT _IsProd && NOT _IsExport && NOT _IsImport
+VAR _IsCurrency = NOT _IsProd
+VAR _MaxYear = IF(_IsProd, MAX('Peach Production'[Year]), MAX('Peach Trade'[Year]))
+VAR _MinYear = 2010
+VAR _NumYears = _MaxYear - _MinYear
+VAR _ChinaExclProd = {"China, mainland","China, Taiwan Province of"}
+VAR _ChinaExclTrade = {"China, mainland","China, Taiwan Province of","China, Hong Kong SAR","China, Macao SAR"}
+VAR _Tbl = ADDCOLUMNS(GENERATESERIES(_MinYear, _MaxYear, 1),"@P", VAR _y = [Value] RETURN CALCULATE(SUM('Peach Production'[Value]),'Peach Production'[Element]="Production",'Peach Production'[Unit]="t",'Peach Production'[Year]=_y,NOT('Peach Production'[Area] IN _ChinaExclProd),ALL('Year')),"@E", VAR _y = [Value] RETURN CALCULATE(SUM('Peach Trade'[Value]),'Peach Trade'[Element]="Export value",'Peach Trade'[Year]=_y,NOT('Peach Trade'[Area] IN _ChinaExclTrade),ALL('Year')),"@I", VAR _y = [Value] RETURN CALCULATE(SUM('Peach Trade'[Value]),'Peach Trade'[Element]="Import value",'Peach Trade'[Year]=_y,NOT('Peach Trade'[Area] IN _ChinaExclTrade),ALL('Year')))
+VAR _ValsStr = CONCATENATEX(_Tbl, FORMAT(ROUND(IF(_IsProd, [@P]/1000, IF(_IsExport, [@E], IF(_IsImport, [@I], [@E]-[@I]))),0),"0"), ",", [Value], ASC)
+VAR _YrsStr = CONCATENATEX(_Tbl, FORMAT([Value],"0"), ",", [Value], ASC)
+VAR _SP = MAXX(FILTER(_Tbl,[Value]=_MinYear),[@P]) VAR _EP = MAXX(FILTER(_Tbl,[Value]=_MaxYear),[@P])
+VAR _SE = MAXX(FILTER(_Tbl,[Value]=_MinYear),[@E]) VAR _EE = MAXX(FILTER(_Tbl,[Value]=_MaxYear),[@E])
+VAR _SI = MAXX(FILTER(_Tbl,[Value]=_MinYear),[@I]) VAR _EI = MAXX(FILTER(_Tbl,[Value]=_MaxYear),[@I])
+VAR _SV = IF(_IsProd,_SP,IF(_IsExport,_SE,IF(_IsImport,_SI,_SE-_SI)))
+VAR _EV = IF(_IsProd,_EP,IF(_IsExport,_EE,IF(_IsImport,_EI,_EE-_EI)))
+VAR _BalChg = _EV - _SV
+VAR _GrowthNum = IF(ABS(_SV)>0,(_EV-_SV)/ABS(_SV)*100,0)
+VAR _GrowthUp = IF(_IsBalance,_BalChg>=0,_GrowthNum>=0)
+VAR _GrowthPct = IF(_IsBalance, VAR _absChg=ABS(_BalChg) RETURN IF(_BalChg>=0,"+$","-$")&IF(_absChg>=1E6,FORMAT(_absChg/1E6,"0.#")&"B",FORMAT(_absChg/1E3,"0")&"M"), IF(_GrowthUp,"+","")&FORMAT(_GrowthNum,"0.#")&"%")
+VAR _FmtFrom = IF(_IsProd,FORMAT(_SV/1E6,"0.#")&"M",IF(_IsBalance,IF(_SV>=0,"+$","-$")&IF(ABS(_SV)>=1E6,FORMAT(ABS(_SV)/1E6,"0.0")&"B",FORMAT(ABS(_SV)/1E3,"0")&"M"),"$"&FORMAT(_SV/1E6,"0.0")&"B"))
+VAR _FmtTo = IF(_IsProd,FORMAT(_EV/1E6,"0.#")&"M",IF(_IsBalance,IF(_EV>=0,"+$","-$")&IF(ABS(_EV)>=1E6,FORMAT(ABS(_EV)/1E6,"0.0")&"B",FORMAT(ABS(_EV)/1E3,"0")&"M"),"$"&FORMAT(_EV/1E6,"0.0")&"B"))
+VAR _NYr = FORMAT(_NumYears,"0")
+VAR _Title = IF(_IsProd, "Production "&_NYr&"y Trend", IF(_IsExport, "Export Value "&_NYr&"y Trend", IF(_IsImport, "Import Value "&_NYr&"y Trend", "Trade Balance "&_NYr&"y Trend")))
+VAR _Subtitle = IF(_IsProd, "Total tonnes produced per year", IF(_IsExport, "Export value (USD) per year", IF(_IsImport, "Import value (USD) per year", "Export minus import value per year")))
+VAR _BadgeLabel = IF(_IsProd, "PRODUCTION", IF(_IsExport, "EXPORT", IF(_IsImport, "IMPORT", "BALANCE")))
+VAR _YearRange = FORMAT(_MinYear,"0") & " — " & FORMAT(_MaxYear,"0")
+VAR _ColorPrimary = "#C96A3A" VAR _ColorInk = "#3D2F28" VAR _ColorSub = "#6B5D52"
+VAR _ColorMuted = "#737378" VAR _ColorBest = "#4A7A3B" VAR _ColorWorst = "#A8524B"
+VAR _LegendHtml = "<div style='display:flex;flex-direction:column;align-items:flex-end;gap:4px;margin-top:2px'><div style='display:flex;align-items:center;gap:4px'><svg width='9' height='9' viewBox='0 0 24 24' fill='none' stroke='" & _ColorMuted & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg><span style='font-size:8px;font-weight:500;letter-spacing:1.5px;text-transform:uppercase;color:" & _ColorMuted & "'>Select the view</span></div><div style='margin-top:60px;display:flex;align-items:center;gap:8px'><span style='display:inline-flex;align-items:center;gap:3px'><span style='display:inline-block;width:2px;height:8px;border-radius:1px;background:" & _ColorBest & "'></span><span style='font-size:7px;font-weight:500;color:" & _ColorInk & ";letter-spacing:0.5px'>YoY gain</span></span><span style='display:inline-flex;align-items:center;gap:3px'><span style='display:inline-block;width:2px;height:8px;border-radius:1px;background:" & _ColorWorst & "'></span><span style='font-size:7px;font-weight:500;color:" & _ColorInk & ";letter-spacing:0.5px'>YoY drop</span></span></div></div>"
+RETURN
+"<!DOCTYPE html><html><head><meta charset='utf-8'>
+<link href='https://fonts.googleapis.com/css2?family=Jost:wght@300;400;500;600&display=swap' rel='stylesheet'>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow:hidden;height:100vh;width:100%;background:transparent!important;font-family:'Jost',system-ui,sans-serif}
+.tc{width:100%;height:100vh;background:transparent;display:flex;flex-direction:column;overflow:hidden}
+.tc-hdr{padding:16px 20px 6px;flex-shrink:0;display:flex;justify-content:space-between;align-items:flex-start}
+.tc-chart{flex:1;position:relative;min-height:0}
+.tc-chart svg{width:100%;height:100%;display:block}
+.line-path{fill:none;stroke:" & _ColorSub & ";stroke-width:2;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:2000;stroke-dashoffset:2000;animation:drawLine 1s ease forwards}
+.area-path{opacity:0;animation:fadeIn 0.4s ease 0.6s forwards}
+.yr{font-family:'Jost',sans-serif;font-size:12px;fill:" & _ColorMuted & ";text-anchor:middle}
+.yr-hi{fill:" & _ColorSub & ";font-weight:500}
+.grid{stroke:#EDE9E3;stroke-width:0.5}
+.tooltip-box{opacity:0;animation:fadeIn 0.3s ease 0.7s forwards}
+.pulse-ring{animation:pulse 2s ease-in-out 1s infinite}
+@keyframes drawLine{to{stroke-dashoffset:0}}
+@keyframes fadeIn{to{opacity:1}}
+@keyframes pulse{0%,100%{opacity:0.3;r:7}50%{opacity:0.6;r:10}}
+.hover-dot{opacity:0;transition:opacity 0.15s ease}
+.hover-dot.active{opacity:1}
+#hoverTip{position:absolute;pointer-events:none;opacity:0;transition:opacity 0.15s ease;font-family:'Jost',sans-serif;background:rgba(255,255,255,0.95);backdrop-filter:blur(8px);border-radius:10px;padding:8px 12px;box-shadow:0 2px 12px rgba(61,47,40,0.08);border:1px solid rgba(107,93,82,0.08)}
+#hoverTip .ht-val{font-size:12px;font-weight:600;color:" & _ColorInk & "}
+#hoverTip .ht-row{display:flex;align-items:center;gap:4px;margin-top:3px}
+#hoverTip .ht-prev{font-size:9px;font-weight:300;color:" & _ColorMuted & "}
+#hoverTip .ht-arrow{width:10px;height:10px}
+#hoverTip .ht-badge{font-size:7px;font-weight:600;letter-spacing:1px;padding:2px 5px;border-radius:3px;margin-top:4px;display:inline-block}
+</style></head><body>
+<div class='tc'>
+ <div class='tc-hdr'>
+  <div>
+   <div style='display:inline-flex;align-items:center;gap:5px;background:rgba(201,106,58,0.1);padding:3px 10px;border-radius:999px;margin-bottom:4px'>
+    <svg width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='" & _ColorPrimary & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='4 16 8 12 14 18 20 8'/></svg>
+    <span style='font-size:9px;font-weight:500;letter-spacing:2px;color:" & _ColorPrimary & "'>" & _BadgeLabel & "</span>
+   </div>
+   <div style='font-size:16px;font-weight:500;color:" & _ColorInk & "'>" & _Title & "</div>
+   <div style='font-size:11px;font-weight:300;color:" & _ColorSub & ";margin-top:1px'>" & _Subtitle & "</div>
+   <div style='display:flex;align-items:center;gap:6px;margin-top:8px'>
+    <div style='display:flex;align-items:center;gap:3px;background:" & IF(_GrowthUp,"rgba(74,122,59,0.1)","rgba(168,82,75,0.1)") & ";padding:3px 8px;border-radius:20px'>
+     <svg width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='" & IF(_GrowthUp,_ColorBest,_ColorWorst) & "' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='" & IF(_GrowthUp,"18 15 12 9 6 15","6 9 12 15 18 9") & "'/></svg>
+     <span style='font-size:12px;font-weight:600;color:" & IF(_GrowthUp,_ColorBest,_ColorWorst) & "'>" & _GrowthPct & "</span>
+    </div>
+    <span style='font-size:11px;font-weight:300;color:" & _ColorMuted & "'>" & _FmtFrom & "</span>
+    <svg width='12' height='10' viewBox='0 0 24 24' fill='none' stroke='" & _ColorMuted & "' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><line x1='5' y1='12' x2='19' y2='12'/><polyline points='14 7 19 12 14 17'/></svg>
+    <span style='font-size:11px;font-weight:500;color:" & _ColorSub & "'>" & _FmtTo & "</span>
+    <span style='font-size:10px;font-weight:300;color:" & _ColorMuted & "'>(" & _YearRange & ")</span>
+   </div>
+  </div>
+  " & _LegendHtml & "
+ </div>
+ <div class='tc-chart' id='chart'><div id='hoverTip'></div></div>
+</div>
+<script>
+(function(){
+ var vals=[" & _ValsStr & "];var years=[" & _YrsStr & "];
+ var isProd=" & IF(_IsProd,"true","false") & ";var isBal=" & IF(_IsBalance,"true","false") & ";var isCur=" & IF(_IsCurrency,"true","false") & ";
+ var cBest='" & _ColorBest & "';var cWorst='" & _ColorWorst & "';var cSub='" & _ColorSub & "';var cMuted='" & _ColorMuted & "';var cPrimary='" & _ColorPrimary & "';
+ if(vals.length<2)return;
+ var mx=Math.max.apply(null,vals);var mn=Math.min.apply(null,vals);var bestIdx=vals.indexOf(mx);var worstIdx=vals.indexOf(mn);
+ var pad={l:48,r:44,t:45,b:40};var el=document.getElementById('chart');var W=el.offsetWidth||500;var H=el.offsetHeight||220;var cw=W-pad.l-pad.r;var ch=H-pad.t-pad.b;
+ var dataRange=mx-mn||1;var dataPad=dataRange*0.15;var dataMin=mn-dataPad;var dataMax=mx+dataPad;
+ if(isBal){dataMin=Math.min(dataMin,0);dataMax=Math.max(dataMax,0)}
+ function xPos(i){return pad.l+i*(cw/(vals.length-1))}
+ function yPos(v){return pad.t+ch-(((v-dataMin)/(dataMax-dataMin))*ch)}
+ function fmtVal(v){var abs=Math.abs(v);var prefix='';if(isProd){var m=abs/1000;return m>=10?Math.round(m)+'M':m.toFixed(1)+'M'}if(isBal){prefix=v>=0?'+$':'-$'}else{prefix='$'}var b=abs/1000000;if(b>=1)return prefix+b.toFixed(1)+'B';var m2=abs/1000;if(m2>=100)return prefix+Math.round(m2)+'M';if(m2>=10)return prefix+Math.round(m2)+'M';return prefix+m2.toFixed(1)+'M'}
+ function smoothPath(points){if(points.length<2)return'';var d='M'+points[0].x+','+points[0].y;for(var i=0;i<points.length-1;i++){var p0=points[Math.max(0,i-1)];var p1=points[i];var p2=points[i+1];var p3=points[Math.min(points.length-1,i+2)];var tension=0.35;var cp1x=p1.x+(p2.x-p0.x)*tension;var cp1y=p1.y+(p2.y-p0.y)*tension;var cp2x=p2.x-(p3.x-p1.x)*tension;var cp2y=p2.y-(p3.y-p1.y)*tension;d+='C'+cp1x+','+cp1y+' '+cp2x+','+cp2y+' '+p2.x+','+p2.y}return d}
+ var ns='http://www.w3.org/2000/svg';var svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('preserveAspectRatio','none');
+ for(var g=0;g<4;g++){var gy=pad.t+(ch/3)*g;var gl=document.createElementNS(ns,'line');gl.setAttribute('x1',pad.l-8);gl.setAttribute('x2',W-pad.r+8);gl.setAttribute('y1',gy);gl.setAttribute('y2',gy);gl.setAttribute('class','grid');svg.appendChild(gl)}
+ if(isBal){var zeroY=yPos(0);if(zeroY>pad.t&&zeroY<pad.t+ch){var zl=document.createElementNS(ns,'line');zl.setAttribute('x1',pad.l-8);zl.setAttribute('x2',W-pad.r+8);zl.setAttribute('y1',zeroY);zl.setAttribute('y2',zeroY);zl.setAttribute('stroke',cPrimary);zl.setAttribute('stroke-width','0.8');zl.setAttribute('stroke-dasharray','4,3');zl.setAttribute('stroke-opacity','0.35');svg.appendChild(zl);var zt=document.createElementNS(ns,'text');zt.setAttribute('x',pad.l-12);zt.setAttribute('y',zeroY+3);zt.setAttribute('text-anchor','end');zt.setAttribute('font-family','Jost,sans-serif');zt.setAttribute('font-size','8px');zt.setAttribute('fill',cPrimary);zt.setAttribute('fill-opacity','0.5');zt.textContent='0';svg.appendChild(zt)}}
+ var pts=[];for(var i=0;i<vals.length;i++){pts.push({x:xPos(i),y:yPos(vals[i])})}
+ var curveD=smoothPath(pts);var areaD=curveD+'L'+pts[pts.length-1].x+','+(pad.t+ch)+'L'+pts[0].x+','+(pad.t+ch)+'Z';
+ var area=document.createElementNS(ns,'path');area.setAttribute('d',areaD);area.setAttribute('fill','url(#areaGrad)');area.setAttribute('class','area-path');
+ var defs=document.createElementNS(ns,'defs');var grad=document.createElementNS(ns,'linearGradient');grad.setAttribute('id','areaGrad');grad.setAttribute('x1','0');grad.setAttribute('y1','0');grad.setAttribute('x2','0');grad.setAttribute('y2','1');var s1=document.createElementNS(ns,'stop');s1.setAttribute('offset','0%');s1.setAttribute('stop-color',cSub);s1.setAttribute('stop-opacity','0.08');var s2=document.createElementNS(ns,'stop');s2.setAttribute('offset','100%');s2.setAttribute('stop-color',cSub);s2.setAttribute('stop-opacity','0.01');grad.appendChild(s1);grad.appendChild(s2);defs.appendChild(grad);svg.appendChild(defs);svg.appendChild(area);
+ var yoys=[];for(var j=1;j<vals.length;j++){var pv=vals[j-1];var yp=pv!==0?((vals[j]-pv)/Math.abs(pv)*100):0;yoys.push({i:j,pct:yp})}
+ yoys.sort(function(a,b){return b.pct-a.pct});var mks=[];if(yoys.length>=4){mks=yoys.slice(0,2).concat(yoys.slice(-2))}else{mks=yoys}
+ var usedIdx={};usedIdx[bestIdx]=1;usedIdx[worstIdx]=1;
+ var yoyMarks={};
+ mks.forEach(function(m){if(usedIdx[m.i])return;var isUp=m.pct>=0;var mc=isUp?cBest:cWorst;var mx2=pts[m.i].x;var by=pad.t+ch;var dy=pts[m.i].y;yoyMarks[m.i]={up:isUp,pct:m.pct};var tk=document.createElementNS(ns,'line');tk.setAttribute('x1',mx2);tk.setAttribute('x2',mx2);tk.setAttribute('y1',by);tk.setAttribute('y2',dy-18);tk.setAttribute('stroke',mc);tk.setAttribute('stroke-width','1');tk.setAttribute('stroke-opacity','0.2');tk.setAttribute('stroke-linecap','round');tk.setAttribute('stroke-dasharray','3,2');svg.appendChild(tk);var ml=document.createElementNS(ns,'text');ml.setAttribute('x',mx2);ml.setAttribute('y',by+29);ml.setAttribute('text-anchor','middle');ml.setAttribute('font-family','Jost,sans-serif');ml.setAttribute('font-size','7px');ml.setAttribute('font-weight','600');ml.setAttribute('fill',mc);ml.setAttribute('fill-opacity','0.75');ml.textContent=(isUp?'+':'')+m.pct.toFixed(1)+'%';svg.appendChild(ml)});
+ var line=document.createElementNS(ns,'path');line.setAttribute('d',curveD);line.setAttribute('class','line-path');svg.appendChild(line);
+ for(var i=0;i<pts.length;i++){var isB=i===bestIdx;var isW=i===worstIdx&&worstIdx!==bestIdx;var isHi=isB||isW;var yr=document.createElementNS(ns,'text');yr.setAttribute('x',pts[i].x);yr.setAttribute('y',pad.t+ch+18);yr.setAttribute('class','yr'+(isHi?' yr-hi':''));yr.textContent=String.fromCharCode(39)+String(years[i]).slice(2);svg.appendChild(yr);if(!isHi){var vt=document.createElementNS(ns,'text');vt.setAttribute('x',pts[i].x);vt.setAttribute('y',pts[i].y-12);vt.setAttribute('text-anchor','middle');vt.setAttribute('font-family','Jost,sans-serif');vt.setAttribute('font-size','10px');vt.setAttribute('font-weight','400');vt.setAttribute('fill',cMuted);vt.textContent=fmtVal(vals[i]);svg.appendChild(vt)}}
+ function addCallout(idx,color,label){var g=document.createElementNS(ns,'g');g.setAttribute('class','tooltip-box');var px=pts[idx].x;var py=pts[idx].y;var val=fmtVal(vals[idx]);var pillY=py-38;var vline=document.createElementNS(ns,'line');vline.setAttribute('x1',px);vline.setAttribute('y1',pillY+20);vline.setAttribute('x2',px);vline.setAttribute('y2',py-7);vline.setAttribute('stroke',color);vline.setAttribute('stroke-width','0.8');vline.setAttribute('stroke-dasharray','2,2');vline.setAttribute('stroke-opacity','0.3');g.appendChild(vline);var lbl=document.createElementNS(ns,'text');lbl.setAttribute('x',px);lbl.setAttribute('y',pillY-4);lbl.setAttribute('text-anchor','middle');lbl.setAttribute('fill',color);lbl.setAttribute('fill-opacity','0.6');lbl.setAttribute('font-family','Jost,sans-serif');lbl.setAttribute('font-size','7px');lbl.setAttribute('font-weight','500');lbl.setAttribute('letter-spacing','1.5');lbl.textContent=label;g.appendChild(lbl);var pillW=58,pillH=20,pillR=10;var pillX=px-pillW/2;var pill=document.createElementNS(ns,'rect');pill.setAttribute('x',pillX);pill.setAttribute('y',pillY);pill.setAttribute('width',pillW);pill.setAttribute('height',pillH);pill.setAttribute('rx',pillR);pill.setAttribute('fill',color);pill.setAttribute('fill-opacity','0.12');pill.setAttribute('stroke',color);pill.setAttribute('stroke-width','0.8');pill.setAttribute('stroke-opacity','0.25');g.appendChild(pill);var t1=document.createElementNS(ns,'text');t1.setAttribute('x',px);t1.setAttribute('y',pillY+13.5);t1.setAttribute('text-anchor','middle');t1.setAttribute('fill',color);t1.setAttribute('font-family','Jost,sans-serif');t1.setAttribute('font-size','10.5px');t1.setAttribute('font-weight','600');t1.textContent=val;g.appendChild(t1);var ring=document.createElementNS(ns,'circle');ring.setAttribute('cx',px);ring.setAttribute('cy',py);ring.setAttribute('r','7');ring.setAttribute('fill','none');ring.setAttribute('stroke',color);ring.setAttribute('stroke-width','1.5');ring.setAttribute('class','pulse-ring');g.appendChild(ring);var dot=document.createElementNS(ns,'circle');dot.setAttribute('cx',px);dot.setAttribute('cy',py);dot.setAttribute('r','3');dot.setAttribute('fill',color);g.appendChild(dot);var wDot=document.createElementNS(ns,'circle');wDot.setAttribute('cx',px);wDot.setAttribute('cy',py);wDot.setAttribute('r','1');wDot.setAttribute('fill','#FFF');g.appendChild(wDot);svg.appendChild(g)}
+ addCallout(bestIdx,cBest,'PEAK');if(worstIdx!==bestIdx)addCallout(worstIdx,cWorst,'LOW');
+ var hoverTip=document.getElementById('hoverTip');
+ for(var i=0;i<pts.length;i++){var hd=document.createElementNS(ns,'circle');hd.setAttribute('cx',pts[i].x);hd.setAttribute('cy',pts[i].y);hd.setAttribute('r','3.5');hd.setAttribute('fill',cSub);hd.setAttribute('class','hover-dot');svg.appendChild(hd);var hz=document.createElementNS(ns,'circle');hz.setAttribute('cx',pts[i].x);hz.setAttribute('cy',pts[i].y);hz.setAttribute('r','16');hz.setAttribute('fill','transparent');hz.setAttribute('cursor','pointer');(function(idx,hDot){hz.addEventListener('mouseenter',function(){hDot.classList.add('active');var v=vals[idx];var q=String.fromCharCode(39);var html='<div class=ht-val>'+fmtVal(v)+' <span style='+q+'font-size:9px;font-weight:300;color:'+cMuted+q+'>('+q+String(years[idx]).slice(2)+')</span></div>';if(idx>0){var prev=vals[idx-1];var diff=v-prev;var up=isBal?(diff>=0):(diff>=0);var pct=prev!==0?(Math.abs(diff/prev*100)).toFixed(1)+'%':'n/a';if(isBal){var absDiff=Math.abs(diff);var b3=absDiff/1000000;var m3=absDiff/1000;pct=b3>=1?(diff>=0?'+$':'-$')+b3.toFixed(1)+'B':(diff>=0?'+$':'-$')+(m3>=10?Math.round(m3):m3.toFixed(1))+'M'}var ac=up?cBest:cWorst;var as2='<svg class=ht-arrow viewBox='+q+'0 0 24 24'+q+' fill='+q+'none'+q+' stroke='+q+ac+q+' stroke-width='+q+'2.5'+q+' stroke-linecap='+q+'round'+q+' stroke-linejoin='+q+'round'+q+'><polyline points='+q+(up?'18 15 12 9 6 15':'6 9 12 15 18 9')+q+'/></svg>';html+='<div class=ht-row>'+as2+'<span style='+q+'font-size:10px;font-weight:500;color:'+ac+q+'>'+pct+'</span><span class=ht-prev>vs '+fmtVal(prev)+' ('+q+String(years[idx-1]).slice(2)+')</span></div>'}if(idx===bestIdx){html+='<div class=ht-badge style='+q+'background:rgba(74,122,59,0.12);color:'+cBest+q+'>PEAK VALUE</div>'}else if(idx===worstIdx&&worstIdx!==bestIdx){html+='<div class=ht-badge style='+q+'background:rgba(168,82,75,0.12);color:'+cWorst+q+'>LOWEST VALUE</div>'}else if(yoyMarks[idx]){var ym=yoyMarks[idx];var yc=ym.up?cBest:cWorst;var yb=ym.up?'rgba(74,122,59,0.12)':'rgba(168,82,75,0.12)';html+='<div class=ht-badge style='+q+'background:'+yb+';color:'+yc+q+'>'+(ym.up?'HIGHEST YOY GAIN':'LARGEST YOY DROP')+'</div>'}hoverTip.innerHTML=html;hoverTip.style.opacity='1';var rect=el.getBoundingClientRect();var sx=rect.width/W;var sy=rect.height/H;var tipX=pts[idx].x*sx-48;var tipY=pts[idx].y*sy-58;if(tipX<4)tipX=4;if(tipX+100>rect.width)tipX=rect.width-104;hoverTip.style.left=tipX+'px';hoverTip.style.top=tipY+'px'});hz.addEventListener('mouseleave',function(){hDot.classList.remove('active');hoverTip.style.opacity='0'})})(i,hd);svg.appendChild(hz)}
+ el.appendChild(svg);
+})();
+</script></body></html>"

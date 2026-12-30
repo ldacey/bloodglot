@@ -1,0 +1,7 @@
+-- Measure: Page 1 - 002.1 - Overview Trend Chart Alt Text
+-- From: The World of Peaches (_Measures table)
+
+VAR _SelMetric = SELECTEDVALUE('Page 1 - Metrics Slicer'[Metric], "Production")
+VAR _MaxYear = IF(_SelMetric = "Production", MAX('Peach Production'[Year]), MAX('Peach Trade'[Year]))
+RETURN
+"Trend line chart showing " & _SelMetric & " from 2010 to " & FORMAT(_MaxYear, "0") & ". Interactive hover tooltips show year-over-year changes. Peak and low points are highlighted."

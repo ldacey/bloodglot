@@ -1,0 +1,12 @@
+-- Measure: Page 1 - 001.1 - KPI Row Alt Text
+-- From: The World of Peaches (_Measures table)
+
+
+VAR _PY = MAX('Peach Production'[Year])
+VAR _TY = MAX('Peach Trade'[Year])
+VAR _Prod = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_PY)
+VAR _Exp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Export value", 'Peach Trade'[Unit]="1000 USD", 'Peach Trade'[Year]=_TY)
+VAR _Imp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Import value", 'Peach Trade'[Unit]="1000 USD", 'Peach Trade'[Year]=_TY)
+VAR _Bal = _Exp - _Imp
+RETURN
+"KPI row: Production " & FORMAT(_Prod/1E6,"0.0") & "M t, Export $" & FORMAT(_Exp/1E6,"0.0") & "B, Import $" & FORMAT(_Imp/1E6,"0.0") & "B, Balance " & IF(_Bal>=0,"+","-") & "$" & FORMAT(ABS(_Bal)/1E6,"0.0") & "B. Year " & FORMAT(_PY,"0") & "."

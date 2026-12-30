@@ -1,0 +1,9 @@
+-- Measure: Page 0 - 001.1 - Cover Alt Text
+-- From: The World of Peaches (_Measures table)
+
+VAR _LatestYear = MAX('Peach Production'[Year])
+VAR _EarliestYear = MIN('Peach Production'[Year])
+VAR _TotalProd = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear)
+VAR _ProdFmt = FORMAT(DIVIDE(_TotalProd, 1000000), "#,##0.0") & "M"
+RETURN
+"Cover page: Peach & Harvest — Global Peach Production & Trade Analysis, " & FORMAT(_EarliestYear, "0") & " to " & FORMAT(_LatestYear, "0") & ". " & _ProdFmt & " tonnes produced globally. FAOSTAT data. Power BI World Championship 2026 Final."

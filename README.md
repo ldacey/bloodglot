@@ -147,7 +147,7 @@ Cold-start latency, memory usage, binary sizes, and trade-offs (including when `
 
 No SQL dialect is completely covered. [docs/coverage.md](docs/coverage.md) reports the compiled share of the test corpus for each dialect and ETL language alongside out-of-scope DDL counts, error reason codes, and known defects (`just coverage` regenerates the page automatically and `just check` verifies it stays current).
 
-The `corpus/` directory holds 4,783 committed files from 20 open-source repositories pinned in `corpus/corpus_sources.json`, six extracted ETL/BI expression sets, nine clean-room fixtures, and 278 executable test vectors (`corpus/ATTRIBUTION.md` records every license). Differential tests in `tests/` check emitted SQL against `sqlglot[c]`, live DuckDB queries, PySpark 4.3 (`just pytest-spark`), Python reference evaluators for the seven expression languages, and recorded Databricks SQL, Snowflake, PostgreSQL 17, Trino, and ZetaSQL BigQuery engine snapshots.
+The `corpus/` directory holds 6,417 committed files from 49 open-source repositories pinned in `corpus/corpus_sources.json`, six extracted ETL/BI expression sets, nine clean-room fixtures, and 278 executable test vectors (`corpus/ATTRIBUTION.md` records every license). Differential tests in `tests/` check emitted SQL against `sqlglot[c]`, live DuckDB queries, PySpark 4.3 (`just pytest-spark`), Python reference evaluators for the seven expression languages, and recorded Databricks SQL, Snowflake, PostgreSQL 17, Trino, and ZetaSQL BigQuery engine snapshots.
 
 ## Build from Source
 

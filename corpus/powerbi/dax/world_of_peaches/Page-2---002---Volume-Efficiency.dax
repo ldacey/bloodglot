@@ -1,0 +1,155 @@
+-- Measure: Page 2 - 002 - Volume Efficiency
+-- From: The World of Peaches (_Measures table)
+
+
+
+-- Detect which metric is selected
+VAR _SelMetric = SELECTEDVALUE('Page 2 - Production Slicer'[Metric], "Production")
+VAR _IsProduction = _SelMetric = "Production"
+VAR _IsArea = _SelMetric = "Harvested"
+VAR _IsYield = _SelMetric = "Yield"
+
+-- Data layer (exclude FAO China sub-components to avoid double-counting)
+VAR _LatestYear = MAX('Peach Production'[Year])
+VAR _ProdTotal = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear, 'Peach Production'[Area] <> "China, mainland", 'Peach Production'[Area] <> "China, Taiwan Province of")
+VAR _AreaTotal = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Area harvested", 'Peach Production'[Unit] = "ha", 'Peach Production'[Year] = _LatestYear, 'Peach Production'[Area] <> "China, mainland", 'Peach Production'[Area] <> "China, Taiwan Province of")
+VAR _GlobalYield = DIVIDE(_ProdTotal, _AreaTotal, 0)
+
+-- Top country per metric
+VAR _CountryTbl = FILTER(VALUES('Countries'[name]), NOT(ISBLANK('Countries'[name])))
+VAR _ProdTbl = ADDCOLUMNS(_CountryTbl, "@V", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear))
+VAR _ProdTop1 = TOPN(1, _ProdTbl, [@V], DESC)
+VAR _ProdTopRaw = MAXX(_ProdTop1, 'Countries'[name])
+VAR _ProdTopShare = DIVIDE(MAXX(_ProdTop1, [@V]), _ProdTotal, 0)
+
+VAR _AreaTbl = ADDCOLUMNS(_CountryTbl, "@V", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Area harvested", 'Peach Production'[Unit] = "ha", 'Peach Production'[Year] = _LatestYear))
+VAR _AreaTop1 = TOPN(1, _AreaTbl, [@V], DESC)
+VAR _AreaTopRaw = MAXX(_AreaTop1, 'Countries'[name])
+VAR _AreaTopShare = DIVIDE(MAXX(_AreaTop1, [@V]), _AreaTotal, 0)
+
+VAR _YieldRaw = ADDCOLUMNS(_CountryTbl,
+    "@Prod", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear),
+    "@Area", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Area harvested", 'Peach Production'[Unit] = "ha", 'Peach Production'[Year] = _LatestYear))
+VAR _YieldTbl = ADDCOLUMNS(FILTER(_YieldRaw, [@Area] > 1000), "@Yield", DIVIDE([@Prod], [@Area], 0))
+VAR _YieldTop1 = TOPN(1, _YieldTbl, [@Yield], DESC)
+VAR _YieldTopRaw = MAXX(_YieldTop1, 'Countries'[name])
+VAR _YieldTopVal = MAXX(_YieldTop1, [@Yield])
+
+-- Clean names
+VAR _CleanName =
+    VAR _raw = IF(_IsProduction, _ProdTopRaw, IF(_IsArea, _AreaTopRaw, _YieldTopRaw))
+    RETURN SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_raw, "Russian Federation", "Russia"), "United States of America", "USA"), "Iran (Islamic Republic of)", "Iran"), "Bolivia (Plurinational State of)", "Bolivia"), "Venezuela (Bolivarian Republic of)", "Venezuela"), "China, mainland", "China")
+
+-- Dynamic content per metric
+VAR _Badge = IF(_IsProduction, "PRODUCTION", IF(_IsArea, "LAND", "EFFICIENCY"))
+VAR _Title = IF(_IsProduction, "Scale of<br>Production", IF(_IsArea, "Orchards<br>Expanding", "Volume ≠<br>Efficiency"))
+VAR _Sub = IF(_IsProduction,
+    _CleanName & " outproduces all competitors combined",
+    IF(_IsArea,
+        "One nation holds nearly half of all peach orchards",
+        "Precision farming outperforms vast orchards"
+    ))
+VAR _Value = IF(_IsProduction,
+    FORMAT(_ProdTopShare * 100, "0.#") & "%",
+    IF(_IsArea,
+        FORMAT(_AreaTopShare * 100, "0.#") & "%",
+        FORMAT(DIVIDE(_YieldTopVal, _GlobalYield, 0), "0.#") & "× avg"
+    ))
+
+-- Top 2 for descriptions
+VAR _ProdTop2Raw = MAXX(TOPN(1, FILTER(_ProdTbl, 'Countries'[name] <> _ProdTopRaw), [@V], DESC), 'Countries'[name])
+VAR _ProdTop2Clean = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_ProdTop2Raw, "Russian Federation", "Russia"), "United States of America", "USA"), "Iran (Islamic Republic of)", "Iran"), "Bolivia (Plurinational State of)", "Bolivia"), "Venezuela (Bolivarian Republic of)", "Venezuela"), "China, mainland", "China")
+
+VAR _Desc = IF(_IsProduction,
+    "Runner-up " & _ProdTop2Clean & " accounts for a fraction of this volume · " & _CleanName & "'s dominance comes from sheer orchard scale, not yield efficiency.",
+    IF(_IsArea,
+        _CleanName & " leads by total planted area · but larger orchards don't mean better output. Mediterranean and Middle Eastern nations squeeze 2–3× more peaches from each hectare.",
+        _CleanName & " achieves " & FORMAT(_YieldTopVal, "0.#") & " t/ha through precision drip irrigation · proving that technology beats scale in orchard productivity."
+    ))
+
+-- Clean names for insight
+VAR _ProdTopClean = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_ProdTopRaw, "Russian Federation", "Russia"), "United States of America", "USA"), "Iran (Islamic Republic of)", "Iran"), "Bolivia (Plurinational State of)", "Bolivia"), "Venezuela (Bolivarian Republic of)", "Venezuela"), "China, mainland", "China")
+VAR _ProdTopVal = MAXX(_ProdTop1, [@V])
+VAR _ProdTopYield = DIVIDE(_ProdTopVal, MAXX(TOPN(1, ADDCOLUMNS(_CountryTbl, "@V", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Area harvested", 'Peach Production'[Unit] = "ha", 'Peach Production'[Year] = _LatestYear, 'Countries'[name] = _ProdTopRaw)), [@V], DESC), [@V]), 0)
+
+VAR _InsightTitle = IF(_IsProduction, "The " & _ProdTopClean & " Effect", IF(_IsArea, "Land vs Output", "The Yield Gap"))
+VAR _InsightText = IF(_IsProduction,
+    "Production tracks total harvest in tonnes. " & _ProdTopClean & " dedicates massive acreage to peach orchards · yet its yield per hectare lags behind smaller nations, showing that volume leadership and farming efficiency are two different stories.",
+    IF(_IsArea,
+        "Harvested area counts total orchard land in hectares. " & _CleanName & " leads through expansive planting · but the most productive growers achieve far more output per unit of land, highlighting a global divide between scale and technique.",
+        "Yield measures productivity: tonnes per hectare. Volume leaders rely on vast orchards · " & _CleanName & " proves that advanced farming can push output to " & FORMAT(_YieldTopVal, "0.#") & " t/ha, nearly " & FORMAT(DIVIDE(_YieldTopVal, _GlobalYield, 0), "0.#") & "× what an average hectare produces worldwide."
+    ))
+
+-- Background image per metric
+VAR _BgAsset = IF(_IsProduction,
+    "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/Cinematic_closeup_tracking_shot_of_ripe_peaches_be_4e75499422%20(1).jpeg",
+    IF(_IsArea,
+        "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/vast-peach-orchard-at-golden-hour-long-d_x2ny5AX1SKiMzmmbCLiiDA_yQguBjgSRgqHz1Izc4hRTA%20(1).png",
+        "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/00574b_cinematic_sideangle_shot_of_stacked_plastic_b8504891f5%20(1).jpeg"
+    ))
+
+-- Colors
+VAR _ColorBase = IF(_IsProduction, "#1A2E1A", IF(_IsArea, "#2C1F17", "#0D2B25"))
+VAR _BaseRgb = IF(_IsProduction, "26,46,26", IF(_IsArea, "44,31,23", "13,43,37"))
+VAR _ColorAccent = IF(_IsProduction, "#8CB87A", IF(_IsArea, "#BCAAA4", "#80CBC4"))
+VAR _ColorAccentDim = IF(_IsProduction, "#4A7A3B", IF(_IsArea, "#5D4037", "#00796B"))
+VAR _ColorLight = "#FAF6F0"
+VAR _ColorDesc = "#D5CEC7"
+VAR _AccentRgb = IF(_IsProduction, "74,122,59", IF(_IsArea, "93,64,55", "0,121,107"))
+VAR _OverlayBg = IF(_IsProduction, "linear-gradient(135deg,#1A2E1A,#2D4A2D)", IF(_IsArea, "linear-gradient(135deg,#2C1F17,#4E342E)", "linear-gradient(135deg,#0D3B35,#00574B)"))
+
+-- SVG icons
+VAR _IconBadge = "<svg width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='" & _ColorAccent & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='22 12 18 12 15 21 9 3 6 12 2 12'/></svg>"
+VAR _IconInsight = "<svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='rgba(255,255,255,0.9)' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5'/><path d='M9 18h6'/><path d='M10 22h4'/></svg>"
+
+RETURN
+"<div style='font-family:Jost,system-ui,sans-serif;border-radius:16px;position:relative;overflow:hidden;height:100vh;width:100%;cursor:pointer;'>" &
+
+    "<style>" &
+        "html,body{overflow:hidden!important;margin:0;padding:0;height:100vh;width:100%;background:transparent!important}" &
+        "@keyframes imgIn{0%{opacity:0}100%{opacity:1}}" &
+        "@keyframes imgDrift{0%{transform:translateX(0)}100%{transform:translateX(-3%)}}" &
+        ".bg-img{position:absolute;top:0;left:0;width:106%;height:100%;object-fit:cover;opacity:0;animation:imgIn 1.5s ease 0.3s forwards,imgDrift 25s ease-in-out 1s infinite alternate;border-radius:16px}" &
+        ".ve-wrap{position:relative;width:100%;height:100%;overflow:hidden;transition:box-shadow 0.3s ease}" &
+        ".ve-wrap:hover{box-shadow:0 0 0 1px rgba(201,106,58,0.15)}" &
+        ".ve-over{" &
+            "position:absolute;top:0;left:0;width:100%;height:100%;" &
+            "background:" & _OverlayBg & ";" &
+            "color:white;padding:24px;" &
+            "opacity:0;transition:opacity 0.35s ease;" &
+            "display:flex;flex-direction:column;justify-content:center;box-sizing:border-box;" &
+            "pointer-events:none;" &
+        "}" &
+        ".ve-wrap:hover .ve-over{opacity:1;pointer-events:auto}" &
+    "</style>" &
+
+    "<div class='ve-wrap'>" &
+
+        "<div style='position:relative;height:100%;'>" &
+            "<div style='position:absolute;top:0;left:0;width:100%;height:100%;background:" & _ColorBase & ";'></div>" &
+            "<img class='bg-img' style='" & IF(_IsProduction, "object-position:30% center;", "") & "' src='" & _BgAsset & "' />" &
+            "<div style='position:absolute;top:0;left:0;width:100%;height:100%;background:linear-gradient(90deg,rgba(" & _BaseRgb & ",0.85) 0%,rgba(" & _BaseRgb & ",0.55) 40%,rgba(" & _BaseRgb & ",0.15) 100%);'></div>" &
+
+            "<div style='position:relative;padding:24px;display:flex;flex-direction:column;justify-content:center;height:100%;box-sizing:border-box;gap:12px;'>" &
+                "<div style='display:inline-flex;align-items:center;gap:6px;background:rgba(" & _AccentRgb & ",0.25);padding:4px 10px;border-radius:999px;width:fit-content;'>" &
+                    _IconBadge &
+                    "<span style='font-size:10px;font-weight:500;letter-spacing:2px;color:" & _ColorAccent & ";'>" & _Badge & "</span>" &
+                "</div>" &
+                "<div style='font-size:28px;font-weight:700;color:" & _ColorLight & ";line-height:1.1;font-family:Cormorant Garamond,Georgia,serif;'>" & _Title & "</div>" &
+                "<div style='font-size:12px;font-weight:400;color:rgba(255,255,255,0.88);'>" & _Sub & "</div>" &
+                "<div style='font-size:32px;font-weight:300;color:" & _ColorLight & ";line-height:1;letter-spacing:-1px;'>" & _Value & "</div>" &
+                "<div style='font-size:11px;font-weight:300;color:" & _ColorDesc & ";line-height:1.5;max-width:65%;'>" & _Desc & "</div>" &
+            "</div>" &
+        "</div>" &
+
+        "<div class='ve-over'>" &
+            "<div style='display:inline-flex;align-items:center;gap:6px;background:rgba(" & _AccentRgb & ",0.2);padding:4px 10px;border-radius:999px;margin-bottom:12px;width:fit-content;'>" &
+                _IconInsight &
+                "<span style='font-size:10px;font-weight:500;letter-spacing:2px;color:" & _ColorAccent & ";'>" & _InsightTitle & "</span>" &
+            "</div>" &
+            "<div style='font-size:13px;font-weight:300;line-height:1.7;color:rgba(255,255,255,0.92);max-width:75%;'>" & _InsightText & "</div>" &
+            "<div style='margin-top:16px;height:2px;width:60px;border-radius:999px;background:linear-gradient(90deg," & _ColorAccent & "," & _ColorAccentDim & ",transparent);'></div>" &
+        "</div>" &
+
+    "</div>" &
+"</div>"

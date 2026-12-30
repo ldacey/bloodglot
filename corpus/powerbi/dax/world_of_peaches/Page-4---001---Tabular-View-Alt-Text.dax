@@ -1,0 +1,7 @@
+-- Measure: Page 4 - 001 - Tabular View Alt Text
+-- From: The World of Peaches (_Measures table)
+
+
+VAR _Y = MAX('Peach Production'[Year])
+RETURN
+"Interactive table with production, area, yield, export, import, balance, share and status per country. Group by continent, sub-region or year. Sortable and searchable. Year " & FORMAT(_Y,"0") & "."

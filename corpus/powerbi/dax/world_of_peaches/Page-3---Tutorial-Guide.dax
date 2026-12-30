@@ -1,0 +1,64 @@
+-- Measure: Page 3 - Tutorial Guide
+-- From: The World of Peaches (_Measures table)
+
+
+"
+<html><head><style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden}
+  *{box-sizing:border-box}
+  .tg-wrap{width:100%;height:100vh;display:flex;font-family:Jost,Helvetica Neue,sans-serif}
+  .tg-overlay{flex:1;background:rgba(255,255,255,0.55);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+  .tg-panel{width:340px;flex-shrink:0;height:100vh;background:#ffffff;border-left:1px solid rgba(61,47,40,0.08);overflow:hidden;box-shadow:-8px 0 30px rgba(0,0,0,0.04);display:flex;flex-direction:column}
+  .tg-header{padding:32px 24px 20px 28px;flex-shrink:0;border-bottom:1px solid rgba(61,47,40,0.07)}
+  .tg-body{flex:1;overflow-y:auto;overflow-x:hidden;padding:16px 24px 32px 28px;scroll-behavior:smooth}
+  .tg-badge{display:inline-flex;align-items:center;gap:6px;font-size:9px;letter-spacing:0.25em;text-transform:uppercase;color:#C96A3A;font-weight:600;margin-bottom:8px}
+  .tg-title{font-family:Cormorant Garamond,Georgia,serif;font-size:24px;font-weight:600;color:#3D2F28;margin-bottom:3px;letter-spacing:-0.02em}
+  .tg-sub{font-size:11px;color:rgba(61,47,40,0.45);font-weight:400}
+  .tg-item{display:flex;gap:12px;margin-bottom:18px;padding-bottom:18px;border-bottom:1px solid rgba(61,47,40,0.07);padding:10px 12px;border-radius:8px;transition:background 0.25s ease,transform 0.2s ease;cursor:default}
+  .tg-item:hover{background:rgba(201,106,58,0.06);transform:translateX(4px)}
+  .tg-item:hover .tg-n{color:rgba(201,106,58,0.7)}
+  .tg-item:hover .tg-h{color:#C96A3A}
+  .tg-item:last-child{border-bottom:none;margin-bottom:0}
+  .tg-left{flex-shrink:0;width:20px;padding-top:1px}
+  .tg-n{font-size:14px;font-weight:700;color:rgba(201,106,58,0.3);font-family:Cormorant Garamond,Georgia,serif;line-height:1;transition:color 0.25s ease}
+  .tg-right{flex:1;min-width:0}
+  .tg-h{font-size:13px;font-weight:600;color:#3D2F28;margin-bottom:3px;display:flex;align-items:center;gap:6px;transition:color 0.25s ease}
+  .tg-h svg{width:13px;height:13px;flex-shrink:0;opacity:0.55}
+  .tg-d{font-size:11px;color:#5C4A42;line-height:1.6}
+  .tg-t{font-size:10px;color:#B85C30;margin-top:4px;font-style:italic}
+  .tg-note{font-size:10px;color:rgba(61,47,40,0.4);margin-top:20px;padding-top:14px;border-top:1px solid rgba(61,47,40,0.07);font-style:italic}
+  .tg-body::-webkit-scrollbar{width:3px}
+  .tg-body::-webkit-scrollbar-thumb{background:rgba(201,106,58,0.18);border-radius:3px}
+</style></head><body>
+<div class='tg-wrap'>
+<div class='tg-overlay'></div>
+<div class='tg-panel'>
+
+<div class='tg-header'>
+<div class='tg-badge'>
+  <svg width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='2'><circle cx='12' cy='12' r='10'/><path d='M12 16v-4M12 8h.01'/></svg>
+  HOW TO READ
+</div>
+<div class='tg-title'>Trade Guide</div>
+<div class='tg-sub'>Each visual on this page explained.</div>
+</div>
+
+<div class='tg-body'>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>1</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><path d='M12 2L2 7l10 5 10-5-10-5z'/><path d='M2 17l10 5 10-5M2 12l10 5 10-5'/></svg>Trade Insight</div><div class='tg-d'>Summary KPI showing the total export or import value based on the slicer selection.</div><div class='tg-t'>Switch the slicer to compare export vs import totals.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>2</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><path d='M3 3v18h18'/><rect x='7' y='10' width='3' height='8' rx='1'/><rect x='13' y='6' width='3' height='12' rx='1'/></svg>Bar Chart</div><div class='tg-d'>Trade share by continent. Each region''s contribution to global peach exports or imports.</div><div class='tg-t'>Europe and Asia dominate. Toggle slicer to compare.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>3</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><path d='M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z'/><circle cx='12' cy='10' r='3'/></svg>Trade Map</div><div class='tg-d'>Choropleth by trade value. Darker shades mean higher volume. Responds to export/import slicer.</div><div class='tg-t'>Exports highlight producers; imports reveal consumers.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>4</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><rect x='3' y='3' width='18' height='18' rx='3'/><path d='M12 8v8M8 12h8'/></svg>Total Import Value</div><div class='tg-d'>Shows the total import value in USD for the selected year.</div><div class='tg-t'>Complements the Trade Insight KPI.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>5</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><rect x='4' y='2' width='16' height='20' rx='2'/><path d='M8 6h8M8 10h8M8 14h5'/></svg>Trade Tower</div><div class='tg-d'>Top ranking of trading countries. Respects the export/import slicer to show the leading nations for each flow.</div><div class='tg-t'>Rankings shift depending on export or import view.</div></div></div>
+
+<div class='tg-note'>Use the Trade Flow slicer (Export / Import) to filter all visuals.</div>
+
+</div>
+</div>
+</div>
+</body></html>
+"

@@ -112,6 +112,9 @@ EXTRACTED_FILES = {
         "standalone_dax": {"expression", "language", "object_name"},
     },
     "extracted/ssis_expressions.jsonl": {
+        "expression": {"component_class_id", "component_name", "expression"},
+        "friendly_expression": {"component_class_id", "component_name", "expression"},
+        "object_expression": {"component_name", "expression", "property_name"},
         "property_expression": {"component_name", "expression", "property_name"},
         "variable_expression": {"component_name", "expression", "property_name"},
     },

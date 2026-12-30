@@ -23,7 +23,14 @@
       "commit_sha": "47aa2a61057a9afe65775bed5730c95135a81c58",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["datastage_xml", "informatica_xml", "tsql", "teradata", "oracle", "synapse"],
+      "target_formats": [
+        "datastage_xml",
+        "informatica_xml",
+        "tsql",
+        "teradata",
+        "oracle",
+        "synapse"
+      ],
       "rejection_reason": "Custom proprietary Databricks License tied to Databricks Master Cloud Services Agreement (MCSA); GitHub SPDX is NOASSERTION."
     },
     {
@@ -32,34 +39,42 @@
       "commit_sha": "06f771ef9efe35ef448f7e449e8251e511f12b88",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["databricks_sql"],
+      "target_formats": [
+        "databricks_sql"
+      ],
       "rejection_reason": "Custom proprietary Databricks License; GitHub SPDX is NOASSERTION."
     },
     {
       "repo": "databrickslabs/migrate",
       "url": "https://github.com/databrickslabs/migrate",
-      "commit_sha": null,
+      "commit_sha": "6dc7bce355dcecb52610e3309b8f44545104cb74",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["databricks_sql"],
+      "target_formats": [
+        "databricks_sql"
+      ],
       "rejection_reason": "Custom proprietary Databricks License; GitHub SPDX is NOASSERTION."
     },
     {
       "repo": "databrickslabs/transpiler",
       "url": "https://github.com/databrickslabs/transpiler",
-      "commit_sha": null,
+      "commit_sha": "fd4c67b26251b00411dd7c05237dd8410e8e4099",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["sparksql"],
+      "target_formats": [
+        "sparksql"
+      ],
       "rejection_reason": "Custom proprietary Databricks License; GitHub SPDX is NOASSERTION."
     },
     {
       "repo": "databrickslabs/automated-uc-metric-views",
       "url": "https://github.com/databrickslabs/automated-uc-metric-views",
-      "commit_sha": null,
+      "commit_sha": "4701d789b00c785514b562b1e4aa3c569661a6a1",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["databricks_sql"],
+      "target_formats": [
+        "databricks_sql"
+      ],
       "rejection_reason": "Custom proprietary Databricks License; GitHub SPDX is NOASSERTION."
     },
     {
@@ -68,7 +83,9 @@
       "commit_sha": "8ae2141d4d7e3619cae8322974ca0b46665340d0",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["datastage_xml"],
+      "target_formats": [
+        "datastage_xml"
+      ],
       "rejection_reason": "Custom Databricks License; GitHub SPDX is NOASSERTION."
     },
     {
@@ -77,7 +94,9 @@
       "commit_sha": "cc218002d6c761b0723b3088f1c1fb20c5663db1",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["datastage_xml"],
+      "target_formats": [
+        "datastage_xml"
+      ],
       "rejection_reason": "Custom license; GitHub SPDX is NOASSERTION."
     },
     {
@@ -86,7 +105,9 @@
       "commit_sha": "a5348d96178703b07b79eec4e309b5bfe0de7633",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["abap"],
+      "target_formats": [
+        "abap"
+      ],
       "rejection_reason": "Missing root LICENSE file (HTTP 404 on GitHub license API, spdx_id is null)."
     },
     {
@@ -95,25 +116,31 @@
       "commit_sha": "7f0630c531f83af7b78e371e55401c71b2c0de9c",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["tsql"],
+      "target_formats": [
+        "tsql"
+      ],
       "rejection_reason": "GitHub SPDX is NOASSERTION due to non-standard header text; strictly excluded by zero-NOASSERTION license policy."
     },
     {
       "repo": "forest416/dsxcut",
       "url": "https://github.com/forest416/dsxcut",
-      "commit_sha": null,
+      "commit_sha": "45373f16612d30efe48ab4a8b40d601e4fc4f772",
       "detected_spdx": "GPL-3.0",
       "license_file": "LICENSE",
-      "target_formats": ["datastage_dsx"],
+      "target_formats": [
+        "datastage_dsx"
+      ],
       "rejection_reason": "Copyleft license GPL-3.0."
     },
     {
       "repo": "mishin/parse_datastage_dsx",
       "url": "https://github.com/mishin/parse_datastage_dsx",
-      "commit_sha": null,
+      "commit_sha": "40436b3e6ff010f79df64c280e8b62697387f192",
       "detected_spdx": "GPL-2.0",
       "license_file": "LICENSE",
-      "target_formats": ["datastage_dsx"],
+      "target_formats": [
+        "datastage_dsx"
+      ],
       "rejection_reason": "Copyleft license GPL-2.0."
     },
     {
@@ -122,7 +149,9 @@
       "commit_sha": "d060f39449334bc107f5156b547ccfed374429d6",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["datastage_dsx"],
+      "target_formats": [
+        "datastage_dsx"
+      ],
       "rejection_reason": "Missing LICENSE file (all rights reserved by default)."
     },
     {
@@ -131,7 +160,10 @@
       "commit_sha": "90710e7e954f6eedcf4c976c4c33c3c7e86c7d0d",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["datastage_dsx", "sap_atl"],
+      "target_formats": [
+        "datastage_dsx",
+        "sap_atl"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
@@ -140,7 +172,9 @@
       "commit_sha": "4fd92d604104a8aa87391af3756141520e7d3b71",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["datastage_dsx"],
+      "target_formats": [
+        "datastage_dsx"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
@@ -149,7 +183,9 @@
       "commit_sha": "0f71f8a859f8ed5d37af43a4df6a704a406ae8a9",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["datastage_xml"],
+      "target_formats": [
+        "datastage_xml"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
@@ -158,7 +194,9 @@
       "commit_sha": "6e0d64ce77699a201236aca178d7ed647c9877be",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["datastage_xml"],
+      "target_formats": [
+        "datastage_xml"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
@@ -167,7 +205,9 @@
       "commit_sha": "099deaf54fbca17a92140265fd82b1e0cbf9d524",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["datastage_xml"],
+      "target_formats": [
+        "datastage_xml"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
@@ -176,7 +216,9 @@
       "commit_sha": "26edd70ec548622e8c7668b1375e23d4ec156714",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["informatica_xml"],
+      "target_formats": [
+        "informatica_xml"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
@@ -185,7 +227,9 @@
       "commit_sha": "94198eea1143b73f76b6bc8b2302bb5f49cc6da9",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["informatica_xml"],
+      "target_formats": [
+        "informatica_xml"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
@@ -194,7 +238,9 @@
       "commit_sha": "a3139c0435237e9a89dee05b9e15a364c632b3b3",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["informatica_xml"],
+      "target_formats": [
+        "informatica_xml"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
@@ -203,16 +249,20 @@
       "commit_sha": "0efca82be3eb512fe1dd25d6e15fcb0ce07809e1",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["sap_atl"],
+      "target_formats": [
+        "sap_atl"
+      ],
       "rejection_reason": "Missing LICENSE file (also appears to contain operational SAP Data Services exports without open-source grant)."
     },
     {
       "repo": "smatechnologies/sap-data-services-docs",
       "url": "https://github.com/smatechnologies/sap-data-services-docs",
-      "commit_sha": null,
+      "commit_sha": "15c0ad8bea153244cc5b58a2d98d304cef0a6d5e",
       "detected_spdx": "CC-BY-4.0",
       "license_file": "LICENSE",
-      "target_formats": ["sap_atl"],
+      "target_formats": [
+        "sap_atl"
+      ],
       "rejection_reason": "License CC-BY-4.0 is outside the allowed permissive code SPDX set and contains documentation only."
     },
     {
@@ -221,7 +271,9 @@
       "commit_sha": "948706cfd7b2c7c8d6a27bf25c92b9f4e10d5041",
       "detected_spdx": "MIT",
       "license_file": "LICENSE",
-      "target_formats": ["sap_bods_xml"],
+      "target_formats": [
+        "sap_bods_xml"
+      ],
       "rejection_reason": "Skipped for authenticity rather than license: sample_bods/*.xml explicitly declare themselves synthetic simplified XML rather than authentic SAP BODS DIAttribute exports."
     },
     {
@@ -230,7 +282,9 @@
       "commit_sha": "ec738ceb6a801f416b88b93c1dcfddbbe89426b7",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["tmdl"],
+      "target_formats": [
+        "tmdl"
+      ],
       "rejection_reason": "GitHub SPDX is NOASSERTION."
     },
     {
@@ -239,7 +293,9 @@
       "commit_sha": "21c49cbcebbbecb74262ca30b50389c2fc63bf3d",
       "detected_spdx": "NOASSERTION",
       "license_file": "LICENSE",
-      "target_formats": ["tmdl"],
+      "target_formats": [
+        "tmdl"
+      ],
       "rejection_reason": "Non-commercial custom license; GitHub SPDX is NOASSERTION."
     },
     {
@@ -248,7 +304,9 @@
       "commit_sha": "1680aaae40d7c9bd07788dc97fcf79879038f12b",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["tmdl"],
+      "target_formats": [
+        "tmdl"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
@@ -257,17 +315,544 @@
       "commit_sha": "8e8619a90ecafd5a95fcc4ec7ee4a99f9a639bcf",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["tmdl"],
+      "target_formats": [
+        "tmdl"
+      ],
       "rejection_reason": "Missing LICENSE file."
     },
     {
       "repo": "RuiRomano/powerbi-agentic-mcp-cloud-agent",
       "url": "https://github.com/RuiRomano/powerbi-agentic-mcp-cloud-agent",
-      "commit_sha": "2688d70bcf706da268d8ad8b3e486c6ad37b78",
+      "commit_sha": "2688d70bcf706da268d8ad8b3e4a486c6ad37b78",
       "detected_spdx": null,
       "license_file": null,
-      "target_formats": ["tmdl"],
+      "target_formats": [
+        "tmdl"
+      ],
       "rejection_reason": "Missing LICENSE file."
+    },
+    {
+      "repo": "cmu-db/benchbase",
+      "url": "https://github.com/cmu-db/benchbase",
+      "commit_sha": "33c00473807ebd49304d114a6d769d2d2b2bbb34",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "postgres",
+        "mysql",
+        "oracle",
+        "tsql",
+        "sqlite"
+      ],
+      "rejection_reason": "Root LICENSE contains only a short Apache-2.0 header boilerplate notice rather than the full license text; GitHub SPDX is NOASSERTION, strictly excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "pressly/goose",
+      "url": "https://github.com/pressly/goose",
+      "commit_sha": "816f48e95a58777a2344de1e253b94e262b184a9",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "postgres",
+        "mysql",
+        "sqlite"
+      ],
+      "rejection_reason": "GitHub SPDX is NOASSERTION due to non-standard multi-author 'Original work / Modified work' copyright header text; strictly excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "ClickHouse/ClickBench",
+      "url": "https://github.com/ClickHouse/ClickBench",
+      "commit_sha": "37002d73d6697a3d5afd8eb4c341b93103ba1710",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "clickhouse",
+        "postgres",
+        "duckdb",
+        "snowflake",
+        "bigquery",
+        "trino"
+      ],
+      "rejection_reason": "Root LICENSE is Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (GitHub SPDX NOASSERTION), which is non-commercial, copyleft, and outside the allowed permissive code SPDX set."
+    },
+    {
+      "repo": "MaterializeInc/materialize",
+      "url": "https://github.com/MaterializeInc/materialize",
+      "commit_sha": "e49141af6b3582b398f23adbe7fd2ebcce55f52d",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "postgres"
+      ],
+      "rejection_reason": "Source-available Business Source License (forbidden marker 'business source license' detected in root LICENSE); GitHub SPDX is NOASSERTION."
+    },
+    {
+      "repo": "cockroachdb/cockroach",
+      "url": "https://github.com/cockroachdb/cockroach",
+      "commit_sha": "11147ab57483aac4cbd8bf18193ff0492f409db6",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "postgres"
+      ],
+      "rejection_reason": "Custom source-available CockroachDB Software License; GitHub SPDX is NOASSERTION."
+    },
+    {
+      "repo": "timescale/timescaledb",
+      "url": "https://github.com/timescale/timescaledb",
+      "commit_sha": "dc8715d7935b10f9dd552bc48757a0d93b2113e6",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "postgres"
+      ],
+      "rejection_reason": "Mixed Apache-2.0 and source-available Timescale License (TSL); GitHub SPDX is NOASSERTION."
+    },
+    {
+      "repo": "golang-migrate/migrate",
+      "url": "https://github.com/golang-migrate/migrate",
+      "commit_sha": "4935730db2c8259f5b4470d7fe57e226527aea45",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "postgres",
+        "mysql",
+        "sqlite",
+        "clickhouse",
+        "snowflake"
+      ],
+      "rejection_reason": "GitHub SPDX is NOASSERTION due to multiple copyright headers; strictly excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "bytebase/bytebase",
+      "url": "https://github.com/bytebase/bytebase",
+      "commit_sha": "28b0d1a116e411afeaabe09a2e7c3d5ba058f8ec",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "postgres",
+        "mysql",
+        "oracle",
+        "tsql",
+        "snowflake"
+      ],
+      "rejection_reason": "GitHub SPDX is NOASSERTION; strictly excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "oracle-samples/db-sample-schemas",
+      "url": "https://github.com/oracle-samples/db-sample-schemas",
+      "commit_sha": "6660bad68c07bd143430ace58565b3f727e17263",
+      "detected_spdx": "MIT",
+      "license_file": "LICENSE.txt",
+      "target_formats": [
+        "oracle"
+      ],
+      "rejection_reason": "Skipped for SQL*Plus wrapper syntax rather than license: .sql scripts rely heavily on SQL*Plus client directives (REM comments, PROMPT, DEFINE, SET ECHO, @@ includes) rather than raw Oracle SQL."
+    },
+    {
+      "repo": "amacneil/dbmate",
+      "url": "https://github.com/amacneil/dbmate",
+      "commit_sha": "10b8a439e87b3e05d32d388a223817b28c90d3f5",
+      "detected_spdx": "MIT",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "postgres",
+        "bigquery"
+      ],
+      "rejection_reason": "Skipped for minimal signal rather than license: repository contains only 4 trivial migration .sql files totaling 512 bytes across fixtures/bigquery/migrations and testdata/db/migrations."
+    },
+    {
+      "repo": "microsoft/powerbi-desktop-samples",
+      "url": "https://github.com/microsoft/powerbi-desktop-samples",
+      "commit_sha": "6f90467ca56e9e9eee26d9413496ac3caafcc98e",
+      "detected_spdx": "MIT",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "tmdl",
+        "tmsl_bim",
+        "power_query_m",
+        "dax"
+      ],
+      "rejection_reason": "MIT-licensed, but contains only binary .pbix/.pbit/.xlsx and JSON theme files (zero .pbip, .tmdl, .bim, .pq, or .dax text files)."
+    },
+    {
+      "repo": "codep-ai/informatica-to-dbt",
+      "url": "https://github.com/codep-ai/informatica-to-dbt",
+      "commit_sha": "10c1da811b099a110e4c7dcda352d49149c61bfa",
+      "detected_spdx": "Apache-2.0",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "informatica_xml"
+      ],
+      "rejection_reason": "Skipped for authenticity rather than license: sample_exports/*.xml explicitly declare themselves synthetic PowerCenter exports written against the DTD rather than authentic PowerCenter repository exports."
+    },
+    {
+      "repo": "ricardoleite21-chronos/informatica-powercenter-etl-observability",
+      "url": "https://github.com/ricardoleite21-chronos/informatica-powercenter-etl-observability",
+      "commit_sha": "3d9cb40ff97b2984831543d8a9dd8537a7fc2dcc",
+      "detected_spdx": "MIT",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "informatica_xml"
+      ],
+      "rejection_reason": "Skipped for authenticity rather than license: fixtures/powermart_example.xml explicitly declares itself a synthetic metadata fixture ('Fixture sintetica de metadados, NAO e um export importavel') with zero extractable expressions."
+    },
+    {
+      "repo": "roberttravispierce/pension-workflow-migration",
+      "url": "https://github.com/roberttravispierce/pension-workflow-migration",
+      "commit_sha": "1aaa5f9d76889ce2f8bb9e0123726c81707c6080",
+      "detected_spdx": "MIT",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "informatica_xml"
+      ],
+      "rejection_reason": "Skipped for authenticity rather than license: legacy/WF_M_PENS_CALC_03.XML is a hand-crafted simplified PowerMart fixture lacking standard Informatica PowerCenter DTD/repository attributes."
+    },
+    {
+      "repo": "goldsziggy/zstack",
+      "url": "https://github.com/goldsziggy/zstack",
+      "commit_sha": "5313b11ca10f8e02271226d377806f830fcb7d59",
+      "detected_spdx": "Apache-2.0",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "informatica_xml"
+      ],
+      "rejection_reason": "Skipped for authenticity rather than license: verification/sops/fixtures/informatica-mini/*.xml are minimal synthetic test fixtures rather than authentic PowerCenter repository exports."
+    },
+    {
+      "repo": "MatiAntezana/AI-Economics-BI-Dashboard",
+      "url": "https://github.com/MatiAntezana/AI-Economics-BI-Dashboard",
+      "commit_sha": "794ef1f3b318f89d31b79ffe8ecbcfaa5ca334bf",
+      "detected_spdx": "MIT",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "datastage_dsx"
+      ],
+      "rejection_reason": "Skipped for authenticity rather than license: datastage/jb_ai_economics_etl.dsx is a synthetic future-dated (2026-07-31) XML DSExport document saved with a .dsx extension rather than an authentic DataStage .dsx export."
+    },
+    {
+      "repo": "xebialabs-community/xld-powercenter-plugin",
+      "url": "https://github.com/xebialabs-community/xld-powercenter-plugin",
+      "commit_sha": "19abdd4931ca94223e3fd581ccb2a8866a9ba70e",
+      "detected_spdx": "MIT",
+      "license_file": "License.md",
+      "target_formats": [
+        "informatica_xml"
+      ],
+      "rejection_reason": "Skipped for authenticity rather than license: test *.XML workflow files contain saved GitHub HTML pages (<!DOCTYPE html>) instead of PowerCenter POWERMART XML."
+    },
+    {
+      "repo": "ArtoriaLabs/artoria-lang",
+      "url": "https://github.com/ArtoriaLabs/artoria-lang",
+      "commit_sha": "5d08d714db25cb223c8e89b3ee6a3fea741be9e7b3cd1dcebde3a1218cf4b879",
+      "detected_spdx": "MIT",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "sap_atl"
+      ],
+      "rejection_reason": "Not SAP Data Services ATL: .atl files belong to the unrelated Artoria programming language."
+    },
+    {
+      "repo": "hoansdz/Autolang",
+      "url": "https://github.com/hoansdz/Autolang",
+      "commit_sha": "be032132b2c64028236fbd4ae57d873f533dcaca",
+      "detected_spdx": "MIT",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "sap_atl"
+      ],
+      "rejection_reason": "Not SAP Data Services ATL: .atl files belong to the unrelated Autolang programming language."
+    },
+    {
+      "repo": "ClevelandClinicCDAI/PIRO",
+      "url": "https://github.com/ClevelandClinicCDAI/PIRO",
+      "commit_sha": "78780d884edcb4ffd713854fe080c0be5f1c240b",
+      "detected_spdx": "AGPL-3.0",
+      "license_file": "LICENSE.md",
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "Copyleft license AGPL-3.0."
+    },
+    {
+      "repo": "prefeiturasp/SME-Integracao-EOL",
+      "url": "https://github.com/prefeiturasp/SME-Integracao-EOL",
+      "commit_sha": "ab1da9c616670573ed29a10f48275385ef4d3e99",
+      "detected_spdx": "AGPL-3.0",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "Copyleft license AGPL-3.0."
+    },
+    {
+      "repo": "OptimalBI/optimal-data-engine-mssql-scripts",
+      "url": "https://github.com/OptimalBI/optimal-data-engine-mssql-scripts",
+      "commit_sha": "d8899041ef1f4a7056cb76578df2848eb4a4de55",
+      "detected_spdx": "GPL-3.0",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "Copyleft license GPL-3.0."
+    },
+    {
+      "repo": "Kungsbacka/MetaDirectoryCollect",
+      "url": "https://github.com/Kungsbacka/MetaDirectoryCollect",
+      "commit_sha": "49f017707408e145c7aba7f91f6fd3fffbbd266c",
+      "detected_spdx": "GPL-2.0",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "Copyleft license GPL-2.0."
+    },
+    {
+      "repo": "InsightfulAnalytics/PBI_Agentic_Dev",
+      "url": "https://github.com/InsightfulAnalytics/PBI_Agentic_Dev",
+      "commit_sha": "14f3de621669fe2b6fb26925f02ca02fa7e2deeb",
+      "detected_spdx": "GPL-3.0",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "dax",
+        "tmdl"
+      ],
+      "rejection_reason": "Copyleft license GPL-3.0."
+    },
+    {
+      "repo": "CrossBreezeNL/CrossGenerate",
+      "url": "https://github.com/CrossBreezeNL/CrossGenerate",
+      "commit_sha": "2175cd458490e7a8b8bb2e5be968e395f9e3adc1",
+      "detected_spdx": "GPL-3.0",
+      "license_file": "LICENSE.txt",
+      "target_formats": [
+        "datastage_xml"
+      ],
+      "rejection_reason": "Copyleft license GPL-3.0."
+    },
+    {
+      "repo": "entechlog/datastage-examples",
+      "url": "https://github.com/entechlog/datastage-examples",
+      "commit_sha": "da57c5879a1f2fb0d50781083f4c57f7934a5434",
+      "detected_spdx": "GPL-3.0",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "datastage_dsx"
+      ],
+      "rejection_reason": "Copyleft license GPL-3.0."
+    },
+    {
+      "repo": "NaoMod/ATL-zoo",
+      "url": "https://github.com/NaoMod/ATL-zoo",
+      "commit_sha": "09d6fb7897e24c54e3b56ffebb89c27a013123a8",
+      "detected_spdx": "EPL-2.0",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "sap_atl"
+      ],
+      "rejection_reason": "Weak-copyleft license EPL-2.0 (and Eclipse ATL model transformation language, not SAP Data Services ATL)."
+    },
+    {
+      "repo": "ProfilesRNS/ProfilesRNS",
+      "url": "https://github.com/ProfilesRNS/ProfilesRNS",
+      "commit_sha": "5f6a46e4af905ba2073d7e913ea38847a0b3ca12",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE.txt",
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "GitHub SPDX is NOASSERTION; excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "LinkedInLearning/solutions-ETL-de-Microsoft-3085680",
+      "url": "https://github.com/LinkedInLearning/solutions-ETL-de-Microsoft-3085680",
+      "commit_sha": "7d0efd5a49995410b6bce073c8a7ec1222fffa2e",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "GitHub SPDX is NOASSERTION; excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "controlm/self-conversion-api-community-solutions",
+      "url": "https://github.com/controlm/self-conversion-api-community-solutions",
+      "commit_sha": "41ad42f2a5e3d6b8a180bfa507c99dd266f556c9",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "informatica_xml"
+      ],
+      "rejection_reason": "GitHub SPDX is NOASSERTION; excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "wilvk/infa2td",
+      "url": "https://github.com/wilvk/infa2td",
+      "commit_sha": "704f48cf4e4f531ef4558df85ccf3bcdfcaca93a",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "datastage_dsx",
+        "informatica_xml"
+      ],
+      "rejection_reason": "GitHub SPDX is NOASSERTION; excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "data-goblin/powerbi-macguyver-toolbox",
+      "url": "https://github.com/data-goblin/powerbi-macguyver-toolbox",
+      "commit_sha": "9c9c21a238fb361a72d8ce61b791b89a01b43470",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "tmdl",
+        "dax"
+      ],
+      "rejection_reason": "GitHub SPDX is NOASSERTION; excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "QuadDarv1ne/maestro7it_education",
+      "url": "https://github.com/QuadDarv1ne/maestro7it_education",
+      "commit_sha": "cb7ec55118e89a6124cf545a7d3b7934ecf2913d",
+      "detected_spdx": "NOASSERTION",
+      "license_file": "LICENCE",
+      "target_formats": [
+        "dax"
+      ],
+      "rejection_reason": "GitHub SPDX is NOASSERTION; excluded by zero-NOASSERTION license policy."
+    },
+    {
+      "repo": "PacktPublishing/Mastering-SQL-Server-2017-",
+      "url": "https://github.com/PacktPublishing/Mastering-SQL-Server-2017-",
+      "commit_sha": "364e316271324ceef86583c1a5f908f3e03b2191",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "Missing root LICENSE file (GitHub license API returns HTTP 404, spdx_id is null)."
+    },
+    {
+      "repo": "LearningTechStuff/SSIS-Tutorial",
+      "url": "https://github.com/LearningTechStuff/SSIS-Tutorial",
+      "commit_sha": "c2869c6c1669478e99a9232ecbe3ccb2ee4d2a33",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "MO3AZ-SAIF/Wise-Owl-28-SSIS-Exercises",
+      "url": "https://github.com/MO3AZ-SAIF/Wise-Owl-28-SSIS-Exercises",
+      "commit_sha": "47eb0f90fcf018c4bcf83fad512252a1536260fe",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "Barry2904/Informatica",
+      "url": "https://github.com/Barry2904/Informatica",
+      "commit_sha": "a5dc89d46d62f2aca31cadb940716d150beabaff",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "informatica_xml"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "SanoopAnanth/Informatica-Lab",
+      "url": "https://github.com/SanoopAnanth/Informatica-Lab",
+      "commit_sha": "ad5bff3ee1fb9c1c454a3dae27cfc76d172bf21a",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "informatica_xml"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "impawan/Self-Healing-informatica-mappings",
+      "url": "https://github.com/impawan/Self-Healing-informatica-mappings",
+      "commit_sha": "69902f71d318d33e381ab7df6d7c2dc28a5e6540",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "informatica_xml"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "Dina-Hosny/Retail-Store-Data-Modeling-and-Analysis-using-DataStage",
+      "url": "https://github.com/Dina-Hosny/Retail-Store-Data-Modeling-and-Analysis-using-DataStage",
+      "commit_sha": "749601d583f38c0d7cd102b2a7bb41619d3356ed",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "datastage_dsx"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "AlvaroDelgadilloM/migration-factory",
+      "url": "https://github.com/AlvaroDelgadilloM/migration-factory",
+      "commit_sha": "52821edd0706064b7c886b484a2369c41eacda27",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "datastage_dsx"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "ramyams-neurealm/ETL-CC",
+      "url": "https://github.com/ramyams-neurealm/ETL-CC",
+      "commit_sha": "8314f64af1e2e979e2dc6ca193a9d8fd3b4948b9",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "datastage_dsx"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "RuiRomano/pbip-demo",
+      "url": "https://github.com/RuiRomano/pbip-demo",
+      "commit_sha": "84351709a1d238ff0e1c4e961d584e8e5781c8fa",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "tmdl",
+        "dax",
+        "rls"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "QuangTrinh1612/erp-analytics-platform",
+      "url": "https://github.com/QuangTrinh1612/erp-analytics-platform",
+      "commit_sha": "04b8f233edbd7cac65a5f8d982d2a7be3d07e8ab",
+      "detected_spdx": null,
+      "license_file": null,
+      "target_formats": [
+        "tmdl"
+      ],
+      "rejection_reason": "Missing root LICENSE file (all rights reserved by default)."
+    },
+    {
+      "repo": "bcgov/foi-reporting",
+      "url": "https://github.com/bcgov/foi-reporting",
+      "commit_sha": "8d5b1cfdfa95af50b23c4ddf7cb3b8b6f94934d8",
+      "detected_spdx": "Apache-2.0",
+      "license_file": "LICENSE",
+      "target_formats": [
+        "ssis_dtsx"
+      ],
+      "rejection_reason": "Apache-2.0 licensed, but skipped during sanitization review because SSIS connection strings embed a non-RFC1918 government network IP address (142.34.194.68)."
     }
   ]
 }

@@ -1,0 +1,250 @@
+-- Measure: Page 0 - 001 - Cover
+-- From: The World of Peaches (_Measures table)
+
+-- ═══ DATA LAYER ═══
+VAR _LatestYear = MAX('Peach Production'[Year])
+VAR _EarliestYear = MIN('Peach Production'[Year])
+
+VAR _TotalProd = CALCULATE(
+    SUM('Peach Production'[Value]),
+    'Peach Production'[Element] = "Production",
+    'Peach Production'[Unit] = "t",
+    'Peach Production'[Year] = _LatestYear
+)
+
+VAR _TotalArea = CALCULATE(
+    SUM('Peach Production'[Value]),
+    'Peach Production'[Element] = "Area harvested",
+    'Peach Production'[Unit] = "ha",
+    'Peach Production'[Year] = _LatestYear
+)
+
+VAR _ExportVal = CALCULATE(
+    SUM('Peach Trade'[Value]),
+    'Peach Trade'[Element] = "Export value",
+    'Peach Trade'[Year] = _LatestYear
+) * 1000
+
+VAR _ImportVal = CALCULATE(
+    SUM('Peach Trade'[Value]),
+    'Peach Trade'[Element] = "Import value",
+    'Peach Trade'[Year] = _LatestYear
+) * 1000
+
+VAR _TradeBalance = _ExportVal - _ImportVal
+VAR _IsDeficit = _TradeBalance < 0
+
+-- ═══ FORMATTED VALUES ═══
+VAR _ProdFmt = FORMAT(DIVIDE(_TotalProd, 1000000), "#,##0.0") & "M"
+VAR _AreaFmt = FORMAT(DIVIDE(_TotalArea, 1000000), "#,##0.0") & "M"
+VAR _BalanceAbs = ABS(_TradeBalance)
+VAR _BalanceFmt = IF(_IsDeficit, "-", "+") & "$" & FORMAT(DIVIDE(_BalanceAbs, 1000000), "#,##0") & "M"
+VAR _BalanceLabel = IF(_IsDeficit, "Trade Deficit", "Trade Surplus")
+VAR _YearRange = FORMAT(_EarliestYear, "0") & " — " & FORMAT(_LatestYear, "0")
+
+-- ═══ ASSET URLs ═══
+
+VAR _BgVideoURL = "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/Peaches_from_orchard_to_port_delpmaspu_%20(1)%20(1)%20(1).mp4"
+
+VAR _IntroVideoURL = "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/0317%20(1)(1)%20(1).mp4"
+
+VAR _LogoURL = "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/Logo%20Assinatura%20(2).png"
+
+VAR _PBILogoURL = "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/Gemini_Generated_Image_cp8cokcp8cokcp8c-removebg-preview%20(1).png"
+
+-- ═══ DESIGN TOKENS ═══
+VAR _ColorBase = "#C96A3A"
+VAR _ColorPeach = "#E8906A"
+VAR _ColorLight = "#F2BFA0"
+VAR _ColorDark = "#3D2F28"
+VAR _ColorAmber = "#D4892A"
+VAR _FontMain = "Jost, system-ui, sans-serif"
+VAR _FontDisplay = "Cormorant Garamond, Georgia, serif"
+
+RETURN
+"<!DOCTYPE html>
+<html>
+<head>
+<meta charset='utf-8'>
+<link href='https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,700;1,400&family=Jost:wght@200;300;400;500;600;700&display=swap' rel='stylesheet'>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow:hidden;height:100vh;width:100%;background:#0A0806;font-family:" & _FontMain & "}
+
+.cover{width:100%;height:100vh;position:relative;overflow:hidden}
+
+.bg-vid{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%) scale(1.05);width:100%;height:100%;object-fit:cover;opacity:0;animation:vidIn 2s ease 0.3s forwards}
+@keyframes vidIn{to{opacity:0.4}}
+
+.cover-grad{position:absolute;inset:0;background:linear-gradient(
+    to bottom,
+    rgba(61,47,40,0.2) 0%,
+    rgba(61,47,40,0.5) 35%,
+    rgba(61,47,40,0.92) 75%,
+    rgba(10,8,6,0.98) 100%
+);z-index:2}
+
+.cover-vig{position:absolute;inset:0;z-index:3;background:radial-gradient(ellipse at center, transparent 40%, rgba(10,8,6,0.6) 100%)}
+
+.mute-btn{position:absolute;top:28px;right:32px;z-index:20;cursor:pointer;color:white;opacity:0.5;transition:opacity 0.3s}
+.mute-btn:hover{opacity:0.9}
+
+.center-content{position:absolute;top:50%;left:50%;transform:translate(-50%,-54%);text-align:center;z-index:10;width:90%;max-width:900px}
+
+.rv{opacity:0;filter:blur(12px);transform:translateY(18px);animation:rvIn 1.8s cubic-bezier(0.16,1,0.3,1) forwards}
+.rv-title{opacity:0;filter:blur(20px);transform:translateY(24px);animation:rvTitle 2.5s cubic-bezier(0.16,1,0.3,1) forwards}
+@keyframes rvIn{to{opacity:1;filter:blur(0);transform:translateY(0)}}
+@keyframes rvTitle{from{letter-spacing:0.08em}to{opacity:1;filter:blur(0);transform:translateY(0);letter-spacing:-0.02em}}
+@keyframes fadeUp{to{opacity:1;transform:translateY(0)}}
+@keyframes fadeSimple{to{opacity:1}}
+
+.tagline{font-size:12px;letter-spacing:0.5em;text-transform:uppercase;color:rgba(255,255,255,0.6);margin-bottom:20px;font-weight:400}
+
+.cover-title{font-family:" & _FontDisplay & ";font-size:72px;font-weight:700;color:#FFFFFF;line-height:1;margin-bottom:16px;text-shadow:0 8px 40px rgba(0,0,0,0.5)}
+
+.cover-sub{font-size:20px;font-weight:300;color:rgba(255,255,255,0.85);margin-bottom:8px;line-height:1.3}
+
+.cover-meta{font-size:13px;font-weight:300;color:rgba(255,255,255,0.4);letter-spacing:0.05em;margin-bottom:32px}
+.cover-meta span{color:" & _ColorLight & ";font-weight:400}
+
+.champ-badge{display:inline-flex;align-items:center;gap:12px;font-size:10px;letter-spacing:0.2em;text-transform:uppercase;background:rgba(255,255,255,0.08);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);padding:10px 26px;border-radius:8px;border:1px solid rgba(255,255,255,0.12);color:rgba(255,255,255,0.9);font-weight:600}
+.champ-badge img{height:22px;flex-shrink:0}
+
+.stats-bar{position:absolute;bottom:0;left:0;right:0;z-index:10;padding:0 48px 36px;display:flex;align-items:flex-end;justify-content:space-between}
+
+.stats-row{display:flex;gap:40px}
+.stat-item{opacity:0;transform:translateY(12px);animation:fadeUp 1s ease forwards}
+.stat-val{font-family:" & _FontDisplay & ";font-size:32px;font-weight:400;color:#FFFFFF;line-height:1}
+.stat-val.deficit{color:" & _ColorPeach & "}
+.stat-label{font-size:9px;font-weight:500;letter-spacing:2px;text-transform:uppercase;color:rgba(255,255,255,0.4);margin-top:4px}
+
+.accent-line{width:40px;height:2px;background:linear-gradient(90deg," & _ColorBase & "," & _ColorAmber & ");border-radius:999px;margin-bottom:20px;opacity:0;animation:fadeSimple 1s ease 3.2s forwards}
+
+.logo-bottom{position:absolute;bottom:32px;right:48px;z-index:10;opacity:0;animation:fadeSimple 1.5s ease 4.5s forwards}
+.logo-bottom img{height:90px;filter:brightness(0) invert(1);opacity:0.7}
+
+.intro-wrap{position:absolute;top:24px;left:32px;z-index:15;opacity:0;animation:fadeSimple 1.2s ease 4s forwards;display:flex;flex-direction:column;gap:10px;align-items:center}
+.intro-thumb{width:140px;height:82px;background:#000;border-radius:8px;border:1.5px solid rgba(255,255,255,0.25);overflow:hidden;cursor:pointer;transition:all 0.3s cubic-bezier(0.16,1,0.3,1);box-shadow:0 8px 24px rgba(0,0,0,0.5)}
+.intro-thumb:hover{transform:scale(1.05);border-color:rgba(255,255,255,0.6)}
+.intro-thumb video{width:100%;height:100%;object-fit:cover;opacity:0.5}
+.intro-btn{height:40px;display:flex;align-items:center;gap:7px;padding:0 20px;background:rgba(255,255,255,0.92);border:none;border-radius:6px;box-shadow:0 10px 30px rgba(0,0,0,0.4);font-size:10px;font-weight:700;color:" & _ColorDark & ";cursor:pointer;transition:all 0.3s;text-transform:uppercase;letter-spacing:0.12em;font-family:" & _FontMain & "}
+.intro-btn:hover{background:#fff;transform:scale(1.04)}
+.intro-btn svg{flex-shrink:0}
+
+.intro-modal{position:absolute;top:0;left:0;width:100%;height:100%;background:rgba(61,47,40,0.4);display:none;align-items:center;justify-content:center;z-index:9999;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+.modal-box{width:780px;background:#fff;border-radius:12px;box-shadow:0 40px 80px rgba(0,0,0,0.3);overflow:hidden;display:flex;flex-direction:column}
+.modal-header{padding:12px 20px;background:#fff;border-bottom:1px solid #F0EDE8;display:flex;justify-content:space-between;align-items:center}
+.modal-header span{font-size:13px;font-weight:700;color:" & _ColorDark & ";text-transform:uppercase;letter-spacing:0.05em}
+.modal-close{background:none;border:none;font-size:22px;cursor:pointer;color:#A0988E;line-height:1}
+.modal-close:hover{color:" & _ColorDark & "}
+.modal-video{background:#000;width:100%;height:440px;display:flex;align-items:center;justify-content:center}
+.modal-video video{width:100%;height:100%;object-fit:contain}
+.modal-footer{padding:10px;background:#fff;display:flex;justify-content:center}
+.modal-footer button{padding:8px 28px;background:" & _ColorDark & ";color:white;border:none;border-radius:6px;font-size:10px;font-weight:700;cursor:pointer;text-transform:uppercase;letter-spacing:0.08em;font-family:" & _FontMain & "}
+.modal-footer button:hover{background:" & _ColorBase & "}
+</style>
+</head>
+<body>
+<div class='cover'>
+
+    <video class='bg-vid' id='bgVideo' src='" & _BgVideoURL & "' autoplay muted loop playsinline preload='auto'></video>
+
+    <div class='cover-grad'></div>
+    <div class='cover-vig'></div>
+
+    <div class='mute-btn' onclick='toggleMute()'>
+        <svg id='muteIcon' width='22' height='22' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>
+            <path d='M11 5L6 9H2v6h4l5 4V5z'></path>
+            <path id='volWaves' d='M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07'></path>
+            <line id='muteLine' x1='23' y1='1' x2='1' y2='23' style='display:none;stroke:red'></line>
+        </svg>
+    </div>
+
+    <div class='intro-wrap'>
+        <div class='intro-thumb' onclick='openIntro()'>
+            <video muted loop autoplay playsinline><source src='" & _IntroVideoURL & "' type='video/mp4'></video>
+        </div>
+        <button class='intro-btn' onclick='openIntro()'>
+            <svg width='13' height='13' viewBox='0 0 24 24' fill='" & _ColorDark & "'><path d='M8 5v14l11-7z'/></svg>
+            Watch Intro
+        </button>
+    </div>
+
+    <div class='center-content'>
+        <div class='tagline rv' style='animation-delay:0.5s'>Gus Bavia Presents</div>
+        <h1 class='cover-title rv-title' style='animation-delay:1.2s'>Peach & Harvest</h1>
+        <p class='cover-sub rv' style='animation-delay:2.2s'>Global Peach Production & Trade Analysis</p>
+        <p class='cover-meta rv' style='animation-delay:2.6s'>" & _YearRange & "  ·  <span>FAOSTAT Data</span></p>
+        <div class='rv' style='animation-delay:3s'>
+            <div class='champ-badge'>
+                <img src='" & _PBILogoURL & "'>
+                Power BI World Championship 2026
+                <span style='color:" & _ColorAmber & ";font-weight:700'>(FINAL)</span>
+            </div>
+        </div>
+    </div>
+
+    <div class='stats-bar'>
+        <div>
+            <div class='accent-line'></div>
+            <div class='stats-row'>
+                <div class='stat-item' style='animation-delay:3.4s'>
+                    <div class='stat-val'>" & _ProdFmt & "</div>
+                    <div class='stat-label'>Tonnes Produced</div>
+                </div>
+                <div class='stat-item' style='animation-delay:3.7s'>
+                    <div class='stat-val'>" & _AreaFmt & "</div>
+                    <div class='stat-label'>Hectares Harvested</div>
+                </div>
+                <div class='stat-item' style='animation-delay:4s'>
+                    <div class='stat-val" & IF(_IsDeficit, " deficit", "") & "'>" & _BalanceFmt & "</div>
+                    <div class='stat-label'>" & _BalanceLabel & "</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class='logo-bottom'>
+        <img src='" & _LogoURL & "' alt='Logo'>
+    </div>
+
+    <div class='intro-modal' id='introModal'>
+        <div class='modal-box'>
+            <div class='modal-header'>
+                <span>World Championship - Intro</span>
+                <button class='modal-close' onclick='closeIntro()'>×</button>
+            </div>
+            <div class='modal-video'>
+                <video id='introVideo' controls playsinline><source src='" & _IntroVideoURL & "' type='video/mp4'></video>
+            </div>
+            <div class='modal-footer'>
+                <button onclick='closeIntro()'>Close Video</button>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<script>
+(function(){
+    function openIntro(){
+        document.getElementById('introModal').style.display='flex';
+        document.getElementById('introVideo').play();
+    }
+    function closeIntro(){
+        document.getElementById('introVideo').pause();
+        document.getElementById('introModal').style.display='none';
+    }
+    function toggleMute(){
+        var v=document.getElementById('bgVideo');
+        v.muted=!v.muted;
+        document.getElementById('volWaves').style.display=v.muted?'none':'block';
+        document.getElementById('muteLine').style.display=v.muted?'block':'none';
+    }
+    window.openIntro=openIntro;
+    window.closeIntro=closeIntro;
+    window.toggleMute=toggleMute;
+})();
+</script>
+</body>
+</html>"

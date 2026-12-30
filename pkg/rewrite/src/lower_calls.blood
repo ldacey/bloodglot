@@ -578,6 +578,8 @@ priv fn emit_coerced_builtin(
             cast_timestamp_text(mut store, item, ctx.opts, span, mut ctx.weights)?
         } else if ctx.types_temporal_text && kind == .DateDiff && (idx == 1 || idx == 2) && item_k == .String {
             cast_timestamp_text(mut store, item, ctx.opts, span, mut ctx.weights)?
+        } else if ctx.opts.target_dialect == .Postgres && kind == .DateDiff && (idx == 1 || idx == 2) && (item_k == .String || item_k == .Null) && !mapped.is_empty() && store.expr_at(mapped[0]) is .Some(.DatePartLit { part: .Year }) {
+            cast_timestamp_text(mut store, item, ctx.opts, span, mut ctx.weights)?
         } else {
             item
         }

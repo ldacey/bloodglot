@@ -1,0 +1,247 @@
+-- Measure: Page 3 - 001 - Trade Insight
+-- From: The World of Peaches (_Measures table)
+
+
+
+-- Slicer state
+VAR _HasExport = "Export" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _HasImport = "Import" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _IsImport = _HasImport && NOT _HasExport
+VAR _LatestYear = MAX('Peach Trade'[Year])
+
+-- Element based on slicer
+VAR _Element = IF(_IsImport, "Import value", "Export value")
+VAR _QtyElement = IF(_IsImport, "Import quantity", "Export quantity")
+VAR _FlowWord = IF(_IsImport, "Imports", "Exports")
+VAR _FlowLower = IF(_IsImport, "imports", "exports")
+
+-- Detect filter context
+VAR _IsSingleCountry = HASONEVALUE('Countries'[name])
+VAR _IsSingleRegion = NOT _IsSingleCountry && HASONEVALUE('Countries'[region])
+VAR _IsGlobal = NOT _IsSingleCountry && NOT _IsSingleRegion
+
+-- Selected context
+VAR _SelCountryRaw = IF(_IsSingleCountry, SELECTEDVALUE('Countries'[name]), "")
+VAR _SelCountry = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_SelCountryRaw, "Russian Federation", "Russia"), "United States of America", "USA"), "Türkiye", "Turkey"), "China, mainland", "China")
+VAR _SelRegion = IF(_IsSingleRegion, SELECTEDVALUE('Countries'[region]), IF(_IsSingleCountry, CALCULATE(SELECTEDVALUE('Countries'[region])), ""))
+
+-- ALL-based global totals (named countries only — matches Tower denominator)
+VAR _AllCountryTbl = FILTER(ALL('Countries'[name], 'Countries'[region]), NOT(ISBLANK('Countries'[name])) && NOT(ISBLANK('Countries'[region])))
+VAR _AllNamedTbl = FILTER(ALL('Countries'[name]), NOT(ISBLANK('Countries'[name])))
+VAR _AllNamedVals = ADDCOLUMNS(_AllNamedTbl, "@V", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _LatestYear) * 1000)
+VAR _GlobalVal = SUMX(FILTER(_AllNamedVals, [@V] > 0), [@V])
+
+-- By continent (global)
+VAR _RegionTbl = ADDCOLUMNS(
+    SUMMARIZE(_AllCountryTbl, 'Countries'[region]),
+    "@V", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _LatestYear) * 1000)
+VAR _TopRegion = TOPN(1, _RegionTbl, [@V], DESC)
+VAR _TopRegionName = MAXX(_TopRegion, 'Countries'[region])
+VAR _TopRegionVal = MAXX(_TopRegion, [@V])
+VAR _TopRegionShare = DIVIDE(_TopRegionVal, _GlobalVal, 0)
+
+-- Top 3 countries in context region
+VAR _ContextRegion = IF(_IsGlobal, _TopRegionName, _SelRegion)
+VAR _RegionCountries = FILTER(_AllCountryTbl, 'Countries'[region] = _ContextRegion)
+VAR _CountryVals = ADDCOLUMNS(_RegionCountries, "@V", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _LatestYear) * 1000)
+VAR _C1Row = TOPN(1, FILTER(_CountryVals, [@V] > 0), [@V], DESC)
+VAR _C1Raw = MAXX(_C1Row, 'Countries'[name])
+VAR _C1Val = MAXX(_C1Row, [@V])
+VAR _C2Row = TOPN(1, FILTER(_CountryVals, 'Countries'[name] <> _C1Raw && [@V] > 0), [@V], DESC)
+VAR _C2Raw = MAXX(_C2Row, 'Countries'[name])
+VAR _C2Val = MAXX(_C2Row, [@V])
+VAR _C3Row = TOPN(1, FILTER(_CountryVals, 'Countries'[name] <> _C1Raw && 'Countries'[name] <> _C2Raw && [@V] > 0), [@V], DESC)
+VAR _C3Raw = MAXX(_C3Row, 'Countries'[name])
+
+-- Clean names
+VAR _C1 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_C1Raw, "Russian Federation", "Russia"), "United States of America", "USA"), "Türkiye", "Turkey"), "China, mainland", "China")
+VAR _C2 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_C2Raw, "Russian Federation", "Russia"), "United States of America", "USA"), "Türkiye", "Turkey"), "China, mainland", "China")
+VAR _C3 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_C3Raw, "Russian Federation", "Russia"), "United States of America", "USA"), "Türkiye", "Turkey"), "China, mainland", "China")
+
+-- Top country quantity (tonnes)
+VAR _C1Qty = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _QtyElement, 'Peach Trade'[Unit] = "t", 'Peach Trade'[Year] = _LatestYear, 'Countries'[name] = _C1Raw, ALL('Countries'))
+VAR _FmtC1Qty = IF(_C1Qty >= 1E6, FORMAT(_C1Qty/1E6, "0.#") & "M", FORMAT(_C1Qty/1E3, "0.#") & "K")
+
+-- Format values
+VAR _FmtRegionVal = IF(_TopRegionVal >= 1E9, "$" & FORMAT(_TopRegionVal/1E9, "0.##") & "B", "$" & FORMAT(_TopRegionVal/1E6, "0.#") & "M")
+VAR _FmtC1Val = IF(_C1Val >= 1E9, "$" & FORMAT(_C1Val/1E9, "0.##") & "B", "$" & FORMAT(_C1Val/1E6, "0.#") & "M")
+VAR _FmtC2Val = IF(_C2Val >= 1E9, "$" & FORMAT(_C2Val/1E9, "0.##") & "B", "$" & FORMAT(_C2Val/1E6, "0.#") & "M")
+
+-- === SINGLE COUNTRY MODE ===
+VAR _SelVal = IF(_IsSingleCountry, CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _LatestYear) * 1000, 0)
+VAR _SelShare = DIVIDE(_SelVal, _GlobalVal, 0)
+VAR _SelQty = IF(_IsSingleCountry, CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _QtyElement, 'Peach Trade'[Unit] = "t", 'Peach Trade'[Year] = _LatestYear), 0)
+VAR _FmtSelVal = IF(_SelVal >= 1E9, "$" & FORMAT(_SelVal/1E9, "0.##") & "B", IF(_SelVal >= 1E6, "$" & FORMAT(_SelVal/1E6, "0.#") & "M", IF(_SelVal >= 1E3, "$" & FORMAT(_SelVal/1E3, "0.#") & "K", "$" & FORMAT(_SelVal, "0"))))
+VAR _FmtSelQty = IF(_SelQty >= 1E6, FORMAT(_SelQty/1E6, "0.#") & "M", FORMAT(_SelQty/1E3, "0.#") & "K")
+-- Rank
+VAR _AllRanked = FILTER(_AllNamedVals, [@V] > 0)
+VAR _SelRank = IF(_IsSingleCountry && _SelVal > 0, COUNTROWS(FILTER(_AllRanked, [@V] > _SelVal)) + 1, BLANK())
+VAR _TotalRanked = COUNTROWS(_AllRanked)
+-- Previous year delta
+VAR _SelPrev = IF(_IsSingleCountry, CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _LatestYear - 1, ALL('Year')) * 1000, 0)
+VAR _SelDelta = DIVIDE(_SelVal - _SelPrev, _SelPrev, 0)
+
+-- === CONTINENT MODE ===
+VAR _RegVal = IF(_IsSingleRegion, CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _LatestYear) * 1000, 0)
+VAR _RegShare = DIVIDE(_RegVal, _GlobalVal, 0)
+VAR _FmtRegVal = IF(_RegVal >= 1E9, "$" & FORMAT(_RegVal/1E9, "0.##") & "B", "$" & FORMAT(_RegVal/1E6, "0.#") & "M")
+VAR _RegCountryCount = IF(_IsSingleRegion, COUNTROWS(FILTER(_CountryVals, [@V] > 0)), 0)
+
+-- === GROWTH TAG (start of data to latest year, ignores year slicer) ===
+VAR _MinYear = CALCULATE(MIN('Peach Trade'[Year]), ALL('Peach Trade'))
+VAR _GrowthStartVal = IF(_IsSingleCountry,
+    CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _MinYear, ALL('Year')) * 1000,
+    IF(_IsSingleRegion,
+        CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _MinYear, ALL('Year')) * 1000,
+        SUMX(
+            ADDCOLUMNS(_AllNamedTbl, "@V0", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _MinYear, ALL('Year')) * 1000),
+            [@V0]
+        )
+    )
+)
+VAR _GrowthEndVal = IF(_IsSingleCountry,
+    _SelVal,
+    IF(_IsSingleRegion, _RegVal, _GlobalVal)
+)
+VAR _GrowthPct = DIVIDE(_GrowthEndVal - _GrowthStartVal, ABS(_GrowthStartVal), 0)
+VAR _GrowthUp = _GrowthPct >= 0
+VAR _GrowthYears = _LatestYear - _MinYear
+VAR _FmtGrowth = IF(_GrowthUp, "+", "") & FORMAT(_GrowthPct * 100, "0.#") & "%"
+VAR _GrowthArrow = IF(_GrowthUp, "18 15 12 9 6 15", "6 9 12 15 18 9")
+VAR _GrowthArrowColor = IF(_GrowthUp, "#4A7A3B", "#C62828")
+
+-- === DYNAMIC CONTENT ===
+VAR _Badge = "KEY INSIGHT"
+
+-- Title
+VAR _Title = IF(_IsSingleCountry,
+    _SelCountry & "<br>" & _FlowWord,
+    IF(_IsSingleRegion,
+        _SelRegion & "<br>" & _FlowWord,
+        _TopRegionName & "<br>" & _FlowWord
+    )
+)
+
+-- Subtitle
+VAR _Sub = IF(_IsSingleCountry,
+    "#" & FORMAT(_SelRank, "0") & " globally · " & FORMAT(_SelShare * 100, "0.#") & "% of world " & _FlowLower,
+    IF(_IsSingleRegion,
+        FORMAT(_RegShare * 100, "0.#") & "% of global peach " & _FlowLower & " · " & FORMAT(_RegCountryCount, "0") & " active countries",
+        FORMAT(_TopRegionShare * 100, "0.#") & "% of global peach " & _FlowLower
+    )
+)
+
+-- Value
+VAR _Value = IF(_IsSingleCountry,
+    _FmtSelVal,
+    IF(_IsSingleRegion, _FmtRegVal, _FmtRegionVal)
+)
+
+-- Description
+VAR _Desc = IF(_IsSingleCountry,
+    _SelCountry & " " & _FlowLower & " " & _FmtSelVal & " in peaches (" & _FmtSelQty & " tonnes) · ranked #" & FORMAT(_SelRank, "0") & " of " & FORMAT(_TotalRanked, "0") & " " & _FlowLower & "rs worldwide · " & IF(_SelDelta >= 0, "up", "down") & " " & FORMAT(ABS(_SelDelta) * 100, "0.#") & "% year-over-year.",
+    IF(_IsSingleRegion,
+        _SelRegion & " accounts for " & FORMAT(_RegShare * 100, "0.#") & "% of global " & _FlowLower & " (" & _FmtRegVal & ") · led by " & _C1 & ", " & _C2 & " and " & _C3 & ". " & _C1 & " alone represents " & _FmtC1Val & " (" & _FmtC1Qty & " tonnes).",
+        IF(_IsImport,
+            _TopRegionName & " dominates peach imports · led by " & _C1 & ", " & _C2 & " and " & _C3 & ". " & _C1 & " alone accounts for " & _FmtC1Val & " (" & _FmtC1Qty & " tonnes).",
+            _TopRegionName & " leads global peach exports · driven by " & _C1 & ", " & _C2 & " and " & _C3 & ". " & _C1 & " alone ships " & _FmtC1Val & " (" & _FmtC1Qty & " tonnes) worldwide."
+        )
+    )
+)
+
+-- Growth tag HTML
+VAR _GrowthTag =
+    "<div style='display:inline-flex;align-items:center;gap:6px;background:rgba(0,0,0,0.35);padding:4px 12px;border-radius:999px;margin-top:8px;'>" &
+        "<svg width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='" & _GrowthArrowColor & "' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='" & _GrowthArrow & "'/></svg>" &
+        "<span style='font-size:11px;font-weight:600;color:rgba(255,255,255,0.9);'>" & _FmtGrowth & "</span>" &
+        "<span style='font-size:9px;font-weight:400;color:rgba(255,255,255,0.45);letter-spacing:0.5px;'>" & FORMAT(_GrowthYears, "0") & "-year growth</span>" &
+    "</div>"
+
+-- Tooltip insight
+VAR _InsightTitle = IF(_IsSingleCountry,
+    _SelCountry & " Trade Profile",
+    IF(_IsSingleRegion,
+        _SelRegion & " Trade Profile",
+        IF(_IsImport, "The Demand Engine", "The Export Powerhouse")
+    )
+)
+
+VAR _InsightText = IF(_IsSingleCountry,
+    _FlowWord & " measure " & IF(_IsImport, "spending on peaches bought from abroad", "revenue from peaches sold abroad") & ", in US dollars. " & _SelCountry & " " & _FlowLower & " " & _FmtSelVal & " · ranking #" & FORMAT(_SelRank, "0") & " of " & FORMAT(_TotalRanked, "0") & " globally. " & IF(_SelDelta >= 0, "Up", "Down") & " " & FORMAT(ABS(_SelDelta) * 100, "0.#") & "% from " & FORMAT(_LatestYear - 1, "0") & ".",
+    IF(_IsSingleRegion,
+        _FlowWord & " measure " & IF(_IsImport, "spending on peaches bought from abroad", "revenue from peaches sold abroad") & ", in US dollars. " & _SelRegion & " controls " & FORMAT(_RegShare * 100, "0.#") & "% of global " & _FlowLower & " (" & _FmtRegVal & ") · led by " & _C1 & " at " & _FmtC1Val & " and " & _C2 & " at " & _FmtC2Val & ".",
+        _FlowWord & " measure " & IF(_IsImport, "spending on peaches bought from abroad", "revenue from peaches sold abroad") & ", in US dollars. " & _TopRegionName & " controls " & FORMAT(_TopRegionShare * 100, "0.#") & "% of global " & _FlowLower & " (" & _FmtRegionVal & ") · led by " & _C1 & " at " & _FmtC1Val & " and " & _C2 & " at " & _FmtC2Val & "."
+    )
+)
+
+-- Video asset
+VAR _BgVideo = IF(_IsImport, "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/Cargo_ship_arriving_at_port_delpmaspu_%20(1).mp4", "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/Flow_delpmaspu_%20(1).mp4")
+
+-- Color palette
+VAR _ColorBase = IF(_IsImport, "#3D2A10", "#4A2010")
+VAR _ColorAccent = IF(_IsImport, "#D4A86A", "#E8906A")
+VAR _ColorAccentDim = IF(_IsImport, "#AB8040", "#C96A3A")
+VAR _ColorLight = "#FAF6F0"
+VAR _ColorDesc = IF(_IsImport, "#D4C5A0", "#D4C5B0")
+
+-- Gradient overlays
+VAR _GradBase = IF(_IsImport, "rgba(61,42,16,", "rgba(74,32,16,")
+VAR _GradHover1 = IF(_IsImport, "#3D2A10", "#4A2010")
+VAR _GradHover2 = IF(_IsImport, "#5A3D18", "#6B3520")
+VAR _AccentRgb = IF(_IsImport, "212,168,106", "201,106,58")
+
+-- SVG icons
+VAR _IconBadge = "<svg width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='" & _ColorAccent & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5'/><path d='M9 18h6'/><path d='M10 22h4'/></svg>"
+VAR _IconInsight = "<svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='rgba(255,255,255,0.9)' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><path d='M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20'/><path d='M2 12h20'/></svg>"
+
+RETURN
+"<div style='font-family:Jost,system-ui,sans-serif;border-radius:16px;position:relative;overflow:hidden;height:100vh;width:100%;cursor:pointer;'>" &
+
+    "<style>" &
+        "html,body{overflow:hidden!important;margin:0;padding:0;height:100vh;width:100%;background:transparent!important}" &
+        "@keyframes vidFade{0%{opacity:0}100%{opacity:0.45}}" &
+        ".bg-vid{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;opacity:0;animation:vidFade 1.2s ease 0.3s forwards}" &
+        ".sp-wrap{position:relative;width:100%;height:100%;overflow:hidden;transition:box-shadow 0.3s ease}" &
+        ".sp-wrap:hover{box-shadow:0 0 0 1px rgba(201,106,58,0.15)}" &
+        ".sp-over{" &
+            "position:absolute;top:0;left:0;width:100%;height:100%;" &
+            "background:linear-gradient(135deg," & _GradHover1 & "," & _GradHover2 & ");" &
+            "color:white;padding:24px;" &
+            "opacity:0;transition:opacity 0.35s ease;" &
+            "display:flex;flex-direction:column;justify-content:center;box-sizing:border-box;" &
+            "pointer-events:none;" &
+        "}" &
+        ".sp-wrap:hover .sp-over{opacity:1;pointer-events:auto}" &
+    "</style>" &
+
+    "<div class='sp-wrap'>" &
+
+        "<div style='position:relative;height:100%;'>" &
+            "<div style='position:absolute;top:0;left:0;width:100%;height:100%;background:" & _ColorBase & ";'></div>" &
+            "<video class='bg-vid' src='" & _BgVideo & "#t=2' autoplay muted loop playsinline preload='auto'></video>" &
+            "<div style='position:absolute;top:0;left:0;width:100%;height:100%;background:linear-gradient(135deg," & _GradBase & "0.05) 0%," & _GradBase & "0.55) 60%);'></div>" &
+
+            "<div style='position:relative;padding:24px;display:flex;flex-direction:column;justify-content:center;height:100%;box-sizing:border-box;gap:12px;'>" &
+                "<div style='display:inline-flex;align-items:center;gap:6px;background:rgba(" & _AccentRgb & ",0.25);padding:4px 10px;border-radius:999px;width:fit-content;'>" &
+                    _IconBadge &
+                    "<span style='font-size:10px;font-weight:500;letter-spacing:2px;color:" & _ColorAccent & ";'>" & _Badge & "</span>" &
+                "</div>" &
+                "<div style='font-size:28px;font-weight:700;color:" & _ColorLight & ";line-height:1.1;font-family:Cormorant Garamond,Georgia,serif;'>" & _Title & "</div>" &
+                "<div style='font-size:12px;font-weight:400;color:rgba(255,255,255,0.88);'>" & _Sub & "</div>" &
+                "<div style='font-size:36px;font-weight:700;color:" & _ColorAccent & ";line-height:1;letter-spacing:-1px;font-family:Cormorant Garamond,Georgia,serif;'>" & _Value & "</div>" &
+                "<div style='font-size:11px;font-weight:300;color:" & _ColorDesc & ";line-height:1.5;'>" & _Desc & "</div>" &
+                _GrowthTag &
+            "</div>" &
+        "</div>" &
+
+        "<div class='sp-over'>" &
+            "<div style='display:inline-flex;align-items:center;gap:6px;background:rgba(" & _AccentRgb & ",0.2);padding:4px 10px;border-radius:999px;margin-bottom:12px;width:fit-content;'>" &
+                _IconInsight &
+                "<span style='font-size:10px;font-weight:500;letter-spacing:2px;color:" & _ColorAccent & ";'>" & _InsightTitle & "</span>" &
+            "</div>" &
+            "<div style='font-size:13px;font-weight:300;line-height:1.7;color:rgba(255,255,255,0.92);'>" & _InsightText & "</div>" &
+            "<div style='margin-top:16px;height:2px;width:60px;border-radius:999px;background:linear-gradient(90deg," & _ColorAccent & "," & _ColorAccentDim & ",transparent);'></div>" &
+        "</div>" &
+
+    "</div>" &
+"</div>"

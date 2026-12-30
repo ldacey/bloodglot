@@ -1,0 +1,195 @@
+-- BankInsight Power BI measures.
+-- Suggested home table: _Measures
+
+Total Customers =
+DISTINCTCOUNT ( DimCustomer[CUSTOMER_ID] )
+
+Active Customers =
+CALCULATE (
+    DISTINCTCOUNT ( DimCustomer[CUSTOMER_ID] ),
+    DimCustomer[CURRENT_FLAG] = TRUE ()
+)
+
+Total Accounts =
+DISTINCTCOUNT ( DimAccount[ACCOUNT_NO] )
+
+Active Accounts =
+CALCULATE (
+    DISTINCTCOUNT ( DimAccount[ACCOUNT_NO] ),
+    DimAccount[CURRENT_FLAG] = TRUE (),
+    DimAccount[ACCOUNT_STATUS] IN { "ACTIVE", "OPEN" }
+)
+
+Dormant Accounts =
+CALCULATE (
+    DISTINCTCOUNT ( DimAccount[ACCOUNT_NO] ),
+    DimAccount[DORMANCY_FLAG] = "Y"
+        || DimAccount[ACCOUNT_STATUS] = "DORMANT"
+)
+
+Transaction Count =
+COUNTROWS ( FactAccountTransaction )
+
+Transaction Amount =
+SUM ( FactAccountTransaction[TXN_AMOUNT] )
+
+Signed Transaction Amount =
+SUM ( FactAccountTransaction[SIGNED_TXN_AMOUNT] )
+
+Transaction Fee =
+SUM ( FactAccountTransaction[TXN_FEE] )
+
+Ledger Balance =
+SUM ( FactAccountTransaction[LEDGER_BALANCE] )
+
+Available Balance =
+SUM ( FactAccountTransaction[AVAILABLE_BALANCE] )
+
+Debit Amount =
+CALCULATE ( [Transaction Amount], FactAccountTransaction[DR_CR_FLAG] = "D" )
+
+Credit Amount =
+CALCULATE ( [Transaction Amount], FactAccountTransaction[DR_CR_FLAG] = "C" )
+
+Payment Count =
+COUNTROWS ( FactPaymentTransaction )
+
+Successful Payments =
+CALCULATE (
+    [Payment Count],
+    FactPaymentTransaction[PAYMENT_STATUS] = "SUCCESS"
+)
+
+Failed Payments =
+[Payment Count] - [Successful Payments]
+
+Payment Success Rate =
+DIVIDE ( [Successful Payments], [Payment Count] )
+
+Payment Amount =
+SUM ( FactPaymentTransaction[PAYMENT_AMOUNT] )
+
+Payment Fee Amount =
+SUM ( FactPaymentTransaction[FEE_AMOUNT] )
+
+Inbound Payment Amount =
+CALCULATE (
+    [Payment Amount],
+    FactPaymentTransaction[PAYMENT_DIRECTION] = "IN"
+)
+
+Outbound Payment Amount =
+CALCULATE (
+    [Payment Amount],
+    FactPaymentTransaction[PAYMENT_DIRECTION] = "OUT"
+)
+
+Domestic Payment Count =
+CALCULATE (
+    [Payment Count],
+    FactPaymentTransaction[DOMESTIC_FLAG] = TRUE ()
+)
+
+FX Transaction Count =
+COUNTROWS ( FactFXTransaction )
+
+FX Amount =
+SUM ( FactFXTransaction[FX_AMOUNT] )
+
+FX USD Equivalent Amount =
+SUM ( FactFXTransaction[USD_EQUIVALENT_AMOUNT] )
+
+FX Margin Amount =
+SUM ( FactFXTransaction[MARGIN_AMOUNT] )
+
+FX Revaluation Amount =
+SUM ( FactFXTransaction[REVALUATION_AMOUNT] )
+
+Buy Order Count =
+CALCULATE (
+    [FX Transaction Count],
+    FactFXTransaction[DEAL_TYPE] = "BUY"
+)
+
+Sell Order Count =
+CALCULATE (
+    [FX Transaction Count],
+    FactFXTransaction[DEAL_TYPE] = "SELL"
+)
+
+Buy Sell Ratio =
+DIVIDE ( [Buy Order Count], [Sell Order Count] )
+
+KYC Compliant Customers =
+CALCULATE (
+    [Active Customers],
+    DimCustomer[KYC_STATUS] IN { "VERIFIED", "COMPLIANT" }
+)
+
+KYC Compliance Rate =
+DIVIDE ( [KYC Compliant Customers], [Active Customers] )
+
+High Risk Customers =
+CALCULATE (
+    [Active Customers],
+    DimCustomer[RISK_RATING] = "HIGH"
+)
+
+Average Accounts Per Customer =
+DIVIDE ( [Total Accounts], [Active Customers] )
+
+New Customers 30D =
+CALCULATE (
+    [Active Customers],
+    DimCustomer[EFFECTIVE_FROM] >= TODAY () - 30
+)
+
+Invalid Records =
+SUMX (
+    DataQualityBatch,
+    ABS ( COALESCE ( DataQualityBatch[DIFFERENCE_COUNT], 0 ) )
+)
+
+Recon Fail Checks =
+CALCULATE (
+    COUNTROWS ( DataQualityBatch ),
+    DataQualityBatch[RECON_STATUS] = "FAIL"
+)
+
+Latest Batch Id =
+MAX ( DataQualityBatch[BATCH_ID] )
+
+Pipeline Status =
+VAR FailChecks = [Recon Fail Checks]
+RETURN
+    IF ( FailChecks > 0, "Attention", "Healthy" )
+
+MoM Payment Amount Growth =
+VAR CurrentAmount = [Payment Amount]
+VAR PrevAmount =
+    CALCULATE (
+        [Payment Amount],
+        DATEADD ( DimDate[CALENDAR_DATE], -1, MONTH )
+    )
+RETURN
+    DIVIDE ( CurrentAmount - PrevAmount, PrevAmount )
+
+MoM Transaction Amount Growth =
+VAR CurrentAmount = [Transaction Amount]
+VAR PrevAmount =
+    CALCULATE (
+        [Transaction Amount],
+        DATEADD ( DimDate[CALENDAR_DATE], -1, MONTH )
+    )
+RETURN
+    DIVIDE ( CurrentAmount - PrevAmount, PrevAmount )
+
+MoM FX USD Growth =
+VAR CurrentAmount = [FX USD Equivalent Amount]
+VAR PrevAmount =
+    CALCULATE (
+        [FX USD Equivalent Amount],
+        DATEADD ( DimDate[CALENDAR_DATE], -1, MONTH )
+    )
+RETURN
+    DIVIDE ( CurrentAmount - PrevAmount, PrevAmount )

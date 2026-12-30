@@ -1,0 +1,12 @@
+-- Measure: Page 2 - 000 - KPI Row Alt Text
+-- From: The World of Peaches (_Measures table)
+
+
+VAR _Y = MAX('Peach Production'[Year])
+VAR _Prod = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_Y)
+VAR _Area = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Area harvested", 'Peach Production'[Unit]="ha", 'Peach Production'[Year]=_Y)
+VAR _Yield = DIVIDE(_Prod, _Area, 0)
+VAR _TopTbl = TOPN(1, ADDCOLUMNS(CALCULATETABLE(VALUES('Peach Production'[Area]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_Y), "@V", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_Y)), [@V], DESC)
+VAR _TopName = MAXX(_TopTbl, 'Peach Production'[Area])
+RETURN
+"KPI row: #1 " & _TopName & ", Total " & FORMAT(_Prod/1E6,"0.0") & "M t, Area " & FORMAT(_Area/1E6,"0.0") & "M ha, Yield " & FORMAT(_Yield,"0.0") & " t/ha. Year " & FORMAT(_Y,"0") & "."

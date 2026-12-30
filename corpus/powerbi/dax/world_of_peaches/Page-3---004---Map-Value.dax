@@ -1,0 +1,36 @@
+-- Measure: Page 3 - 004 - Map Value
+-- From: The World of Peaches (_Measures table)
+
+
+VAR _HasExport = "Export" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _HasImport = "Import" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _LatestYear = MAX('Peach Trade'[Year])
+VAR _Element = IF(_HasImport && NOT _HasExport, "Import value", "Export value")
+
+VAR _CountryName = SELECTEDVALUE('Countries'[name])
+
+VAR _RawVal = CALCULATE(
+    SUM('Peach Trade'[Value]),
+    'Peach Trade'[Element] = _Element,
+    'Peach Trade'[Year] = _LatestYear
+)
+
+-- Build ranking from all countries (uses relationship context)
+VAR _AllVals =
+    ADDCOLUMNS(
+        FILTER(ALL('Countries'[name]), NOT(ISBLANK('Countries'[name]))),
+        "@Val", CALCULATE(
+            SUM('Peach Trade'[Value]),
+            'Peach Trade'[Element] = _Element,
+            'Peach Trade'[Year] = _LatestYear
+        )
+    )
+VAR _Top5 = TOPN(5, FILTER(_AllVals, [@Val] > 0), [@Val], DESC)
+VAR _Cutoff = MINX(_Top5, [@Val])
+
+RETURN
+IF(
+    ISBLANK(_CountryName) || ISBLANK(_RawVal) || _RawVal < _Cutoff,
+    BLANK(),
+    _RawVal * 1000
+)

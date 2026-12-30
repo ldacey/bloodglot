@@ -1,0 +1,144 @@
+-- Measure: Page 1 - 001 - KPI Row
+-- From: The World of Peaches (_Measures table)
+
+
+VAR _SelMetric = SELECTEDVALUE('Page 1 - Metrics Slicer'[Metric], "Production")
+VAR _IsProd = _SelMetric = "Production"
+VAR _IsExp = _SelMetric = "Export Value"
+VAR _IsImp = _SelMetric = "Import Value"
+VAR _IsBal = _SelMetric = "Trade Balance"
+
+VAR _ProdYear = MAX('Peach Production'[Year])
+VAR _TradeYear = MAX('Peach Trade'[Year])
+VAR _PrevPY = _ProdYear - 1
+VAR _PrevTY = _TradeYear - 1
+VAR _Prod = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_ProdYear)
+VAR _ProdPrev = CALCULATE(SUM('Peach Production'[Value]), ALL('Year'), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_PrevPY)
+VAR _ProdD = DIVIDE(_Prod-_ProdPrev, _ProdPrev, 0)
+VAR _ProdFmt = FORMAT(_Prod/1E6,"0.0")&"M"
+VAR _ProdCnt = CALCULATE(DISTINCTCOUNT('Peach Production'[Area]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_ProdYear, 'Peach Production'[Value]>0)
+VAR _AllC = FILTER(VALUES('Countries'[Country]), NOT(ISBLANK('Countries'[Country]))&&'Countries'[Country]<>"(Unmatched)")
+VAR _TProd = ADDCOLUMNS(_AllC,"@V",CALCULATE(SUM('Peach Production'[Value]),'Peach Production'[Element]="Production",'Peach Production'[Unit]="t",'Peach Production'[Year]=_ProdYear))
+VAR _TopC = MAXX(TOPN(1,_TProd,[@V],DESC),'Countries'[Country])
+VAR _TopV = MAXX(TOPN(1,_TProd,[@V],DESC),[@V])
+VAR _TopSh = FORMAT(DIVIDE(_TopV,_Prod,0)*100,"0")&"%"
+VAR _TopVF = FORMAT(_TopV/1E6,"0.#")&"M"
+VAR _Exp = CALCULATE(SUM('Peach Trade'[Value]),'Peach Trade'[Element]="Export value",'Peach Trade'[Unit]="1000 USD",'Peach Trade'[Year]=_TradeYear)
+VAR _ExpP = CALCULATE(SUM('Peach Trade'[Value]),ALL('Year'),'Peach Trade'[Element]="Export value",'Peach Trade'[Unit]="1000 USD",'Peach Trade'[Year]=_PrevTY)
+VAR _ExpD = DIVIDE(_Exp-_ExpP,_ExpP,0)
+VAR _ExpFmt = "$"&FORMAT(_Exp/1E6,"0.0")&"B"
+VAR _TExp = ADDCOLUMNS(CALCULATETABLE(VALUES('Peach Trade'[Area]),'Peach Trade'[Element]="Export value",'Peach Trade'[Unit]="1000 USD",'Peach Trade'[Year]=_TradeYear),"@V",CALCULATE(SUM('Peach Trade'[Value]),'Peach Trade'[Element]="Export value",'Peach Trade'[Unit]="1000 USD",'Peach Trade'[Year]=_TradeYear))
+VAR _TE1R = MAXX(TOPN(1,_TExp,[@V],DESC),'Peach Trade'[Area])
+VAR _TE1V = MAXX(TOPN(1,_TExp,[@V],DESC),[@V])
+VAR _TE1N = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_TE1R,"United States of America","USA"),"Russian Federation","Russia"),"Iran (Islamic Republic of)","Iran")
+VAR _TE1F = "$"&FORMAT(_TE1V/1E6,"0.0")&"B"
+VAR _TE1S = FORMAT(DIVIDE(_TE1V,_Exp,0),"0.0%")
+VAR _TE1Fl = CALCULATE(MAX('Countries'[Flag URL]),'Countries'[name]=_TE1R)
+VAR _Imp = CALCULATE(SUM('Peach Trade'[Value]),'Peach Trade'[Element]="Import value",'Peach Trade'[Unit]="1000 USD",'Peach Trade'[Year]=_TradeYear)
+VAR _ImpP = CALCULATE(SUM('Peach Trade'[Value]),ALL('Year'),'Peach Trade'[Element]="Import value",'Peach Trade'[Unit]="1000 USD",'Peach Trade'[Year]=_PrevTY)
+VAR _ImpD = DIVIDE(_Imp-_ImpP,_ImpP,0)
+VAR _ImpFmt = "$"&FORMAT(_Imp/1E6,"0.0")&"B"
+VAR _TImp = ADDCOLUMNS(CALCULATETABLE(VALUES('Peach Trade'[Area]),'Peach Trade'[Element]="Import value",'Peach Trade'[Unit]="1000 USD",'Peach Trade'[Year]=_TradeYear),"@V",CALCULATE(SUM('Peach Trade'[Value]),'Peach Trade'[Element]="Import value",'Peach Trade'[Unit]="1000 USD",'Peach Trade'[Year]=_TradeYear))
+VAR _TI1R = MAXX(TOPN(1,_TImp,[@V],DESC),'Peach Trade'[Area])
+VAR _TI1V = MAXX(TOPN(1,_TImp,[@V],DESC),[@V])
+VAR _TI1N = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_TI1R,"United States of America","USA"),"Russian Federation","Russia"),"Iran (Islamic Republic of)","Iran")
+VAR _TI1F = "$"&FORMAT(_TI1V/1E3,"#,##0")&"M"
+VAR _TI1S = FORMAT(DIVIDE(_TI1V,_Imp,0),"0.0%")
+VAR _TI1Fl = CALCULATE(MAX('Countries'[Flag URL]),'Countries'[name]=_TI1R)
+VAR _Bal = _Exp-_Imp  VAR _BalP = _ExpP-_ImpP  VAR _BalD = DIVIDE(_Bal-_BalP,ABS(_BalP),0)  VAR _IsDef = _Bal<0
+VAR _BalFmt = IF(_IsDef,"-$","$")&FORMAT(ABS(_Bal)/1E6,"0.0")&"B"
+VAR _EQ = CALCULATE(SUM('Peach Trade'[Value]),'Peach Trade'[Element]="Export quantity",'Peach Trade'[Unit]="t",'Peach Trade'[Year]=_TradeYear)
+VAR _IQ = CALCULATE(SUM('Peach Trade'[Value]),'Peach Trade'[Element]="Import quantity",'Peach Trade'[Unit]="t",'Peach Trade'[Year]=_TradeYear)
+VAR _Vol = FORMAT((_EQ+_IQ)/1E6,"0.0")&"M tons"  VAR _Rat = FORMAT(DIVIDE(_EQ,_Prod,0),"0%")
+VAR _Ink = "#3D2F28" VAR _Sub = "#6B5D52" VAR _Acc = "#C96A3A" VAR _Grn = "#4A7A3B" VAR _Red = "#C44B3F"
+VAR _Div = "#F0EBE4" VAR _ImpAcc = "#D4A86A" VAR _Warm = "#F5EFE6" VAR _Border = "#D5CEC7"
+VAR _BgI = "https://pub-ae61e2e039ab4ff99bddfbd577e1ad75.r2.dev/close-up-of-ripe-peaches-on-a-tree-branc_TqyISVvbQkSYbseBcKPnfA_cD6bVUYUTmijZvXS7YTVCg%20(1).png"
+VAR _PDF = IF(_ProdD>=0,"+","")&FORMAT(_ProdD*100,"0.#")&"%"
+VAR _EDF = IF(_ExpD>=0,"+","")&FORMAT(_ExpD,"0.0%")  VAR _IDF = IF(_ImpD>=0,"+","")&FORMAT(_ImpD,"0.0%")  VAR _BDF = IF(_BalD>=0,"+","")&FORMAT(_BalD,"0.0%")
+VAR _EDC = IF(_ExpD>=0,_Grn,_Red)  VAR _IDC = IF(_ImpD>=0,_Grn,_Red)  VAR _BDC = IF(_BalD>=0,_Grn,_Red)  VAR _ValC = IF(_IsDef,_Red,_Grn)
+VAR _tU = "22 7 13.5 15.5 8.5 10.5 2 17" VAR _tUp = "16 7 22 7 22 13"  VAR _tD = "22 17 13.5 8.5 8.5 13.5 2 7" VAR _tDp = "16 17 22 17 22 11"
+VAR _mkI = "<svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='"  VAR _mkE = "' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'>"
+VAR _EDI = _mkI&_EDC&_mkE&"<polyline points='"&IF(_ExpD>=0,_tU,_tD)&"'/><polyline points='"&IF(_ExpD>=0,_tUp,_tDp)&"'/></svg>"
+VAR _IDI = _mkI&_IDC&_mkE&"<polyline points='"&IF(_ImpD>=0,_tU,_tD)&"'/><polyline points='"&IF(_ImpD>=0,_tUp,_tDp)&"'/></svg>"
+VAR _BDI = _mkI&_BDC&_mkE&"<polyline points='"&IF(_BalD>=0,_tU,_tD)&"'/><polyline points='"&IF(_BalD>=0,_tUp,_tDp)&"'/></svg>"
+VAR _EIco = "<svg width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='"&_Acc&"' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 19V5'/><polyline points='5 12 12 5 19 12'/></svg>"
+VAR _IIco = "<svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='"&_ImpAcc&"' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 5v14'/><polyline points='19 12 12 19 5 12'/></svg>"
+VAR _BIco = "<svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='"&_Sub&"' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><line x1='12' y1='3' x2='12' y2='21'/><polyline points='8 8 4 12 8 16'/><polyline points='16 8 20 12 16 16'/></svg>"
+VAR _UpW = "<svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='rgba(255,255,255,0.7)' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='22 7 13.5 15.5 8.5 10.5 2 17'/><polyline points='16 7 22 7 22 13'/></svg>"
+VAR _Globe = "<svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='rgba(255,255,255,0.6)' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><line x1='2' y1='12' x2='22' y2='12'/><path d='M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'/></svg>"
+VAR _EFl = IF(NOT(ISBLANK(_TE1Fl)),"<img src='"&_TE1Fl&"' style='width:16px;height:11px;border-radius:2px;object-fit:cover;vertical-align:middle'/>","")
+VAR _IFl = IF(NOT(ISBLANK(_TI1Fl)),"<img src='"&_TI1Fl&"' style='width:16px;height:11px;border-radius:2px;object-fit:cover;vertical-align:middle'/>","")
+
+// Active card style: beige bg + subtle warm border
+VAR _CardAct = "background:" & _Warm & ";border:1px solid " & _Border
+VAR _CardDef = "background:#fff"
+
+RETURN
+"<!DOCTYPE html><html><head><meta charset='utf-8'>
+<link href='https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@700&family=Jost:wght@300;400;500;600&display=swap' rel='stylesheet'>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow:hidden!important;height:100vh;width:100%;background:transparent!important;font-family:'Jost',system-ui,sans-serif}
+.row{display:flex;gap:16px;height:100vh;width:100%;background:transparent}
+.hero{flex:2.2;position:relative;border-radius:12px;overflow:hidden;cursor:pointer;background:#2C1F17}
+.hero-bg{position:absolute;top:0;left:0;width:120%;height:100%;object-fit:cover;object-position:80% center;opacity:1}
+.hero-ov2{position:absolute;inset:0;background:linear-gradient(90deg,rgba(44,31,23,0.55) 0%,rgba(44,31,23,0.30) 40%,rgba(44,31,23,0.08) 100%)}
+.hero-c{position:relative;padding:24px;display:flex;flex-direction:column;height:100%;gap:8px}
+.card{flex:1;border-radius:12px;display:flex;flex-direction:column;overflow:hidden;cursor:pointer;position:relative}
+.card:hover .ov{opacity:1;pointer-events:auto}
+.hero:hover .hov{opacity:1;pointer-events:auto}
+.kpi{padding:24px;display:flex;flex-direction:column;gap:16px;flex:1}
+.btm{padding:8px 16px 18px 16px;display:flex;flex-direction:column;gap:3px}
+.bot{position:absolute;bottom:0;left:0;right:0;padding:10px 24px 14px;display:flex;align-items:center;gap:6px}
+.ov{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;padding:24px;box-sizing:border-box;opacity:0;transition:opacity 0.35s ease;pointer-events:none}
+.hov{position:absolute;inset:0;background:linear-gradient(135deg,rgba(44,31,23,0.92),rgba(61,47,40,0.88));backdrop-filter:blur(2px);display:flex;flex-direction:column;justify-content:center;padding:24px;box-sizing:border-box;opacity:0;transition:opacity 0.35s ease;pointer-events:none;color:#fff}
+</style></head><body>
+<div class='row'>
+<div class='hero'>
+ <img class='hero-bg' src='" & _BgI & "' alt=''/>
+ <div class='hero-ov2'></div>
+ <div class='hero-c'>
+  <div style='font-size:11px;font-weight:500;color:rgba(255,255,255,0.75);letter-spacing:2px;'>GLOBAL PRODUCTION <span style='font-weight:300;color:rgba(255,255,255,0.55);letter-spacing:1px;'>· TONNES</span></div>
+  <div style='font-size:52px;font-weight:400;color:#fff;line-height:1;letter-spacing:-0.5px;font-family:Cormorant Garamond,Georgia,serif;'>" & _ProdFmt & "</div>
+  <div style='display:flex;align-items:center;gap:6px;'>" & _UpW & "<span style='font-size:12px;font-weight:400;color:rgba(255,255,255,0.8);'>" & _PDF & " vs " & FORMAT(_PrevPY,"0") & "</span></div>
+  <div style='display:flex;align-items:center;gap:6px;margin-top:4px;'><span style='font-size:10px;font-weight:500;color:rgba(255,255,255,0.7);letter-spacing:0.5px;'>#1 " & _TopC & " · " & _TopVF & " t · " & _TopSh & " share</span></div>
+ </div>
+ <div class='bot'>" & _Globe & "<span style='font-size:10px;font-weight:400;color:rgba(255,255,255,0.6);'>" & FORMAT(_ProdCnt,"0") & " countries · FAOSTAT " & FORMAT(_ProdYear,"0") & "</span></div>
+ <div class='hov'>
+  <div style='display:inline-flex;align-items:center;gap:6px;background:rgba(255,255,255,0.15);padding:4px 10px;border-radius:999px;margin-bottom:12px;width:fit-content'><svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='rgba(255,255,255,0.9)' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5'/><path d='M9 18h6'/><path d='M10 22h4'/></svg><span style='font-size:9px;font-weight:500;letter-spacing:2px;color:rgba(255,255,255,0.9)'>WHY THIS MATTERS</span></div>
+  <div style='font-size:11px;font-weight:300;line-height:1.6;color:rgba(255,255,255,0.9)'>Global peach production reached " & _ProdFmt & " tonnes in " & FORMAT(_ProdYear,"0") & ", driven primarily by " & _TopC & ". With " & _TopSh & " of world output (" & _TopVF & " t), " & _TopC & " dominates while " & FORMAT(_ProdCnt,"0") & " countries contribute to the supply chain.</div>
+  <div style='margin-top:16px;height:2px;width:60px;border-radius:999px;background:linear-gradient(90deg,#F2BFA0,#E8906A,transparent)'></div>
+ </div>
+</div>
+
+<div class='card' style='" & IF(_IsExp, _CardAct, _CardDef) & "'>
+ <div class='kpi'>
+  <div style='font-size:10px;font-weight:500;color:" & _Sub & ";letter-spacing:2.5px'>EXPORT VALUE</div>
+  <div style='font-size:36px;font-weight:300;color:" & _Ink & ";line-height:1;letter-spacing:-1px'>" & _ExpFmt & "</div>
+  <div style='display:flex;align-items:center;gap:6px'>" & _EDI & "<span style='font-size:11px;font-weight:500;color:" & _EDC & "'>" & _EDF & "</span><span style='font-size:10px;font-weight:500;color:" & _Sub & ";letter-spacing:1px'>vs " & FORMAT(_PrevTY,"0") & "</span></div>
+ </div>
+ <div class='btm' style='border-top:1px solid " & IF(_IsExp, "#E8E0D6", _Div) & "'><div style='display:flex;align-items:center;gap:5px'>" & _EIco & "<span style='font-size:9px;font-weight:500;color:" & _Sub & ";text-transform:uppercase'>" & _TE1N & " Leads</span>" & _EFl & "</div><div style='display:flex;align-items:center;gap:5px;margin-left:16px'><span style='font-size:9.5px;font-weight:600;color:" & _Ink & "'>" & _TE1F & "</span><span style='font-size:8.5px;font-weight:400;color:" & _Sub & "'>" & _TE1S & " share</span></div></div>
+ <div class='ov' style='background:" & _Warm & "'><div style='font-size:9px;font-weight:500;letter-spacing:2px;color:" & _Acc & ";margin-bottom:6px'>HOW TO READ</div><div style='font-size:10.5px;font-weight:300;line-height:1.65;color:" & _Sub & "'>" & _TE1N & " leads global peach exports at " & _TE1F & ". Growth of " & FORMAT(ABS(_ExpD),"0.0%") & " reflects rising demand.</div></div>
+</div>
+
+<div class='card' style='" & IF(_IsImp, _CardAct, _CardDef) & "'>
+ <div class='kpi'>
+  <div style='font-size:10px;font-weight:500;color:" & _Sub & ";letter-spacing:2.5px'>IMPORT VALUE</div>
+  <div style='font-size:36px;font-weight:300;color:" & _Ink & ";line-height:1;letter-spacing:-1px'>" & _ImpFmt & "</div>
+  <div style='display:flex;align-items:center;gap:6px'>" & _IDI & "<span style='font-size:11px;font-weight:500;color:" & _IDC & "'>" & _IDF & "</span><span style='font-size:10px;font-weight:500;color:" & _Sub & ";letter-spacing:1px'>vs " & FORMAT(_PrevTY,"0") & "</span></div>
+ </div>
+ <div class='btm' style='border-top:1px solid " & IF(_IsImp, "#E8E0D6", _Div) & "'><div style='display:flex;align-items:center;gap:5px'>" & _IIco & "<span style='font-size:9px;font-weight:500;color:" & _Sub & ";text-transform:uppercase'>" & _TI1N & " Leads</span>" & _IFl & "</div><div style='display:flex;align-items:center;gap:5px;margin-left:17px'><span style='font-size:9.5px;font-weight:600;color:" & _Ink & "'>" & _TI1F & "</span><span style='font-size:8.5px;font-weight:400;color:" & _Sub & "'>" & _TI1S & " share</span></div></div>
+ <div class='ov' style='background:" & _Warm & "'><div style='font-size:9px;font-weight:500;letter-spacing:2px;color:" & _Acc & ";margin-bottom:6px'>HOW TO READ</div><div style='font-size:10.5px;font-weight:300;line-height:1.65;color:" & _Sub & "'>" & _TI1N & " leads global peach imports at " & _TI1F & ". Growth of " & FORMAT(ABS(_ImpD),"0.0%") & " signals expanding demand.</div></div>
+</div>
+
+<div class='card' style='" & IF(_IsBal, _CardAct, _CardDef) & "'>
+ <div class='kpi'>
+  <div style='font-size:10px;font-weight:500;color:" & _Sub & ";letter-spacing:2.5px'>TRADE BALANCE</div>
+  <div style='font-size:36px;font-weight:300;color:" & _ValC & ";line-height:1;letter-spacing:-1px'>" & _BalFmt & "</div>
+  <div style='display:flex;align-items:center;gap:6px'>" & _BDI & "<span style='font-size:11px;font-weight:500;color:" & _BDC & "'>" & _BDF & "</span><span style='font-size:10px;font-weight:500;color:" & _Sub & ";letter-spacing:1px'>vs " & FORMAT(_PrevTY,"0") & "</span></div>
+ </div>
+ <div class='btm' style='border-top:1px solid " & IF(_IsBal, "#E8E0D6", _Div) & "'><div style='display:flex;align-items:center;gap:5px'>" & _BIco & "<span style='font-size:8.5px;font-weight:500;letter-spacing:0.5px;color:" & _Sub & "'>VOLUME</span><span style='font-size:9.5px;font-weight:600;color:" & _Ink & "'>" & _Vol & "</span></div><div style='display:flex;align-items:center;gap:5px;margin-left:17px'><span style='font-size:8.5px;font-weight:500;letter-spacing:0.5px;color:" & _Sub & "'>EXPORTED</span><span style='font-size:9.5px;font-weight:600;color:" & _Ink & "'>" & _Rat & "</span></div></div>
+ <div class='ov' style='background:" & _Warm & "'><div style='font-size:9px;font-weight:500;letter-spacing:2px;color:" & _Acc & ";margin-bottom:6px'>HOW TO READ</div><div style='font-size:10.5px;font-weight:300;line-height:1.65;color:" & _Sub & "'>Global peach trade runs a " & IF(_IsDef,"deficit","surplus") & " of " & _BalFmt & ". Volume reached " & _Vol & " with " & _Rat & " of production exported.</div></div>
+</div>
+</div>
+</body></html>"

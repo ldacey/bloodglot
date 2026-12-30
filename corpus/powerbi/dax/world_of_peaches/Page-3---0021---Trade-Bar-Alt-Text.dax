@@ -1,0 +1,8 @@
+-- Measure: Page 3 - 002.1 - Trade Bar Alt Text
+-- From: The World of Peaches (_Measures table)
+
+VAR _HasExport = "Export" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _HasImport = "Import" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _Flow = IF(_HasExport && _HasImport, "Export & Import", IF(_HasExport, "Export", "Import"))
+RETURN
+"Horizontal bar chart: Trade share by continent for " & _Flow & ". Shows proportional contribution of each region to global peach trade."

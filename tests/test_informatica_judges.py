@@ -933,7 +933,7 @@ def test_informatica_real_xml_corpus_sweep(cli_evaluator: CliBatchClient) -> Non
         for line in harvested_path.read_text(encoding="utf-8").split("\n")
         if line
     ]
-    assert len(harvested) == 546
+    assert len(harvested) == 745
     known_expressions = {expression for _, _, expression in extracted}
     extracted.extend(
         (record["corpus_path"], record["transformation_name"], record["expression"])

@@ -1,0 +1,155 @@
+-- Measure: Page 1 - 003 - Continental Share
+-- From: The World of Peaches (_Measures table)
+
+
+
+-- Detect metric selection
+VAR _SelMetric = SELECTEDVALUE('Page 1 - Metrics Slicer'[Metric], "Production")
+VAR _LatestYear = IF(_SelMetric = "Production", MAX('Peach Production'[Year]), MAX('Peach Trade'[Year]))
+
+VAR _HasCountry = HASONEVALUE('Countries'[name])
+VAR _CountryRaw = IF(_HasCountry, SELECTEDVALUE('Countries'[name]), "")
+VAR _CountryClean = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_CountryRaw, "Russian Federation", "Russia"), "United States of America", "USA"), "Iran (Islamic Republic of)", "Iran"), "Bolivia (Plurinational State of)", "Bolivia"), "Venezuela (Bolivarian Republic of)", "Venezuela"), "China, mainland", "China")
+
+VAR _CountryVal = IF(_HasCountry,
+    SWITCH(_SelMetric,
+        "Production", CALCULATE(SUM('Peach Production'[Value]), ALL('Countries'), 'Countries'[name] = _CountryRaw, 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear),
+        "Export Value", CALCULATE(SUM('Peach Trade'[Value]), ALL('Countries'), 'Countries'[name] = _CountryRaw, 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear),
+        "Import Value", CALCULATE(SUM('Peach Trade'[Value]), ALL('Countries'), 'Countries'[name] = _CountryRaw, 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear),
+        "Trade Balance", ABS(
+            CALCULATE(SUM('Peach Trade'[Value]), ALL('Countries'), 'Countries'[name] = _CountryRaw, 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear) -
+            CALCULATE(SUM('Peach Trade'[Value]), ALL('Countries'), 'Countries'[name] = _CountryRaw, 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear)
+        ),
+        0
+    ), 0)
+
+VAR _GlobalTotal =
+    SWITCH(_SelMetric,
+        "Production", CALCULATE(SUM('Peach Production'[Value]), ALL('Countries'), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear),
+        "Export Value", CALCULATE(SUM('Peach Trade'[Value]), ALL('Countries'), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear),
+        "Import Value", CALCULATE(SUM('Peach Trade'[Value]), ALL('Countries'), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear),
+        "Trade Balance", ABS(
+            CALCULATE(SUM('Peach Trade'[Value]), ALL('Countries'), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear) -
+            CALCULATE(SUM('Peach Trade'[Value]), ALL('Countries'), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear)
+        ),
+        0
+    )
+
+VAR _CountryPct = ROUND(DIVIDE(_CountryVal, _GlobalTotal, 0) * 100, 0)
+
+VAR _RegionTbl =
+    ADDCOLUMNS(
+        FILTER(ALL('Countries'[Continent]), NOT(ISBLANK('Countries'[Continent])) && 'Countries'[Continent] <> "Antarctica" && 'Countries'[Continent] <> "(Unmatched)"),
+        "@Val",
+        SWITCH(
+            _SelMetric,
+            "Production", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element] = "Production", 'Peach Production'[Unit] = "t", 'Peach Production'[Year] = _LatestYear),
+            "Export Value", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear),
+            "Import Value", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear),
+            "Trade Balance", ABS(
+                CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear) -
+                CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Unit] = "1000 USD", 'Peach Trade'[Year] = _LatestYear)
+            ),
+            0
+        )
+    )
+VAR _RegTotal = SUMX(_RegionTbl, [@Val])
+VAR _R1Tbl = TOPN(1, _RegionTbl, [@Val], DESC)
+VAR _R1Name = MAXX(_R1Tbl, 'Countries'[Continent])
+VAR _R1Pct = ROUND(DIVIDE(MAXX(_R1Tbl, [@Val]), _RegTotal, 0) * 100, 0)
+VAR _R2Tbl = TOPN(1, FILTER(_RegionTbl, 'Countries'[Continent] <> _R1Name), [@Val], DESC)
+VAR _R2Name = MAXX(_R2Tbl, 'Countries'[Continent])
+VAR _R2Pct = ROUND(DIVIDE(MAXX(_R2Tbl, [@Val]), _RegTotal, 0) * 100, 0)
+
+VAR _C1Name = IF(_HasCountry, _CountryClean, _R1Name)
+VAR _C1Pct = IF(_HasCountry, _CountryPct, _R1Pct)
+VAR _C2Name = IF(_HasCountry, "Others", _R2Name)
+VAR _C2Pct = IF(_HasCountry, 100 - _CountryPct, _R2Pct)
+VAR _CRestPct = IF(_HasCountry, 0, 100 - _R1Pct - _R2Pct)
+
+VAR _ShareTitle = IF(_HasCountry,
+    "COUNTRY SHARE",
+    SWITCH(_SelMetric, "Production", "REGIONAL SHARE", "Export Value", "EXPORT SHARE", "Import Value", "IMPORT SHARE", "Trade Balance", "BALANCE SHARE", "CONTINENTAL SHARE")
+)
+VAR _MetricLabel = SWITCH(_SelMetric, "Production", "production", "Export Value", "exports", "Import Value", "imports", "Trade Balance", "trade balance", "output")
+VAR _Subtitle = IF(_HasCountry,
+    _CountryClean & "'s share of global " & _MetricLabel,
+    SWITCH(_SelMetric, "Production", "Output distribution by continent & country", "Export Value", "Export value by continent & country", "Import Value", "Import value by continent & country", "Trade Balance", "Net balance by continent & country", "")
+)
+
+VAR _TotalTicks = 60
+VAR _ColorPrimary = "#C96A3A"
+VAR _ColorInk = "#3D2F28"
+VAR _ColorSub = "#6B5D52"
+VAR _ColorMuted = "#D5CEC7"
+VAR _ClrC1 = "#C96A3A"
+VAR _ClrC2 = "#D4892A"
+VAR _ClrOther = _ColorMuted
+
+VAR _TickC1 = ROUND(_C1Pct / 100 * _TotalTicks, 0)
+VAR _TickC2 = ROUND(_C2Pct / 100 * _TotalTicks, 0)
+
+VAR _SvgRing =
+    "<svg viewBox='0 0 160 160' style='width:100%;max-width:100px;'>" &
+        "<style>@keyframes tk{from{opacity:0}to{opacity:1}}.t{opacity:0;animation:tk 0.1s ease forwards}</style>" &
+        "<g stroke='rgba(255,255,255,0.12)' stroke-width='2.5' stroke-linecap='round'>" &
+            CONCATENATEX(GENERATESERIES(0, _TotalTicks - 1, 1),
+                VAR _i = [Value] VAR _angle = _i * (360 / _TotalTicks) - 90 VAR _rad = _angle * PI() / 180
+                VAR _x1 = 80 + 55 * COS(_rad) VAR _y1 = 80 + 55 * SIN(_rad) VAR _x2 = 80 + 66 * COS(_rad) VAR _y2 = 80 + 66 * SIN(_rad)
+                RETURN "<line x1='" & FORMAT(_x1, "0.0") & "' y1='" & FORMAT(_y1, "0.0") & "' x2='" & FORMAT(_x2, "0.0") & "' y2='" & FORMAT(_y2, "0.0") & "'/>", "") &
+        "</g>" &
+        "<g stroke='" & _ClrC1 & "' stroke-width='3.5' stroke-linecap='round'>" &
+            CONCATENATEX(FILTER(GENERATESERIES(0, _TotalTicks - 1, 1), [Value] < _TickC1),
+                VAR _i = [Value] VAR _angle = _i * (360 / _TotalTicks) - 90 VAR _rad = _angle * PI() / 180
+                VAR _x1 = 80 + 55 * COS(_rad) VAR _y1 = 80 + 55 * SIN(_rad) VAR _x2 = 80 + 66 * COS(_rad) VAR _y2 = 80 + 66 * SIN(_rad)
+                VAR _delay = FORMAT(_i * 15, "0")
+                RETURN "<line class='t' style='animation-delay:" & _delay & "ms' x1='" & FORMAT(_x1, "0.0") & "' y1='" & FORMAT(_y1, "0.0") & "' x2='" & FORMAT(_x2, "0.0") & "' y2='" & FORMAT(_y2, "0.0") & "'/>", "") &
+        "</g>" &
+        "<g stroke='" & _ClrC2 & "' stroke-width='3.5' stroke-linecap='round'>" &
+            CONCATENATEX(FILTER(GENERATESERIES(0, _TotalTicks - 1, 1), [Value] >= _TickC1 && [Value] < _TickC1 + _TickC2),
+                VAR _i = [Value] VAR _angle = _i * (360 / _TotalTicks) - 90 VAR _rad = _angle * PI() / 180
+                VAR _x1 = 80 + 55 * COS(_rad) VAR _y1 = 80 + 55 * SIN(_rad) VAR _x2 = 80 + 66 * COS(_rad) VAR _y2 = 80 + 66 * SIN(_rad)
+                VAR _delay = FORMAT(_i * 15, "0")
+                RETURN "<line class='t' style='animation-delay:" & _delay & "ms' x1='" & FORMAT(_x1, "0.0") & "' y1='" & FORMAT(_y1, "0.0") & "' x2='" & FORMAT(_x2, "0.0") & "' y2='" & FORMAT(_y2, "0.0") & "'/>", "") &
+        "</g>" &
+        "<g stroke='" & _ClrOther & "' stroke-width='3' stroke-linecap='round'>" &
+            CONCATENATEX(FILTER(GENERATESERIES(0, _TotalTicks - 1, 1), [Value] >= _TickC1 + _TickC2),
+                VAR _i = [Value] VAR _angle = _i * (360 / _TotalTicks) - 90 VAR _rad = _angle * PI() / 180
+                VAR _x1 = 80 + 55 * COS(_rad) VAR _y1 = 80 + 55 * SIN(_rad) VAR _x2 = 80 + 66 * COS(_rad) VAR _y2 = 80 + 66 * SIN(_rad)
+                VAR _delay = FORMAT(_i * 15, "0")
+                RETURN "<line class='t' style='animation-delay:" & _delay & "ms' x1='" & FORMAT(_x1, "0.0") & "' y1='" & FORMAT(_y1, "0.0") & "' x2='" & FORMAT(_x2, "0.0") & "' y2='" & FORMAT(_y2, "0.0") & "'/>", "") &
+        "</g>" &
+        "<text x='80' y='76' text-anchor='middle' dominant-baseline='middle' font-family='Jost,system-ui' font-size='26' font-weight='300' fill='rgba(255,255,255,0.9)'>" & FORMAT(_C1Pct, "0") & "%</text>" &
+        "<text x='80' y='96' text-anchor='middle' dominant-baseline='middle' font-family='Jost,system-ui' font-size='11' font-weight='500' fill='rgba(255,255,255,0.5)' letter-spacing='2.5'>" & UPPER(_C1Name) & "</text>" &
+    "</svg>"
+
+RETURN
+"<div style='font-family:Jost,system-ui,sans-serif;overflow:hidden;height:100vh;width:100%;'>" &
+
+    "<style>html,body{overflow:hidden!important;margin:0;padding:0;height:100vh;width:100%;background:transparent!important}</style>" &
+
+    "<div style='background:transparent;height:100%;'>" &
+            "<div style='padding:20px 24px;display:flex;flex-direction:column;height:100%;box-sizing:border-box;'>" &
+
+                "<div style='display:flex;align-items:flex-start;gap:16px;'>" &
+                    "<div style='flex:1;padding-top:2px;'>" &
+                        "<div style='font-size:10px;font-weight:500;color:rgba(255,255,255,0.6);letter-spacing:2.5px;'>" & _ShareTitle & "</div>" &
+                        "<div style='font-size:11px;font-weight:300;color:rgba(255,255,255,0.45);margin-top:4px;line-height:1.4;'>" & _Subtitle & "</div>" &
+                        "<div style='margin-top:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;'>" &
+                            "<div style='display:flex;align-items:center;gap:4px;'><div style='width:10px;height:3px;border-radius:2px;background:" & _ClrC1 & ";'></div><span style='font-size:10px;font-weight:500;color:rgba(255,255,255,0.85);'>" & _C1Name & " " & _C1Pct & "%</span></div>" &
+                            "<div style='display:flex;align-items:center;gap:4px;'><div style='width:10px;height:3px;border-radius:2px;background:" & IF(_HasCountry, "rgba(255,255,255,0.25)", _ClrC2) & ";'></div><span style='font-size:10px;font-weight:" & IF(_HasCountry, "400", "500") & ";color:rgba(255,255,255," & IF(_HasCountry, "0.45", "0.85") & ");'>" & _C2Name & " " & _C2Pct & "%</span></div>" &
+                            IF(_CRestPct > 0,
+                                "<div style='display:flex;align-items:center;gap:4px;'><div style='width:10px;height:3px;border-radius:2px;background:rgba(255,255,255,0.25);'></div><span style='font-size:10px;font-weight:400;color:rgba(255,255,255,0.45);'>Others " & _CRestPct & "%</span></div>",
+                                ""
+                            ) &
+                        "</div>" &
+                    "</div>" &
+                    "<div style='flex-shrink:0;'>" &
+                        _SvgRing &
+                    "</div>" &
+                "</div>" &
+
+            "</div>" &
+        "</div>" &
+
+"</div>"

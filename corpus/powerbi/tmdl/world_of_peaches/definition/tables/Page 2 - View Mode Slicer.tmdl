@@ -1,0 +1,29 @@
+﻿table 'Page 2 - View Mode Slicer'
+
+	column View
+		isNameInferred
+		sourceColumn: [View]
+		sortByColumn: Sort
+
+	column Sort
+		isNameInferred
+		sourceColumn: [Sort]
+
+	column Icon
+		isNameInferred
+		sourceColumn: [Icon]
+
+	partition 'Page 2 - View Mode Slicer' = calculated
+		mode: import
+		source =
+				
+				DATATABLE(
+				    "View", STRING,
+				    "Icon", STRING,
+				    "Sort", INTEGER,
+				    {
+				        { "Waffle", "⊞", 1 },
+				        { "Table",  "☰", 2 }
+				    }
+				)
+

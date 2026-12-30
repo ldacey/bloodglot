@@ -1,0 +1,7 @@
+-- Measure: Page 1 - 004.1 - Map Alt Text
+-- From: The World of Peaches (_Measures table)
+
+VAR _SelMetric = SELECTEDVALUE('Page 1 - Metrics Slicer'[Metric], "Production")
+VAR _LatestYear = IF(_SelMetric = "Production", MAX('Peach Production'[Year]), MAX('Peach Trade'[Year]))
+RETURN
+"World map showing peach " & _SelMetric & " by country in " & FORMAT(_LatestYear, "0") & ". Color gradient from dark brown (low) through amber to terracotta (high). Hoverable for country details."

@@ -1,0 +1,45 @@
+-- Measure: Page 1 - 005 - How to Read Button SVG (temp)
+-- From: The World of Peaches (_Measures table)
+
+
+// "How to read" button in SVG format — default and hover states
+// Design: white bg, pill radius, 1px border #F5EFE6, Jost 13px 500, text #3D2F28, book-open icon
+VAR _IsHover = FALSE  // toggle to TRUE for hover version
+
+// ── Book-open icon path (lucide) ──
+VAR _IconPath = "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2zM22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"
+
+// ── Colors ──
+VAR _BgDefault = "%23FFFFFF"
+VAR _BgHover = "%23F5EFE6"
+VAR _BorderColor = "%23F5EFE6"
+VAR _TextColor = "%233D2F28"
+VAR _IconColor = "%233D2F28"
+VAR _Bg = IF(_IsHover, _BgHover, _BgDefault)
+
+// ── Dimensions ──
+// Button: padding 10px v, 20px h, gap 8px, icon 16x16, text ~80px wide
+VAR _W = 156
+VAR _H = 36
+VAR _Rx = 18  // pill radius
+
+// ── SVG ──
+VAR _Svg =
+    // Open SVG
+    "%3Csvg xmlns='http://www.w3.org/2000/svg' width='" & _W & "' height='" & _H & "' viewBox='0 0 " & _W & " " & _H & "'%3E"
+    // Defs for font
+    & "%3Cdefs%3E%3Cstyle%3E@import url('https://fonts.googleapis.com/css2?family=Jost:wght@500')%3B%3C/style%3E%3C/defs%3E"
+    // Background pill
+    & "%3Crect x='0.5' y='0.5' width='" & (_W - 1) & "' height='" & (_H - 1) & "' rx='" & _Rx & "' fill='" & _Bg & "' stroke='" & _BorderColor & "' stroke-width='1'/%3E"
+    // Book-open icon (translated to x=20, vertically centered)
+    & "%3Cg transform='translate(20,10)' fill='none' stroke='" & _IconColor & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E"
+    & "%3Cpath d='" & _IconPath & "'/%3E"
+    & "%3C/g%3E"
+    // Text "How to read"
+    & "%3Ctext x='44' y='" & (_H / 2 + 1) & "' font-family='Jost,sans-serif' font-size='13' font-weight='500' fill='" & _TextColor & "' dominant-baseline='middle'%3EHow to read%3C/text%3E"
+    // Close SVG
+    & "%3C/svg%3E"
+
+VAR _Result = "data:image/svg+xml;charset=utf-8," & _Svg
+
+RETURN _Result

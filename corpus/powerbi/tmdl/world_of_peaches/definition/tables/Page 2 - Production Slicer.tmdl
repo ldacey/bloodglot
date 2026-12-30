@@ -1,0 +1,35 @@
+﻿table 'Page 2 - Production Slicer'
+
+	column Metric
+		summarizeBy: none
+		isNameInferred
+		sourceColumn: [Metric]
+		sortByColumn: Sort
+
+		annotation SummarizationSetBy = Automatic
+
+	column Sort
+		formatString: 0
+		summarizeBy: sum
+		isNameInferred
+		sourceColumn: [Sort]
+
+		annotation SummarizationSetBy = Automatic
+
+	partition 'Page 2 - Production Slicer' = calculated
+		mode: import
+		source = ```
+				
+				 DATATABLE(
+				     "Metric", STRING,
+				     "Sort", INTEGER,
+				     {
+				         { "Production", 1 },
+				         { "Harvested",   2 },
+				         { "Yield",            3 }
+				     }
+				 )
+				```
+
+	annotation PBI_Id = b049a625155548589e2f895f28acb05d
+

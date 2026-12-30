@@ -1,0 +1,149 @@
+-- Measure: Page 3 - 005 - KPI Trade Tower
+-- From: The World of Peaches (_Measures table)
+
+
+
+-- Slicer state
+VAR _HasExport = "Export" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _HasImport = "Import" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _LatestYear = MAX('Peach Trade'[Year])
+VAR _Element = IF(_HasImport && NOT _HasExport, "Import value", "Export value")
+VAR _QtyElement = IF(_HasImport && NOT _HasExport, "Import quantity", "Export quantity")
+VAR _IsSingleCountry = HASONEVALUE('Countries'[name])
+VAR _SelCountryRaw = IF(_IsSingleCountry, SELECTEDVALUE('Countries'[name]), "")
+VAR _SelCountry = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_SelCountryRaw, "Russian Federation", "Russia"), "United States of America", "USA"), "Türkiye", "Turkey"), "China, mainland", "China")
+VAR _ProdYear = MAX('Peach Production'[Year])
+VAR _GlobalProd = CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_ProdYear, ALL('Countries'))
+VAR _GlobalExpQty = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Export quantity", 'Peach Trade'[Unit]="t", 'Peach Trade'[Year]=_LatestYear, ALL('Countries'))
+VAR _GlobalImpQty = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Import quantity", 'Peach Trade'[Unit]="t", 'Peach Trade'[Year]=_LatestYear, ALL('Countries'))
+VAR _TradedQty = IF(_HasImport && NOT _HasExport, _GlobalImpQty, _GlobalExpQty)
+VAR _PenPct = DIVIDE(_TradedQty, _GlobalProd, 0)
+VAR _PenFmt = FORMAT(_PenPct, "0%")
+VAR _TradedFmt = IF(_TradedQty >= 1E6, FORMAT(_TradedQty/1E6, "0.0") & "M", FORMAT(_TradedQty/1E3, "0") & "K") & " tonnes"
+VAR _ProdFmt = FORMAT(_GlobalProd/1E6, "0.0") & "M tonnes"
+VAR _CtryProd = IF(_IsSingleCountry, CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_ProdYear), 0)
+VAR _CtryTradeQty = IF(_IsSingleCountry, CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]=_QtyElement, 'Peach Trade'[Unit]="t", 'Peach Trade'[Year]=_LatestYear), 0)
+VAR _CtryPenPct = IF(_IsSingleCountry && _CtryProd > 0, DIVIDE(_CtryTradeQty, _CtryProd, 0), BLANK())
+VAR _AllCountryTbl = FILTER(ALL('Countries'[name]), NOT(ISBLANK('Countries'[name])))
+VAR _ProdTbl = ADDCOLUMNS(_AllCountryTbl, "@P", CALCULATE(SUM('Peach Production'[Value]), 'Peach Production'[Element]="Production", 'Peach Production'[Unit]="t", 'Peach Production'[Year]=_ProdYear), "@E", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element]="Export quantity", 'Peach Trade'[Unit]="t", 'Peach Trade'[Year]=_LatestYear))
+VAR _ProdFiltered = FILTER(_ProdTbl, [@P] > 0)
+VAR _G1 = TOPN(1, _ProdFiltered, [@P], DESC)
+VAR _G1N = MAXX(_G1, 'Countries'[name])  VAR _G1P = MAXX(_G1, [@P])  VAR _G1E = MAXX(_G1, [@E])
+VAR _GR1 = FILTER(_ProdFiltered, 'Countries'[name] <> _G1N)
+VAR _G2 = TOPN(1, _GR1, [@P], DESC)
+VAR _G2N = MAXX(_G2, 'Countries'[name])  VAR _G2P = MAXX(_G2, [@P])  VAR _G2E = MAXX(_G2, [@E])
+VAR _GR2 = FILTER(_GR1, 'Countries'[name] <> _G2N)
+VAR _G3 = TOPN(1, _GR2, [@P], DESC)
+VAR _G3N = MAXX(_G3, 'Countries'[name])  VAR _G3P = MAXX(_G3, [@P])  VAR _G3E = MAXX(_G3, [@E])
+VAR _GR3 = FILTER(_GR2, 'Countries'[name] <> _G3N)
+VAR _G4 = TOPN(1, _GR3, [@P], DESC)
+VAR _G4N = MAXX(_G4, 'Countries'[name])  VAR _G4P = MAXX(_G4, [@P])  VAR _G4E = MAXX(_G4, [@E])
+VAR _Cn = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE("x", "x", ""), "", ""), "", ""), "", "")
+VAR _GN1 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_G1N, "United States of America", "USA"), "Russian Federation", "Russia"), "Türkiye", "Turkey")
+VAR _GN2 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_G2N, "United States of America", "USA"), "Russian Federation", "Russia"), "Türkiye", "Turkey")
+VAR _GN3 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_G3N, "United States of America", "USA"), "Russian Federation", "Russia"), "Türkiye", "Turkey")
+VAR _GN4 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_G4N, "United States of America", "USA"), "Russian Federation", "Russia"), "Türkiye", "Turkey")
+VAR _GP1 = DIVIDE(_G1E, _G1P, 0)  VAR _GP2 = DIVIDE(_G2E, _G2P, 0)
+VAR _GP3 = DIVIDE(_G3E, _G3P, 0)  VAR _GP4 = DIVIDE(_G4E, _G4P, 0)
+VAR _GS1 = DIVIDE(_G1P, _GlobalProd, 0)  VAR _GS2 = DIVIDE(_G2P, _GlobalProd, 0)
+VAR _GS3 = DIVIDE(_G3P, _GlobalProd, 0)  VAR _GS4 = DIVIDE(_G4P, _GlobalProd, 0)
+VAR _AllValsTbl = ADDCOLUMNS(_AllCountryTbl, "@V", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _LatestYear) * 1000)
+VAR _AllRanked = FILTER(_AllValsTbl, [@V] > 0)
+VAR _SelVal = IF(_IsSingleCountry, CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _Element, 'Peach Trade'[Year] = _LatestYear) * 1000, 0)
+VAR _SelRank = IF(_IsSingleCountry && _SelVal > 0, COUNTROWS(FILTER(_AllRanked, [@V] > _SelVal)) + 1, BLANK())
+VAR _SelQty = IF(_IsSingleCountry, CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = _QtyElement, 'Peach Trade'[Unit] = "t", 'Peach Trade'[Year] = _LatestYear), 0)
+VAR _TotalRanked = COUNTROWS(_AllRanked)
+VAR _ExpTbl = ADDCOLUMNS(_AllCountryTbl, "@V", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Year] = _LatestYear) * 1000)
+VAR _ExpTop1 = TOPN(1, FILTER(_ExpTbl, [@V] > 0), [@V], DESC)
+VAR _Exp1Raw = MAXX(_ExpTop1, 'Countries'[name])  VAR _Exp1Val = MAXX(_ExpTop1, [@V])
+VAR _ExpRest = FILTER(_ExpTbl, 'Countries'[name] <> _Exp1Raw && [@V] > 0)
+VAR _ExpTop2 = TOPN(1, _ExpRest, [@V], DESC)
+VAR _Exp2Raw = MAXX(_ExpTop2, 'Countries'[name])  VAR _Exp2Val = MAXX(_ExpTop2, [@V])
+VAR _ExpRest2 = FILTER(_ExpRest, 'Countries'[name] <> _Exp2Raw)
+VAR _ExpTop3 = TOPN(1, _ExpRest2, [@V], DESC)
+VAR _Exp3Raw = MAXX(_ExpTop3, 'Countries'[name])  VAR _Exp3Val = MAXX(_ExpTop3, [@V])
+VAR _Exp1Qty = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export quantity", 'Peach Trade'[Unit] = "t", 'Peach Trade'[Year] = _LatestYear, 'Countries'[name] = _Exp1Raw, ALL('Countries'))
+VAR _ImpTbl = ADDCOLUMNS(_AllCountryTbl, "@V", CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Year] = _LatestYear) * 1000)
+VAR _ImpTop1 = TOPN(1, FILTER(_ImpTbl, [@V] > 0), [@V], DESC)
+VAR _Imp1Raw = MAXX(_ImpTop1, 'Countries'[name])  VAR _Imp1Val = MAXX(_ImpTop1, [@V])
+VAR _ImpRest = FILTER(_ImpTbl, 'Countries'[name] <> _Imp1Raw && [@V] > 0)
+VAR _ImpTop2 = TOPN(1, _ImpRest, [@V], DESC)
+VAR _Imp2Raw = MAXX(_ImpTop2, 'Countries'[name])  VAR _Imp2Val = MAXX(_ImpTop2, [@V])
+VAR _ImpRest2 = FILTER(_ImpRest, 'Countries'[name] <> _Imp2Raw)
+VAR _ImpTop3 = TOPN(1, _ImpRest2, [@V], DESC)
+VAR _Imp3Raw = MAXX(_ImpTop3, 'Countries'[name])  VAR _Imp3Val = MAXX(_ImpTop3, [@V])
+VAR _Imp1Qty = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import quantity", 'Peach Trade'[Unit] = "t", 'Peach Trade'[Year] = _LatestYear, 'Countries'[name] = _Imp1Raw, ALL('Countries'))
+VAR _Clean1Raw = IF(_HasImport && NOT _HasExport, _Imp1Raw, _Exp1Raw)
+VAR _Clean2Raw = IF(_HasImport && NOT _HasExport, _Imp2Raw, _Exp2Raw)
+VAR _Clean3Raw = IF(_HasImport && NOT _HasExport, _Imp3Raw, _Exp3Raw)
+VAR _R1 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_Clean1Raw, "Russian Federation", "Russia"), "United States of America", "USA"), "Türkiye", "Turkey"), "China, mainland", "China")
+VAR _R2 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_Clean2Raw, "Russian Federation", "Russia"), "United States of America", "USA"), "Türkiye", "Turkey"), "China, mainland", "China")
+VAR _R3 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_Clean3Raw, "Russian Federation", "Russia"), "United States of America", "USA"), "Türkiye", "Turkey"), "China, mainland", "China")
+VAR _V1 = IF(_HasImport && NOT _HasExport, _Imp1Val, _Exp1Val)
+VAR _V2 = IF(_HasImport && NOT _HasExport, _Imp2Val, _Exp2Val)
+VAR _V3 = IF(_HasImport && NOT _HasExport, _Imp3Val, _Exp3Val)
+VAR _TotalExpVal = SUMX(FILTER(_ExpTbl, [@V] > 0), [@V])
+VAR _TotalImpVal = SUMX(FILTER(_ImpTbl, [@V] > 0), [@V])
+VAR _TotalTradeVal = IF(_HasImport && NOT _HasExport, _TotalImpVal, _TotalExpVal)
+VAR _R1Val = IF(_V1 >= 1E9, "$" & FORMAT(_V1/1E9, "0.##") & "B", "$" & FORMAT(_V1/1E6, "0.#") & "M")
+VAR _R2Val = IF(_V2 >= 1E9, "$" & FORMAT(_V2/1E9, "0.##") & "B", "$" & FORMAT(_V2/1E6, "0.#") & "M")
+VAR _R3Val = IF(_V3 >= 1E9, "$" & FORMAT(_V3/1E9, "0.##") & "B", "$" & FORMAT(_V3/1E6, "0.#") & "M")
+VAR _FmtSelVal = IF(_SelVal >= 1E9, "$" & FORMAT(_SelVal/1E9, "0.##") & "B", IF(_SelVal >= 1E6, "$" & FORMAT(_SelVal/1E6, "0.#") & "M", IF(_SelVal >= 1E3, "$" & FORMAT(_SelVal/1E3, "0.#") & "K", "$" & FORMAT(_SelVal, "0"))))
+VAR _FmtSelQty = IF(_SelQty >= 1E6, FORMAT(_SelQty/1E6, "0.#") & "M", FORMAT(_SelQty/1E3, "0.#") & "K") & " tonnes"
+VAR _Top1Qty = IF(_HasImport && NOT _HasExport, _Imp1Qty, _Exp1Qty)
+VAR _FmtQty = IF(_Top1Qty >= 1E6, FORMAT(_Top1Qty/1E6, "0.#") & "M", FORMAT(_Top1Qty/1E3, "0.#") & "K") & " tonnes"
+VAR _K1Label = "TRADE PENETRATION"
+VAR _K1Value = IF(_IsSingleCountry && NOT ISBLANK(_CtryPenPct), FORMAT(_CtryPenPct, "0%") & " / " & _PenFmt, _PenFmt)
+VAR _K1Delta = IF(_IsSingleCountry, _SelCountry & IF(_HasImport && NOT _HasExport, " imports vs production", " exports vs production"), _TradedFmt & " of " & _ProdFmt & " produced")
+VAR _TopLabel = IF(_IsSingleCountry, IF(_HasImport && NOT _HasExport, "IMPORTER", "EXPORTER"), IF(_HasExport && NOT _HasImport, "TOP EXPORTER", IF(_HasImport && NOT _HasExport, "TOP IMPORTER", "TOP EXPORTER")))
+VAR _TopValue = IF(_IsSingleCountry, _SelCountry, _R1)
+VAR _TopDelta = IF(_IsSingleCountry, _FmtSelVal & "/year", _R1Val & "/year")
+VAR _FlagKey = IF(_IsSingleCountry, _SelCountryRaw, _Clean1Raw)
+VAR _FlagSpain = "<div style='display:inline-flex;flex-direction:column;border-radius:3px;overflow:hidden;width:24px;margin-left:8px;vertical-align:middle'><div style='height:4px;background:#AA151B'></div><div style='height:8px;background:#F1BF00'></div><div style='height:4px;background:#AA151B'></div></div>"
+VAR _FlagGermany = "<div style='display:inline-flex;flex-direction:column;border-radius:3px;overflow:hidden;width:24px;margin-left:8px;vertical-align:middle'><div style='height:5px;background:#000'></div><div style='height:5px;background:#DD0000'></div><div style='height:5px;background:#FFCC00'></div></div>"
+VAR _FlagRussia = "<div style='display:inline-flex;flex-direction:column;border-radius:3px;overflow:hidden;width:24px;margin-left:8px;vertical-align:middle'><div style='height:5px;background:#FFF'></div><div style='height:5px;background:#0039A6'></div><div style='height:5px;background:#D52B1E'></div></div>"
+VAR _FlagChina = "<div style='display:inline-flex;border-radius:3px;overflow:hidden;width:24px;height:15px;margin-left:8px;vertical-align:middle;background:#DE2910;align-items:center;justify-content:center'><span style='color:#FFDE00;font-size:10px;line-height:1'>★</span></div>"
+VAR _FlagItaly = "<div style='display:inline-flex;border-radius:3px;overflow:hidden;width:24px;height:15px;margin-left:8px;vertical-align:middle'><div style='width:8px;background:#009246'></div><div style='width:8px;background:#FFF'></div><div style='width:8px;background:#CE2B37'></div></div>"
+VAR _FlagTurkey = "<div style='display:inline-flex;border-radius:3px;overflow:hidden;width:24px;height:15px;margin-left:8px;vertical-align:middle;background:#E30A17;align-items:center;justify-content:center'><span style='color:#FFF;font-size:8px;line-height:1'>☪</span></div>"
+VAR _FlagFrance = "<div style='display:inline-flex;border-radius:3px;overflow:hidden;width:24px;height:15px;margin-left:8px;vertical-align:middle'><div style='width:8px;background:#002395'></div><div style='width:8px;background:#FFF'></div><div style='width:8px;background:#ED2939'></div></div>"
+VAR _FlagChile = "<div style='display:inline-flex;border-radius:3px;overflow:hidden;width:24px;height:15px;margin-left:8px;vertical-align:middle;flex-direction:column'><div style='height:8px;display:flex'><div style='width:8px;background:#0039A6;display:flex;align-items:center;justify-content:center'><span style='color:#FFF;font-size:6px'>★</span></div><div style='flex:1;background:#FFF'></div></div><div style='height:7px;background:#D52B1E'></div></div>"
+VAR _FlagUSA = "<div style='display:inline-flex;border-radius:3px;overflow:hidden;width:24px;height:15px;margin-left:8px;vertical-align:middle;flex-direction:column'><div style='height:3px;display:flex'><div style='width:8px;background:#002868'></div><div style='flex:1;background:#BF0A30'></div></div><div style='height:2px;background:#FFF'></div><div style='height:2px;background:#BF0A30'></div><div style='height:2px;background:#FFF'></div><div style='height:2px;background:#BF0A30'></div><div style='height:2px;background:#FFF'></div><div style='height:2px;background:#BF0A30'></div></div>"
+VAR _FlagBrazil = "<div style='display:inline-flex;border-radius:3px;overflow:hidden;width:24px;height:15px;margin-left:8px;vertical-align:middle;background:#009C3B;align-items:center;justify-content:center'><div style='width:14px;height:10px;background:#FFDF00;clip-path:polygon(50% 0%,100% 50%,50% 100%,0% 50%)'></div></div>"
+VAR _TopFlag = SWITCH(_FlagKey, "Spain", _FlagSpain, "Germany", _FlagGermany, "Russian Federation", _FlagRussia, "China", _FlagChina, "Italy", _FlagItaly, "Türkiye", _FlagTurkey, "France", _FlagFrance, "Chile", _FlagChile, "United States of America", _FlagUSA, "Brazil", _FlagBrazil, "")
+VAR _K1Tip = IF(_IsSingleCountry, _SelCountry & " " & IF(_HasImport && NOT _HasExport, "imports", "exports") & " " & FORMAT(_CtryPenPct, "0.0%") & " of its production. Global avg: " & _PenFmt & ".", _PenFmt & " of " & _ProdFmt & " traded. " & FORMAT(1 - _PenPct, "0%") & " consumed domestically.")
+VAR _K2Tip = "Top producers and their export rate. Low % = untapped trade potential."
+VAR _TopTip = IF(_IsSingleCountry, _SelCountry & ": " & _FmtSelVal & " (" & _FmtSelQty & "), #" & FORMAT(_SelRank, "0") & " of " & FORMAT(_TotalRanked, "0") & ".", _R1 & " leads at " & _R1Val & " (" & _FmtQty & ").")
+VAR _RankTitle = IF(_IsSingleCountry, "GLOBAL RANKING", "TOP 3 RANKING")
+VAR _RankRow1Pos = IF(_IsSingleCountry, FORMAT(_SelRank, "0"), "1")  VAR _RankRow1Name = IF(_IsSingleCountry, _SelCountry, _R1)
+VAR _RankRow1Val = IF(_IsSingleCountry, _FmtSelVal, _R1Val)  VAR _RankRow1V = IF(_IsSingleCountry, _SelVal, _V1)
+VAR _RankRow2Pos = IF(_IsSingleCountry, "1", "2")  VAR _RankRow2Name = IF(_IsSingleCountry, _R1, _R2)
+VAR _RankRow2Val = IF(_IsSingleCountry, _R1Val, _R2Val)  VAR _RankRow2V = IF(_IsSingleCountry, _V1, _V2)
+VAR _RankRow3Pos = IF(_IsSingleCountry, "2", "3")  VAR _RankRow3Name = IF(_IsSingleCountry, _R2, _R3)
+VAR _RankRow3Val = IF(_IsSingleCountry, _R2Val, _R3Val)  VAR _RankRow3V = IF(_IsSingleCountry, _V2, _V3)
+VAR _Pct1 = IF(_TotalTradeVal > 0, FORMAT(DIVIDE(_RankRow1V, _TotalTradeVal, 0) * 100, "0.#"), "0")
+VAR _Pct2 = IF(_TotalTradeVal > 0, FORMAT(DIVIDE(_RankRow2V, _TotalTradeVal, 0) * 100, "0.#"), "0")
+VAR _Pct3 = IF(_TotalTradeVal > 0, FORMAT(DIVIDE(_RankRow3V, _TotalTradeVal, 0) * 100, "0.#"), "0")
+VAR _TextHeading = "#3D2F28"  VAR _TextLabel = "#6B5D52"  VAR _TextMuted = "#98989D"
+VAR _AccentExport = "#C96A3A"  VAR _AccentImport = "#D4A86A"
+VAR _Accent = IF(_HasImport && NOT _HasExport, _AccentImport, _AccentExport)
+VAR _Divider = "#F0EBE4"
+VAR _BgWarm = IF(_HasImport && NOT _HasExport, "#F5F0E6", "#F5EFE6")
+VAR _IconPen = "<svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z'/><path d='M12 6v6l4 2'/></svg>"
+VAR _IconBulb = "<svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5'/><path d='M9 18h6'/><path d='M10 22h4'/></svg>"
+VAR _IconMedal = "<svg width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='8' r='7'/><polyline points='8.21 13.89 7 23 12 20 17 23 15.79 13.88'/></svg>"
+VAR _IconFlag = "<svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='" & _Accent & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z'/><line x1='4' y1='22' x2='4' y2='15'/></svg>"
+VAR _GapRow = "<div style='display:flex;align-items:center;padding:2px 0;font-size:10px'><span style='flex:1;font-weight:400;color:" & _TextHeading & "'>$N</span><span style='font-weight:500;color:" & _TextMuted & ";width:36px;text-align:right'>$S</span><span style='font-weight:600;color:$C;width:36px;text-align:right'>$P</span></div>"
+VAR _GRow1 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_GapRow, "$N", _GN1), "$S", FORMAT(_GS1, "0%")), "$P", FORMAT(_GP1, "0%")), "$C", IF(_GP1 < 0.05, "#C62828", _Accent))
+VAR _GRow2 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_GapRow, "$N", _GN2), "$S", FORMAT(_GS2, "0%")), "$P", FORMAT(_GP2, "0%")), "$C", IF(_GP2 < 0.05, "#C62828", _Accent))
+VAR _GRow3 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_GapRow, "$N", _GN3), "$S", FORMAT(_GS3, "0%")), "$P", FORMAT(_GP3, "0%")), "$C", IF(_GP3 < 0.05, "#C62828", _Accent))
+VAR _GRow4 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(_GapRow, "$N", _GN4), "$S", FORMAT(_GS4, "0%")), "$P", FORMAT(_GP4, "0%")), "$C", IF(_GP4 < 0.05, "#C62828", _Accent))
+
+RETURN
+"<!DOCTYPE html><html><head><meta charset='utf-8'>
+<style>*{margin:0;padding:0;box-sizing:border-box}html,body{overflow:hidden;height:100%;width:100%;background:transparent;font-family:Jost,system-ui,sans-serif;border-radius:16px}@keyframes fadeIn{0%{opacity:0}100%{opacity:1}}.tower{background:#FFF;border-radius:16px;height:100vh;box-shadow:0 2px 16px rgba(20,16,8,0.04);overflow:hidden;display:flex;flex-direction:column}.row{position:relative;padding:0 24px;display:flex;flex-direction:column;gap:4px;flex:1;justify-content:center;cursor:pointer;animation:fadeIn 0.5s ease both}.row:nth-child(1){animation-delay:0.05s}.row:nth-child(2){animation-delay:0.15s}.row:nth-child(3){animation-delay:0.25s}.row+.row{border-top:1px solid " & _Divider & "}.lbl{font-size:10px;font-weight:500;letter-spacing:2.5px;text-transform:uppercase;color:" & _TextLabel & ";display:flex;align-items:center;gap:6px}.val{font-size:28px;font-weight:300;color:" & _TextHeading & ";line-height:1;letter-spacing:-0.5px;display:flex;align-items:center}.dlt{display:flex;align-items:center;gap:5px;margin-top:1px}.dlt span{font-size:11px;font-weight:500}.tip{position:absolute;top:0;left:0;width:100%;height:100%;background:" & _BgWarm & ";padding:0 24px;display:flex;flex-direction:column;justify-content:center;opacity:0;transition:opacity 0.3s ease;pointer-events:none;box-sizing:border-box}.row:hover .tip{opacity:1;pointer-events:auto}.tip-lbl{font-size:9px;font-weight:500;letter-spacing:2px;text-transform:uppercase;color:" & _Accent & ";margin-bottom:4px}.tip-txt{font-size:11px;font-weight:300;line-height:1.5;color:#6B5D52}.ref{border-top:1px solid " & _Divider & ";padding:8px 24px 12px 24px;animation:fadeIn 0.5s ease 0.35s both}.ref-title{font-size:8px;font-weight:500;letter-spacing:2px;text-transform:uppercase;color:" & _TextMuted & ";margin-bottom:6px}.rank{display:flex;align-items:center;justify-content:space-between;padding:3px 0}.rank-pos{font-size:10px;font-weight:600;color:" & _Accent & ";width:16px}.rank-name{font-size:10px;font-weight:400;color:" & _TextHeading & ";flex:1}.rank-val{font-size:10px;font-weight:500;color:" & _TextMuted & "}.rank-pct{font-size:9px;font-weight:400;color:" & _TextMuted & ";margin-left:6px}</style>
+</head><body><div class='tower'>
+<div class='row'><div class='lbl'>" & _K1Label & "</div><div class='val'>" & _K1Value & "</div><div class='dlt'>" & _IconPen & "<span style='color:" & _Accent & "'>" & _K1Delta & "</span></div><div class='tip'><div class='tip-lbl'>" & _K1Label & "</div><div class='tip-txt'>" & _K1Tip & "</div></div></div>
+<div class='row'><div class='lbl'>" & _IconBulb & " UNTAPPED</div><div style='display:flex;justify-content:space-between;margin-bottom:2px'><span style='font-size:8px;font-weight:500;letter-spacing:1px;color:" & _TextMuted & "'>PRODUCER</span><span style='font-size:8px;font-weight:500;letter-spacing:1px;color:" & _TextMuted & "'>PROD · EXP%</span></div>" & _GRow1 & _GRow2 & _GRow3 & _GRow4 & "<div class='tip'><div class='tip-lbl'>MARKET OPPORTUNITY</div><div class='tip-txt'>" & _K2Tip & "</div></div></div>
+<div class='row'><div class='lbl'>" & _IconMedal & " " & _TopLabel & "</div><div class='val'>" & _TopValue & _TopFlag & "</div><div class='dlt'>" & _IconFlag & "<span style='color:" & _Accent & "'>" & _TopDelta & "</span></div><div class='tip'><div class='tip-lbl'>" & _TopLabel & "</div><div class='tip-txt'>" & _TopTip & "</div></div></div>
+<div class='ref'><div class='ref-title'>" & _RankTitle & "</div><div class='rank'><span class='rank-pos'>" & _RankRow1Pos & "</span><span class='rank-name'>" & _RankRow1Name & "</span><span class='rank-val'>" & _RankRow1Val & "</span><span class='rank-pct'>(" & _Pct1 & "%)</span></div><div class='rank'><span class='rank-pos'>" & _RankRow2Pos & "</span><span class='rank-name'>" & _RankRow2Name & "</span><span class='rank-val'>" & _RankRow2Val & "</span><span class='rank-pct'>(" & _Pct2 & "%)</span></div><div class='rank'><span class='rank-pos'>" & _RankRow3Pos & "</span><span class='rank-name'>" & _RankRow3Name & "</span><span class='rank-val'>" & _RankRow3Val & "</span><span class='rank-pct'>(" & _Pct3 & "%)</span></div></div>
+</div></body></html>"

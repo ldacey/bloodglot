@@ -1,0 +1,142 @@
+﻿table 'Peach Production'
+
+	column 'Domain Code'
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Domain Code
+
+		annotation SummarizationSetBy = Automatic
+
+	column Domain
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Domain
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Area Code (M49)'
+		dataType: int64
+		formatString: 0
+		summarizeBy: sum
+		sourceColumn: Area Code (M49)
+
+		annotation SummarizationSetBy = Automatic
+
+	column Area
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Area
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Element Code'
+		dataType: int64
+		formatString: 0
+		summarizeBy: count
+		sourceColumn: Element Code
+
+		annotation SummarizationSetBy = Automatic
+
+	column Element
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Element
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Item Code (CPC)'
+		dataType: int64
+		formatString: 0
+		summarizeBy: sum
+		sourceColumn: Item Code (CPC)
+
+		annotation SummarizationSetBy = Automatic
+
+	column Item
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Item
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Year Code'
+		dataType: int64
+		formatString: 0
+		summarizeBy: count
+		sourceColumn: Year Code
+
+		annotation SummarizationSetBy = Automatic
+
+	column Year
+		dataType: int64
+		formatString: 0
+		summarizeBy: none
+		sourceColumn: Year
+
+		annotation SummarizationSetBy = Automatic
+
+	column Unit
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Unit
+
+		annotation SummarizationSetBy = Automatic
+
+	column Value
+		dataType: double
+		summarizeBy: sum
+		sourceColumn: Value
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation PBI_FormatHint = {"isGeneralNumber":true}
+
+	column Flag
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Flag
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Flag Description'
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Flag Description
+
+		annotation SummarizationSetBy = Automatic
+
+	column Note
+		dataType: string
+		summarizeBy: none
+		sourceColumn: Note
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Area Normalized' = ```
+			
+			SWITCH('Peach Production'[Area],
+			    "China, mainland", "China",
+			    'Peach Production'[Area]
+			)
+			
+			```
+		isHidden
+
+	column 'Area Norm' = 'Peach Production'[Area]
+		isHidden
+
+	partition 'Peach Production' = m
+		mode: import
+		source =
+				let
+				    Source = Csv.Document(File.Contents("FAOSTAT\FAOSTAT_data_en_3-9-2026.csv"),[Delimiter=",", Columns=15, Encoding=65001, QuoteStyle=QuoteStyle.None]),
+				    #"Promoted Headers" = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),
+				    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers",{{"Domain Code", type text}, {"Domain", type text}, {"Area Code (M49)", Int64.Type}, {"Area", type text}, {"Element Code", Int64.Type}, {"Element", type text}, {"Item Code (CPC)", Int64.Type}, {"Item", type text}, {"Year Code", Int64.Type}, {"Year", Int64.Type}, {"Unit", type text}, {"Value", type number}, {"Flag", type text}, {"Flag Description", type text}, {"Note", type text}}),
+				    #"Filtered Rows" = Table.SelectRows(#"Changed Type", each [Area] <> "China, mainland" and [Area] <> "China, Taiwan Province of")
+				in
+				    #"Filtered Rows"
+
+	annotation PBI_NavigationStepName = Navigation
+
+	annotation PBI_ResultType = Table
+

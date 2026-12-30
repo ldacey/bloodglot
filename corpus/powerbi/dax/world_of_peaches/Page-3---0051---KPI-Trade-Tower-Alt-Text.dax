@@ -1,0 +1,8 @@
+-- Measure: Page 3 - 005.1 - KPI Trade Tower Alt Text
+-- From: The World of Peaches (_Measures table)
+
+VAR _HasExport = "Export" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _HasImport = "Import" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _Flow = IF(_HasExport && _HasImport, "both flows", IF(_HasExport, "exports", "imports"))
+RETURN
+"Trade tower: Top trading countries ranked by " & _Flow & " value. Stacked tower visualization with country flags and percentage labels."

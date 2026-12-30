@@ -1,0 +1,65 @@
+-- Measure: Page 2 - Tutorial Guide
+-- From: The World of Peaches (_Measures table)
+
+
+"
+<html><head><style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden}
+  *{box-sizing:border-box}
+  .tg-wrap{width:100%;height:100vh;display:flex;font-family:Jost,Helvetica Neue,sans-serif}
+  .tg-overlay{flex:1;background:rgba(255,255,255,0.55);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+  .tg-panel{width:340px;flex-shrink:0;height:100vh;background:#ffffff;border-left:1px solid rgba(61,47,40,0.08);overflow:hidden;box-shadow:-8px 0 30px rgba(0,0,0,0.04);display:flex;flex-direction:column}
+  .tg-header{padding:32px 24px 20px 28px;flex-shrink:0;border-bottom:1px solid rgba(61,47,40,0.07)}
+  .tg-body{flex:1;overflow-y:auto;overflow-x:hidden;padding:16px 24px 32px 28px;scroll-behavior:smooth}
+  .tg-badge{display:inline-flex;align-items:center;gap:6px;font-size:9px;letter-spacing:0.25em;text-transform:uppercase;color:#C96A3A;font-weight:600;margin-bottom:8px}
+  .tg-title{font-family:Cormorant Garamond,Georgia,serif;font-size:24px;font-weight:600;color:#3D2F28;margin-bottom:3px;letter-spacing:-0.02em}
+  .tg-sub{font-size:11px;color:rgba(61,47,40,0.45);font-weight:400}
+  .tg-item{display:flex;gap:12px;margin-bottom:18px;padding-bottom:18px;border-bottom:1px solid rgba(61,47,40,0.07);padding:10px 12px;border-radius:8px;transition:background 0.25s ease,transform 0.2s ease;cursor:default}
+  .tg-item:hover{background:rgba(201,106,58,0.06);transform:translateX(4px)}
+  .tg-item:hover .tg-n{color:rgba(201,106,58,0.7)}
+  .tg-item:hover .tg-h{color:#C96A3A}
+  .tg-item:last-child{border-bottom:none;margin-bottom:0}
+  .tg-left{flex-shrink:0;width:20px;padding-top:1px}
+  .tg-n{font-size:14px;font-weight:700;color:rgba(201,106,58,0.3);font-family:Cormorant Garamond,Georgia,serif;line-height:1;transition:color 0.25s ease}
+  .tg-right{flex:1;min-width:0}
+  .tg-h{font-size:13px;font-weight:600;color:#3D2F28;margin-bottom:3px;display:flex;align-items:center;gap:6px;transition:color 0.25s ease}
+  .tg-h svg{width:13px;height:13px;flex-shrink:0;opacity:0.55}
+  .tg-d{font-size:11px;color:#5C4A42;line-height:1.6}
+  .tg-t{font-size:10px;color:#B85C30;margin-top:4px;font-style:italic}
+  .tg-body::-webkit-scrollbar{width:3px}
+  .tg-body::-webkit-scrollbar-thumb{background:rgba(201,106,58,0.18);border-radius:3px}
+</style></head><body>
+<div class='tg-wrap'>
+<div class='tg-overlay'></div>
+<div class='tg-panel'>
+
+<div class='tg-header'>
+<div class='tg-badge'>
+  <svg width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='2'><circle cx='12' cy='12' r='10'/><path d='M12 16v-4M12 8h.01'/></svg>
+  HOW TO READ
+</div>
+<div class='tg-title'>Production Guide</div>
+<div class='tg-sub'>Each visual on this page explained.</div>
+</div>
+
+<div class='tg-body'>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>1</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><path d='M12 15l-3-3h6l-3 3z'/><circle cx='12' cy='7' r='3'/><rect x='4' y='17' width='16' height='3' rx='1'/></svg>Top Producer</div><div class='tg-d'>Country with the highest production volume for the current year.</div><div class='tg-t'>Always based on production metric, not slicer.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>2</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><rect x='3' y='3' width='18' height='18' rx='3'/><path d='M12 8v8M8 12h8'/></svg>Total Produced</div><div class='tg-d'>Global total for the selected metric. Values are divided by 1,000 for readability.</div><div class='tg-t'>The big number is the worldwide aggregate.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>3</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><rect x='2' y='6' width='20' height='12' rx='2'/><path d='M6 10h4M6 14h3'/></svg>Area Harvested</div><div class='tg-d'>Total hectares of peach orchards harvested globally. Provides land use context.</div><div class='tg-t'>Highlighted when Harvested metric is active.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>4</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><path d='M3 3v18h18'/><path d='M7 17V9M11 17V5M15 17v-4M19 17v-6'/></svg>Average Yield</div><div class='tg-d'>Global average tonnes per hectare. Measures farming efficiency.</div><div class='tg-t'>Yield trends reveal technology improvements.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>5</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><polyline points='22,12 18,12 15,21 9,3 6,12 2,12'/></svg>CAGR</div><div class='tg-d'>Compound Annual Growth Rate for the filtered period. Average yearly change.</div><div class='tg-t'>Positive means growing; negative means declining.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>6</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><rect x='3' y='3' width='7' height='7' rx='1'/><rect x='14' y='3' width='7' height='7' rx='1'/><rect x='3' y='14' width='7' height='7' rx='1'/><rect x='14' y='14' width='7' height='7' rx='1'/></svg>Table &amp; Waffle</div><div class='tg-d'>Auto-rotating top countries with production, area, yield, and share. Dot grid shows proportional share.</div><div class='tg-t'>Highlighted row is the leader; dot density shows share.</div></div></div>
+
+<div class='tg-item'><div class='tg-left'><div class='tg-n'>7</div></div><div class='tg-right'><div class='tg-h'><svg viewBox='0 0 24 24' fill='none' stroke='#C96A3A' stroke-width='1.5'><circle cx='12' cy='12' r='9'/><path d='M12 3v9l6 3'/></svg>Volume Efficiency</div><div class='tg-d'>Volume vs yield comparison. Identifies high-volume vs high-efficiency producers.</div><div class='tg-t'>Top-right corner means high-volume and high-yield.</div></div></div>
+
+</div>
+</div>
+</div>
+</body></html>
+"

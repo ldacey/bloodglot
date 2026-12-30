@@ -589,7 +589,7 @@ priv fn supports_date_arithmetic(
         .Oracle | .Teradata | .SapOpenSql | .SQLite | .Netezza => false,
         .MySQL => func == .DateAdd || part == .Day,
         .Hive => part == .Day || (func == .DateAdd && part == .Month),
-        .Postgres => (func == .DateAdd && part != .Quarter && part != .DayOfYear) || part == .Day,
+        .Postgres => (func == .DateAdd && part != .Quarter && part != .DayOfYear) || part == .Day || part == .Year,
         .Db2 => part == .Day || (func == .DateAdd && part != .Quarter && part != .Week && part != .DayOfYear),
         _ => true,
     }

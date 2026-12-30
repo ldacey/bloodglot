@@ -1,0 +1,188 @@
+-- Measure: Page 3 - 002 - Trade Bar Chart
+-- From: The World of Peaches (_Measures table)
+
+
+
+-- Detect Trade Flow selection
+VAR _HasExport = "Export" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _HasImport = "Import" IN VALUES('Page 3 - Trade Flow Slicer'[Trade Flow])
+VAR _LatestYear = MAX('Peach Trade'[Year])
+
+-- Detect continent/country slicer
+VAR _SelContinent = IF(HASONEVALUE('Countries'[Continent]), SELECTEDVALUE('Countries'[Continent]), "")
+VAR _HasFilter = _SelContinent <> ""
+
+-- Dynamic header
+VAR _Flow = IF(_HasExport && _HasImport, "TRADE", IF(_HasExport, "EXPORT", "IMPORT"))
+VAR _Title = LOWER(_Flow) & " SHARE BY CONTINENT"
+VAR _Subtitle = "Export vs import proportion per region"
+VAR _ColorPrimary = "#C96A3A"
+VAR _ColorMuted = "#98989D"
+
+-- Continent trade values (use ALL('Countries') to ignore slicer filters)
+VAR _C1 = "Europe"
+VAR _C1Exp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C1, ALL('Countries'))
+VAR _C1Imp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C1, ALL('Countries'))
+VAR _C1Tot = _C1Exp + _C1Imp
+VAR _C1ExpPct = IF(_C1Tot > 0, ROUND(_C1Exp / _C1Tot * 100, 0), 0)
+VAR _C1ImpPct = 100 - _C1ExpPct
+
+VAR _C2 = "Asia"
+VAR _C2Exp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C2, ALL('Countries'))
+VAR _C2Imp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C2, ALL('Countries'))
+VAR _C2Tot = _C2Exp + _C2Imp
+VAR _C2ExpPct = IF(_C2Tot > 0, ROUND(_C2Exp / _C2Tot * 100, 0), 0)
+VAR _C2ImpPct = 100 - _C2ExpPct
+
+VAR _C3 = "Americas"
+VAR _C3Exp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C3, ALL('Countries'))
+VAR _C3Imp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C3, ALL('Countries'))
+VAR _C3Tot = _C3Exp + _C3Imp
+VAR _C3ExpPct = IF(_C3Tot > 0, ROUND(_C3Exp / _C3Tot * 100, 0), 0)
+VAR _C3ImpPct = 100 - _C3ExpPct
+
+VAR _C4 = "Africa"
+VAR _C4Exp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C4, ALL('Countries'))
+VAR _C4Imp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C4, ALL('Countries'))
+VAR _C4Tot = _C4Exp + _C4Imp
+VAR _C4ExpPct = IF(_C4Tot > 0, ROUND(_C4Exp / _C4Tot * 100, 0), 0)
+VAR _C4ImpPct = 100 - _C4ExpPct
+
+VAR _C5 = "Oceania"
+VAR _C5Exp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Export value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C5, ALL('Countries'))
+VAR _C5Imp = CALCULATE(SUM('Peach Trade'[Value]), 'Peach Trade'[Element] = "Import value", 'Peach Trade'[Year] = _LatestYear, 'Countries'[region] = _C5, ALL('Countries'))
+VAR _C5Tot = _C5Exp + _C5Imp
+VAR _C5ExpPct = IF(_C5Tot > 0, ROUND(_C5Exp / _C5Tot * 100, 0), 0)
+VAR _C5ImpPct = 100 - _C5ExpPct
+
+-- Highlight opacity per continent (1 = full, 0.35 = faded)
+VAR _O1 = IF(_HasFilter && _SelContinent <> _C1, "0.35", "1")
+VAR _O2 = IF(_HasFilter && _SelContinent <> _C2, "0.35", "1")
+VAR _O3 = IF(_HasFilter && _SelContinent <> _C3, "0.35", "1")
+VAR _O4 = IF(_HasFilter && _SelContinent <> _C4, "0.35", "1")
+VAR _O5 = IF(_HasFilter && _SelContinent <> _C5, "0.35", "1")
+
+-- Design tokens
+VAR _TextHeading = "#3D2F28"
+VAR _TextSub = "#98989D"
+VAR _Accent = "#C96A3A"
+VAR _AccentLight = "rgba(201,106,58,0.22)"
+VAR _Import = "#D4A86A"
+VAR _ImportLight = "rgba(212,168,106,0.25)"
+VAR _Divider = "#F0EBE4"
+VAR _ColorSub = "#6B5D52"
+
+-- Colors: inactive side = same hue as active but lighter
+VAR _ExpColor = IF(_HasImport && NOT _HasExport, _ImportLight, _Accent)
+VAR _ImpColor = IF(_HasImport && NOT _HasExport, _Import, IF(_HasExport && NOT _HasImport, _AccentLight, _Import))
+VAR _ExpLblColor = IF(_HasImport && NOT _HasExport, _TextSub, _Accent)
+VAR _ImpLblColor = IF(_HasExport && NOT _HasImport, _TextSub, "#B8883A")
+
+-- Bar rows with opacity
+VAR _Bar1 =
+    "<div class='bar-row' style='opacity:" & _O1 & "'>" &
+        "<div class='bar-label'>" & _C1 & "</div>" &
+        "<div class='bar-track'>" &
+            "<div class='bar-seg exp' style='width:" & FORMAT(_C1ExpPct, "0") & "%;background:" & _ExpColor & "'><span class='bar-pct'>" & IF(_HasImport && NOT _HasExport, "", FORMAT(_C1ExpPct, "0") & "%") & "</span></div>" &
+            "<div class='bar-seg imp' style='width:" & FORMAT(_C1ImpPct, "0") & "%;background:" & _ImpColor & "'><span class='bar-pct'>" & IF(_HasExport && NOT _HasImport, "", FORMAT(_C1ImpPct, "0") & "%") & "</span></div>" &
+        "</div>" &
+    "</div>"
+
+VAR _Bar2 =
+    "<div class='bar-row' style='opacity:" & _O2 & "'>" &
+        "<div class='bar-label'>" & _C2 & "</div>" &
+        "<div class='bar-track'>" &
+            "<div class='bar-seg exp' style='width:" & FORMAT(_C2ExpPct, "0") & "%;background:" & _ExpColor & "'><span class='bar-pct'>" & IF(_HasImport && NOT _HasExport, "", FORMAT(_C2ExpPct, "0") & "%") & "</span></div>" &
+            "<div class='bar-seg imp' style='width:" & FORMAT(_C2ImpPct, "0") & "%;background:" & _ImpColor & "'><span class='bar-pct'>" & IF(_HasExport && NOT _HasImport, "", FORMAT(_C2ImpPct, "0") & "%") & "</span></div>" &
+        "</div>" &
+    "</div>"
+
+VAR _Bar3 =
+    "<div class='bar-row' style='opacity:" & _O3 & "'>" &
+        "<div class='bar-label'>" & _C3 & "</div>" &
+        "<div class='bar-track'>" &
+            "<div class='bar-seg exp' style='width:" & FORMAT(_C3ExpPct, "0") & "%;background:" & _ExpColor & "'><span class='bar-pct'>" & IF(_HasImport && NOT _HasExport, "", FORMAT(_C3ExpPct, "0") & "%") & "</span></div>" &
+            "<div class='bar-seg imp' style='width:" & FORMAT(_C3ImpPct, "0") & "%;background:" & _ImpColor & "'><span class='bar-pct'>" & IF(_HasExport && NOT _HasImport, "", FORMAT(_C3ImpPct, "0") & "%") & "</span></div>" &
+        "</div>" &
+    "</div>"
+
+VAR _Bar4 =
+    "<div class='bar-row' style='opacity:" & _O4 & "'>" &
+        "<div class='bar-label'>" & _C4 & "</div>" &
+        "<div class='bar-track'>" &
+            "<div class='bar-seg exp' style='width:" & FORMAT(_C4ExpPct, "0") & "%;background:" & _ExpColor & "'><span class='bar-pct'>" & IF(_HasImport && NOT _HasExport, "", FORMAT(_C4ExpPct, "0") & "%") & "</span></div>" &
+            "<div class='bar-seg imp' style='width:" & FORMAT(_C4ImpPct, "0") & "%;background:" & _ImpColor & "'><span class='bar-pct'>" & IF(_HasExport && NOT _HasImport, "", FORMAT(_C4ImpPct, "0") & "%") & "</span></div>" &
+        "</div>" &
+    "</div>"
+
+VAR _Bar5 =
+    "<div class='bar-row' style='opacity:" & _O5 & "'>" &
+        "<div class='bar-label'>" & _C5 & "</div>" &
+        "<div class='bar-track'>" &
+            "<div class='bar-seg exp' style='width:" & FORMAT(_C5ExpPct, "0") & "%;background:" & _ExpColor & "'><span class='bar-pct'>" & IF(_HasImport && NOT _HasExport, "", FORMAT(_C5ExpPct, "0") & "%") & "</span></div>" &
+            "<div class='bar-seg imp' style='width:" & FORMAT(_C5ImpPct, "0") & "%;background:" & _ImpColor & "'><span class='bar-pct'>" & IF(_HasExport && NOT _HasImport, "", FORMAT(_C5ImpPct, "0") & "%") & "</span></div>" &
+        "</div>" &
+    "</div>"
+
+RETURN
+"<!DOCTYPE html>
+<html><head><meta charset='utf-8'>
+<link href='https://fonts.googleapis.com/css2?family=Jost:wght@300;400;500;600&display=swap' rel='stylesheet'>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{overflow:hidden;height:100%;width:100%;background:transparent;!important;font-family:Jost,system-ui,sans-serif;border-radius:16px}
+@keyframes fillExp{0%{transform:scaleX(0)}100%{transform:scaleX(1)}}
+@keyframes fillImp{0%{transform:scaleX(0)}100%{transform:scaleX(1)}}
+.chart{background:#FFF;border-radius:16px;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+.chart-hdr{padding:20px 20px 0 20px;flex-shrink:0;display:flex;justify-content:space-between;align-items:flex-start}
+.chart-hdr-left{}
+.hdr-bar{width:24px;height:2px;background:" & _ColorPrimary & ";margin-bottom:10px;border-radius:2px}
+.hdr-title{font-size:10px;font-weight:500;color:" & _ColorSub & ";letter-spacing:2.5px;text-transform:uppercase}
+.hdr-sub{font-size:11px;font-weight:300;color:" & _ColorSub & ";margin-top:4px;line-height:1.4}
+.hdr-right{display:flex;align-items:center;gap:4px;margin-top:2px}
+.hdr-right span{font-size:8px;font-weight:500;letter-spacing:1.5px;text-transform:uppercase;color:" & _ColorMuted & "}
+.chart-body{flex:1;padding:10px 40px 10px 20px;display:flex;flex-direction:column;justify-content:center;gap:10px}
+.bar-row{display:flex;align-items:center;gap:10px;padding:4px 6px;margin:0 -6px;border-radius:8px;cursor:pointer;transition:background 0.25s ease,opacity 0.4s ease}
+.bar-row:hover{background:rgba(201,106,58,0.06);opacity:1!important}
+.bar-row:hover .bar-label{color:" & _Accent & ";font-weight:500}
+.bar-row:hover .bar-track{box-shadow:0 0 0 1px rgba(201,106,58,0.15)}
+.bar-label{font-size:10px;font-weight:400;color:" & _TextHeading & ";width:54px;text-align:right;flex-shrink:0;letter-spacing:0.2px;transition:color 0.25s ease,font-weight 0.25s ease}
+.bar-track{flex:1;height:14px;display:flex;border-radius:7px;overflow:hidden;background:" & _Divider & ";transition:box-shadow 0.25s ease}
+.bar-seg.exp{height:100%;display:flex;align-items:center;justify-content:center;transform-origin:left center;animation:fillExp 0.7s cubic-bezier(0.25,0.46,0.45,0.94) both}
+.bar-seg.imp{height:100%;display:flex;align-items:center;justify-content:center;transform-origin:left center;animation:fillImp 0.7s cubic-bezier(0.25,0.46,0.45,0.94) both}
+.bar-row:nth-child(1) .exp{animation-delay:0.05s}.bar-row:nth-child(1) .imp{animation-delay:0.55s}
+.bar-row:nth-child(2) .exp{animation-delay:0.1s}.bar-row:nth-child(2) .imp{animation-delay:0.6s}
+.bar-row:nth-child(3) .exp{animation-delay:0.15s}.bar-row:nth-child(3) .imp{animation-delay:0.65s}
+.bar-row:nth-child(4) .exp{animation-delay:0.2s}.bar-row:nth-child(4) .imp{animation-delay:0.7s}
+.bar-row:nth-child(5) .exp{animation-delay:0.25s}.bar-row:nth-child(5) .imp{animation-delay:0.75s}
+.bar-pct{font-size:8px;font-weight:500;color:#FFF;letter-spacing:0.3px;text-shadow:0 1px 2px rgba(0,0,0,0.15)}
+.legend{display:flex;align-items:center;gap:16px;padding:0 20px 14px 20px;justify-content:flex-end}
+.leg{display:flex;align-items:center;gap:5px;font-size:9px;font-weight:500;letter-spacing:1.5px;text-transform:uppercase}
+.leg-dot{width:8px;height:8px;border-radius:2px}
+</style>
+</head><body>
+<div class='chart'>
+
+    <div class='chart-hdr'>
+        <div class='chart-hdr-left'>
+            <div class='hdr-bar'></div>
+            <div class='hdr-title'>" & _Title & "</div>
+            <div class='hdr-sub'>" & _Subtitle & "</div>
+        </div>
+        <div class='hdr-right'>
+            <svg width='9' height='9' viewBox='0 0 24 24' fill='none' stroke='" & _ColorMuted & "' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>
+            <span>Trade Flow</span>
+        </div>
+    </div>
+
+    <div class='chart-body'>
+" & _Bar1 & _Bar2 & _Bar3 & _Bar4 & _Bar5 & "
+    </div>
+
+    <div class='legend'>
+        <div class='leg'><div class='leg-dot' style='background:" & _ExpColor & "'></div><span style='color:" & _ExpLblColor & "'>Export</span></div>
+        <div class='leg'><div class='leg-dot' style='background:" & _ImpColor & "'></div><span style='color:" & _ImpLblColor & "'>Import</span></div>
+    </div>
+
+</div>
+</body></html>"

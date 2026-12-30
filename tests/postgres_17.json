@@ -6814,6 +6814,21 @@
     ],
     "sql": "CASE WHEN qty > 0 THEN 'in' WHEN NOT qty > 0 THEN 'out' ELSE NULL END"
    },
+   "ssis_datediff_year_boundaries": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      0
+     ]
+    ],
+    "sql": "(CAST(EXTRACT(YEAR FROM DATE_TRUNC('year', d2)) AS BIGINT) - CAST(EXTRACT(YEAR FROM DATE_TRUNC('year', d1)) AS BIGINT))"
+   },
    "ssis_findstring_is_one_based": {
     "column_types": [
      "integer"
@@ -7144,6 +7159,24 @@
     ],
     "sql": "CAST((d1 + 1 * INTERVAL '1 MONTH') AS DATE)"
    },
+   "tsql_datediff_year_boundaries": {
+    "column_types": [
+     "bigint"
+    ],
+    "outcome": "equal",
+    "rows": [
+     [
+      1
+     ],
+     [
+      0
+     ],
+     [
+      null
+     ]
+    ],
+    "sql": "(CAST(EXTRACT(YEAR FROM d2) AS BIGINT) - CAST(EXTRACT(YEAR FROM d1) AS BIGINT))"
+   },
    "tsql_decimal_to_int_truncates": {
     "column_types": [
      "integer"
@@ -7406,8 +7439,6 @@
    "spark_bround_negative_ties": "function_unsupported",
    "spark_datediff_month_counts_whole_months": "function_unsupported",
    "ssis_datediff_month_boundaries": "function_unsupported",
-   "ssis_datediff_year_boundaries": "function_unsupported",
-   "tsql_datediff_year_boundaries": "function_unsupported",
    "tsql_eomonth_leap_year": "function_unsupported"
   }
  }

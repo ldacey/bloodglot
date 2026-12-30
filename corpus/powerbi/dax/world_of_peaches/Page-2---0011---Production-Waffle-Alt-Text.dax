@@ -1,0 +1,7 @@
+-- Measure: Page 2 - 001.1 - Production Waffle Alt Text
+-- From: The World of Peaches (_Measures table)
+
+VAR _SelMetric = SELECTEDVALUE('Page 2 - Production Slicer'[Metric], "Production")
+VAR _ViewMode = SELECTEDVALUE('Page 2 - View Mode Slicer'[View], "Waffle")
+RETURN
+"Production visualization (" & _ViewMode & " view) for " & _SelMetric & ". " & IF(_ViewMode = "Waffle", "Waffle grid showing top 5 producers with percentage dots. Each dot represents 1% of global share.", "Ranked table of top 20 producers with production, area, yield, share percentage and dot indicators. Auto-paginated every 5 seconds.")

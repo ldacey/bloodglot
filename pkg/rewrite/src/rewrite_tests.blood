@@ -147,3 +147,22 @@ test "rewrite lowers aggregate filters to case arguments only when the target ne
     assert kind == .Sum && distinct && case_args.len == 1
     assert store.expr_at(store.expr_lists[case_args.start.to_u64()]) is .Some(.Case { .. })
 }
+
+test "rewrite casts null and string operands in postgres year datediff" {
+    let store: bloodglot.ir.Store = bloodglot.ir.Store.new()
+    let span: bloodglot.ir.Span = bloodglot.ir.Span.new(0, 1)
+    let year_part: bloodglot.ir.ExprId = store.push_expr(.DatePartLit { part: .Year }, span)
+    let null_val: bloodglot.ir.ExprId = store.push_expr(.NullLit, span)
+    let date_str: bloodglot.ir.ExprId = store.push_expr(.StringLit { text: store.interner.intern("2021-01-01"), national: false }, span)
+    let args: bloodglot.ir.ListRange = store.push_expr_list([year_part, null_val, date_str])
+    let call: bloodglot.ir.ExprId = store.push_expr(.BuiltinCall { kind: .DateDiff, distinct: false, args }, span)
+
+    let lowered: Result<bloodglot.ir.ExprId, bloodglot.ir.Diagnostic> = rewrite_expr(mut store, call, Options.for_target(.TSql, .Postgres))
+    let .Ok(lowered_id) = lowered else { assert false }
+    let .Some(.BuiltinCall { kind, args: out_args, .. }) = store.expr_at(lowered_id) else { assert false }
+    assert kind == .DateDiff && out_args.len == 3
+    let arg1: bloodglot.ir.ExprId = store.expr_lists[out_args.start.to_u64() + 1]
+    let arg2: bloodglot.ir.ExprId = store.expr_lists[out_args.start.to_u64() + 2]
+    assert store.expr_at(arg1) is .Some(.Cast { target_type: t1, .. }) && store.type_at(t1) is .Some(.Timestamp)
+    assert store.expr_at(arg2) is .Some(.Cast { target_type: t2, .. }) && store.type_at(t2) is .Some(.Timestamp)
+}
