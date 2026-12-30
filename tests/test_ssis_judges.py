@@ -6,9 +6,12 @@ from collections.abc import Callable, Iterator
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
+
+if TYPE_CHECKING:
+    from instruction_meter import InstructionMeter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
@@ -733,15 +736,14 @@ def test_unsupported_input_fails_closed(
 
 
 def test_adversarial_inputs_fail_closed_within_budget(
-    ssis_client: SsisBatchClient,
+    ssis_client: SsisBatchClient, instruction_meter: InstructionMeter
 ) -> None:
-    """Checks that hostile inputs fail closed in under 50 ms each.
+    """Checks that hostile inputs fail closed within the instruction budget.
 
     Args:
         ssis_client: Persistent bloodglot client.
+        instruction_meter: WebAssembly instruction meter.
     """
-    from time import perf_counter
-
     nested_condition = "[a] == 1"
     for _ in range(40):
         nested_condition = f"({nested_condition} ? [b] : [c])"
@@ -765,10 +767,9 @@ def test_adversarial_inputs_fail_closed_within_budget(
     ssis_client.evaluate("1")
     for reason_code, texts in cases.items():
         for text in texts:
-            started = perf_counter()
-            response = ssis_client.evaluate(text)
-            elapsed_ms = (perf_counter() - started) * 1000
+            metered = instruction_meter.compile_within_budget("ssis", text)
+            assert metered["reason_code"] == reason_code, text[:40]
 
+            response = ssis_client.evaluate(text)
             assert response["reason_code"] == reason_code, text[:40]
             assert len(response["diagnostics"]) == 1
-            assert elapsed_ms < 50, f"{reason_code} took {elapsed_ms:.1f} ms"

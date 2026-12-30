@@ -99,12 +99,12 @@ bench: release
         python3 benchmarks/bench_sqlglot.py
     fi
 
-pytest: cli cabi abaplint-oracle
+pytest: cli cabi wasm abaplint-oracle
     #!/usr/bin/env bash
     set -euo pipefail
     export ABAPLINT_ORACLE_REQUIRED="{{abaplint_version}}"
     if command -v uv >/dev/null 2>&1; then
-        uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" pytest -v tests/
+        uv run --with pytest --with duckdb --with polars --with "sqlglot[c]" --with wasmtime pytest -v tests/
     else
         python3 -m pytest -v tests/
     fi

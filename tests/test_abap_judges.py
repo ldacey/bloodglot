@@ -8,9 +8,12 @@ from collections import Counter
 from collections.abc import Iterator, Sequence
 from datetime import date, timedelta
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
+
+if TYPE_CHECKING:
+    from instruction_meter import InstructionMeter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
@@ -1011,27 +1014,25 @@ def test_corpus_conversion_exits_lower_or_fail_closed(
 
 
 def test_corpus_sources_never_break_the_frontend(
-    abap_client: AbapBatchClient,
+    abap_client: AbapBatchClient, instruction_meter: InstructionMeter
 ) -> None:
     """Compiles every corpus file and method body and parses each compiled result.
 
     Args:
         abap_client: Persistent bloodglot client.
+        instruction_meter: WebAssembly instruction meter.
     """
-    from time import perf_counter
-
     import sqlglot
 
     paths = sorted(ABAP_ROOT.rglob("*.abap"))
     assert len(paths) == 1479
-    slowest_ms = 0.0
     file_statuses: Counter[str] = Counter()
     method_statuses: Counter[str] = Counter()
     for path in paths:
         source = path.read_text(encoding="utf-8")
-        started = perf_counter()
+        metered = instruction_meter.compile_within_budget("abap", source)
         response = abap_client.evaluate(source)
-        slowest_ms = max(slowest_ms, (perf_counter() - started) * 1000)
+        assert response["reason_code"] == metered["reason_code"], path.name
         file_statuses[response["status"]] += 1
         assert response["reason_code"]
 
@@ -1048,19 +1049,17 @@ def test_corpus_sources_never_break_the_frontend(
     assert file_statuses == {"failed_closed": len(paths)}
     assert method_statuses["compiled"] >= 620, method_statuses
     assert method_statuses["needs_stage"] >= 9, method_statuses
-    assert slowest_ms < 50
 
 
 def test_adversarial_inputs_fail_closed_within_budget(
-    abap_client: AbapBatchClient,
+    abap_client: AbapBatchClient, instruction_meter: InstructionMeter
 ) -> None:
-    """Checks that hostile inputs fail closed in under 50 ms each.
+    """Checks that hostile inputs fail closed within the instruction budget.
 
     Args:
         abap_client: Persistent bloodglot client.
+        instruction_meter: WebAssembly instruction meter.
     """
-    from time import perf_counter
-
     alpha_call = (
         "CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT' "
         "EXPORTING input = lv_x IMPORTING output = lv_x. "
@@ -1108,23 +1107,23 @@ def test_adversarial_inputs_fail_closed_within_budget(
     abap_client.evaluate("1")
     for reason_code, texts in cases.items():
         for text in texts:
-            started = perf_counter()
-            response = abap_client.evaluate(text)
-            elapsed_ms = (perf_counter() - started) * 1000
+            metered = instruction_meter.compile_within_budget("abap", text)
+            assert metered["reason_code"] == reason_code, text[:40]
 
+            response = abap_client.evaluate(text)
             assert response["reason_code"] == reason_code, text[:40]
             assert len(response["diagnostics"]) == 1
-            assert elapsed_ms < 50, f"{reason_code} took {elapsed_ms:.1f} ms"
 
 
-def test_long_routines_compile_within_budget(abap_client: AbapBatchClient) -> None:
-    """Checks that long but valid routines compile in under 50 ms each.
+def test_long_routines_compile_within_budget(
+    abap_client: AbapBatchClient, instruction_meter: InstructionMeter
+) -> None:
+    """Checks that long but valid routines compile within the instruction budget.
 
     Args:
         abap_client: Persistent bloodglot client.
+        instruction_meter: WebAssembly instruction meter.
     """
-    from time import perf_counter
-
     texts = [
         "IF a = 0. RESULT = 0. "
         + "".join(f"ELSEIF a = {i}. RESULT = {i}. " for i in range(4_000))
@@ -1134,8 +1133,8 @@ def test_long_routines_compile_within_budget(abap_client: AbapBatchClient) -> No
         "".join(f"IF a = {i}. RESULT = {i}. ENDIF. " for i in range(2_500)),
     ]
     for text in texts:
-        started = perf_counter()
+        metered = instruction_meter.compile_within_budget("abap", text)
+        assert metered["status"] == "compiled", metered["diagnostics"]
+
         response = abap_client.evaluate(text)
-        elapsed_ms = (perf_counter() - started) * 1000
         assert response["status"] == "compiled", response["diagnostics"]
-        assert elapsed_ms < 50, f"{text[:30]} took {elapsed_ms:.1f} ms"

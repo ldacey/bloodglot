@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterator
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
+
+if TYPE_CHECKING:
+    from instruction_meter import InstructionMeter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
@@ -1064,18 +1067,18 @@ def test_cabi_eval_json_into_ffi_across_all_frontends_and_buffer_resize(
     assert len(unverified_payload["fingerprint_sha256"]) == 64
 
 
-def test_atl_adversarial_budgets_fail_closed_under_50ms(
+def test_atl_adversarial_budgets_fail_closed_within_budget(
     cli_evaluator: CliBatchClient,
     cabi_evaluator: CabiJsonClient,
+    instruction_meter: InstructionMeter,
 ) -> None:
-    """Verifies adversarial ATL depth, unterminated tokens, and output node budgets fail closed in under 50 ms.
+    """Verifies adversarial ATL depth, unterminated tokens, and output node budgets fail closed within the instruction budget.
 
     Args:
         cli_evaluator: Persistent bloodglot batch-eval client.
         cabi_evaluator: Direct ctypes client for libbloodglot.so.
+        instruction_meter: WebAssembly instruction meter.
     """
-    import time
-
     deep_parens = "(" * 400 + "1" + ")" * 400
     unterminated_single = "'" + ("a" * 65536)
     unterminated_double = '"' + ("b" * 65536)
@@ -1102,21 +1105,18 @@ def test_atl_adversarial_budgets_fail_closed_under_50ms(
             "text": payload_text,
         }
 
-        cli_started = time.perf_counter()
+        metered = instruction_meter.compile_within_budget("atl", payload_text)
+        assert metered["reason_code"] == expected_reason
+
         cli_resp = cli_evaluator.evaluate(request)
-        cli_elapsed_ms = (time.perf_counter() - cli_started) * 1000.0
         assert cli_resp["status"] == "failed_closed"
         assert cli_resp["reason_code"] == expected_reason
         assert cli_resp["sql"] == ""
-        assert cli_elapsed_ms < 50.0, f"CLI {case_id} took {cli_elapsed_ms:.2f} ms"
 
-        ffi_started = time.perf_counter()
         ffi_resp = cabi_evaluator.evaluate(request, initial_capacity=1024)
-        ffi_elapsed_ms = (time.perf_counter() - ffi_started) * 1000.0
         assert ffi_resp["status"] == "failed_closed"
         assert ffi_resp["reason_code"] == expected_reason
         assert ffi_resp["sql"] == ""
-        assert ffi_elapsed_ms < 50.0, f"FFI {case_id} took {ffi_elapsed_ms:.2f} ms"
 
 
 def test_caller_depth_limits_never_exceed_256(

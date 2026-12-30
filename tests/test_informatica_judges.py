@@ -7,9 +7,12 @@ import re
 from collections.abc import Iterator
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
+
+if TYPE_CHECKING:
+    from instruction_meter import InstructionMeter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
@@ -760,15 +763,14 @@ def test_informatica_e2_e3_duckdb_parity_and_negative_mutations(
 
 
 def test_informatica_secrets_collisions_lookup_stages_and_adversarial_bounds(
-    cli_evaluator: CliBatchClient,
+    cli_evaluator: CliBatchClient, instruction_meter: InstructionMeter
 ) -> None:
-    """Verifies secret redaction, port/param collision isolation, :LKP staging, and <50ms bounds.
+    """Verifies secret redaction, port/param collision isolation, :LKP staging, and bounded work.
 
     Args:
         cli_evaluator: Persistent bloodglot batch-eval client.
+        instruction_meter: WebAssembly instruction meter.
     """
-    import time
-
     for secret_decl in ("API_TOKEN", "$API_TOKEN", "$$API_TOKEN"):
         secret_resp = cli_evaluator.evaluate(
             {
@@ -880,7 +882,9 @@ def test_informatica_secrets_collisions_lookup_stages_and_adversarial_bounds(
         ("nested_substr_budget", nested_substr, "limit_output_nodes"),
     ]
     for case_name, payload_text, expected_reason in adversarial_cases:
-        start_time = time.perf_counter()
+        metered = instruction_meter.compile_within_budget("informatica", payload_text)
+        assert metered["reason_code"] == expected_reason, case_name
+
         resp = cli_evaluator.evaluate(
             {
                 "id": f"adv_{case_name}",
@@ -890,10 +894,8 @@ def test_informatica_secrets_collisions_lookup_stages_and_adversarial_bounds(
                 "text": payload_text,
             }
         )
-        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         assert resp["status"] == "failed_closed", f"{case_name}: {resp}"
         assert resp["reason_code"] == expected_reason, f"{case_name}: {resp}"
-        assert elapsed_ms < 50.0, f"{case_name} took {elapsed_ms:.2f} ms"
 
 
 def test_informatica_real_xml_corpus_sweep(cli_evaluator: CliBatchClient) -> None:

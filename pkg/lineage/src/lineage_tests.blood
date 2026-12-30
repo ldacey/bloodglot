@@ -89,3 +89,26 @@ test "lineage names create view outputs from the view column list" {
     assert report.outputs[0].provenance == .Exact { table: "orders", column: "id" }
     assert report.physical_tables == ["orders"] && report.used_columns == ["id"]
 }
+
+test "trace deduplicates origins, unresolved names, and missing names in insertion order across index threshold" {
+    let trace = new_trace()
+    for index in 0..16 {
+        trace_add_origin(mut trace, "t", "c_$index")
+        trace_add_unresolved(mut trace, "u_$index")
+        trace_add_missing(mut trace, "m_$index")
+    }
+    for index in 0..16 {
+        trace_add_origin(mut trace, "t", "c_$index")
+        trace_add_unresolved(mut trace, "u_$index")
+        trace_add_missing(mut trace, "m_$index")
+    }
+
+    assert trace.origins.len() == 16
+    assert trace.unresolved.len() == 16
+    assert trace.missing.len() == 16
+    for index in 0..16 {
+        assert trace.origins[index] == Origin { table: "t", column: "c_$index" }
+        assert trace.unresolved[index] == "u_$index"
+        assert trace.missing[index] == "m_$index"
+    }
+}

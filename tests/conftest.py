@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 import pytest
 from test_external_judges import BINARY_PATH, BatchEvaluatorClient, BatchResponse
+
+if TYPE_CHECKING:
+    from instruction_meter import InstructionMeter
 
 
 @pytest.fixture(scope="session")
@@ -17,6 +21,14 @@ def evaluator() -> Iterator[BatchEvaluatorClient]:
         yield client
     finally:
         client.close()
+
+
+@pytest.fixture(scope="session")
+def instruction_meter() -> InstructionMeter:
+    """Provides one instruction meter over the WebAssembly build."""
+    from instruction_meter import InstructionMeter
+
+    return InstructionMeter()
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:

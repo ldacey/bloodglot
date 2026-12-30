@@ -14,7 +14,7 @@ priv struct VarSlot {
 /// Lexical scope frame for one DAX `VAR ... RETURN` block.
 priv struct VarScope {
     pub parent: u64
-    pub slots: Vec<u64>
+    pub slots: std.BTreeMap<bloodglot.ir.SymId, u64>
 }
 
 /// Metadata recorded for a staged table-returning expression handle.
@@ -155,9 +155,7 @@ priv fn find_var_slot(parser: Parser, name_upper: bloodglot.ir.SymId) -> Option<
     loop (scope_id: u64 = parser.current_scope) {
         if scope_id == 0 { break .None }
         let .Some(scope) = parser.var_scopes.get_view(scope_id - 1) else { break .None }
-        for slot_idx in scope.slots.view_of() {
-            if parser.var_slots[slot_idx].name_upper == name_upper { return .Some(slot_idx) }
-        }
+        if scope.slots.get_cloned(name_upper) is .Some(slot_idx) { return .Some(slot_idx) }
         continue(scope.parent)
     }
 }
@@ -229,9 +227,8 @@ priv fn parse_var_block(
 ) -> Option<bloodglot.ir.ExprId> {
     let outer_scope = parser.current_scope
     let scope_id = parser.var_scopes.len() + 1
-    parser.var_scopes.push(VarScope { parent: outer_scope, slots: [] })
+    parser.var_scopes.push(VarScope { parent: outer_scope, slots: std.BTreeMap.new() })
     parser.current_scope = scope_id
-    let frame_syms: Vec<bloodglot.ir.SymId> = []
 
     loop {
         if !charge_step(mut parser, tokens) { parser.current_scope = outer_scope; return .None }
@@ -246,11 +243,10 @@ priv fn parse_var_block(
             return fail_at(mut parser, .ParseUnexpectedToken, tok_span(name_tok), "reserved keyword cannot be used as DAX VAR name")
         }
         let name_sym = store.interner.intern(name_upper_str)
-        if frame_syms.contains(name_sym) {
+        if parser.var_scopes[scope_id - 1].slots.contains(name_sym) {
             parser.current_scope = outer_scope
             return fail_at(mut parser, .NameAmbiguous, tok_span(name_tok), "duplicate VAR binding name in DAX expression")
         }
-        frame_syms.push(name_sym)
         parser.cursor += 1
         let eq_tok = peek(parser, tokens)
         if eq_tok.kind != .Eq {
@@ -266,7 +262,7 @@ priv fn parse_var_block(
 
         let slot_idx = parser.var_slots.len()
         parser.var_slots.push(VarSlot { name_upper: name_sym, value: val_id, weight: weight_of(parser, val_id), kind: kind_of(parser, val_id), non_null: is_non_null(parser, val_id) })
-        parser.var_scopes[scope_id - 1].slots.push(slot_idx)
+        parser.var_scopes[scope_id - 1].slots.insert(name_sym, slot_idx)
 
         let next_tok = peek(parser, tokens)
         if next_tok.kind == .Ident && bloodglot.ir.eq_ignore_ascii_case(tok_text(source, next_tok), "VAR") {

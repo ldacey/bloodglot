@@ -18,7 +18,7 @@ just check
 | Native targets | `just cabi && just cli` | Clang 16+ |
 | Corpus checksums | `just corpus-verify` | Python 3 (`corpus/corpus_manifest.json` SHA-256 verification) |
 | Coverage freshness | `just coverage-check` | `uv` (checks `docs/coverage.md` against live corpus rates, refreshed via `just coverage`) |
-| Differential tests | `just pytest` | `uv` (or Python `pytest` with `duckdb`, `polars`, and `sqlglot[c]`), Node.js with `npm` (installs the pinned `@abaplint/core` oracle) |
+| Differential tests | `just pytest` | `uv` (or Python `pytest` with `duckdb`, `polars`, `wasmtime`, and `sqlglot[c]`), Node.js with `npm` (installs the pinned `@abaplint/core` oracle) |
 
 ### Recorded engine results
 

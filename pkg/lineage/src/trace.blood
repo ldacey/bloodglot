@@ -16,39 +16,84 @@ pub fn Origin.dotted(origin: Origin) -> str {
     "${origin.table}.${origin.column}"
 }
 
+priv const TRACE_INDEX_THRESHOLD: u64 = 8
+
 /// Provenance accumulator for one column or expression during tracing.
-@derive(Eq, Show)
 priv struct Trace {
     pub origins: Vec<Origin>
+    pub origin_set: std.BTreeSet<Origin>
     pub unresolved: Vec<str>
+    pub unresolved_set: std.BTreeSet<str>
     pub missing: Vec<str>
+    pub missing_set: std.BTreeSet<str>
     pub parameter: str
     pub direct: bool
 }
 
 /// Creates an empty trace with no recorded origins or doubts.
 priv fn new_trace() -> Trace {
-    Trace { origins: [], unresolved: [], missing: [], parameter: "", direct: false }
+    Trace {
+        origins: []
+        origin_set: std.BTreeSet.new()
+        unresolved: []
+        unresolved_set: std.BTreeSet.new()
+        missing: []
+        missing_set: std.BTreeSet.new()
+        parameter: ""
+        direct: false
+    }
 }
 
 /// Adds a unique base table column origin to a trace.
 priv fn trace_add_origin(mut trace: Trace, table: str, column: str) {
     let origin = Origin { table: table.clone(), column: column.clone() }
-    if !trace.origins.contains(origin) {
-        trace.origins.push(move origin)
+    if !trace.origin_set.is_empty() {
+        if trace.origin_set.insert(origin.clone()) {
+            trace.origins.push(move origin)
+        }
+        return
+    }
+    if trace.origins.contains(origin) { return }
+    trace.origins.push(move origin)
+    if trace.origins.len() >= TRACE_INDEX_THRESHOLD {
+        for item in trace.origins {
+            let _ = trace.origin_set.insert(item.clone())
+        }
     }
 }
 
 /// Records an unresolved column or wildcard reference on a trace.
 priv fn trace_add_unresolved(mut trace: Trace, name: str) {
-    if !trace.unresolved.contains(name) {
-        trace.unresolved.push(name.clone())
+    if !trace.unresolved_set.is_empty() {
+        if trace.unresolved_set.insert(name.clone()) {
+            trace.unresolved.push(name.clone())
+        }
+        return
+    }
+    if trace.unresolved.contains(name) { return }
+    trace.unresolved.push(name.clone())
+    if trace.unresolved.len() >= TRACE_INDEX_THRESHOLD {
+        for item in trace.unresolved {
+            let _ = trace.unresolved_set.insert(item.clone())
+        }
     }
 }
 
 /// Records a missing column proven absent by an active schema catalog.
 priv fn trace_add_missing(mut trace: Trace, name: str) {
-    if !trace.missing.contains(name) { trace.missing.push(name.clone()) }
+    if !trace.missing_set.is_empty() {
+        if trace.missing_set.insert(name.clone()) {
+            trace.missing.push(name.clone())
+        }
+        return
+    }
+    if trace.missing.contains(name) { return }
+    trace.missing.push(name.clone())
+    if trace.missing.len() >= TRACE_INDEX_THRESHOLD {
+        for item in trace.missing {
+            let _ = trace.missing_set.insert(item.clone())
+        }
+    }
 }
 
 /// Merges origins, unresolved names, and missing names from another trace.
@@ -75,20 +120,54 @@ priv fn trace_size(trace: Trace) -> u64 {
 }
 
 /// One EXCEPT or REPLACE edit attached to an unexpanded star slot.
-@derive(Eq, Show)
 priv struct ColumnEdit {
     pub name: str
     pub trace: Option<Trace>
 }
 
 /// One named column or unexpanded wildcard slot in a relation's output shape.
-@derive(Eq, Show)
 priv struct Slot {
     pub name: str
     pub trace: Trace
     pub open: bool
     pub tables: Vec<str>
     pub edits: Vec<ColumnEdit>
+}
+
+/// Reports whether two provenance traces record the same items and flags.
+priv fn traces_equal(left: Trace, right: Trace) -> bool {
+    left.direct == right.direct
+        && left.parameter == right.parameter
+        && left.origins == right.origins
+        && left.unresolved == right.unresolved
+        && left.missing == right.missing
+}
+
+/// Reports whether two star column edit lists match element by element.
+priv fn edits_equal(left: Vec<ColumnEdit>, right: Vec<ColumnEdit>) -> bool {
+    if left.len() != right.len() { return false }
+    for idx in 0..left.len() {
+        if left[idx].name != right[idx].name { return false }
+        if left[idx].trace is .Some(lt) {
+            let .Some(rt) = right[idx].trace else { return false }
+            if !traces_equal(lt, rt) { return false }
+        } else if right[idx].trace.is_some() {
+            return false
+        }
+    }
+    true
+}
+
+/// Reports whether two relation shape slot lists match element by element.
+priv fn slots_equal(left: Vec<Slot>, right: Vec<Slot>) -> bool {
+    if left.len() != right.len() { return false }
+    for idx in 0..left.len() {
+        let ls = left[idx]
+        let rs = right[idx]
+        if ls.name != rs.name || ls.open != rs.open || ls.tables != rs.tables { return false }
+        if !traces_equal(ls.trace, rs.trace) || !edits_equal(ls.edits, rs.edits) { return false }
+    }
+    true
 }
 
 /// Output schema shape of one relational node during tracing.
@@ -237,7 +316,7 @@ priv fn tracer_is_bound_param_use(tracer: Tracer, column_use: bloodglot.resolve.
 /// Stores a relation's computed shape and marks it settled if unchanged.
 priv fn tracer_keep_shape(mut tracer: Tracer, key: u32, move shape: Shape) {
     let unchanged = if tracer.shapes.get_view(key) is .Some(previous) {
-        previous.slots == shape.slots
+        slots_equal(previous.slots, shape.slots)
     } else {
         false
     }

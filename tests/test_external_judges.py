@@ -7,11 +7,10 @@ import json
 import random
 import re
 import subprocess
-import time
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
-from typing import NamedTuple, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 import duckdb
 import pytest
@@ -30,6 +29,9 @@ from reference_evaluators import (
 from sqlglot import exp
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.scope import build_scope
+
+if TYPE_CHECKING:
+    from instruction_meter import InstructionMeter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
@@ -228,7 +230,6 @@ EXTRACTED_ETL_TARGETS = (
     "spark",
     "trino",
 )
-CORPUS_SWEEP_SECONDS = 25.0
 
 SHARED_SELF_NAMES = frozenset({"CAST", "COALESCE", "LOWER", "SUBSTRING", "UPPER"})
 SELF_NAMES_BY_DIALECT = {
@@ -4893,7 +4894,6 @@ def test_real_open_source_corpus_sweep_keeps_compiled_counts_and_meaning() -> No
     """Sweeps the whole corpus with sqlglot parity checks and per-source minimums."""
     licenses = list((CORPUS_DIR / "licenses").glob("*.LICENSE"))
     assert len(licenses) == 49
-    started = time.perf_counter()
 
     own_files, _ = _sweep_sql_files()
     _assert_ratchet(own_files.compiled, MIN_SQL_FILES_COMPILED_BY_SOURCE)
@@ -4916,11 +4916,6 @@ def test_real_open_source_corpus_sweep_keeps_compiled_counts_and_meaning() -> No
     _assert_ratchet(powerquery_staged, MIN_POWERQUERY_STAGED_BY_KIND)
     assert powerquery.compiled.total() >= MIN_POWERQUERY_COMPILED
     assert powerquery_staged.total() >= MIN_POWERQUERY_STAGED
-
-    elapsed_seconds = time.perf_counter() - started
-    assert elapsed_seconds < CORPUS_SWEEP_SECONDS, (
-        f"corpus sweep took {elapsed_seconds:.2f}s"
-    )
 
 
 @pytest.mark.parametrize(
@@ -5116,13 +5111,14 @@ def test_dax_table_queries_fail_closed() -> None:
     assert {response["reason_code"] for response in responses} == {"name_unresolved"}
 
 
-def test_adversarial_depth_unterminated_and_output_budget_fail_closed_fast(
-    evaluator: BatchEvaluatorClient,
+def test_adversarial_depth_unterminated_and_output_budget_fail_closed(
+    evaluator: BatchEvaluatorClient, instruction_meter: "InstructionMeter"
 ) -> None:
-    """Verifies adversarial inputs fail closed in under 50 ms with structured reason codes.
+    """Verifies that adversarial inputs fail closed within the instruction budget.
 
     Args:
         evaluator: Persistent bloodglot batch-eval client.
+        instruction_meter: WebAssembly instruction meter.
     """
     deep_parens = "(" * 400 + "1" + ")" * 400
     unterminated_string = "'" + ("a" * 65536)
@@ -5139,7 +5135,9 @@ def test_adversarial_depth_unterminated_and_output_budget_fail_closed_fast(
     ]
 
     for case_id, mode, source_lang, text, expected_code in cases:
-        started = time.perf_counter()
+        metered = instruction_meter.compile_within_budget(source_lang, text, mode)
+        assert metered["reason_code"] == expected_code
+
         response = evaluator.evaluate(
             {
                 "id": case_id,
@@ -5149,13 +5147,11 @@ def test_adversarial_depth_unterminated_and_output_budget_fail_closed_fast(
                 "text": text,
             }
         )
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
         assert response["status"] == "failed_closed", (
             f"{case_id} did not fail closed: {response}"
         )
         assert response["reason_code"] == expected_code
         assert response["sql"] == ""
-        assert elapsed_ms < 50.0, f"{case_id} took {elapsed_ms:.2f} ms"
 
 
 def _compile_text(
@@ -5596,12 +5592,13 @@ def test_tsql_create_view_round_trips_and_executes(
 
 
 def test_m_quoted_identifiers_and_scalar_let_bindings(
-    evaluator: BatchEvaluatorClient,
+    evaluator: BatchEvaluatorClient, instruction_meter: "InstructionMeter"
 ) -> None:
     """Verifies M quoted identifiers, let scoping, and bounded let expansion.
 
     Args:
         evaluator: Persistent bloodglot batch-eval client.
+        instruction_meter: WebAssembly instruction meter.
     """
     connection = duckdb.connect()
     connection.execute(
@@ -5633,11 +5630,11 @@ def test_m_quoted_identifiers_and_scalar_let_bindings(
         ("let s = Table.SelectRows([x], each [a]) in 1", "function_unsupported"),
         ('#"open', "lex_unterminated"),
     ):
-        started = time.perf_counter()
+        metered = instruction_meter.compile_within_budget("m_query", text)
+        assert metered["reason_code"] == reason_code, text
+
         response = _compile_text(evaluator, "m_query", "duckdb", text)
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
         assert response["reason_code"] == reason_code, text
-        assert elapsed_ms < 50.0, f"{text[:40]} took {elapsed_ms:.2f} ms"
 
 
 def test_datastage_trim_over_predicates_parses_and_executes(

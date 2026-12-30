@@ -103,12 +103,11 @@ priv struct LetSlot {
 }
 
 /// Lexical scope frame of an M `let`, `section`, record, lambda call, or single binding initializer.
-@derive(Copy)
 priv struct LetScope {
     pub parent: u64
     pub first_slot: u64
-    pub slot_count: u64
     pub is_initializer: bool
+    pub slot_index: std.BTreeMap<bloodglot.ir.SymId, u64>
 }
 
 /// Result of resolving an M name against the enclosing scopes.
@@ -389,16 +388,17 @@ priv fn charge_expansion(mut parser: Parser, weight: u64, span: bloodglot.ir.Spa
 priv fn find_let_slot(parser: Parser, sym: bloodglot.ir.SymId, inclusive: bool) -> LetLookup {
     loop (scope_id: u64 = parser.current_scope, initializing: Option<u64> = .None, skipped_itself: bool = false) {
         if scope_id == 0 { break if skipped_itself { .OnlyItself } else { .Missing } }
-        let scope = parser.let_scopes[scope_id - 1]
+        let .Some(scope) = parser.let_scopes.get_view(scope_id - 1) else {
+            break if skipped_itself { .OnlyItself } else { .Missing }
+        }
         if scope.is_initializer { continue(scope.parent, .Some(scope.first_slot), skipped_itself) }
 
-        for slot_idx in scope.first_slot..(scope.first_slot + scope.slot_count) {
-            if parser.let_slots[slot_idx].name != sym { continue }
+        if scope.slot_index.get_cloned(sym) is .Some(slot_idx) {
             if !inclusive && initializing == .Some(slot_idx) {
                 skipped_itself = true
-                break
+            } else {
+                return .Found { slot_idx }
             }
-            return .Found { slot_idx }
         }
         continue(scope.parent, .None, skipped_itself)
     }
@@ -455,7 +455,7 @@ priv fn resolve_let_slot(
     let saved_expansion = parser.expansion
     parser.let_slots[slot_idx].state = 1
     parser.cursor = slot.start_cursor
-    parser.let_scopes.push(LetScope { parent: slot.scope, first_slot: slot_idx, slot_count: 1, is_initializer: true })
+    parser.let_scopes.push(LetScope { parent: slot.scope, first_slot: slot_idx, is_initializer: true, slot_index: std.BTreeMap.new() })
     parser.current_scope = parser.let_scopes.len()
     parser.in_each = slot.in_each
     parser.in_group_agg = slot.in_group_agg
@@ -615,7 +615,7 @@ priv fn parse_section_document(
     let outer_scope = parser.current_scope
     let first_slot = parser.let_slots.len()
     let scope_id = parser.let_scopes.len() + 1
-    let frame_syms: Vec<bloodglot.ir.SymId> = []
+    let slot_index = std.BTreeMap.new<bloodglot.ir.SymId, u64>()
     let shared_count: u64 = 0
     let shared_slot_idx: u64 = 0
 
@@ -650,11 +650,10 @@ priv fn parse_section_document(
             has_connector_export = true
         }
         let m_sym = store.interner.intern(member_name)
-        if frame_syms.contains(m_sym) {
+        if slot_index.contains(m_sym) {
             parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, tok_span(member_tok), "duplicate member name in M section"))
             return .None
         }
-        frame_syms.push(m_sym)
         if peek(parser, tokens).kind != .Eq {
             parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(peek(parser, tokens)), "expected '=' in M section member"))
             return .None
@@ -667,6 +666,7 @@ priv fn parse_section_document(
             return .None
         }
         let slot_idx = parser.let_slots.len()
+        slot_index.insert(m_sym, slot_idx)
         parser.let_slots.push(LetSlot {
             name: m_sym
             state: 0
@@ -700,8 +700,7 @@ priv fn parse_section_document(
         return .None
     }
 
-    let slot_count = parser.let_slots.len() - first_slot
-    parser.let_scopes.push(LetScope { parent: outer_scope, first_slot, slot_count, is_initializer: false })
+    parser.let_scopes.push(LetScope { parent: outer_scope, first_slot, is_initializer: false, slot_index })
     parser.current_scope = scope_id
     let ok = resolve_let_slot(mut parser, mut store, source, tokens, shared_slot_idx, tok_span(sec_tok), 0)
     parser.current_scope = outer_scope
@@ -735,7 +734,7 @@ priv fn parse_let_expr(
     let outer_scope = parser.current_scope
     let first_slot = parser.let_slots.len()
     let scope_id = parser.let_scopes.len() + 1
-    let frame_syms: Vec<bloodglot.ir.SymId> = []
+    let slot_index = std.BTreeMap.new<bloodglot.ir.SymId, u64>()
     loop {
         if !charge_step(mut parser, tokens) { return .None }
         let b_tok = peek(parser, tokens)
@@ -744,11 +743,10 @@ priv fn parse_let_expr(
             return .None
         }
         let b_sym = store.interner.intern(ident_text(source, b_tok))
-        if frame_syms.contains(b_sym) {
+        if slot_index.contains(b_sym) {
             parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, tok_span(b_tok), "duplicate binding name in M let expression"))
             return .None
         }
-        frame_syms.push(b_sym)
         parser.cursor += 1
         if peek(parser, tokens).kind != .Eq {
             parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(peek(parser, tokens)), "expected '=' in M let binding"))
@@ -761,6 +759,8 @@ priv fn parse_let_expr(
             parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(peek(parser, tokens)), "empty binding expression in M let"))
             return .None
         }
+        let slot_idx = parser.let_slots.len()
+        slot_index.insert(b_sym, slot_idx)
         parser.let_slots.push(LetSlot {
             name: b_sym
             state: 0
@@ -783,7 +783,7 @@ priv fn parse_let_expr(
     }
     parser.cursor += 1
     let slot_count = parser.let_slots.len() - first_slot
-    parser.let_scopes.push(LetScope { parent: outer_scope, first_slot, slot_count, is_initializer: false })
+    parser.let_scopes.push(LetScope { parent: outer_scope, first_slot, is_initializer: false, slot_index })
     parser.current_scope = scope_id
     for slot_idx in first_slot..(first_slot + slot_count) {
         if !resolve_let_slot(mut parser, mut store, source, tokens, slot_idx, span, depth) {
@@ -889,7 +889,7 @@ priv fn parse_lambda_expr(
 ) -> Option<ValId> {
     parser.cursor += 1
     let params: Vec<LambdaParam> = []
-    let seen_names: Vec<bloodglot.ir.SymId> = []
+    let seen_names = std.BTreeSet.new<bloodglot.ir.SymId>()
     let seen_optional = false
 
     if peek(parser, tokens).kind != .RParen {
@@ -911,11 +911,10 @@ priv fn parse_lambda_expr(
                 return .None
             }
             let p_sym = store.interner.intern(ident_text(source, p_tok))
-            if seen_names.contains(p_sym) {
+            if !seen_names.insert(p_sym) {
                 parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, tok_span(p_tok), "duplicate parameter name in M lambda"))
                 return .None
             }
-            seen_names.push(p_sym)
             params.push(LambdaParam { name: p_sym, is_optional })
             parser.cursor += 1
 
@@ -1044,6 +1043,7 @@ priv fn invoke_lambda(
 
     let first_slot = parser.let_slots.len()
     let scope_id = parser.let_scopes.len() + 1
+    let slot_index = std.BTreeMap.new<bloodglot.ir.SymId, u64>()
     for idx in 0..param_count {
         let param = parser.lambda_params[param_start + idx]
         let bound_val = if idx < args.len() {
@@ -1053,6 +1053,8 @@ priv fn invoke_lambda(
             push_expr_val(mut parser, null_id, false)
         }
         let bound_weight = val_weight(parser, bound_val)
+        let slot_idx = parser.let_slots.len()
+        slot_index.insert(param.name, slot_idx)
         parser.let_slots.push(LetSlot {
             name: param.name
             state: 2
@@ -1066,7 +1068,7 @@ priv fn invoke_lambda(
             disallow_implicit_field: if in_each_override { false } else { parser.disallow_implicit_field }
         })
     }
-    parser.let_scopes.push(LetScope { parent: def.enclosing_scope, first_slot, slot_count: param_count, is_initializer: false })
+    parser.let_scopes.push(LetScope { parent: def.enclosing_scope, first_slot, is_initializer: false, slot_index })
 
     let saved_cursor = parser.cursor
     let saved_scope = parser.current_scope
@@ -1156,16 +1158,15 @@ priv fn parse_bracket_primary(
     let outer_scope = parser.current_scope
     let first_slot = parser.let_slots.len()
     let scope_id = parser.let_scopes.len() + 1
-    let seen: Vec<bloodglot.ir.SymId> = []
+    let slot_index = std.BTreeMap.new<bloodglot.ir.SymId, u64>()
     let cur_name = first_name
     loop {
         if !charge_step(mut parser, tokens) { return .None }
         let f_sym = store.interner.intern(cur_name)
-        if seen.contains(f_sym) {
+        if slot_index.contains(f_sym) {
             parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.NameAmbiguous, tok_span(open_tok), "duplicate field name in M record literal"))
             return .None
         }
-        seen.push(f_sym)
         if peek(parser, tokens).kind != .Eq {
             parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(peek(parser, tokens)), "expected '=' in M record literal"))
             return .None
@@ -1177,6 +1178,8 @@ priv fn parse_bracket_primary(
             parser.diagnostics.push(bloodglot.ir.Diagnostic.new(.ParseUnexpectedToken, tok_span(peek(parser, tokens)), "empty field value in M record literal"))
             return .None
         }
+        let slot_idx = parser.let_slots.len()
+        slot_index.insert(f_sym, slot_idx)
         parser.let_slots.push(LetSlot {
             name: f_sym
             state: 0
@@ -1211,7 +1214,7 @@ priv fn parse_bracket_primary(
     let full_span = bloodglot.ir.Span.new(open_tok.start, close.start + close.len)
 
     let slot_count = parser.let_slots.len() - first_slot
-    parser.let_scopes.push(LetScope { parent: outer_scope, first_slot, slot_count, is_initializer: false })
+    parser.let_scopes.push(LetScope { parent: outer_scope, first_slot, is_initializer: false, slot_index })
     let fields: Vec<RecordField> = []
     for slot_idx in first_slot..(first_slot + slot_count) {
         if !resolve_let_slot(mut parser, mut store, source, tokens, slot_idx, full_span, depth) { return .None }
@@ -1762,15 +1765,14 @@ priv fn combine_static_amp(
     if lv is .Record { fields: l_fields, .. } && rv is .Record { fields: r_fields, .. } {
         let total = l_fields.len.to_u64() + r_fields.len.to_u64()
         if !charge_expansion(mut parser, total, full_span) { return .None }
+        let right_names = std.BTreeSet.new<bloodglot.ir.SymId>()
+        for j in 0..r_fields.len.to_u64() {
+            let _ = right_names.insert(parser.record_fields[r_fields.start.to_u64() + j].name)
+        }
         let merged: Vec<RecordField> = []
         for i in 0..l_fields.len.to_u64() {
             let lf = parser.record_fields[l_fields.start.to_u64() + i]
-            let overridden = for j in 0..r_fields.len.to_u64() {
-                if parser.record_fields[r_fields.start.to_u64() + j].name == lf.name { break true }
-            } else {
-                false
-            }
-            if !overridden { merged.push(lf) }
+            if !right_names.contains(lf.name) { merged.push(lf) }
         }
         for j in 0..r_fields.len.to_u64() { merged.push(parser.record_fields[r_fields.start.to_u64() + j]) }
         let start = parser.record_fields.len().to_u32()

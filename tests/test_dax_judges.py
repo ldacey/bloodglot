@@ -7,9 +7,12 @@ from collections.abc import Callable, Iterator
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
+
+if TYPE_CHECKING:
+    from instruction_meter import InstructionMeter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BINARY_PATH = REPO_ROOT / "build" / "bloodglot"
@@ -1220,15 +1223,14 @@ def test_dax_hasonevalue_and_selectedvalue_five_table_states(
 
 
 def test_dax_related_calculate_secrets_and_safety_budgets(
-    dax_client: DaxBatchClient,
+    dax_client: DaxBatchClient, instruction_meter: InstructionMeter
 ) -> None:
     """Verifies RELATED, CALCULATE, secret placeholders, VAR cycles, and exponential doubling.
 
     Args:
         dax_client: Persistent bloodglot batch client.
+        instruction_meter: WebAssembly instruction meter.
     """
-    import time
-
     rel_resp = dax_client.evaluate(
         "RELATED('DimProduct'[Category])", "duckdb", source_lang="powerbi_dax"
     )
@@ -1361,12 +1363,12 @@ def test_dax_related_calculate_secrets_and_safety_budgets(
         lines.append(f"VAR a{idx} = a{idx - 1} & a{idx - 1}")
     lines.append("RETURN a29")
     bomb = "\n".join(lines)
-    started = time.perf_counter()
+    metered = instruction_meter.compile_within_budget("dax", bomb)
+    assert metered["reason_code"] == "limit_output_nodes"
+
     bomb_resp = dax_client.evaluate(bomb, "duckdb")
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
     assert bomb_resp["status"] == "failed_closed"
     assert bomb_resp["reason_code"] == "limit_output_nodes"
-    assert elapsed_ms < 50.0, f"exponential VAR bomb took {elapsed_ms:.2f} ms"
 
     for unsupported in (
         "IFERROR([amount], 0)",
@@ -1615,15 +1617,15 @@ def test_dax_iterators_table_staging_and_calc_groups_across_all_seven_targets(
 
 
 def test_dax_full_real_corpus_sweep_and_ratchet(
-    dax_client: DaxBatchClient,
+    dax_client: DaxBatchClient, instruction_meter: InstructionMeter
 ) -> None:
     """Sweeps all 441 .dax files and all extracted DAX records with sqlglot and budget checks.
 
     Args:
         dax_client: Persistent bloodglot batch client.
+        instruction_meter: WebAssembly instruction meter.
     """
     import json
-    import time
 
     import sqlglot
 
@@ -1634,10 +1636,9 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
     file_needs_stage = 0
     for path in dax_files:
         text = path.read_text(encoding="utf-8")
-        started = time.perf_counter()
+        metered = instruction_meter.compile_within_budget("dax", text)
         response = dax_client.evaluate(text, "duckdb")
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        assert elapsed_ms < 50.0, f"{path.name} exceeded 50 ms ({elapsed_ms:.2f} ms)"
+        assert response["status"] == metered["status"], path.name
         assert response["status"] in {"compiled", "needs_stage", "failed_closed"}
         if response["status"] == "compiled":
             file_compiled += 1
@@ -1669,12 +1670,9 @@ def test_dax_full_real_corpus_sweep_and_ratchet(
     rec_needs_stage = 0
     for record in extracted_dax:
         text = record["expression"]
-        started = time.perf_counter()
+        metered = instruction_meter.compile_within_budget("dax", text)
         response = dax_client.evaluate(text, "duckdb")
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        assert elapsed_ms < 50.0, (
-            f"{record['object_name']} exceeded 50 ms ({elapsed_ms:.2f} ms)"
-        )
+        assert response["status"] == metered["status"], record["object_name"]
         assert response["status"] in {"compiled", "needs_stage", "failed_closed"}
         if response["status"] == "compiled":
             rec_compiled += 1
